@@ -382,7 +382,9 @@ BRIDGE_ABI_MARKERS = {
     # matched and the gpuwm-hex product stage died on "unknown flag --remap".
     "rw_mpas_convert": (
         b"gpuwm-rw-mpas-convert-v1\tCONVERTED\tWINDOW\tWEIGHTS\tFINISHED"
-        b"\tREMAP\tBUDGET\t--remap nearest|product\t--jobs N"),
+        b"\tREMAP\tBUDGET\t--remap nearest|product\t--jobs N"
+        b"\t--terrain-authority FILE\t--window latlon:S,N,W,E,SPACING"
+        b"\t--field-set record\t--views all|NAME,...\t--plan FILE"),
     # The ML dataset exporter behind `gpuwm ml-export`.  The marker is the
     # request schema, the modes and the progress grammar, the literal that
     # changes when the contract does: a build predating it would read a
@@ -2508,14 +2510,19 @@ def _fetch_on_demand_locked(artifact: str) -> bool:
     warn(f"{artifact} is fetched on demand: the platform wheel does not carry "
          f"it, so its pinned copy is being staged from this release's bundle "
          f"into {destination} before this run continues")
+    bundle = None
     try:
         pins = bridge_assets.load_pins()
         bundle = pins.bundle_for(bridge_assets.host_platform())
         fetch_partial(pins, bundle, destination, [artifact],
                       progress=lambda message: print(message, file=sys.stderr))
     except (bridge_assets.BridgeAssetError, OSError) as error:
+        # The failure names the way round it: a site that cannot reach the
+        # release (offline, or before its assets are published) points
+        # gpuwm at a local copy of the bundle.
         _ON_DEMAND_ATTEMPTS[artifact] = (
-            f"staging it from this release's bundle failed ({error})")
+            f"staging it from this release's bundle failed ({error}); "
+            + bridge_assets.offline_bundle_remedy(bundle))
         return False
     _ON_DEMAND_ATTEMPTS[artifact] = None
     return True
@@ -2609,7 +2616,10 @@ def artifact_remedy(*, env_var: str, filename: str, subject: str,
             "# carry it, and this one command stages it from this release's\n"
             "# prebuilt bundle, verified against the packaged pins:\n"
             f"  gpuwm fetch-bridges --partial --artifact {artifact}\n"
-            "  # (plain `gpuwm fetch-bridges` stages the whole bundle instead)\n"
+            "  # (plain `gpuwm fetch-bridges` stages the whole bundle instead;\n"
+            "  # offline, or before this release's assets are published, add\n"
+            "  # --from FOLDER holding the bundle zip, or set\n"
+            "  # GPUWM_BRIDGE_ASSET_URL_BASE=FOLDER for every run)\n"
             "  # Or build it from source instead -- the route that works on\n"
             "  # every platform, including ones with no published bundle.\n"
             "  # Uncomment these to take it:\n"

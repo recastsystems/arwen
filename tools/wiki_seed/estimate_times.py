@@ -13,8 +13,8 @@ time was measured keep it.  That is ``est_minutes``, the forecast.
 forecast and the pictures.  A run that drew its pictures gives the seconds per picture frame per grid point
 (each grid's history files times its east by north points); a row gets that rate times its own frames and
 points.  The download and preparation are the row's own measured ones when it ran.  Otherwise they are the
-row's own download, as the engine prices it (gpuwm/download_budget.py, the ``download`` record the builder
-writes on every row), over the throughput measured on real downloads of the same source and transport
+row's own download, priced by this engine (gpuwm/download_budget.py) from the request the builder keeps in
+every row's ``download`` record, over the throughput measured on real downloads of the same source and transport
 (runs/lead-in/runs.json), and its preparation at the rate measured on real preparations of the same chain,
 per downloaded byte or per grid cell and forcing time as that file declares for the chain.  A mean over
 every measured run gave an 18.9 GB HRRR download and its preparation the two minutes an ERA5 run takes, and
@@ -43,6 +43,19 @@ def _download_budget():
     return download_budget
 
 
+def _measured_key(source, mode) -> tuple:
+    """``(source, transport)`` named by the measured row its bytes are priced from.
+
+    A transport the table prices as another (``same_as``: HRRR's default
+    ``auto`` is priced as ``full-file``) moves the same objects, so it shares
+    that row's measured throughput.  Keyed on the request's own spelling, a
+    row saved when the default was ``full-file`` found no rate once the
+    default became ``auto`` (fb3b8b3126), and every HRRR lead-in refused.
+    """
+    row = _download_budget()._row(str(source), str(mode)) if source and mode else None
+    return (source, (row or {}).get("priced_as") or mode)
+
+
 def _preparation_work(chain: str, *, download_bytes: float, cells: float, leads: float) -> float:
     """What one chain's preparation time scales with, as runs/lead-in/runs.json declares from its runs."""
     driver = LEAD_IN["preparation_scales_with"][chain]["driver"]
@@ -67,7 +80,7 @@ def lead_in_rates() -> tuple[dict, dict]:
         priced = budget.download_estimate(run["request"])
         if priced["bytes"] is None:
             raise SystemExit(f"runs/lead-in: {run['run']}'s download is unpriced: {priced['basis']}")
-        a = fetch.setdefault((priced["source"], priced["mode"]), [0.0, 0.0, []])
+        a = fetch.setdefault(_measured_key(priced["source"], priced["mode"]), [0.0, 0.0, []])
         a[0] += float(run["fetch_s"])
         a[1] += float(priced["transfer_bytes"])
         a[2].append(run["run"])
@@ -82,8 +95,16 @@ def lead_in_rates() -> tuple[dict, dict]:
 def lead_in_seconds(row: dict, rates: tuple[dict, dict]) -> tuple[float, str]:
     """The seconds from the press to the first forecast step, and how they were reached, for one row."""
     fetch, prep = rates
-    download = row.get("download") or {}
-    key = (download.get("source"), download.get("mode"))
+    saved = row.get("download") or {}
+    if not saved.get("request"):
+        # The throughput is today's engine's pricing of the measured runs; a row's saved bytes are the
+        # pricing of whatever engine built it.  Mixed, an ERA5 row read 28 minutes of download at 4 MB/s
+        # for bytes the older engine had priced at four times today's.
+        raise SystemExit(f"{row.get('rung')}: its download record carries no request, so it cannot be priced "
+                         "by this engine; rebuild the recipes (design_recipes.py, build_recipes.py) first")
+    priced = _download_budget().download_estimate(saved["request"])
+    download = dict(priced, chain=saved.get("chain"))
+    key = _measured_key(download.get("source"), download.get("mode"))
     if download.get("bytes") is None or key not in fetch or download.get("chain") not in prep:
         raise SystemExit(f"{row.get('rung')}: no measured download or preparation rate for {key} on "
                          f"{download.get('chain')}; add a measured run to runs/lead-in/runs.json")

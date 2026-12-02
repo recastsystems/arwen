@@ -82,29 +82,6 @@ every claim below the edit moved by the number of lines the edit added.
 Steps 1 to 4 are idempotent; re-running them after step 5 is safe and is
 the cheap way to prove nothing in step 5 moved them.
 
-## Commits without the `Co-Authored-By` trailer
-
-Nine commits on the P3 lane, merged at `82ce29df7`, carry no
-`Co-Authored-By: Claude Fable 5` trailer. Forward-only commits are
-absolute on this project, so they are RECORDED here and not rebased:
-
-- `e1e5e67ec` fix(p3): mp=50 could not take a dycore step, and its rime pair never moved
-- `252e9c6bf` fix(p3): an mp=50 run could not write a restart at all, and would have lost its rime
-- `90ad651aa` test(p3): the dycore tier that would have caught all three blockers
-- `f2d835270` docs(p3): publish the transport/restart/output decisions, and repin what moved
-- `aefbe5681` chore(p3): pin the absent-mass slot name across its two spellings
-- `f190291de` fix(p3): select the absent-mass plane by presence, so the next port cannot regress
-- `e20ee9b37` test(p3): pin the mp=50 history inventory, including what it must NOT publish
-- `deae4d6e3` docs(p3): the wind A/B never proved transport, so stop saying it did
-- `18683af74` test(p3): pin calc_cq's one-ice-category arm, which nothing covered
-
-Regenerate the list with:
-
-```
-git log --format='%h|%s|%(trailers:key=Co-Authored-By,valueonly)' \
-    7f0304bb9..HEAD | awk -F'|' '$3=="" {print $1" "$2}'
-```
-
 ## Deferred hygiene
 
 `gpuwm/core/rrtm_taumol.py` is stored with CRLF line endings. That matches

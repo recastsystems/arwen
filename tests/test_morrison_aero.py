@@ -92,7 +92,10 @@ def test_mp10_sources_remain_unchanged():
     for path in ("gpuwm/core/kernels/morrison.cu", "gpuwm/core/morrison.py", "gpuwm/core/kernels/refl.cu"):
         # The merged settings source adds the conditional theta_m preparation.
         # MP40 must preserve that exact qualified source and both old kernels.
-        ref = ("35232daceb2e55d7ae302e960469c2eca93bc71c"
+        # morrison.py is pinned at the 3.0.8 reflectivity rule (REFL_10CM leaves
+        # out the melting-snow term outside exact mode; no prognostic change),
+        # which is its only change since 35232daceb.
+        ref = ("502e26f2c4e3309d8c682469bc9fd53b55e4bf64"
                if path == "gpuwm/core/morrison.py" else
                "4123f1916e3c95984862cd9b21f2fc1e8dd5f850")
         base=subprocess.check_output(["git","show",ref+":"+path],cwd=ROOT)

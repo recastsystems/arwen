@@ -54,14 +54,14 @@
     "gsfcgce4ice.cu": "a2e623b5f60bc5c540a23dc651807292faa874e35703605a0c10aaa59326c793",
     "gsfcgce4ice_log10.cuh": "3b28046f0ffd034df487ec69ee6a030c9e7f385dedecbd404f8de79b07694acc",
     "hailcast_support.cuh": "a6b82a22fc3d4a8071e1fcd83c3d39ed2d7e17c97f59878cc8dfd68e8787a817",
-    "hailcast_wrf.cuh": "4cf483057a46b81514c2df4c0c0bc6d15a93a7a163b3a6cc308a825a226e9e73",
-    "hailcast_wrf39.cuh": "1057e2bde6bebbc2632ad1921afd2246d6f35753e74b12c30b085529160ebc1b",
+    "hailcast_wrf.cuh": "09f89a2439f6a0d499174d7d703ab31ad8a893ba5eb0920cd2dcd1099a1c9c60",
+    "hailcast_wrf39.cuh": "68bb879352c31fb3fe5ce9f6af7bf5ac53a7c6ae0f85e31be14bf189d285f8c2",
     "ishmael_folded.cuh": "fa2681465449ab28fca850e4481ce7dd7d9bed2c6fcae30cc9cd95357371871f",
     "km5_math.cuh": "d3c096f002a8bca46a3fe4dcf762256f3b80fbb29ec7aa3fe72dd4b0b50fbcab",
     "lin_support.cuh": "b75aa705f7598bc7131e3891c2f6ff6c81e5b99e5ce06c6303fb7924cdbb395c",
     "lin_wrf.cuh": "3954ddbef0420d1f88f0eba3ae81e5db9df3918a58f60779d1b5055e9ee8c2d0",
     "mskf_aerosol.cuh": "91fefcce94ec7bc775ba526b2d4a95eb4d4c7946ffd95da11f53474a2811bfa9",
-    "mynn_pbl.cu": "17c4f8c5abb445b2213382c609bfa96ddae9d1c965b28d237b607d9b8b95c58c",
+    "mynn_pbl.cu": "c13ee57a4fcd738ad5366ce46bc21d362963495ac08da5753817f9aa3beff82e",
     "mynn_scalar_mix.cu": "0c9d0c9ef43e9393b7f4be6c723b4c9909f5d70321545cf932291098a5a293d3",
     "noahmp_leaves.cu": "4a3b6ce94993ab1c7055de39880e1209b54527751dcda07f26aa4b4a612f3497",
     "nsas_constants.cuh": "e50bd02c62e11ec3c4bf5619bab6e30805832401df930c1235a136db2fb4c907",
@@ -398,6 +398,30 @@
     "wrf_stock_aer3": [
       "glibc_flt32.cuh",
       "rrtmg_aer3.cu"
+    ],
+    "gfs_surface": [
+      "glibc_flt32.cuh",
+      "glibc_flt64.cuh",
+      "gfs_physcons.cuh",
+      "satmedmf_common.cuh"
+    ],
+    "gfs_mp_post": [
+      "glibc_flt32.cuh",
+      "glibc_flt64.cuh"
+    ],
+    "satmedmf_gfsv17": [
+      "glibc_flt32.cuh",
+      "glibc_flt64.cuh",
+      "gfs_physcons.cuh",
+      "satmedmf_common.cuh",
+      "satmedmf_column_gfsv17.cuh"
+    ],
+    "satmedmf_gfsv17_tempo": [
+      "glibc_flt32.cuh",
+      "glibc_flt64.cuh",
+      "gfs_physcons.cuh",
+      "satmedmf_common.cuh",
+      "satmedmf_column_gfsv17.cuh"
     ]
   },
   "modules": {
@@ -442,7 +466,7 @@
     "gfdleta_table_runtime": "4e3c5413326a4baf25e9df51fe1e9100279bbc8c323275e77984b0a1beaee522",
     "gfdleta_tables": "82d3599aeae9bda2ce6a0f8612ef04c68e39b453c8a7f13ac67fe62d93a154c8",
     "gfs_pbl": "36f56a0a9766c1b39c636597f54e0da92c183f5556f6e5c5747fefaf9a4bd762",
-    "gfs_sas": "6de5638b7a8ade3292d9a9e5bf4d99c629a03c25cc8b70c9a62bdddf2595980b",
+    "gfs_sas": "84f20ca9e6c406ac3d9393f42dd5db779a640388ef56d45178202bbc5ac67524",
     "global_acoustic": "947c6469fd0164342b7c2e071d63f69730026d273942ae9f24dd736061061e99",
     "global_advection": "84922941281d0c682f4116aef2a3121273d4c04b30875d8d92356c1e33a5cb00",
     "global_geometry": "9d8888b6ac9da80dd4d9af25a2398c04f952ffa543c24b365fc5cf2a3eaf024e",
@@ -458,7 +482,7 @@
     "gsfcgce4ice_aux": "2fbb93b87e742661873de8dfec67c7973e15c9e606feb83b1ce354bc55750e1f",
     "gsfcgce_refl": "3c98821ff82f05793ce96cce98a6385f8798b6dcb6baab726033d8556b0b52dc",
     "gsfcsw": "112658723f9630d3acad88f1ea3d5ad71ee363c61d5b4a9ef95204eb7dc1c9b2",
-    "hail": "eaa6302d020f5c8b3a4985d627347612fde055a1d34a30ec8f385ac8098318c9",
+    "hail": "cd47cb8654b908eda3a4ae8d595ffd6f239490a2880693a8e58cc84034ada4f2",
     "held_suarez_mesh": "380c036dfaa2f2e865e6dc0cba80b6e7cc18566f0b9ab1f2a87300538eea60d5",
     "ice_accretion": "110bde364337e1b2d9898a599bdf7c72a18cf7928f54169d431a2f2189753654",
     "idealized_forcing": "c7775230fd90cb1beba4e11ef8b84473836239cbd02bd8757dd7b6a077f6f59c",
@@ -501,9 +525,10 @@
     "sas": "13e54567c712650f44a04d123c6edb6aec48a6ee89c28124254003d8be0b8351",
     "sbu_ylin": "49d48208e991be18d526a6b5172b5d7720273028e983c125a8e7dbef5bf1bba4",
     "sbu_ylin_edge": "d8ab5d48a704a2fbb12417730383d5f397e179470bb81aebadfe2b11b9b444e4",
-    "sf_gfs": "b063bfe3e9fb5a6cf136605dad660db61c90d3d9139fb51c8e795bc552e800cd",
-    "shcu_nscv": "32520656523e8728f4456253c58a22ce3b624ba6e6bee51b2e09b6d0f018e6ab",
+    "sf_gfs": "fe3d0b42ab2a81a2175d72b30257208969627c245d9ac4599c25ee5e98777a69",
+    "shcu_nscv": "9406ee37c4e73226725f194cdd4aa35a52a35a9b83f7eb8ec0f3bab02dd52b08",
     "slab": "b8eec66caf0178220a5cf9e44b43c8b54be6e62b9c18b697a3b6320309e7ddda",
+    "smag2d_wfaces": "0b2e88e8ccff6941a963ad07e3ddb5870877ede92cfff5a4ff871b29b0fef3f3",
     "soil_points": "50ec337be67c7f2d15bd031608622ccb72c503523cc8eeeb0040243eb31b888b",
     "solar_eclipse": "61705513ff6b75df038761c71206e8d36f2d692a271a729f56c695ca5d5be5f4",
     "ssib": "14cb39f7c224a927df397c52089db25116a83e7ed6c2a7d16f97b592adfbf8b3",

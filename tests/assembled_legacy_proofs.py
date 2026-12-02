@@ -3,7 +3,7 @@ import hashlib
 import json
 from pathlib import Path
 
-SOURCE_EXTENSION_SHA = '1bc5fc245d8af66fb905d5dd1077f233091ae75ee819ebec97edb0abfa31d82b'
+SOURCE_EXTENSION_SHA = '00f41d5d4d54647d5ea5bc56649c021e84aff52c8abc0c51358a1a2667195e72'
 DIFFUSION_CACHE_EXTENSION_SHA = "7c25859ca56cc0bece13349224df0e20d4633ba01829bf8fafda2c4cbece6400"
 
 PROOF_SHAS = {
@@ -214,7 +214,16 @@ def _source_extension(root, name, before, after, schema=None):
         # acoustic.py and acoustic.cu; the folds moved the loader): base 6137973e1f (public 3.0.4) against
         # bf2a9fd6b6, zero differing words in all three families on an RTX 5070 Ti (sm_120), CuPy 14.2.0,
         # NVRTC 13.4.92; acoustic.cu admitted as a moved kernel. Previously dc3753350b.
-        assert replay["base"] == "6137973e1fec4a616345d98280425cbf88ce347d"
+        # Re-measured for 3.0.7 (gpuwm.ad: the loaders pass each handle through the empty launch-observer
+        # slot): base f599e9f388 (public 3.0.6) against 8e8dc19034, zero differing words in all three
+        # families on an RTX 5090 (sm_120), CuPy 14.2.0, NVRTC 13.4.92. Previously 6137973e1f.
+        # Re-measured for 3.0.8 (the recorder holds YSU to its tests/test_mp8_frozen.py pin, so its own bytes moved):
+        # base f599e9f388 (public 3.0.6) against d749ee37cf, zero differing words in all three families on an
+        # RTX 5070 Ti (sm_120), CuPy 14.2.0, NVRTC 13.4; no pin changes. Base unchanged.
+        # Re-measured for the GFS v17 fold (1 Dec 2026; the loader gained new-module entries only):
+        # base f599e9f388 against 69d7120511, zero differing words in all three families on an RTX 5090
+        # (sm_120), CuPy 14.2.0, NVRTC 13.4, GPUWM_NUMERICS=strict; no pin changes. Base unchanged.
+        assert replay["base"] == "f599e9f3883aa7dd7ed22b64ccf232030498916b"
         assert replay["measurements"] == measured["measurements"]
         assert replay["numerics"] == "strict"
         assert replay["generator"] == "tools/assembled_legacy_replay.py"

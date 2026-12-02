@@ -336,9 +336,12 @@ def download_record(fit) -> dict:
     root_s, nest_s = fit["intervals"]
     p = design.projection(fit, fit["run_seconds"], root_s, nest_s)
     d = p["download"]
+    # The request itself rides along so estimate_times.py prices this download with the same engine it
+    # prices the measured lead-in runs with (``out`` is the run folder's own name and prices nothing).
+    request = {k: v for k, v in (fit.get("fetch") or {}).items() if k != "out"} or None
     return {"bytes": d.get("bytes"), "transfer_bytes": d.get("transfer_bytes"), "objects": d.get("objects"),
             "leads": d.get("leads"), "source": d.get("source"), "mode": d.get("mode"),
-            "preparation_bytes": p["preparation_bytes"], "chain": fit.get("chain")}
+            "preparation_bytes": p["preparation_bytes"], "chain": fit.get("chain"), "request": request}
 
 
 def minutes(seconds):

@@ -27,6 +27,27 @@ external coefficient tables. The existing shared float32 math headers keep
 their own notices and licences.
 
 
+gpuwm/ad (tangent-linear and adjoint building blocks) contains no third-party
+code. Its checkpoint schedule (gpuwm/ad/revolve.py) is written from the
+published results of A. Griewank, Achieving logarithmic growth of temporal and
+spatial complexity in reverse automatic differentiation, Optimization Methods
+and Software 1 (1992) 35-54, and A. Griewank and A. Walther, Algorithm 799:
+revolve, ACM Transactions on Mathematical Software 26(1) (2000) 19-45; no
+published program was used. The derivative kernels in
+gpuwm/ad/kernels/generated/ are generated from gpuwm's own kernels named in
+their first lines and carry those kernels' terms: coriolis_map transcribes WRF
+(the WRF public-domain notice below and licenses/LICENSE-WRF-public-domain.txt
+apply); diffusion is gpuwm's own code under this package's licence.
+
+gpuwm/ad/regional (the regional adjoint) contains no third-party code. Its
+derivative kernels and handlers are written from, or generated from, gpuwm's
+own kernels named in each file's first lines, and carry those kernels' terms:
+the dycore, acoustic, advection, diffusion, boundary, Thompson, YSU, surface-
+layer and Noah kernels transcribe WRF (the WRF public-domain notice below and
+licenses/LICENSE-WRF-public-domain.txt apply); the radiation derivatives
+follow gpuwm's port of RTE+RRTMGP (licenses/LICENSE-RTE-RRTMGP-BSD-3-Clause.txt
+applies); the elementwise and seam derivatives follow gpuwm's own code.
+
 gpuwm/core/boulac.py and gpuwm/core/kernels/boulac.cu transcribe the
 BouLac PBL from WRF v4.7.1 phys/module_bl_boulac.F. Its source is identical
 to the pinned v4.6.1 module used by tools/boulac_wrf461_oracle. The WRF
@@ -431,6 +452,84 @@ commit 1d9b076503c27cd4cfa8b22a977a71e889cbb149 (tag GFSv17.HR4),
 Version 2.0. Its pinned source and licence text are reproduced at
 licenses/NOTICE-CCPP-SATMEDMF.txt.
 
+Its GFS v17 build (RunConfig satmedmf_options = "gfs_v17";
+gpuwm/core/kernels/satmedmf_column_gfsv17.cuh) transcribes tridi.f, mfpbltq.f
+and mfscuq.f from the same project at commit
+afc1d79697ad0124cb019cde3b92921a7b4c776f (branch production/GFS.v17) with the
+GFSv17.HR4 satmedmfvdifq.F above, and the GFS v17 interstitials on the card
+(gpuwm/core/gfs_mp_post.py and kernels/gfs_mp_post.cu: GFS_MP_generic_post,
+maximum_hourly_diagnostics) port the same project's files at commit
+8b1a00854f8355ce8860c5081c7e1e3bd5370834; both under the same Apache License,
+Version 2.0 notice (pins: tools/satmedmf_ccpp_oracle/gfsv17_source.json,
+gfsv17dev_source.json, tools/gfs_mp_post_oracle/source.json).
+
+The convective cloud water and cover the SAS (cu_physics = 94) kernel
+diagnoses for the radiation (gpuwm/core/kernels/gfs_sas.cu
+sas_convective_cloud, gpuwm/core/sas.py convective_cloud) follow the same
+project's physics/CONV/SAMF/samfdeepcnv.f (ufs-community/ccpp-physics main,
+read 27 Nov 2026): cnvw = cnvwt * xmb * dt2 with cnvwt = etah * qlk * g / dp,
+and cnvc = 0.04 * ln(1 + 675 * eta * xmb) bounded to [0, 0.6]; the NSCV
+(shcu_physics = 4) kernel's shallow counterpart (gpuwm/core/kernels/
+shcu_nscv.cu, gpuwm/core/shcu_nscv.py convective_cloud) follows the same
+project's physics/CONV/SAMF/samfshalcnv.f (cover bounded to [0, 0.2]). "Copyright
+2017, NOAA, UCAR/NCAR CU/CIRES", Apache License, Version 2.0, as above.
+
+The GFS v17 ozone and stratospheric water-vapour photochemistry (RunConfig
+oz_phys_2015 / h2o_phys; gpuwm/core/gfs_photochem.py and the gfs_photochem.cu
+kernel) ports physics/photochem/module_ozphys.F90 (setup_o3prog,
+update_o3prog, run_o3prog_2015), physics/photochem/module_h2ophys.F90 and
+physics/Interstitials/UFS_SCM_NEPTUNE/GFS_photochemistry.F90 from the same
+project, ccpp-physics at commit 8b1a00854f8355ce8860c5081c7e1e3bd5370834,
+"Copyright 2017, NOAA, UCAR/NCAR CU/CIRES" under the Apache License,
+Version 2.0. Its forcing tables (gpuwm/data/gfs_photochem/) are NOAA's public
+GFS fix files ozprdlos_2015_new_sbuvO3_tclm15_nuchem.f77 and
+global_h2o_pltc.f77 (noaa-nws-global-pds fix/am/20220805), US government data.
+
+GFS v17 physics group (ccpp-physics)
+
+The GFS v17 physics group gpuwm-hex's gfs_v17 suite calls (gpuwm/core/gfs_group.py,
+gfs_v17_bind.py, gfs_v17_host.py and the kernels they launch) ports, from
+ufs-community/ccpp-physics at commit 8b1a00854f8355ce8860c5081c7e1e3bd5370834:
+the GFS radiation group (GFS_rrtmgp_setup, GFS_rad_time_vary, GFS_rrtmgp_pre,
+GFS_radiation_surface, GFS_rrtmgp_cloud_mp, GFS_rrtmgp_cloud_overlap,
+rrtmgp_aerosol_optics with aerinterp, rrtmgp_lw_main,
+rrtmgp_sw_main, GFS_radiation_post) and dcyc2t3 (gpuwm/core/gfs_radiation.py,
+gfs_radiation_inputs.py, kernels/gfs_rrtmgp.cu, kernels/gfs_radiation_inputs.cu);
+the GFS surface layer and its interstitials (sfc_diff, GFS_surface_generic_pre and
+_post, GFS_surface_composites_pre, _inter and _post, GFS_surface_loop_control,
+sfc_diag, sfc_diag_post; gpuwm/core/gfs_surface.py, kernels/gfs_surface.cu);
+noahmpdrv and sfc_land with the in-tree Noah-MP of ccpp-physics
+(gpuwm/core/noahmp_gfs.py, kernels/noahmp_gfs/; not the UCAR-licensed
+NCAR/noahmp v5); ugwpv1_gsldrag and ugwpv1_gsldrag_post with drag_suite_psl and
+the UGWP v1 non-stationary solver (gpuwm/core/ugwpv1_gsldrag.py and its kernel);
+the GFS physics interstitials (get_prs_fv3, get_phi_fv3, GFS_suite_interstitial_1
+to _4, GFS_PBL_generic_pre and _post, GFS_GWD_generic_pre and _post,
+GFS_photochemistry_post) and the CCPP metadata the group is bound by
+(gpuwm/data/gfs_v17_ccpp_meta.json, gfs_v17_pool_template.json,
+gfs_v17_surface_map.json, generated from the schemes' .meta files). The
+repository's root LICENSE reads "Copyright 2017, NOAA, UCAR/NCAR CU/CIRES" under
+the Apache License, Version 2.0; per-scheme notices are
+licenses/NOTICE-CCPP-GFS-V17-START.txt, licenses/NOTICE-CCPP-NSST.txt,
+licenses/NOTICE-CCPP-SAMF.txt, licenses/NOTICE-CCPP-SICE-OCEAN.txt,
+licenses/NOTICE-CCPP-SATMEDMF.txt and
+gpuwm/core/kernels/noahmp_gfs/NOTICE-ccpp-physics.txt. The RRTMGP solvers
+follow RTE+RRTMGP v1.9.3 (licenses/LICENSE-RTE-RRTMGP-BSD-3-Clause.txt). The
+suite's call order and namelist values are configuration facts; no file of
+ufsatm or of the global workflow is copied.
+
+NOAA's GFS fix files the suite reads (RRTMGP k-distributions and cloud optics,
+solar constant, CO2 history, GOCART aerosol optics, the MERRA-2 aerosol
+climatology, the ozone and water-vapour photochemistry forcing) are not in
+this package: they are fetched from NOAA's public bucket noaa-nws-global-pds
+(https://noaa-nws-global-pds.s3.amazonaws.com/fix/) at first use and checked
+by size and sha256 (gpuwm/data/gfs_v17/radiation_fix_manifest.v1.json). The
+C768 soil colour tiles are neither in this package nor fetched or checked by
+it: the start (gpuwm.gfs_v17_start, --soil-color-tile) reads them only when
+the caller gives all six from its own copy of NOAA's fix files. NOAA asks that its data
+be credited; its use here implies no endorsement by or affiliation with NOAA.
+The MERRA-2 aerosol climatology is derived from NASA GMAO's MERRA-2
+reanalysis; acknowledge NASA GMAO when using it.
+
 --------------------------------------------------------------------------
 
 TEMPO microphysics (NCAR/TEMPO)
@@ -675,16 +774,17 @@ The expm1f, tanhf, atanf, log10f and log1pf reductions descend from FDLIBM,
 developed at SunPro, a Sun Microsystems, Inc. business, and converted to
 single precision at Cygnus Support by Ian Lance Taylor; glibc carries them
 substantially unmodified and presents them, in its own LICENSES file, as
-Sun's code. They appear under gpuwm/core/kernels/ in 31 audited files:
+Sun's code. They appear under gpuwm/core/kernels/ in 32 audited files:
 atan_scalar_flt32.cuh, dudhia_sw.cu, flt32_log10_tanh.cuh,
 gf_wrf_normalization.cuh, km5_math.cuh, log10_flt32.cuh, mynn_libm.cuh,
 mynn_pbl.cu, mynn_surface_libm.cuh, noahmp_bareflux.cu, noahmp_energy.cu,
-noahmp_fluxprep.cu, noahmp_glacier.cu, noahmp_leaves.cu, noahmp_vegeflux.cu,
-nssl2_diagnostics.cu, nssl2_shape_diagnostics.cu, p3_gnu239.cuh,
-portable_libm64.cuh, ruc.cu, scalar_atan.cuh, sfclay.cu, sfclay_classic.cuh,
-shinhong.cu, tempo/tempo_common.cuh, tempo325/tempo_common.cuh,
-terrain_drag.cu, thompson_aerosol_libm.cuh, thompson_classic.cu,
-thompson_fork.cu, ysu_480_topo.cuh. The scope is generated by
+noahmp_fluxprep.cu, noahmp_gfs/noahmp_gfs_gen.cuh, noahmp_glacier.cu,
+noahmp_leaves.cu, noahmp_vegeflux.cu, nssl2_diagnostics.cu,
+nssl2_shape_diagnostics.cu, p3_gnu239.cuh, portable_libm64.cuh, ruc.cu,
+scalar_atan.cuh, sfclay.cu, sfclay_classic.cuh, shinhong.cu,
+tempo/tempo_common.cuh, tempo325/tempo_common.cuh, terrain_drag.cu,
+thompson_aerosol_libm.cuh, thompson_classic.cu, thompson_fork.cu,
+ysu_480_topo.cuh. The scope is generated by
 tools/update_kernel_license_scopes.py. The Python copies are
 gpuwm/core/noahmp_libm.py, gpuwm/core/mynn_pbl.py and
 gpuwm/core/ruc.py. thompson_aerosol_libm.cuh also carries FDLIBM's binary64

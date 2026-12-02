@@ -23,6 +23,7 @@ pub mod barbs;
 pub mod derived;
 pub mod diagnostic_table;
 pub mod extras;
+pub(crate) mod labels;
 pub mod panels;
 pub mod profile;
 pub mod skewt;

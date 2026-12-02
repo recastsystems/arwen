@@ -38,6 +38,10 @@ pub(crate) fn direct_recipe_render_controls(
     recipe: &PlotRecipe,
     filled_selector: FieldSelector,
 ) -> (Option<LegendMode>, Option<f64>) {
+    if let Some(row) = crate::plot_design::smooth_fill_row(recipe.slug) {
+        // A smooth ladder in fine steps, labelled at the row's tick step.
+        return (None, Some(row.tick_step));
+    }
     if filled_selector.field == CanonicalField::SmokeMassDensity {
         // Smoke aliases retain the sparse-signal legend and transparent scale.
         (None, None)
@@ -164,13 +168,25 @@ pub(super) fn build_render_request(
         timing.contour_prepare_ms += contour_prepare_start.elapsed().as_millis();
         request
     } else {
+        // One style per plane for every hour and view of a run on the globe's
+        // tiles (plot_design::styles_fixed_for_the_run): no ladder fitted to
+        // this frame, and one hemisphere's sign convention for every view
+        // (the whole globe's, as its own view draws it).
+        let fixed = crate::plot_design::styles_fixed_for_the_run();
         MapRenderRequest::new(
             filled_field.clone().into(),
-            scale_for_filled_selector_in(
+            scale_for_filled_selector_on_fitted(
                 recipe,
                 filled.selector,
                 &filled_field.values,
-                Hemisphere::for_bounds(bounds),
+                if fixed { Hemisphere::Northern } else { Hemisphere::for_bounds(bounds) },
+                crate::plot_design::grid_longer_side_km(
+                    &filled.grid.lat_deg,
+                    &filled.grid.lon_deg,
+                    filled.grid.shape.nx,
+                    filled.grid.shape.ny,
+                ),
+                !fixed,
             ),
         )
     };
@@ -197,6 +213,11 @@ pub(super) fn build_render_request(
     apply_direct_recipe_render_controls(recipe, filled.selector, &mut request);
     request.empty_note = empty_note_for_recipe(recipe, filled.selector);
     request.title = Some(static_title_with_suffix(recipe.title));
+    // A cloud-cover plane stored yes/no (a run that wrote no cloud fraction) is drawn as one; any other on the fixed
+    // cloud-cover table, whatever this frame's values (plot_design::present_cloud_plane).
+    if recipe.style == RenderStyle::WeatherCloudCover {
+        crate::plot_design::present_cloud_plane(&mut request, recipe.slug, &filled.units);
+    }
     request.width = output_width;
     request.height = output_height;
     request.chrome_scale = static_chrome_scale();
@@ -538,7 +559,24 @@ pub(super) fn render_filled_field(
     if let Some(wind_speed) = derived_companion_wind_speed_fill(recipe, field, extracted)? {
         return Ok(wind_speed);
     }
-    Ok(convert_filled_field(recipe, field))
+    let mut converted = convert_filled_field(recipe, field);
+    if crate::plot_design::smooth_fill_row(recipe.slug)
+        .is_some_and(|row| row.fill == crate::plot_design::SmoothFill::CyclonicSigned)
+    {
+        cyclonic_signed(&mut converted.values, &field.grid.lat_deg);
+    }
+    Ok(converted)
+}
+
+/// A field times the sign of the latitude, in place: cyclonic positive in both hemispheres
+/// (`plot_design::SmoothFill::CyclonicSigned`). South of the equator the sign is reversed; on and north of it the
+/// field is as it is.
+pub(crate) fn cyclonic_signed(values: &mut [f32], lat_deg: &[f32]) {
+    for (value, lat) in values.iter_mut().zip(lat_deg) {
+        if *lat < 0.0 {
+            *value = -*value;
+        }
+    }
 }
 
 fn derived_companion_wind_speed_fill(
@@ -549,7 +587,9 @@ fn derived_companion_wind_speed_fill(
     let should_fill_with_companion_wind = (recipe.slug == "mslp_10m_winds"
         || recipe.slug == "gefs_avg_mslp_10m_winds")
         || (recipe.style == RenderStyle::WeatherHeight
-            && field.selector.field == CanonicalField::GeopotentialHeight);
+            && field.selector.field == CanonicalField::GeopotentialHeight)
+        || crate::plot_design::smooth_fill_row(recipe.slug)
+            .is_some_and(|row| row.fill == crate::plot_design::SmoothFill::CompanionWindSpeed);
     if !should_fill_with_companion_wind {
         return Ok(None);
     }
@@ -714,10 +754,70 @@ pub(super) fn scale_for_filled_selector_in(
     values: &[f32],
     hemisphere: Hemisphere,
 ) -> ColorScale {
+    scale_for_filled_selector_on(recipe, filled_selector, values, hemisphere, None)
+}
+
+/// [`scale_for_filled_selector_in`] on a grid whose longer side is `grid_km`
+/// (plot_design::grid_longer_side_km of the filled field's own grid), which a
+/// fitted-scale row's `small_grid_km` reads; None draws it as a large grid.
+pub(super) fn scale_for_filled_selector_on(
+    recipe: &PlotRecipe,
+    filled_selector: FieldSelector,
+    values: &[f32],
+    hemisphere: Hemisphere,
+    grid_km: Option<f64>,
+) -> ColorScale {
+    scale_for_filled_selector_on_fitted(
+        recipe, filled_selector, values, hemisphere, grid_km,
+        !crate::plot_design::styles_fixed_for_the_run())
+}
+
+/// The fill scale of a request; `fit_to_frame` false (the globe's tiles,
+/// `plot_design::styles_fixed_for_the_run`) fits nothing to the frame: a
+/// fixed ladder as it is, or the fitted-scale table's ladder for the whole
+/// globe, so each hour and view of a run is coded on the one ladder its
+/// plane's style serves.
+pub(super) fn scale_for_filled_selector_fitted(
+    recipe: &PlotRecipe,
+    filled_selector: FieldSelector,
+    values: &[f32],
+    hemisphere: Hemisphere,
+    fit_to_frame: bool,
+) -> ColorScale {
+    scale_for_filled_selector_on_fitted(recipe, filled_selector, values, hemisphere, None, fit_to_frame)
+}
+
+/// The fill scale on a grid whose longer side is `grid_km`, fitted to the
+/// frame only when `fit_to_frame` (both rules above in one place).
+pub(super) fn scale_for_filled_selector_on_fitted(
+    recipe: &PlotRecipe,
+    filled_selector: FieldSelector,
+    values: &[f32],
+    hemisphere: Hemisphere,
+    grid_km: Option<f64>,
+    fit_to_frame: bool,
+) -> ColorScale {
     if selector_is_spread_product(filled_selector) {
         return ensemble_spread_scale(values);
     }
     let scale = scale_for_recipe_in(recipe, filled_selector, hemisphere);
+    // A smooth-fill row's ladder is fixed for every frame and view (plot_design::SMOOTH_FILL_ROWS).
+    if crate::plot_design::smooth_fill_row(recipe.slug).is_some() {
+        return scale;
+    }
+    if !fit_to_frame {
+        // The table's ladder for the whole globe, never one fitted to this
+        // frame (plot_design::tile_ladder).
+        return match (&recipe.style, scale) {
+            (RenderStyle::WeatherTemperature, ColorScale::Discrete(discrete)) => {
+                match crate::plot_design::fitted_scale_row(filled_selector) {
+                    Some(row) => ColorScale::Discrete(crate::plot_design::tile_ladder(discrete, filled_selector, row)),
+                    None => ColorScale::Discrete(discrete),
+                }
+            }
+            (_, scale) => scale,
+        };
+    }
     // These pressure recipes fill the companion 10-m wind magnitude in
     // knots, while retaining pressure as the selector for contour overlays.
     if recipe.slug == "mslp_10m_winds" || recipe.slug == "gefs_avg_mslp_10m_winds" {
@@ -737,10 +837,12 @@ pub(super) fn scale_for_filled_selector_in(
         // A temperature fill's fixed ladder is fitted to its field by the
         // fitted-scale table (data/fitted-scales.json): isobaric levels move
         // onto a field outside the ladder; 2 m temperature on a small grid
-        // that spans only a band or two gets a finer ladder cut for it.
+        // gets a narrow ladder cut for it at every frame, and on a larger grid
+        // a narrow field's ladder widens smoothly to the fixed one.
         (RenderStyle::WeatherTemperature, _, _, ColorScale::Discrete(discrete)) => {
             match crate::plot_design::fitted_scale_row(filled_selector) {
-                Some(row) => ColorScale::Discrete(crate::plot_design::fit_scale_to_field(discrete, values, row)),
+                Some(row) => ColorScale::Discrete(
+                    crate::plot_design::fit_scale_to_field_on(discrete, values, row, grid_km)),
                 None => ColorScale::Discrete(discrete),
             }
         }
@@ -834,7 +936,7 @@ pub(super) fn scale_for_recipe_in(
         recipe, filled_selector, hemisphere)
 }
 
-fn build_contour_layers(
+pub(super) fn build_contour_layers(
     recipe: &PlotRecipe,
     extracted: &HashMap<FieldSelector, SelectedField2D>,
     contour_layer_cache: &SharedContourLayerCache,
@@ -848,6 +950,18 @@ fn build_contour_layers(
     let Some(field) = extracted.get(&selector) else {
         return Vec::new();
     };
+    // A row that draws its contours its own way (plot_design::ROW_CONTOURS): its own levels, from its own prepared
+    // field. Never through the shared cache, which holds the field's operational layer for the older rows.
+    if let Some(row) = crate::plot_design::row_contours(recipe.slug) {
+        let terrain = row
+            .high_ground
+            .and_then(|_| extracted.get(&FieldSelector::surface(CanonicalField::GeopotentialHeight)))
+            .filter(|terrain| terrain.values.len() == field.values.len())
+            .map(|terrain| terrain.values.as_slice());
+        return crate::plot_design::row_contour_layer(row, selector, &field.values, &field.grid, terrain)
+            .into_iter()
+            .collect();
+    }
 
     cached_contour_layer(
         selector,

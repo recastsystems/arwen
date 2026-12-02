@@ -1621,6 +1621,8 @@ _IMPORT_NAME = {
     # nvidia namespace package, and the installed version is judged against the declared range.
     "nvidia-cuda-nvrtc": "nvidia",
     "nvidia-nvjitlink": "nvidia",
+    # The PyTorch front for the adjoints ([torch] and [torch-cu12], experimental, docs/ad-torch.md).
+    "torch": "torch",
     # The kernel-image companions (3.0 size split): the AOT images and
     # the startup subset, imported by the kernel loader when present.
     "gpuwm-kernels": "gpuwm_kernels",
@@ -1902,6 +1904,21 @@ _EXTRA_FACTS: dict[str, _ExtraFacts] = {
         blocking=False, severity=SEVERITY_DEGRADED,
         deferred_to="mcp (the Model Context Protocol SDK)",
         expected_absent=True),
+    # The experimental PyTorch front for the native adjoints, one extra per CUDA major (PyTorch must be a
+    # build for CuPy's CUDA major; a mismatched pair is refused by name, gpuwm.nvrtc_pairing).  Absent is
+    # the normal state: no forecast door imports PyTorch.
+    "torch": _ExtraFacts(
+        doors=("EngineModel of the PyTorch front beside [gpu-cu13]", "python -m gpuwm.ad.torch.example",
+               "python -m gpuwm.ad.torch.check"),
+        still_works="every forecast door and the native adjoints themselves (gpuwm adjoint-test, "
+                    "gpuwm sensitivity, gpuwm.ad.regional)",
+        blocking=False, severity=SEVERITY_DEGRADED, expected_absent=True),
+    "torch-cu12": _ExtraFacts(
+        doors=("EngineModel of the PyTorch front beside [gpu-cu12]", "python -m gpuwm.ad.torch.example",
+               "python -m gpuwm.ad.torch.check"),
+        still_works="every forecast door and the native adjoints themselves (gpuwm adjoint-test, "
+                    "gpuwm sensitivity, gpuwm.ad.regional)",
+        blocking=False, severity=SEVERITY_DEGRADED, expected_absent=True),
     "gpu-cu12": _ExtraFacts(
         doors=_GPU_DOORS, still_works=_GPU_STILL_WORKS,
         blocking=True, severity=SEVERITY_UNREACHABLE,

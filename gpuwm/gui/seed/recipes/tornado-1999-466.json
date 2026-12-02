@@ -19,7 +19,7 @@
     "rule-recipe-best-tornado",
     "spc-1999-466"
    ],
-   "result": "12 km 132 by 132 points (1572 by 1572 km); 3 km 192 by 192 points (573 by 573 km); 1 km 204 by 204 points (203 by 203 km); 49 levels; priced at 5.5 GiB of a 6.75 GiB budget; cumulus per grid, outer to inner: 1, 0, 0"
+   "result": "12 km 132 by 132 points (1572 by 1572 km); 3 km 192 by 192 points (573 by 573 km); 1 km 204 by 204 points (203 by 203 km); 49 levels; priced at 5.8 GiB of a 6.75 GiB budget; cumulus per grid, outer to inner: 1, 0, 0"
   },
   "computed-fit-tornado-1999-466-12gb": {
    "kind": "computed",
@@ -30,7 +30,7 @@
     "rule-recipe-best-tornado",
     "spc-1999-466"
    ],
-   "result": "12 km 154 by 154 points (1836 by 1836 km); 3 km 280 by 280 points (837 by 837 km); 1 km 324 by 324 points (323 by 323 km); 49 levels; priced at 8.89 GiB of a 10.75 GiB budget; cumulus per grid, outer to inner: 1, 0, 0"
+   "result": "12 km 154 by 154 points (1836 by 1836 km); 3 km 280 by 280 points (837 by 837 km); 1 km 324 by 324 points (323 by 323 km); 49 levels; priced at 9.36 GiB of a 10.75 GiB budget; cumulus per grid, outer to inner: 1, 0, 0"
   },
   "computed-fit-tornado-1999-466-16gb": {
    "kind": "computed",
@@ -41,7 +41,7 @@
     "rule-recipe-best-tornado",
     "spc-1999-466"
    ],
-   "result": "12 km 170 by 170 points (2028 by 2028 km); 3 km 336 by 336 points (1005 by 1005 km); 1 km 408 by 402 points (407 by 401 km); 49 levels; priced at 11.83 GiB of a 14.54 GiB budget; cumulus per grid, outer to inner: 1, 0, 0"
+   "result": "12 km 170 by 170 points (2028 by 2028 km); 3 km 336 by 336 points (1005 by 1005 km); 1 km 408 by 402 points (407 by 401 km); 49 levels; priced at 12.46 GiB of a 14.54 GiB budget; cumulus per grid, outer to inner: 1, 0, 0"
   },
   "computed-run-tornado-1999-466-16gb": {
    "kind": "computed",
@@ -62,7 +62,7 @@
     "rule-recipe-best-tornado",
     "spc-1999-466"
    ],
-   "result": "12 km 186 by 184 points (2220 by 2196 km); 3 km 400 by 400 points (1197 by 1197 km); 1 km 492 by 486 points (491 by 485 km); 49 levels; priced at 15.57 GiB of a 22.06 GiB budget; cumulus per grid, outer to inner: 1, 0, 0"
+   "result": "12 km 186 by 184 points (2220 by 2196 km); 3 km 400 by 400 points (1197 by 1197 km); 1 km 492 by 486 points (491 by 485 km); 49 levels; priced at 16.28 GiB of a 22.06 GiB budget; cumulus per grid, outer to inner: 1, 0, 0"
   },
   "computed-fit-tornado-1999-466-32gb": {
    "kind": "computed",
@@ -73,7 +73,7 @@
     "rule-recipe-best-tornado",
     "spc-1999-466"
    ],
-   "result": "12 km 204 by 204 points (2436 by 2436 km); 3 km 472 by 472 points (1413 by 1413 km); 1 km 618 by 606 points (617 by 605 km); 49 levels; priced at 21.97 GiB of a 29.58 GiB budget; cumulus per grid, outer to inner: 1, 0, 0"
+   "result": "12 km 204 by 204 points (2436 by 2436 km); 3 km 472 by 472 points (1413 by 1413 km); 1 km 618 by 606 points (617 by 605 km); 49 levels; priced at 22.99 GiB of a 29.58 GiB budget; cumulus per grid, outer to inner: 1, 0, 0"
   },
   "rule-recipe-time-estimate": {
    "kind": "rule",
@@ -182,29 +182,38 @@
      },
      "fitted_grid": "12 km 132 by 132 points (1572 by 1572 km); 3 km 192 by 192 points (573 by 573 km); 1 km 204 by 204 points (203 by 203 km); 49 levels",
      "memory": {
-      "need_gib": 5.5,
+      "need_gib": 5.8,
       "budget_gib": 6.75
      },
-     "disk_gib": 30.6,
+     "disk_gib": 31.0,
      "disk_budget_gib": 40,
      "output": {
       "history_interval_s": 3600,
       "nest_history_interval_s": 900,
       "keep_checkpoints": 1
      },
-     "disk_basis": "the download, 0.1 GiB of ERA5 files for 3 forcing times; the preparation, 0.0 GiB; the history files, 21.5 GiB, written every hour on the outer grid and every 15 minutes on the nests; the one checkpoint the run keeps (two while a new one is written), 1.7 GiB; the rendered pictures, 7.2 GiB; as the engine projects them (gpuwm/disk_budget.py, gpuwm/download_budget.py) from sizes measured on real runs; within this card's 40 GiB disk budget",
+     "disk_basis": "the download, 0.1 GiB of ERA5 files for 3 forcing times; the preparation, 0.0 GiB; the history files, 9.9 GiB, written every hour on the outer grid and every 15 minutes on the nests; the one checkpoint the run keeps (two while a new one is written), 1.7 GiB; the rendered pictures, 19.3 GiB; as the engine projects them (gpuwm/disk_budget.py, gpuwm/download_budget.py) from sizes measured on real runs; within this card's 40 GiB disk budget",
      "download": {
       "bytes": 58522500,
-      "transfer_bytes": 1653000000,
+      "transfer_bytes": 385165049,
       "objects": 3,
       "leads": 3,
       "source": "era5",
       "mode": "arco",
       "preparation_bytes": 17857325,
-      "chain": "experiment"
+      "chain": "experiment",
+      "request": {
+       "source": "era5",
+       "cycle": "1999-08-11T12",
+       "hours": 12,
+       "area": "31.16,-124.53,49.95,-99.21",
+       "era5_provider": "arco",
+       "retrieve": true,
+       "cadence": 6
+      }
      },
      "est_minutes": 10,
-     "est_basis": "estimated from the speed of 2 measured runs of this kind of storm on an RTX 5070 Ti (16 GB), scaled by this layout's grid points, time steps and hours; a faster or slower card changes it; the time to all pictures adds the download (0.1 GB of ERA5 files, about 2 minutes at the 17 MB/s measured on 3 downloads of that source on the same machine) and the preparation (about 0 minutes, at the rate measured on 3 preparations of the same kind) and the pictures, about 5 minutes, scaled from the measured run that drew its pictures by this layout's picture frames and grid points",
+     "est_basis": "estimated from the speed of 2 measured runs of this kind of storm on an RTX 5070 Ti (16 GB), scaled by this layout's grid points, time steps and hours; a faster or slower card changes it; the time to all pictures adds the download (0.1 GB of ERA5 files, about 2 minutes at the 4 MB/s measured on 3 downloads of that source on the same machine) and the preparation (about 0 minutes, at the rate measured on 3 preparations of the same kind) and the pictures, about 5 minutes, scaled from the measured run that drew its pictures by this layout's picture frames and grid points",
      "why": "A 200 by 200 km grid at 1 km holds the tornado's point and the ground around it where the parent storm forms, so the supercell and its mesocyclone are resolved at 1999-08-11 18:41 UTC; the 3 km grid around it reaches 180 km further out for the inflow and the boundaries the storm feeds on. A 12 km grid reaching 500 km beyond the 3 km grid carries the large-scale flow from the 31 km reanalysis.",
      "what_is_given_up": "The 1 km grid is 200 by 200 km instead of 600 by 600 km and the 3 km grid reaches 180 km beyond it instead of 400 km, so a simulated storm that forms further from the real one can leave the 1 km grid.",
      "finest_km": 1.0,
@@ -262,28 +271,28 @@
      "better_rungs_refused": [
       {
        "rung": "nest-12-3-1-600x600",
-       "need_gib": 21.97,
-       "reason": "needs 21.97 GiB; this card's budget is 6.75 GiB"
+       "need_gib": 22.99,
+       "reason": "needs 22.99 GiB; this card's budget is 6.75 GiB"
       },
       {
        "rung": "nest-12-3-1-480x480",
-       "need_gib": 15.57,
-       "reason": "needs 15.57 GiB; this card's budget is 6.75 GiB"
+       "need_gib": 16.28,
+       "reason": "needs 16.28 GiB; this card's budget is 6.75 GiB"
       },
       {
        "rung": "nest-12-3-1-400x400",
-       "need_gib": 11.83,
-       "reason": "needs 11.83 GiB; this card's budget is 6.75 GiB"
+       "need_gib": 12.46,
+       "reason": "needs 12.46 GiB; this card's budget is 6.75 GiB"
       },
       {
        "rung": "nest-12-3-1-320x320",
-       "need_gib": 8.89,
-       "reason": "needs 8.89 GiB; this card's budget is 6.75 GiB"
+       "need_gib": 9.36,
+       "reason": "needs 9.36 GiB; this card's budget is 6.75 GiB"
       },
       {
        "rung": "nest-12-3-1-240x240",
-       "need_gib": 6.54,
-       "reason": "priced at 6.54 GiB of a 6.75 GiB budget: under 5% headroom, so a desktop on the same card could refuse it"
+       "need_gib": 6.9,
+       "reason": "needs 6.9 GiB; this card's budget is 6.75 GiB"
       }
      ],
      "est_kind": "estimated",
@@ -356,31 +365,40 @@
      },
      "fitted_grid": "12 km 154 by 154 points (1836 by 1836 km); 3 km 280 by 280 points (837 by 837 km); 1 km 324 by 324 points (323 by 323 km); 49 levels",
      "memory": {
-      "need_gib": 8.89,
+      "need_gib": 9.36,
       "budget_gib": 10.75
      },
-     "disk_gib": 47.0,
+     "disk_gib": 45.6,
      "disk_budget_gib": 50,
      "output": {
       "history_interval_s": 3600,
-      "nest_history_interval_s": 1200,
+      "nest_history_interval_s": 900,
       "keep_checkpoints": 1
      },
-     "disk_basis": "the download, 0.1 GiB of ERA5 files for 3 forcing times; the preparation, 0.0 GiB; the history files, 37.5 GiB, written every hour on the outer grid and every 20 minutes on the nests; the one checkpoint the run keeps (two while a new one is written), 3.7 GiB; the rendered pictures, 5.7 GiB; as the engine projects them (gpuwm/disk_budget.py, gpuwm/download_budget.py) from sizes measured on real runs; within this card's 50 GiB disk budget",
+     "disk_basis": "the download, 0.1 GiB of ERA5 files for 3 forcing times; the preparation, 0.0 GiB; the history files, 22.5 GiB, written every hour on the outer grid and every 15 minutes on the nests; the one checkpoint the run keeps (two while a new one is written), 3.7 GiB; the rendered pictures, 19.4 GiB; as the engine projects them (gpuwm/disk_budget.py, gpuwm/download_budget.py) from sizes measured on real runs; within this card's 50 GiB disk budget",
      "download": {
       "bytes": 76729500,
-      "transfer_bytes": 1653000000,
+      "transfer_bytes": 408091540,
       "objects": 3,
       "leads": 3,
       "source": "era5",
       "mode": "arco",
       "preparation_bytes": 38560530,
-      "chain": "experiment"
+      "chain": "experiment",
+      "request": {
+       "source": "era5",
+       "cycle": "1999-08-11T12",
+       "hours": 12,
+       "area": "29.85,-126.54,51.14,-97.20",
+       "era5_provider": "arco",
+       "retrieve": true,
+       "cadence": 6
+      }
      },
      "est_minutes": 20,
-     "est_basis": "estimated from the speed of 2 measured runs of this kind of storm on an RTX 5070 Ti (16 GB), scaled by this layout's grid points, time steps and hours; a faster or slower card changes it; the time to all pictures adds the download (0.1 GB of ERA5 files, about 2 minutes at the 17 MB/s measured on 3 downloads of that source on the same machine) and the preparation (about 1 minutes, at the rate measured on 3 preparations of the same kind) and the pictures, about 8 minutes, scaled from the measured run that drew its pictures by this layout's picture frames and grid points",
+     "est_basis": "estimated from the speed of 2 measured runs of this kind of storm on an RTX 5070 Ti (16 GB), scaled by this layout's grid points, time steps and hours; a faster or slower card changes it; the time to all pictures adds the download (0.1 GB of ERA5 files, about 2 minutes at the 4 MB/s measured on 3 downloads of that source on the same machine) and the preparation (about 1 minutes, at the rate measured on 3 preparations of the same kind) and the pictures, about 11 minutes, scaled from the measured run that drew its pictures by this layout's picture frames and grid points",
      "why": "A 320 by 320 km grid at 1 km holds the tornado's point and the ground around it where the parent storm forms, so the supercell and its mesocyclone are resolved at 1999-08-11 18:41 UTC; the 3 km grid around it reaches 250 km further out for the inflow and the boundaries the storm feeds on. A 12 km grid reaching 500 km beyond the 3 km grid carries the large-scale flow from the 31 km reanalysis.",
-     "what_is_given_up": "The 1 km grid is 320 by 320 km instead of 600 by 600 km and the 3 km grid reaches 250 km beyond it instead of 400 km, so a simulated storm that forms further from the real one can leave the 1 km grid; the nests write every 20 minutes instead of every 15 minutes, to keep the run within this card's 50 GiB disk budget.",
+     "what_is_given_up": "The 1 km grid is 320 by 320 km instead of 600 by 600 km and the 3 km grid reaches 250 km beyond it instead of 400 km, so a simulated storm that forms further from the real one can leave the 1 km grid.",
      "finest_km": 1.0,
      "rings_km": [
       {
@@ -404,7 +422,7 @@
       "hours": 12,
       "era5_provider": "arco",
       "history_interval_s": 3600,
-      "nest_history_interval_s": 1200,
+      "nest_history_interval_s": 900,
       "card": "12gb"
      },
      "box": {
@@ -436,18 +454,18 @@
      "better_rungs_refused": [
       {
        "rung": "nest-12-3-1-600x600",
-       "need_gib": 21.97,
-       "reason": "needs 21.97 GiB; this card's budget is 10.75 GiB"
+       "need_gib": 22.99,
+       "reason": "needs 22.99 GiB; this card's budget is 10.75 GiB"
       },
       {
        "rung": "nest-12-3-1-480x480",
-       "need_gib": 15.57,
-       "reason": "needs 15.57 GiB; this card's budget is 10.75 GiB"
+       "need_gib": 16.28,
+       "reason": "needs 16.28 GiB; this card's budget is 10.75 GiB"
       },
       {
        "rung": "nest-12-3-1-400x400",
-       "need_gib": 11.83,
-       "reason": "needs 11.83 GiB; this card's budget is 10.75 GiB"
+       "need_gib": 12.46,
+       "reason": "needs 12.46 GiB; this card's budget is 10.75 GiB"
       }
      ],
      "est_kind": "estimated",
@@ -520,31 +538,40 @@
      },
      "fitted_grid": "12 km 170 by 170 points (2028 by 2028 km); 3 km 336 by 336 points (1005 by 1005 km); 1 km 408 by 402 points (407 by 401 km); 49 levels",
      "memory": {
-      "need_gib": 11.83,
+      "need_gib": 12.46,
       "budget_gib": 14.54
      },
-     "disk_gib": 48.3,
+     "disk_gib": 58.7,
      "disk_budget_gib": 60,
      "output": {
       "history_interval_s": 3600,
-      "nest_history_interval_s": 1800,
+      "nest_history_interval_s": 900,
       "keep_checkpoints": 1
      },
-     "disk_basis": "the download, 0.1 GiB of ERA5 files for 3 forcing times; the preparation, 0.1 GiB; the history files, 38.6 GiB, written every hour on the outer grid and every 30 minutes on the nests; the one checkpoint the run keeps (two while a new one is written), 5.4 GiB; the rendered pictures, 4.2 GiB; as the engine projects them (gpuwm/disk_budget.py, gpuwm/download_budget.py) from sizes measured on real runs; within this card's 60 GiB disk budget",
+     "disk_basis": "the download, 0.1 GiB of ERA5 files for 3 forcing times; the preparation, 0.1 GiB; the history files, 33.7 GiB, written every hour on the outer grid and every 15 minutes on the nests; the one checkpoint the run keeps (two while a new one is written), 5.4 GiB; the rendered pictures, 19.4 GiB; as the engine projects them (gpuwm/disk_budget.py, gpuwm/download_budget.py) from sizes measured on real runs; within this card's 60 GiB disk budget",
      "download": {
       "bytes": 92488500,
-      "transfer_bytes": 1653000000,
+      "transfer_bytes": 426432732,
       "objects": 3,
       "leads": 3,
       "source": "era5",
       "mode": "arco",
       "preparation_bytes": 56942194,
-      "chain": "experiment"
+      "chain": "experiment",
+      "request": {
+       "source": "era5",
+       "cycle": "1999-08-11T12",
+       "hours": 12,
+       "area": "28.89,-128.05,52.01,-95.69",
+       "era5_provider": "arco",
+       "retrieve": true,
+       "cadence": 6
+      }
      },
      "est_minutes": 35,
      "est_basis": "measured: this row ran to the end of its 12 hours on an RTX 5070 Ti (16 GB) on 2026-09-25, started from the event page's button; from the press to the last picture took 44.7 minutes: the download 80 s, preparation 0.7 minutes, the forecast 34.4 and the pictures 8.4, drawn after the forecast; it wrote 42.1 GiB, at most 42.9 GiB while running",
      "why": "A 400 by 400 km grid at 1 km holds the tornado's point and the ground around it where the parent storm forms, so the supercell and its mesocyclone are resolved at 1999-08-11 18:41 UTC; the 3 km grid around it reaches 300 km further out for the inflow and the boundaries the storm feeds on. A 12 km grid reaching 510 km beyond the 3 km grid carries the large-scale flow from the 31 km reanalysis.",
-     "what_is_given_up": "The 1 km grid is 400 by 400 km instead of 600 by 600 km and the 3 km grid reaches 300 km beyond it instead of 400 km, so a simulated storm that forms further from the real one can leave the 1 km grid; the nests write every 30 minutes instead of every 15 minutes, to keep the run within this card's 60 GiB disk budget.",
+     "what_is_given_up": "The 1 km grid is 400 by 400 km instead of 600 by 600 km and the 3 km grid reaches 300 km beyond it instead of 400 km, so a simulated storm that forms further from the real one can leave the 1 km grid.",
      "finest_km": 1.0,
      "rings_km": [
       {
@@ -568,7 +595,7 @@
       "hours": 12,
       "era5_provider": "arco",
       "history_interval_s": 3600,
-      "nest_history_interval_s": 1800,
+      "nest_history_interval_s": 900,
       "card": "16gb"
      },
      "box": {
@@ -600,13 +627,13 @@
      "better_rungs_refused": [
       {
        "rung": "nest-12-3-1-600x600",
-       "need_gib": 21.97,
-       "reason": "needs 21.97 GiB; this card's budget is 14.54 GiB"
+       "need_gib": 22.99,
+       "reason": "needs 22.99 GiB; this card's budget is 14.54 GiB"
       },
       {
        "rung": "nest-12-3-1-480x480",
-       "need_gib": 15.57,
-       "reason": "needs 15.57 GiB; this card's budget is 14.54 GiB"
+       "need_gib": 16.28,
+       "reason": "needs 16.28 GiB; this card's budget is 14.54 GiB"
       }
      ],
      "est_kind": "measured",
@@ -679,31 +706,40 @@
      },
      "fitted_grid": "12 km 186 by 184 points (2220 by 2196 km); 3 km 400 by 400 points (1197 by 1197 km); 1 km 492 by 486 points (491 by 485 km); 49 levels",
      "memory": {
-      "need_gib": 15.57,
+      "need_gib": 16.28,
       "budget_gib": 22.06
      },
-     "disk_gib": 67.1,
+     "disk_gib": 75.6,
      "disk_budget_gib": 80,
      "output": {
       "history_interval_s": 3600,
-      "nest_history_interval_s": 1800,
+      "nest_history_interval_s": 900,
       "keep_checkpoints": 1
      },
-     "disk_basis": "the download, 0.1 GiB of ERA5 files for 3 forcing times; the preparation, 0.1 GiB; the history files, 55.1 GiB, written every hour on the outer grid and every 30 minutes on the nests; the one checkpoint the run keeps (two while a new one is written), 7.7 GiB; the rendered pictures, 4.2 GiB; as the engine projects them (gpuwm/disk_budget.py, gpuwm/download_budget.py) from sizes measured on real runs; within this card's 80 GiB disk budget",
+     "disk_basis": "the download, 0.1 GiB of ERA5 files for 3 forcing times; the preparation, 0.1 GiB; the history files, 48.4 GiB, written every hour on the outer grid and every 15 minutes on the nests; the one checkpoint the run keeps (two while a new one is written), 7.7 GiB; the rendered pictures, 19.4 GiB; as the engine projects them (gpuwm/disk_budget.py, gpuwm/download_budget.py) from sizes measured on real runs; within this card's 80 GiB disk budget",
      "download": {
       "bytes": 107543700,
-      "transfer_bytes": 1653000000,
+      "transfer_bytes": 440188627,
       "objects": 3,
       "leads": 3,
       "source": "era5",
       "mode": "arco",
       "preparation_bytes": 80687163,
-      "chain": "experiment"
+      "chain": "experiment",
+      "request": {
+       "source": "era5",
+       "cycle": "1999-08-11T12",
+       "hours": 12,
+       "area": "28.03,-129.57,52.76,-94.17",
+       "era5_provider": "arco",
+       "retrieve": true,
+       "cadence": 6
+      }
      },
      "est_minutes": 50,
-     "est_basis": "estimated from the speed of 2 measured runs of this kind of storm on an RTX 5070 Ti (16 GB), scaled by this layout's grid points, time steps and hours; a faster or slower card changes it; the time to all pictures adds the download (0.1 GB of ERA5 files, about 2 minutes at the 17 MB/s measured on 3 downloads of that source on the same machine) and the preparation (about 2 minutes, at the rate measured on 3 preparations of the same kind) and the pictures, about 12 minutes, scaled from the measured run that drew its pictures by this layout's picture frames and grid points",
+     "est_basis": "estimated from the speed of 2 measured runs of this kind of storm on an RTX 5070 Ti (16 GB), scaled by this layout's grid points, time steps and hours; a faster or slower card changes it; the time to all pictures adds the download (0.1 GB of ERA5 files, about 2 minutes at the 4 MB/s measured on 3 downloads of that source on the same machine) and the preparation (about 2 minutes, at the rate measured on 3 preparations of the same kind) and the pictures, about 23 minutes, scaled from the measured run that drew its pictures by this layout's picture frames and grid points",
      "why": "A 480 by 480 km grid at 1 km holds the tornado's point and the ground around it where the parent storm forms, so the supercell and its mesocyclone are resolved at 1999-08-11 18:41 UTC; the 3 km grid around it reaches 350 km further out for the inflow and the boundaries the storm feeds on. A 12 km grid reaching 500 km beyond the 3 km grid carries the large-scale flow from the 31 km reanalysis.",
-     "what_is_given_up": "The 1 km grid is 480 by 480 km instead of 600 by 600 km and the 3 km grid reaches 350 km beyond it instead of 400 km, so a simulated storm that forms further from the real one can leave the 1 km grid; the nests write every 30 minutes instead of every 15 minutes, to keep the run within this card's 80 GiB disk budget.",
+     "what_is_given_up": "The 1 km grid is 480 by 480 km instead of 600 by 600 km and the 3 km grid reaches 350 km beyond it instead of 400 km, so a simulated storm that forms further from the real one can leave the 1 km grid.",
      "finest_km": 1.0,
      "rings_km": [
       {
@@ -727,7 +763,7 @@
       "hours": 12,
       "era5_provider": "arco",
       "history_interval_s": 3600,
-      "nest_history_interval_s": 1800,
+      "nest_history_interval_s": 900,
       "card": "24gb"
      },
      "box": {
@@ -759,12 +795,12 @@
      "better_rungs_refused": [
       {
        "rung": "nest-12-3-1-600x600",
-       "need_gib": 21.97,
-       "reason": "priced at 21.97 GiB of a 22.06 GiB budget: under 5% headroom, so a desktop on the same card could refuse it"
+       "need_gib": 22.99,
+       "reason": "needs 22.99 GiB; this card's budget is 22.06 GiB"
       }
      ],
      "est_kind": "estimated",
-     "est_total_minutes": 65
+     "est_total_minutes": 75
     },
     {
      "card_gb": 32,
@@ -833,31 +869,40 @@
      },
      "fitted_grid": "12 km 204 by 204 points (2436 by 2436 km); 3 km 472 by 472 points (1413 by 1413 km); 1 km 618 by 606 points (617 by 605 km); 49 levels",
      "memory": {
-      "need_gib": 21.97,
+      "need_gib": 22.99,
       "budget_gib": 29.58
      },
-     "disk_gib": 97.4,
+     "disk_gib": 81.5,
      "disk_budget_gib": 100,
      "output": {
       "history_interval_s": 3600,
-      "nest_history_interval_s": 1800,
+      "nest_history_interval_s": 1200,
       "keep_checkpoints": 1
      },
-     "disk_basis": "the download, 0.1 GiB of ERA5 files for 3 forcing times; the preparation, 0.1 GiB; the history files, 81.8 GiB, written every hour on the outer grid and every 30 minutes on the nests; the one checkpoint the run keeps (two while a new one is written), 11.3 GiB; the rendered pictures, 4.2 GiB; as the engine projects them (gpuwm/disk_budget.py, gpuwm/download_budget.py) from sizes measured on real runs; within this card's 100 GiB disk budget",
+     "disk_basis": "the download, 0.1 GiB of ERA5 files for 3 forcing times; the preparation, 0.1 GiB; the history files, 54.8 GiB, written every hour on the outer grid and every 20 minutes on the nests; the one checkpoint the run keeps (two while a new one is written), 11.3 GiB; the rendered pictures, 15.2 GiB; as the engine projects them (gpuwm/disk_budget.py, gpuwm/download_budget.py) from sizes measured on real runs; within this card's 100 GiB disk budget",
      "download": {
       "bytes": 128887200,
-      "transfer_bytes": 1653000000,
+      "transfer_bytes": 460822469,
       "objects": 3,
       "leads": 3,
       "source": "era5",
       "mode": "arco",
       "preparation_bytes": 118964670,
-      "chain": "experiment"
+      "chain": "experiment",
+      "request": {
+       "source": "era5",
+       "cycle": "1999-08-11T12",
+       "hours": 12,
+       "area": "26.84,-131.38,53.84,-92.36",
+       "era5_provider": "arco",
+       "retrieve": true,
+       "cadence": 6
+      }
      },
      "est_minutes": 75,
-     "est_basis": "estimated from the speed of 2 measured runs of this kind of storm on an RTX 5070 Ti (16 GB), scaled by this layout's grid points, time steps and hours; a faster or slower card changes it; the time to all pictures adds the download (0.1 GB of ERA5 files, about 2 minutes at the 17 MB/s measured on 3 downloads of that source on the same machine) and the preparation (about 3 minutes, at the rate measured on 3 preparations of the same kind) and the pictures, about 18 minutes, scaled from the measured run that drew its pictures by this layout's picture frames and grid points",
+     "est_basis": "estimated from the speed of 2 measured runs of this kind of storm on an RTX 5070 Ti (16 GB), scaled by this layout's grid points, time steps and hours; a faster or slower card changes it; the time to all pictures adds the download (0.1 GB of ERA5 files, about 2 minutes at the 4 MB/s measured on 3 downloads of that source on the same machine) and the preparation (about 3 minutes, at the rate measured on 3 preparations of the same kind) and the pictures, about 26 minutes, scaled from the measured run that drew its pictures by this layout's picture frames and grid points",
      "why": "A 600 by 600 km grid at 1 km holds the tornado's point and the ground around it where the parent storm forms, so the supercell and its mesocyclone are resolved at 1999-08-11 18:41 UTC; the 3 km grid around it reaches 400 km further out for the inflow and the boundaries the storm feeds on. A 12 km grid reaching 510 km beyond the 3 km grid carries the large-scale flow from the 31 km reanalysis.",
-     "what_is_given_up": "The nests write every 30 minutes instead of every 15 minutes, to keep the run within this card's 100 GiB disk budget; the layout itself is the ideal one.",
+     "what_is_given_up": "The nests write every 20 minutes instead of every 15 minutes, to keep the run within this card's 100 GiB disk budget; the layout itself is the ideal one.",
      "finest_km": 1.0,
      "rings_km": [
       {
@@ -881,7 +926,7 @@
       "hours": 12,
       "era5_provider": "arco",
       "history_interval_s": 3600,
-      "nest_history_interval_s": 1800,
+      "nest_history_interval_s": 1200,
       "card": "32gb"
      },
      "box": {
@@ -911,7 +956,7 @@
       "rule-recipe-time-estimate"
      ],
      "est_kind": "estimated",
-     "est_total_minutes": 100
+     "est_total_minutes": 105
     }
    ],
    "cite": [

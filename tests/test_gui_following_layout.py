@@ -354,8 +354,11 @@ def test_the_real_cyclone_setup_writes_a_portable_layout_that_resolves(tmp_path,
     assert plan["route"] == "experiment"
     config = Path(plan["config"]["path"])
     raw = tomllib.loads(config.read_text(encoding="utf-8"))
-    # The card row's own setup: the 240-square nest and hourly history the event page's button runs.
-    assert [(d["nx"], d["ny"]) for d in raw["domain"]] == [(200, 160), (240, 240)]
+    # The card row's own setup: the grids and hourly history the event page shows are the ones its button runs.
+    # Read from the row, not retyped: the row is regenerated whenever the engine's estimate moves.
+    promised = [(d["nx"], d["ny"]) for d in row["domains"]]
+    assert len(promised) == 2 and row["domains"][1]["following"]
+    assert [(d["nx"], d["ny"]) for d in raw["domain"]] == promised
     assert [d["history_interval_s"] for d in raw["domain"]] == [3600, 3600]
     assert raw["domain"][1]["follow"]["field"] == "pressure"
     assert raw["shared"]["nz"] == 49 and raw["shared"]["isftcflx"] == 1
@@ -370,7 +373,8 @@ def test_the_real_cyclone_setup_writes_a_portable_layout_that_resolves(tmp_path,
                                                              for r in ("vtable", "wps_namelist"))}
     resolved = subject.runner.query(engine_argv("run-plan", str(plan_path), "--resolve"), cwd=plan_path.parent)
     domains = resolved["configuration"]["experiment"]["domains"]
-    assert [(d["run"]["nx"], d["run"]["ny"], d["run"]["nz"]) for d in domains] == [(200, 160, 49), (240, 240, 49)]
+    assert [(d["run"]["nx"], d["run"]["ny"], d["run"]["nz"]) for d in domains] == [
+        (nx, ny, 49) for nx, ny in promised]
     assert resolved["inputs_present"] is False  # no weather data was fetched
     remote = plan_for(Machine({"name": "target", "kind": "ssh", "host": "fixture.invalid",
                                "workspace": "~/forecast-work"}), plan, draft["name"])

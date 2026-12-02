@@ -2488,7 +2488,12 @@ def priced_reservation_bytes(configuration, *, source=None,
                 device_profile=profile)
         if urban_columns is not None:
             pricing["urban_columns"] = urban_columns
-        estimate = admission_estimate(experiment, **pricing)
+        # ... and nothing below may open the card in this process either:
+        # the MYNN chunk derivation reads its card terms from the same probe.
+        from gpuwm.core.mynn_pbl_scratch import (
+            card_from_device_probe, card_supplied)
+        with card_supplied(card_from_device_probe(probe)):
+            estimate = admission_estimate(experiment, **pricing)
         value = int(estimate.peak_envelope_bytes)
     except Exception:  # noqa: BLE001 - pricing is advisory, never a gate
         return None

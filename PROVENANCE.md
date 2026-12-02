@@ -192,32 +192,50 @@ bytes are outside the numerical oracle.
   `-ftz=true` to whatever the caller passed, at
   `cupy.cuda.compiler` line 585 (`options += ('-ftz=true',)`), after the
   caller's options, and NVRTC honours the last occurrence.
-  The inventory records 11 distinct caller-supplied option tuples across the
-  178 compile sites in the shipped package, each listed here with a site
-  that supplies it:
-  - no caller options -- `gpuwm/backend/__init__.py:28` (self.xp.RawModule),
-    and 128 other site(s)
+  The inventory records 17 distinct caller-supplied option tuples, and 138
+  sites whose options are computed at run time, across the 243 compile sites
+  in the shipped package, each listed here with a site that supplies it:
+  - options computed at run time, not a literal tuple --
+    `gpuwm/ad/gfs_v17/radiation/twin.py:126` (self.cp.RawModule), and 137
+    other site(s)
+  - no caller options -- `gpuwm/core/attribute_tracking.py:99`
+    (xp.ElementwiseKernel), and 38 other site(s)
+  - `-std=c++17` -- `gpuwm/core/acoustic_fusion.py:405` (cp.RawModule), and
+    15 other site(s)
   - `--std=c++17` -- `gpuwm/ensemble/batch_perturbation.py:51`
     (xp.RawModule), and 13 other site(s)
-  - `-std=c++17` -- `gpuwm/core/acoustic_fusion.py:405` (cp.RawModule), and
-    13 other site(s)
+  - `-std=c++17` `--fmad=false` `-DGPUWM_AD_NO_CONTRACTION=1` --
+    `gpuwm/ad/regional/families/acoustic_adv/acoustic_simple_ad.py:617`
+    (cp.RawModule), and 6 other site(s)
   - `-std=c++17` `--ftz=false` -- `gpuwm/core/chem_plumerise_cache.py:37`
     (compiler.compile_using_nvrtc), and 5 other site(s)
   - `--std=c++11` -- `gpuwm/hydro/module_history.py:72` (cp.RawModule), and
     4 other site(s)
   - `-fmad=false` -- `gpuwm/core/dycore.py:308` (cp.ElementwiseKernel), and
-    2 other site(s)
-  - `-std=c++17` `--fmad=false` -- `gpuwm/core/kernels/__init__.py:1249`
+    3 other site(s)
+  - `--std=c++17` `--fmad=false` `-DGPUWM_AD_NO_CONTRACTION=1` --
+    `gpuwm/ad/regional/families/dycore_core/handlers.py:34` (cp.RawModule),
+    and 1 other site(s)
+  - `-std=c++17` `--fmad=false` -- `gpuwm/core/kernels/__init__.py:1279`
     (cp.RawModule), and 1 other site(s)
   - `-std=c++17` `--fmad=false` `--ftz=false` --
     `gpuwm/core/thompson_fork.py:109` (compiler.compile_using_nvrtc), and 1
     other site(s)
+  - `-std=c++17` `--fmad=true` -- `gpuwm/core/gfs_surface_f32.py:297`
+    (cp.RawModule), and 1 other site(s)
+  - `--fmad=false` -- `gpuwm/ad/regional/reference.py:132` (cp.RawModule)
   - `--std=c++17` `--use_fast_math` --
     `gpuwm/ocean/waves/backends/voronoi.py:131` (cp.RawModule)
   - `--std=c++17` a target flag built from the device architecture at run
     time -- `gpuwm/ocean/waves/model.py:73` (cp.RawModule)
+  - `-std=c++17` `--fmad=false` `-DGPUWM_AD_NO_CONTRACTION=1` a target flag
+    built from the device architecture at run time --
+    `gpuwm/ad/gfs_v17/radiation/step.py:150` (cp.RawModule)
+  - `-std=c++17` `--fmad=true` a target flag built from the device
+    architecture at run time -- `gpuwm/core/gfs_surface_f32.py:122`
+    (cp.RawModule)
   - `-std=c++17` `--maxrregcount=112` --
-    `gpuwm/core/kernels/__init__.py:1221` (cp.RawModule)
+    `gpuwm/core/kernels/__init__.py:1251` (cp.RawModule)
   `R5` and `R1` are kernels inside ONE compiled object -- same device, same
   flags, one compile -- and they did not measure alike, so on this device
   the outcome follows the instruction the compiler emitted rather than the
@@ -1771,35 +1789,3 @@ PNG it writes carries an `experimental` stamp.
   `DONE,complete` triggers a frame-inventory check of every admitted
   member against the manifest before anything renders, and stamps the
   override on every panel.
-
-## Attribution defects in this repository's own history (2026-07-26)
-
-This register exists so a provenance claim is never re-derived from memory.
-Attribution is a provenance claim, so known defects in it are recorded here
-rather than only in a lane's tracking document, which may be retired.
-
-Every commit produced under agent delegation on this project must end with the
-trailer
-`Co-Authored-By: Claude Opus 5 (1M context) <noreply@anthropic.com>`.
-One commit does not:
-
-| Commit | Subject | Defect |
-|---|---|---|
-| `ab60dc8` | `feat(noahmp): route sf_surface_physics=4 to a real runner and admit it` | no trailer at all; `git log -1 --format='%(trailers:only=true)' ab60dc8` prints empty |
-
-**Not repaired, deliberately.**  The omission was found after the branch
-(`codex/mynn-noahmp-ruc-cuda`) had advanced past that commit and other lanes
-had built on it, so `git commit --amend`/rebase would have rewritten history
-shared with concurrent work.  The lane flagged it instead of rewriting shared
-history.  Recording it here is the repair: the commit's authorship is not in
-doubt, the trailer is simply absent, and this row is what prevents a later
-reader from treating the absence as evidence of an unattributed change.
-
-Verification, on any checkout of the branch:
-
-    git log --format='%h %s%n  trailers:[%(trailers:only=true,valueonly=true)]' -12
-
-The narrative context of that commit -- Noah-MP's runtime admission -- is in
-`docs/wrf_noahmp_runtime_admission.md`, and the same fact is duplicated in
-`docs/mynn_noahmp_ruc_completion_plan.md` under "Provenance and process
-record".

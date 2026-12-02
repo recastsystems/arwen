@@ -47,9 +47,7 @@
 //! below-normal priority, matching the import-worker rule for the owner's
 //! machine.
 
-use rayon::prelude::*;
 use wrf_core::met::composite as met;
-use wrf_core::met::thermo;
 
 pub(crate) const APPROX_SEVERE_SLUGS: [&str; 16] = [
     "approx_sbcape",
@@ -167,17 +165,38 @@ pub(crate) fn compute(
         progress(format!("severe suite [{:.0?}]: {what}", started.elapsed()));
     };
 
-    // Thermodynamics: one parcel-lift pass per parcel type. LCL/LFC come from
-    // the "sb" pass, matching the heavy path's `lcl`/`lfc` default parcel.
-    stage("surface-based CAPE/CIN/LCL/LFC");
-    let (sbcape, sbcin, lcl, lfc) = in_pool(&pool, || cape_cin(inputs, "sb"));
+    // Thermodynamics: one parcel-lift pass per parcel type. LCL/LFC/EL come from
+    // the "sb" pass, matching the heavy path's `lcl`/`lfc`/`el` default parcel;
+    // the EL is that of the layer the CAPE, CIN and LFC come from.
+    stage("surface-based CAPE/CIN/LCL/LFC/EL");
+    let (sbcape, sbcin, lcl, lfc, el) = in_pool(&pool, || {
+        met::compute_cape_cin_el(
+            inputs.pressure_pa,
+            inputs.temperature_c,
+            inputs.qvapor,
+            inputs.height_agl_m,
+            inputs.psfc_pa,
+            inputs.t2_k,
+            inputs.q2_kgkg,
+            inputs.nx,
+            inputs.ny,
+            inputs.nz,
+            "sb",
+        )
+    });
     stage("mixed-layer CAPE/CIN");
-    let (mlcape, mlcin, _, _) = in_pool(&pool, || cape_cin(inputs, "ml"));
+    let (mlcape, mlcin, _, ml_lfc) = in_pool(&pool, || cape_cin(inputs, "ml"));
     stage("most-unstable CAPE/CIN");
-    let (mucape, mucin, _, _) = in_pool(&pool, || cape_cin(inputs, "mu"));
-
-    stage("equilibrium level");
-    let el = in_pool(&pool, || compute_el_grid(inputs, cells));
+    let (mucape, mucin, _, mu_lfc) = in_pool(&pool, || cape_cin(inputs, "mu"));
+    // CIN is the work needed to lift the parcel to its LFC: missing where the parcel has none.
+    let missing_without_lfc = |values: Vec<f64>, lfc: &[f64]| -> Vec<f64> {
+        values.into_iter().zip(lfc).map(|(v, &l)| if l.is_nan() { f64::NAN } else { v }).collect()
+    };
+    let sbcin = missing_without_lfc(sbcin, &lfc);
+    let mlcin = missing_without_lfc(mlcin, &ml_lfc);
+    let mucin = missing_without_lfc(mucin, &mu_lfc);
+    // The EL is missing where the parcel has no LFC, as CIN is.
+    let el = missing_without_lfc(el, &lfc);
 
     if !include_kinematics {
         stage("wind rotation unavailable; omitting kinematic/composite products");
@@ -325,76 +344,6 @@ fn shear_pair(inputs: &SevereInputs<'_>) -> (Vec<f64>, Vec<f64>) {
     (shear1, shear6)
 }
 
-/// Equilibrium-level height (m AGL) for every column: the parallel port of
-/// wrf-core `diag::cape::compute_el` (surface-based parcel, 0.0 where the
-/// column has no EL — the heavy path's convention), built on the public
-/// `met::thermo::el` + `get_height_at_pres` kernels.
-fn compute_el_grid(inputs: &SevereInputs<'_>, cells: usize) -> Vec<f64> {
-    let nz = inputs.nz;
-    (0..cells)
-        .into_par_iter()
-        .map_init(
-            || {
-                (
-                    Vec::with_capacity(nz),
-                    Vec::with_capacity(nz),
-                    Vec::with_capacity(nz),
-                    Vec::with_capacity(nz),
-                    Vec::with_capacity(nz.saturating_add(1)),
-                    Vec::with_capacity(nz.saturating_add(1)),
-                    Vec::with_capacity(nz.saturating_add(1)),
-                )
-            },
-            |(p_prof, t_prof, td_prof, h_prof, mod_p, mod_t, mod_td), ij| {
-                p_prof.clear();
-                t_prof.clear();
-                td_prof.clear();
-                h_prof.clear();
-                mod_p.clear();
-                mod_t.clear();
-                mod_td.clear();
-                for k in 0..nz {
-                    let idx = k * cells + ij;
-                    let p = inputs.pressure_hpa[idx];
-                    p_prof.push(p);
-                    t_prof.push(inputs.temperature_c[idx]);
-                    td_prof.push(met::dewpoint_from_q(inputs.qvapor[idx], p));
-                    h_prof.push(inputs.height_agl_m[idx]);
-                }
-
-                // Surface-based parcel from the synthesized 2 m state, same
-                // normalization as diag::cape::surface_parcel_from_2m.
-                let psfc_hpa = inputs.psfc_pa[ij] / 100.0;
-                let t2_c = inputs.t2_k[ij] - 273.15;
-                let td2_c = met::dewpoint_from_q(inputs.q2_kgkg[ij], psfc_hpa).min(t2_c);
-
-                // Profile starting at the parcel: parcel point + every model
-                // level above it (p < parcel pressure).
-                mod_p.push(psfc_hpa);
-                mod_t.push(t2_c);
-                mod_td.push(td2_c);
-                for k in 0..nz {
-                    if p_prof[k] < psfc_hpa {
-                        mod_p.push(p_prof[k]);
-                        mod_t.push(t_prof[k]);
-                        mod_td.push(td_prof[k]);
-                    }
-                }
-
-                if mod_p.len() < 2 {
-                    return 0.0;
-                }
-                match thermo::el(&mod_p, &mod_t, &mod_td) {
-                    Some((el_pres, _)) if el_pres > 0.0 => {
-                        thermo::get_height_at_pres(el_pres, p_prof, h_prof)
-                    }
-                    _ => 0.0,
-                }
-            },
-        )
-        .collect()
-}
-
 /// Narrow a kernel plane to the store's f32 with the same sentinel handling
 /// as the heavy path's `wrf_process::clean_values` (non-finite, |v| >= 1e30,
 /// and <= -9998 fill values all become NaN).
@@ -528,11 +477,8 @@ mod tests {
     fn supercell_column_produces_positive_severe_suite() {
         // (p hPa, h m AGL, T C, Td C, u m/s, v m/s), surface first. Winds
         // veer surface -> 6 km with ~35 m/s of deep shear. The isothermal
-        // stratosphere above 200 hPa matters: `met::thermo::el` reports an EL
-        // only where parcel buoyancy actually crosses zero (a column still
-        // buoyant at its top has no EL and lands the heavy-path 0.0), and
-        // this surface parcel stays warmer than the environment through the
-        // tropopause layers below.
+        // stratosphere above 200 hPa gives the parcel's buoyant layer a real
+        // top (its EL) below the top of the column.
         let column = [
             (1000.0, 0.0, 30.0, 23.0, -2.0, 2.0),
             (925.0, 700.0, 24.0, 20.0, 0.0, 8.0),
@@ -624,6 +570,31 @@ mod tests {
             let value = first_finite(&fields, slug);
             assert_eq!(value, 0.0, "{slug} must be zero for a stable column");
         }
+        // No LFC: the EL is missing, as CIN is (it was 0 m).
+        for slug in ["approx_el", "approx_lfc", "approx_sbcin"] {
+            assert!(field(&fields, slug).values.iter().all(|v| v.is_nan()), "{slug} must be missing without an LFC");
+        }
+    }
+
+    /// The EL is the dominant buoyant layer's, the layer the CAPE, CIN and LFC come from. A shallow cloud under a warm,
+    /// dry layer, with a thin buoyant layer near 300 hPa: the shallow layer holds the most positive area, so the EL is
+    /// its top (about 1.6 km), not the thin layer's top near 10 km that the EL map used to show.
+    #[test]
+    fn the_el_is_the_dominant_layers_not_the_topmost() {
+        let p: [f64; 20] = [1010.0, 1000.0, 975.0, 950.0, 925.0, 900.0, 875.0, 850.0, 825.0, 800.0, 750.0, 700.0, 650.0, 600.0, 550.0, 500.0, 400.0, 300.0, 200.0, 100.0];
+        let t: [f64; 20] = [26.0, 25.2, 23.4, 21.8, 20.2, 18.6, 17.0, 15.4, 20.0, 21.0, 19.0, 16.0, 13.0, 9.5, 5.5, 1.0, -8.0, -28.0, -42.0, -58.0];
+        let td: [f64; 20] = [24.0, 23.5, 22.5, 21.3, 19.9, 18.4, 16.8, 15.2, 0.0, -5.0, -10.0, -14.0, -18.0, -22.0, -26.0, -30.0, -40.0, -50.0, -70.0, -85.0];
+        let column: Vec<(f64, f64, f64, f64, f64, f64)> = (0..p.len())
+            .map(|k| (p[k], 8400.0 * (p[0] / p[k]).ln(), t[k], td[k], 0.0, 5.0 + k as f64))
+            .collect();
+        let grid = grid_from_column(2, 2, &column);
+        let fields = compute(&inputs(&grid), true, &mut |_| {});
+        let lfc = first_finite(&fields, "approx_lfc");
+        let el = first_finite(&fields, "approx_el");
+        let cin = first_finite(&fields, "approx_sbcin");
+        eprintln!("LFC {lfc:.0} m, EL {el:.0} m, CIN {cin:.1} J/kg");
+        assert!(lfc < 1000.0, "the shallow layer's LFC, got {lfc} m");
+        assert!(el > lfc && el < 3000.0, "the shallow layer's EL, got {el} m (LFC {lfc} m)");
     }
 
     #[test]

@@ -56,7 +56,7 @@
     "rule-recipe-landfall",
     "ibtracs-2015293N13266-2015-10-23T23"
    ],
-   "result": "12 km 142 by 180 points (1692 by 2148 km); 3 km 200 by 360 points (597 by 1077 km); 49 levels; priced at 6.4 GiB of a 6.75 GiB budget; cumulus per grid, outer to inner: 1, 0"
+   "result": "12 km 132 by 172 points (1572 by 2052 km); 3 km 168 by 328 points (501 by 981 km); 49 levels; priced at 5.89 GiB of a 6.75 GiB budget; cumulus per grid, outer to inner: 1, 0"
   },
   "computed-fit-tc-2015293n13266-12gb": {
    "kind": "computed",
@@ -69,7 +69,7 @@
     "rule-recipe-landfall",
     "ibtracs-2015293N13266-2015-10-23T23"
    ],
-   "result": "12 km 202 by 246 points (2412 by 2940 km); 3 km 288 by 456 points (861 by 1365 km); 49 levels; priced at 9.33 GiB of a 10.75 GiB budget; cumulus per grid, outer to inner: 1, 0"
+   "result": "12 km 202 by 246 points (2412 by 2940 km); 3 km 288 by 456 points (861 by 1365 km); 49 levels; priced at 9.66 GiB of a 10.75 GiB budget; cumulus per grid, outer to inner: 1, 0"
   },
   "computed-fit-tc-2015293n13266-16gb": {
    "kind": "computed",
@@ -82,7 +82,7 @@
     "rule-recipe-landfall",
     "ibtracs-2015293N13266-2015-10-23T23"
    ],
-   "result": "12 km 232 by 278 points (2772 by 3324 km); 3 km 400 by 584 points (1197 by 1749 km); 49 levels; priced at 13.49 GiB of a 14.54 GiB budget; cumulus per grid, outer to inner: 1, 0"
+   "result": "12 km 202 by 246 points (2412 by 2940 km); 3 km 288 by 456 points (861 by 1365 km); 49 levels; priced at 9.66 GiB of a 14.54 GiB budget; cumulus per grid, outer to inner: 1, 0"
   },
   "computed-fit-tc-2015293n13266-24gb": {
    "kind": "computed",
@@ -95,7 +95,7 @@
     "rule-recipe-landfall",
     "ibtracs-2015293N13266-2015-10-23T23"
    ],
-   "result": "12 km 232 by 278 points (2772 by 3324 km); 3 km 400 by 584 points (1197 by 1749 km); 49 levels; priced at 13.49 GiB of a 22.06 GiB budget; cumulus per grid, outer to inner: 1, 0"
+   "result": "12 km 232 by 278 points (2772 by 3324 km); 3 km 400 by 584 points (1197 by 1749 km); 49 levels; priced at 13.95 GiB of a 22.06 GiB budget; cumulus per grid, outer to inner: 1, 0"
   },
   "computed-fit-tc-2015293n13266-32gb": {
    "kind": "computed",
@@ -108,7 +108,7 @@
     "rule-recipe-landfall",
     "ibtracs-2015293N13266-2015-10-23T23"
    ],
-   "result": "12 km 236 by 264 points (2820 by 3156 km); 3 km 400 by 512 points (1197 by 1533 km); 1 km 504 by 834 points (503 by 833 km); 49 levels; priced at 24.04 GiB of a 29.58 GiB budget; cumulus per grid, outer to inner: 1, 0, 0"
+   "result": "12 km 290 by 318 points (3468 by 3804 km); 3 km 584 by 696 points (1749 by 2085 km); 1 km 504 by 834 points (503 by 833 km); 49 levels; priced at 28.05 GiB of a 29.58 GiB budget; cumulus per grid, outer to inner: 1, 0, 0"
   },
   "rule-recipe-time-estimate": {
    "kind": "rule",
@@ -154,18 +154,18 @@
    "cards": [
     {
      "card_gb": 8,
-     "rung": "key-12-3",
+     "rung": "key-12-3-small",
      "fits": true,
      "domains": [
       {
        "grid_id": 1,
        "parent_id": 0,
        "dx_km": 12.0,
-       "nx": 142,
-       "ny": 180,
+       "nx": 132,
+       "ny": 172,
        "nz": 49,
-       "width_km": 1692.0,
-       "height_km": 2148.0,
+       "width_km": 1572.0,
+       "height_km": 2052.0,
        "parent_grid_ratio": 1,
        "following": false,
        "cu_physics": 1,
@@ -178,11 +178,11 @@
        "grid_id": 2,
        "parent_id": 1,
        "dx_km": 3.0,
-       "nx": 200,
-       "ny": 360,
+       "nx": 168,
+       "ny": 328,
        "nz": 49,
-       "width_km": 597.0,
-       "height_km": 1077.0,
+       "width_km": 501.0,
+       "height_km": 981.0,
        "parent_grid_ratio": 4,
        "following": false,
        "cu_physics": 0,
@@ -200,31 +200,40 @@
       "profile": "morrison-mp10-ysu-mm5-noah-kf-rte-rrtmgp-v1",
       "why": "Morrison two-moment microphysics with rimed ice falling as hail, YSU boundary layer, full RTE+RRTMGP radiation: the one suite matched against WRF, and the engine's own default for this source. Kain-Fritsch on the 12 km grid only; off on the 3 km grid, where the storms are resolved and a scheme would convect the same air twice. Over the sea the surface layer uses Donelan drag, which levels off in strong wind as measured in hurricanes, with a constant heat and moisture roughness (WRF's tropical cyclone option, isftcflx 1). The default roughness keeps raising the drag as the wind rises, which holds a strong storm's peak wind down."
      },
-     "fitted_grid": "12 km 142 by 180 points (1692 by 2148 km); 3 km 200 by 360 points (597 by 1077 km); 49 levels",
+     "fitted_grid": "12 km 132 by 172 points (1572 by 2052 km); 3 km 168 by 328 points (501 by 981 km); 49 levels",
      "memory": {
-      "need_gib": 6.4,
+      "need_gib": 5.89,
       "budget_gib": 6.75
      },
-     "disk_gib": 22.3,
+     "disk_gib": 18.5,
      "disk_budget_gib": 40,
      "output": {
       "history_interval_s": 3600,
       "nest_history_interval_s": 3600,
       "keep_checkpoints": 1
      },
-     "disk_basis": "the download, 0.1 GiB of ERA5 files for 6 forcing times; the preparation, 0.0 GiB; the history files, 16.0 GiB, written every hour on the outer grid and every hour on the nests; the one checkpoint the run keeps (two while a new one is written), 1.8 GiB; the rendered pictures, 4.4 GiB; as the engine projects them (gpuwm/disk_budget.py, gpuwm/download_budget.py) from sizes measured on real runs; within this card's 40 GiB disk budget",
+     "disk_basis": "the download, 0.1 GiB of ERA5 files for 6 forcing times; the preparation, 0.0 GiB; the history files, 5.8 GiB, written every hour on the outer grid and every hour on the nests; the one checkpoint the run keeps (two while a new one is written), 1.4 GiB; the rendered pictures, 11.1 GiB; as the engine projects them (gpuwm/disk_budget.py, gpuwm/download_budget.py) from sizes measured on real runs; within this card's 40 GiB disk budget",
      "download": {
-      "bytes": 116494200,
-      "transfer_bytes": 3306000000,
+      "bytes": 104652000,
+      "transfer_bytes": 839109570,
       "objects": 6,
       "leads": 6,
       "source": "era5",
       "mode": "arco",
-      "preparation_bytes": 18165672,
-      "chain": "experiment"
+      "preparation_bytes": 14487850,
+      "chain": "experiment",
+      "request": {
+       "source": "era5",
+       "cycle": "2015-10-23T00",
+       "hours": 30,
+       "area": "7.20,-114.22,29.69,-95.18",
+       "era5_provider": "arco",
+       "retrieve": true,
+       "cadence": 6
+      }
      },
-     "est_minutes": 20,
-     "est_basis": "estimated from the speed of 1 measured run of this kind of storm on an RTX 5070 Ti (16 GB), scaled by this layout's grid points, time steps and hours; a faster or slower card changes it; the time to all pictures adds the download (0.1 GB of ERA5 files, about 3 minutes at the 17 MB/s measured on 3 downloads of that source on the same machine) and the preparation (about 1 minutes, at the rate measured on 3 preparations of the same kind) and the pictures, about 3 minutes, scaled from the measured run that drew its pictures by this layout's picture frames and grid points",
+     "est_minutes": 15,
+     "est_basis": "estimated from the speed of 1 measured run of this kind of storm on an RTX 5070 Ti (16 GB), scaled by this layout's grid points, time steps and hours; a faster or slower card changes it; the time to all pictures adds the download (0.1 GB of ERA5 files, about 4 minutes at the 4 MB/s measured on 3 downloads of that source on the same machine) and the preparation (about 1 minutes, at the rate measured on 3 preparations of the same kind) and the pictures, about 3 minutes, scaled from the measured run that drew its pictures by this layout's picture frames and grid points",
      "why": "A 3 km grid over just the storm's path from 18 hours before to 7 hours after the landfall at 2015-10-23 23:00 UTC: on this card the eyewall can be resolved only over those hours, and a smaller grid over them is worth more than 12 km over the whole storm.",
      "what_is_given_up": "The run covers only 18 hours before to 7 hours after the landfall at 2015-10-23 23:00 UTC, so the storm's earlier life is not simulated and the model has only 18 hours to build the inner core from the 31 km analysis; no 1 km grid.",
      "finest_km": 3.0,
@@ -252,8 +261,8 @@
      "box": {
       "lat": 18.7,
       "lon": -104.7,
-      "width_km": 590,
-      "height_km": 1046
+      "width_km": 490,
+      "height_km": 946
      },
      "recipe": {
       "source": "era5",
@@ -262,8 +271,8 @@
       "card": "8gb",
       "lat": 18.7,
       "lon": -104.7,
-      "width_km": 590,
-      "height_km": 1046,
+      "width_km": 490,
+      "height_km": 946,
       "dx_km": 12.0,
       "chain": "4",
       "buffer_km": "500,0",
@@ -280,92 +289,97 @@
      "better_rungs_refused": [
       {
        "rung": "static-12-3-1-m240",
-       "need_gib": 47.73,
-       "reason": "needs 47.73 GiB; this card's budget is 6.75 GiB"
+       "need_gib": 49.39,
+       "reason": "needs 49.39 GiB; this card's budget is 6.75 GiB"
       },
       {
        "rung": "static-12-3-1-m180",
-       "need_gib": 38.92,
-       "reason": "needs 38.92 GiB; this card's budget is 6.75 GiB"
+       "need_gib": 40.29,
+       "reason": "needs 40.29 GiB; this card's budget is 6.75 GiB"
       },
       {
        "rung": "static-12-3-1-m130",
-       "need_gib": 32.62,
-       "reason": "needs 32.62 GiB; this card's budget is 6.75 GiB"
+       "need_gib": 33.78,
+       "reason": "needs 33.78 GiB; this card's budget is 6.75 GiB"
       },
       {
        "rung": "static-12-3key-1-m240",
-       "need_gib": 44.52,
-       "reason": "needs 44.52 GiB; this card's budget is 6.75 GiB"
+       "need_gib": 46.06,
+       "reason": "needs 46.06 GiB; this card's budget is 6.75 GiB"
       },
       {
        "rung": "static-12-3key-1-m180",
-       "need_gib": 35.59,
-       "reason": "needs 35.59 GiB; this card's budget is 6.75 GiB"
+       "need_gib": 36.82,
+       "reason": "needs 36.82 GiB; this card's budget is 6.75 GiB"
       },
       {
        "rung": "static-12-3key-1-m130",
-       "need_gib": 29.29,
-       "reason": "needs 29.29 GiB; this card's budget is 6.75 GiB"
+       "need_gib": 30.31,
+       "reason": "needs 30.31 GiB; this card's budget is 6.75 GiB"
       },
       {
        "rung": "static-12-3-1-m90",
-       "need_gib": 27.08,
-       "reason": "needs 27.08 GiB; this card's budget is 6.75 GiB"
+       "need_gib": 28.05,
+       "reason": "needs 28.05 GiB; this card's budget is 6.75 GiB"
       },
       {
        "rung": "static-12-3key-1-m90",
-       "need_gib": 24.04,
-       "reason": "needs 24.04 GiB; this card's budget is 6.75 GiB"
+       "need_gib": 24.89,
+       "reason": "needs 24.89 GiB; this card's budget is 6.75 GiB"
       },
       {
        "rung": "static-12-3-1-m60",
-       "need_gib": 26.06,
-       "reason": "needs 26.06 GiB; this card's budget is 6.75 GiB"
+       "need_gib": 26.98,
+       "reason": "needs 26.98 GiB; this card's budget is 6.75 GiB"
       },
       {
        "rung": "static-12-3key-1-m60",
-       "need_gib": 20.97,
-       "reason": "needs 20.97 GiB; this card's budget is 6.75 GiB"
+       "need_gib": 21.72,
+       "reason": "needs 21.72 GiB; this card's budget is 6.75 GiB"
       },
       {
        "rung": "static-12-3-track",
-       "need_gib": 13.49,
-       "reason": "needs 13.49 GiB; this card's budget is 6.75 GiB"
+       "need_gib": 13.95,
+       "reason": "needs 13.95 GiB; this card's budget is 6.75 GiB"
       },
       {
        "rung": "following-12-3",
-       "need_gib": 6.0,
-       "reason": "the storm moves 596 km east-west and 1091 km north-south in the window; the following nest has room for 716 and 476 km inside its fixed 12 km parent"
+       "need_gib": 5.87,
+       "reason": "the storm moves 596 km east-west and 1091 km north-south in the window; the following nest has room for 752 and 512 km inside its fixed 12 km parent"
       },
       {
        "rung": "following-12-3-small",
-       "need_gib": 4.85,
+       "need_gib": 5.15,
        "reason": "the storm moves 596 km east-west and 1091 km north-south in the window; the following nest has room for 836 and 596 km inside its fixed 12 km parent"
       },
       {
        "rung": "static-12-3-key",
-       "need_gib": 9.33,
-       "reason": "needs 9.33 GiB; this card's budget is 6.75 GiB"
+       "need_gib": 9.66,
+       "reason": "needs 9.66 GiB; this card's budget is 6.75 GiB"
       },
       {
        "rung": "static-12-3-key-small",
-       "need_gib": 8.39,
-       "reason": "needs 8.39 GiB; this card's budget is 6.75 GiB"
+       "need_gib": 8.7,
+       "reason": "needs 8.7 GiB; this card's budget is 6.75 GiB"
       },
       {
        "rung": "late-12-3",
-       "need_gib": 10.65,
-       "reason": "needs 10.65 GiB; this card's budget is 6.75 GiB"
+       "need_gib": 11.02,
+       "reason": "needs 11.02 GiB; this card's budget is 6.75 GiB"
       },
       {
        "rung": "late-12-3-short",
-       "need_gib": 9.98,
-       "reason": "needs 9.98 GiB; this card's budget is 6.75 GiB"
+       "need_gib": 10.33,
+       "reason": "needs 10.33 GiB; this card's budget is 6.75 GiB"
+      },
+      {
+       "rung": "key-12-3",
+       "need_gib": 6.71,
+       "reason": "priced at 6.71 GiB of a 6.75 GiB budget: under 5% headroom, so a desktop on the same card could refuse it"
       }
      ],
      "est_kind": "estimated",
-     "est_total_minutes": 30
+     "est_total_minutes": 25
     },
     {
      "card_gb": 12,
@@ -417,31 +431,40 @@
      },
      "fitted_grid": "12 km 202 by 246 points (2412 by 2940 km); 3 km 288 by 456 points (861 by 1365 km); 49 levels",
      "memory": {
-      "need_gib": 9.33,
+      "need_gib": 9.66,
       "budget_gib": 10.75
      },
-     "disk_gib": 48.5,
+     "disk_gib": 41.0,
      "disk_budget_gib": 50,
      "output": {
-      "history_interval_s": 3600,
-      "nest_history_interval_s": 7200,
+      "history_interval_s": 10800,
+      "nest_history_interval_s": 3600,
       "keep_checkpoints": 1
      },
-     "disk_basis": "the download, 0.3 GiB of ERA5 files for 11 forcing times; the preparation, 0.0 GiB; the history files, 37.5 GiB, written every hour on the outer grid and every 2 hours on the nests; the one checkpoint the run keeps (two while a new one is written), 3.4 GiB; the rendered pictures, 7.2 GiB; as the engine projects them (gpuwm/disk_budget.py, gpuwm/download_budget.py) from sizes measured on real runs; within this card's 50 GiB disk budget",
+     "disk_basis": "the download, 0.3 GiB of ERA5 files for 11 forcing times; the preparation, 0.0 GiB; the history files, 21.9 GiB, written every 3 hours on the outer grid and every hour on the nests; the one checkpoint the run keeps (two while a new one is written), 3.4 GiB; the rendered pictures, 15.4 GiB; as the engine projects them (gpuwm/disk_budget.py, gpuwm/download_budget.py) from sizes measured on real runs; within this card's 50 GiB disk budget",
      "download": {
       "bytes": 373008900,
-      "transfer_bytes": 6061000000,
+      "transfer_bytes": 1807371706,
       "objects": 11,
       "leads": 11,
       "source": "era5",
       "mode": "arco",
       "preparation_bytes": 33705924,
-      "chain": "experiment"
+      "chain": "experiment",
+      "request": {
+       "source": "era5",
+       "cycle": "2015-10-22T00",
+       "hours": 60,
+       "area": "3.75,-117.51,34.09,-90.39",
+       "era5_provider": "arco",
+       "retrieve": true,
+       "cadence": 6
+      }
      },
      "est_minutes": 80,
-     "est_basis": "estimated from the speed of 1 measured run of this kind of storm on an RTX 5070 Ti (16 GB), scaled by this layout's grid points, time steps and hours; a faster or slower card changes it; the time to all pictures adds the download (0.4 GB of ERA5 files, about 6 minutes at the 17 MB/s measured on 3 downloads of that source on the same machine) and the preparation (about 3 minutes, at the rate measured on 3 preparations of the same kind) and the pictures, about 8 minutes, scaled from the measured run that drew its pictures by this layout's picture frames and grid points",
+     "est_basis": "estimated from the speed of 1 measured run of this kind of storm on an RTX 5070 Ti (16 GB), scaled by this layout's grid points, time steps and hours; a faster or slower card changes it; the time to all pictures adds the download (0.4 GB of ERA5 files, about 8 minutes at the 4 MB/s measured on 3 downloads of that source on the same machine) and the preparation (about 3 minutes, at the rate measured on 3 preparations of the same kind) and the pictures, about 10 minutes, scaled from the measured run that drew its pictures by this layout's picture frames and grid points",
      "why": "The 3 km grid covers the track from 24 hours before the landfall at 2015-10-23 23:00 UTC to the end, so that moment is resolved; before that the storm is carried on the 12 km grid.",
-     "what_is_given_up": "No 1 km grid; the first 23 hours run at 12 km with a cumulus scheme, so the storm reaches the 3 km grid weaker and less organised than it should be; the nests write every 2 hours instead of every hour, to keep the run within this card's 50 GiB disk budget.",
+     "what_is_given_up": "No 1 km grid; the first 23 hours run at 12 km with a cumulus scheme, so the storm reaches the 3 km grid weaker and less organised than it should be; the outer grid writes every 3 hours instead of every hour, to keep the run within this card's 50 GiB disk budget.",
      "finest_km": 3.0,
      "rings_km": [
       {
@@ -460,8 +483,8 @@
       "hours": 60,
       "era5_provider": "arco",
       "isftcflx": 1,
-      "history_interval_s": 3600,
-      "nest_history_interval_s": 7200,
+      "history_interval_s": 10800,
+      "nest_history_interval_s": 3600,
       "card": "12gb"
      },
      "box": {
@@ -495,110 +518,110 @@
      "better_rungs_refused": [
       {
        "rung": "static-12-3-1-m240",
-       "need_gib": 47.73,
-       "reason": "needs 47.73 GiB; this card's budget is 10.75 GiB"
+       "need_gib": 49.39,
+       "reason": "needs 49.39 GiB; this card's budget is 10.75 GiB"
       },
       {
        "rung": "static-12-3-1-m180",
-       "need_gib": 38.92,
-       "reason": "needs 38.92 GiB; this card's budget is 10.75 GiB"
+       "need_gib": 40.29,
+       "reason": "needs 40.29 GiB; this card's budget is 10.75 GiB"
       },
       {
        "rung": "static-12-3-1-m130",
-       "need_gib": 32.62,
-       "reason": "needs 32.62 GiB; this card's budget is 10.75 GiB"
+       "need_gib": 33.78,
+       "reason": "needs 33.78 GiB; this card's budget is 10.75 GiB"
       },
       {
        "rung": "static-12-3key-1-m240",
-       "need_gib": 44.52,
-       "reason": "needs 44.52 GiB; this card's budget is 10.75 GiB"
+       "need_gib": 46.06,
+       "reason": "needs 46.06 GiB; this card's budget is 10.75 GiB"
       },
       {
        "rung": "static-12-3key-1-m180",
-       "need_gib": 35.59,
-       "reason": "needs 35.59 GiB; this card's budget is 10.75 GiB"
+       "need_gib": 36.82,
+       "reason": "needs 36.82 GiB; this card's budget is 10.75 GiB"
       },
       {
        "rung": "static-12-3key-1-m130",
-       "need_gib": 29.29,
-       "reason": "needs 29.29 GiB; this card's budget is 10.75 GiB"
+       "need_gib": 30.31,
+       "reason": "needs 30.31 GiB; this card's budget is 10.75 GiB"
       },
       {
        "rung": "static-12-3-1-m90",
-       "need_gib": 27.08,
-       "reason": "needs 27.08 GiB; this card's budget is 10.75 GiB"
+       "need_gib": 28.05,
+       "reason": "needs 28.05 GiB; this card's budget is 10.75 GiB"
       },
       {
        "rung": "static-12-3key-1-m90",
-       "need_gib": 24.04,
-       "reason": "needs 24.04 GiB; this card's budget is 10.75 GiB"
+       "need_gib": 24.89,
+       "reason": "needs 24.89 GiB; this card's budget is 10.75 GiB"
       },
       {
        "rung": "static-12-3-1-m60",
-       "need_gib": 26.06,
-       "reason": "needs 26.06 GiB; this card's budget is 10.75 GiB"
+       "need_gib": 26.98,
+       "reason": "needs 26.98 GiB; this card's budget is 10.75 GiB"
       },
       {
        "rung": "static-12-3key-1-m60",
-       "need_gib": 20.97,
-       "reason": "needs 20.97 GiB; this card's budget is 10.75 GiB"
+       "need_gib": 21.72,
+       "reason": "needs 21.72 GiB; this card's budget is 10.75 GiB"
       },
       {
        "rung": "static-12-3-track",
-       "need_gib": 13.49,
-       "reason": "needs 13.49 GiB; this card's budget is 10.75 GiB"
+       "need_gib": 13.95,
+       "reason": "needs 13.95 GiB; this card's budget is 10.75 GiB"
       },
       {
        "rung": "following-12-3",
-       "need_gib": 6.0,
-       "reason": "the storm moves 596 km east-west and 1091 km north-south in the window; the following nest has room for 716 and 476 km inside its fixed 12 km parent"
+       "need_gib": 5.87,
+       "reason": "the storm moves 596 km east-west and 1091 km north-south in the window; the following nest has room for 752 and 512 km inside its fixed 12 km parent"
       },
       {
        "rung": "following-12-3-small",
-       "need_gib": 4.85,
+       "need_gib": 5.15,
        "reason": "the storm moves 596 km east-west and 1091 km north-south in the window; the following nest has room for 836 and 596 km inside its fixed 12 km parent"
       }
      ],
      "est_kind": "estimated",
-     "est_total_minutes": 95
+     "est_total_minutes": 100
     },
     {
      "card_gb": 16,
-     "rung": "static-12-3-track",
+     "rung": "static-12-3-key",
      "fits": true,
      "domains": [
       {
        "grid_id": 1,
        "parent_id": 0,
        "dx_km": 12.0,
-       "nx": 232,
-       "ny": 278,
+       "nx": 202,
+       "ny": 246,
        "nz": 49,
-       "width_km": 2772.0,
-       "height_km": 3324.0,
+       "width_km": 2412.0,
+       "height_km": 2940.0,
        "parent_grid_ratio": 1,
        "following": false,
        "cu_physics": 1,
        "centre": {
-        "lat": 18.3,
-        "lon": -102.85
+        "lat": 19.45,
+        "lon": -103.95
        }
       },
       {
        "grid_id": 2,
        "parent_id": 1,
        "dx_km": 3.0,
-       "nx": 400,
-       "ny": 584,
+       "nx": 288,
+       "ny": 456,
        "nz": 49,
-       "width_km": 1197.0,
-       "height_km": 1749.0,
+       "width_km": 861.0,
+       "height_km": 1365.0,
        "parent_grid_ratio": 4,
        "following": false,
        "cu_physics": 0,
        "centre": {
-        "lat": 18.3,
-        "lon": -102.85
+        "lat": 19.45,
+        "lon": -103.95
        }
       }
      ],
@@ -610,39 +633,48 @@
       "profile": "morrison-mp10-ysu-mm5-noah-kf-rte-rrtmgp-v1",
       "why": "Morrison two-moment microphysics with rimed ice falling as hail, YSU boundary layer, full RTE+RRTMGP radiation: the one suite matched against WRF, and the engine's own default for this source. Kain-Fritsch on the 12 km grid only; off on the 3 km grid, where the storms are resolved and a scheme would convect the same air twice. Over the sea the surface layer uses Donelan drag, which levels off in strong wind as measured in hurricanes, with a constant heat and moisture roughness (WRF's tropical cyclone option, isftcflx 1). The default roughness keeps raising the drag as the wind rises, which holds a strong storm's peak wind down."
      },
-     "fitted_grid": "12 km 232 by 278 points (2772 by 3324 km); 3 km 400 by 584 points (1197 by 1749 km); 49 levels",
+     "fitted_grid": "12 km 202 by 246 points (2412 by 2940 km); 3 km 288 by 456 points (861 by 1365 km); 49 levels",
      "memory": {
-      "need_gib": 13.49,
+      "need_gib": 9.66,
       "budget_gib": 14.54
      },
-     "disk_gib": 55.4,
+     "disk_gib": 53.3,
      "disk_budget_gib": 60,
      "output": {
-      "history_interval_s": 10800,
-      "nest_history_interval_s": 7200,
+      "history_interval_s": 3600,
+      "nest_history_interval_s": 3600,
       "keep_checkpoints": 1
      },
-     "disk_basis": "the download, 0.4 GiB of ERA5 files for 11 forcing times; the preparation, 0.1 GiB; the history files, 45.4 GiB, written every 3 hours on the outer grid and every 2 hours on the nests; the one checkpoint the run keeps (two while a new one is written), 5.5 GiB; the rendered pictures, 4.1 GiB; as the engine projects them (gpuwm/disk_budget.py, gpuwm/download_budget.py) from sizes measured on real runs; within this card's 60 GiB disk budget",
+     "disk_basis": "the download, 0.3 GiB of ERA5 files for 11 forcing times; the preparation, 0.0 GiB; the history files, 26.7 GiB, written every hour on the outer grid and every hour on the nests; the one checkpoint the run keeps (two while a new one is written), 3.4 GiB; the rendered pictures, 22.8 GiB; as the engine projects them (gpuwm/disk_budget.py, gpuwm/download_budget.py) from sizes measured on real runs; within this card's 60 GiB disk budget",
      "download": {
-      "bytes": 461983500,
-      "transfer_bytes": 6061000000,
+      "bytes": 373008900,
+      "transfer_bytes": 1807371706,
       "objects": 11,
       "leads": 11,
       "source": "era5",
       "mode": "arco",
-      "preparation_bytes": 55505475,
-      "chain": "experiment"
+      "preparation_bytes": 33705924,
+      "chain": "experiment",
+      "request": {
+       "source": "era5",
+       "cycle": "2015-10-22T00",
+       "hours": 60,
+       "area": "3.75,-117.51,34.09,-90.39",
+       "era5_provider": "arco",
+       "retrieve": true,
+       "cadence": 6
+      }
      },
-     "est_minutes": 135,
-     "est_basis": "estimated from the speed of 1 measured run of this kind of storm on an RTX 5070 Ti (16 GB), scaled by this layout's grid points, time steps and hours; a faster or slower card changes it; the time to all pictures adds the download (0.5 GB of ERA5 files, about 6 minutes at the 17 MB/s measured on 3 downloads of that source on the same machine) and the preparation (about 5 minutes, at the rate measured on 3 preparations of the same kind) and the pictures, about 10 minutes, scaled from the measured run that drew its pictures by this layout's picture frames and grid points",
-     "why": "The 3 km grid holds the whole track for all 60 hours, so the eyewall is resolved from the start through the landfall at 2015-10-23 23:00 UTC and the storm never crosses a nest edge.",
-     "what_is_given_up": "No 1 km grid at the landfall at 2015-10-23 23:00 UTC, so the eyewall is at 3 km and the peak wind is likely to be too low; the nests write every 2 hours instead of every hour and the outer grid writes every 3 hours instead of every hour, to keep the run within this card's 60 GiB disk budget.",
+     "est_minutes": 80,
+     "est_basis": "estimated from the speed of 1 measured run of this kind of storm on an RTX 5070 Ti (16 GB), scaled by this layout's grid points, time steps and hours; a faster or slower card changes it; the time to all pictures adds the download (0.4 GB of ERA5 files, about 8 minutes at the 4 MB/s measured on 3 downloads of that source on the same machine) and the preparation (about 3 minutes, at the rate measured on 3 preparations of the same kind) and the pictures, about 13 minutes, scaled from the measured run that drew its pictures by this layout's picture frames and grid points",
+     "why": "The 3 km grid covers the track from 24 hours before the landfall at 2015-10-23 23:00 UTC to the end, so that moment is resolved; before that the storm is carried on the 12 km grid.",
+     "what_is_given_up": "No 1 km grid; the first 23 hours run at 12 km with a cumulus scheme, so the storm reaches the 3 km grid weaker and less organised than it should be.",
      "finest_km": 3.0,
      "rings_km": [
       {
        "grid_id": 2,
        "parent_id": 1,
-       "km": 783
+       "km": 771
       }
      ],
      "door": "domain",
@@ -655,25 +687,25 @@
       "hours": 60,
       "era5_provider": "arco",
       "isftcflx": 1,
-      "history_interval_s": 10800,
-      "nest_history_interval_s": 7200,
+      "history_interval_s": 3600,
+      "nest_history_interval_s": 3600,
       "card": "16gb"
      },
      "box": {
-      "lat": 18.3,
-      "lon": -102.85,
-      "width_km": 1178,
-      "height_km": 1691
+      "lat": 19.45,
+      "lon": -103.95,
+      "width_km": 847,
+      "height_km": 1335
      },
      "recipe": {
       "source": "era5",
       "cycle": "2015-10-22T00",
       "hours": 60,
       "card": "16gb",
-      "lat": 18.3,
-      "lon": -102.85,
-      "width_km": 1178,
-      "height_km": 1691,
+      "lat": 19.45,
+      "lon": -103.95,
+      "width_km": 847,
+      "height_km": 1335,
       "dx_km": 12.0,
       "chain": "4",
       "buffer_km": "700,0",
@@ -690,57 +722,72 @@
      "better_rungs_refused": [
       {
        "rung": "static-12-3-1-m240",
-       "need_gib": 47.73,
-       "reason": "needs 47.73 GiB; this card's budget is 14.54 GiB"
+       "need_gib": 49.39,
+       "reason": "needs 49.39 GiB; this card's budget is 14.54 GiB"
       },
       {
        "rung": "static-12-3-1-m180",
-       "need_gib": 38.92,
-       "reason": "needs 38.92 GiB; this card's budget is 14.54 GiB"
+       "need_gib": 40.29,
+       "reason": "needs 40.29 GiB; this card's budget is 14.54 GiB"
       },
       {
        "rung": "static-12-3-1-m130",
-       "need_gib": 32.62,
-       "reason": "needs 32.62 GiB; this card's budget is 14.54 GiB"
+       "need_gib": 33.78,
+       "reason": "needs 33.78 GiB; this card's budget is 14.54 GiB"
       },
       {
        "rung": "static-12-3key-1-m240",
-       "need_gib": 44.52,
-       "reason": "needs 44.52 GiB; this card's budget is 14.54 GiB"
+       "need_gib": 46.06,
+       "reason": "needs 46.06 GiB; this card's budget is 14.54 GiB"
       },
       {
        "rung": "static-12-3key-1-m180",
-       "need_gib": 35.59,
-       "reason": "needs 35.59 GiB; this card's budget is 14.54 GiB"
+       "need_gib": 36.82,
+       "reason": "needs 36.82 GiB; this card's budget is 14.54 GiB"
       },
       {
        "rung": "static-12-3key-1-m130",
-       "need_gib": 29.29,
-       "reason": "needs 29.29 GiB; this card's budget is 14.54 GiB"
+       "need_gib": 30.31,
+       "reason": "needs 30.31 GiB; this card's budget is 14.54 GiB"
       },
       {
        "rung": "static-12-3-1-m90",
-       "need_gib": 27.08,
-       "reason": "needs 27.08 GiB; this card's budget is 14.54 GiB"
+       "need_gib": 28.05,
+       "reason": "needs 28.05 GiB; this card's budget is 14.54 GiB"
       },
       {
        "rung": "static-12-3key-1-m90",
-       "need_gib": 24.04,
-       "reason": "needs 24.04 GiB; this card's budget is 14.54 GiB"
+       "need_gib": 24.89,
+       "reason": "needs 24.89 GiB; this card's budget is 14.54 GiB"
       },
       {
        "rung": "static-12-3-1-m60",
-       "need_gib": 26.06,
-       "reason": "needs 26.06 GiB; this card's budget is 14.54 GiB"
+       "need_gib": 26.98,
+       "reason": "needs 26.98 GiB; this card's budget is 14.54 GiB"
       },
       {
        "rung": "static-12-3key-1-m60",
-       "need_gib": 20.97,
-       "reason": "needs 20.97 GiB; this card's budget is 14.54 GiB"
+       "need_gib": 21.72,
+       "reason": "needs 21.72 GiB; this card's budget is 14.54 GiB"
+      },
+      {
+       "rung": "static-12-3-track",
+       "need_gib": 13.95,
+       "reason": "priced at 13.95 GiB of a 14.54 GiB budget: under 5% headroom, so a desktop on the same card could refuse it"
+      },
+      {
+       "rung": "following-12-3",
+       "need_gib": 5.87,
+       "reason": "the storm moves 596 km east-west and 1091 km north-south in the window; the following nest has room for 752 and 512 km inside its fixed 12 km parent"
+      },
+      {
+       "rung": "following-12-3-small",
+       "need_gib": 5.15,
+       "reason": "the storm moves 596 km east-west and 1091 km north-south in the window; the following nest has room for 836 and 596 km inside its fixed 12 km parent"
       }
      ],
      "est_kind": "estimated",
-     "est_total_minutes": 155
+     "est_total_minutes": 100
     },
     {
      "card_gb": 24,
@@ -792,31 +839,40 @@
      },
      "fitted_grid": "12 km 232 by 278 points (2772 by 3324 km); 3 km 400 by 584 points (1197 by 1749 km); 49 levels",
      "memory": {
-      "need_gib": 13.49,
+      "need_gib": 13.95,
       "budget_gib": 22.06
      },
-     "disk_gib": 72.2,
+     "disk_gib": 72.7,
      "disk_budget_gib": 80,
      "output": {
       "history_interval_s": 3600,
-      "nest_history_interval_s": 7200,
+      "nest_history_interval_s": 3600,
       "keep_checkpoints": 1
      },
-     "disk_basis": "the download, 0.4 GiB of ERA5 files for 11 forcing times; the preparation, 0.1 GiB; the history files, 59.1 GiB, written every hour on the outer grid and every 2 hours on the nests; the one checkpoint the run keeps (two while a new one is written), 5.5 GiB; the rendered pictures, 7.2 GiB; as the engine projects them (gpuwm/disk_budget.py, gpuwm/download_budget.py) from sizes measured on real runs; within this card's 80 GiB disk budget",
+     "disk_basis": "the download, 0.4 GiB of ERA5 files for 11 forcing times; the preparation, 0.1 GiB; the history files, 43.9 GiB, written every hour on the outer grid and every hour on the nests; the one checkpoint the run keeps (two while a new one is written), 5.5 GiB; the rendered pictures, 22.8 GiB; as the engine projects them (gpuwm/disk_budget.py, gpuwm/download_budget.py) from sizes measured on real runs; within this card's 80 GiB disk budget",
      "download": {
       "bytes": 461983500,
-      "transfer_bytes": 6061000000,
+      "transfer_bytes": 1916654646,
       "objects": 11,
       "leads": 11,
       "source": "era5",
       "mode": "arco",
       "preparation_bytes": 55505475,
-      "chain": "experiment"
+      "chain": "experiment",
+      "request": {
+       "source": "era5",
+       "cycle": "2015-10-22T00",
+       "hours": 60,
+       "area": "0.82,-118.04,34.52,-87.66",
+       "era5_provider": "arco",
+       "retrieve": true,
+       "cadence": 6
+      }
      },
      "est_minutes": 135,
-     "est_basis": "estimated from the speed of 1 measured run of this kind of storm on an RTX 5070 Ti (16 GB), scaled by this layout's grid points, time steps and hours; a faster or slower card changes it; the time to all pictures adds the download (0.5 GB of ERA5 files, about 6 minutes at the 17 MB/s measured on 3 downloads of that source on the same machine) and the preparation (about 5 minutes, at the rate measured on 3 preparations of the same kind) and the pictures, about 13 minutes, scaled from the measured run that drew its pictures by this layout's picture frames and grid points",
+     "est_basis": "estimated from the speed of 1 measured run of this kind of storm on an RTX 5070 Ti (16 GB), scaled by this layout's grid points, time steps and hours; a faster or slower card changes it; the time to all pictures adds the download (0.5 GB of ERA5 files, about 8 minutes at the 4 MB/s measured on 3 downloads of that source on the same machine) and the preparation (about 5 minutes, at the rate measured on 3 preparations of the same kind) and the pictures, about 21 minutes, scaled from the measured run that drew its pictures by this layout's picture frames and grid points",
      "why": "The 3 km grid holds the whole track for all 60 hours, so the eyewall is resolved from the start through the landfall at 2015-10-23 23:00 UTC and the storm never crosses a nest edge.",
-     "what_is_given_up": "No 1 km grid at the landfall at 2015-10-23 23:00 UTC, so the eyewall is at 3 km and the peak wind is likely to be too low; the nests write every 2 hours instead of every hour, to keep the run within this card's 80 GiB disk budget.",
+     "what_is_given_up": "No 1 km grid at the landfall at 2015-10-23 23:00 UTC, so the eyewall is at 3 km and the peak wind is likely to be too low.",
      "finest_km": 3.0,
      "rings_km": [
       {
@@ -836,7 +892,7 @@
       "era5_provider": "arco",
       "isftcflx": 1,
       "history_interval_s": 3600,
-      "nest_history_interval_s": 7200,
+      "nest_history_interval_s": 3600,
       "card": "24gb"
      },
      "box": {
@@ -870,72 +926,72 @@
      "better_rungs_refused": [
       {
        "rung": "static-12-3-1-m240",
-       "need_gib": 47.73,
-       "reason": "needs 47.73 GiB; this card's budget is 22.06 GiB"
+       "need_gib": 49.39,
+       "reason": "needs 49.39 GiB; this card's budget is 22.06 GiB"
       },
       {
        "rung": "static-12-3-1-m180",
-       "need_gib": 38.92,
-       "reason": "needs 38.92 GiB; this card's budget is 22.06 GiB"
+       "need_gib": 40.29,
+       "reason": "needs 40.29 GiB; this card's budget is 22.06 GiB"
       },
       {
        "rung": "static-12-3-1-m130",
-       "need_gib": 32.62,
-       "reason": "needs 32.62 GiB; this card's budget is 22.06 GiB"
+       "need_gib": 33.78,
+       "reason": "needs 33.78 GiB; this card's budget is 22.06 GiB"
       },
       {
        "rung": "static-12-3key-1-m240",
-       "need_gib": 44.52,
-       "reason": "needs 44.52 GiB; this card's budget is 22.06 GiB"
+       "need_gib": 46.06,
+       "reason": "needs 46.06 GiB; this card's budget is 22.06 GiB"
       },
       {
        "rung": "static-12-3key-1-m180",
-       "need_gib": 35.59,
-       "reason": "needs 35.59 GiB; this card's budget is 22.06 GiB"
+       "need_gib": 36.82,
+       "reason": "needs 36.82 GiB; this card's budget is 22.06 GiB"
       },
       {
        "rung": "static-12-3key-1-m130",
-       "need_gib": 29.29,
-       "reason": "needs 29.29 GiB; this card's budget is 22.06 GiB"
+       "need_gib": 30.31,
+       "reason": "needs 30.31 GiB; this card's budget is 22.06 GiB"
       },
       {
        "rung": "static-12-3-1-m90",
-       "need_gib": 27.08,
-       "reason": "needs 27.08 GiB; this card's budget is 22.06 GiB"
+       "need_gib": 28.05,
+       "reason": "needs 28.05 GiB; this card's budget is 22.06 GiB"
       },
       {
        "rung": "static-12-3key-1-m90",
-       "need_gib": 24.04,
-       "reason": "needs 24.04 GiB; this card's budget is 22.06 GiB"
+       "need_gib": 24.89,
+       "reason": "needs 24.89 GiB; this card's budget is 22.06 GiB"
       },
       {
        "rung": "static-12-3-1-m60",
-       "need_gib": 26.06,
-       "reason": "needs 26.06 GiB; this card's budget is 22.06 GiB"
+       "need_gib": 26.98,
+       "reason": "needs 26.98 GiB; this card's budget is 22.06 GiB"
       },
       {
        "rung": "static-12-3key-1-m60",
-       "need_gib": 20.97,
-       "reason": "priced at 20.97 GiB of a 22.06 GiB budget: under 5% headroom, so a desktop on the same card could refuse it"
+       "need_gib": 21.72,
+       "reason": "priced at 21.72 GiB of a 22.06 GiB budget: under 5% headroom, so a desktop on the same card could refuse it"
       }
      ],
      "est_kind": "estimated",
-     "est_total_minutes": 160
+     "est_total_minutes": 170
     },
     {
      "card_gb": 32,
-     "rung": "static-12-3key-1-m90",
+     "rung": "static-12-3-1-m90",
      "fits": true,
      "domains": [
       {
        "grid_id": 1,
        "parent_id": 0,
        "dx_km": 12.0,
-       "nx": 236,
-       "ny": 264,
+       "nx": 290,
+       "ny": 318,
        "nz": 49,
-       "width_km": 2820.0,
-       "height_km": 3156.0,
+       "width_km": 3468.0,
+       "height_km": 3804.0,
        "parent_grid_ratio": 1,
        "following": false,
        "cu_physics": 1,
@@ -948,11 +1004,11 @@
        "grid_id": 2,
        "parent_id": 1,
        "dx_km": 3.0,
-       "nx": 400,
-       "ny": 512,
+       "nx": 584,
+       "ny": 696,
        "nz": 49,
-       "width_km": 1197.0,
-       "height_km": 1533.0,
+       "width_km": 1749.0,
+       "height_km": 2085.0,
        "parent_grid_ratio": 4,
        "following": false,
        "cu_physics": 0,
@@ -987,33 +1043,42 @@
       "profile": "morrison-mp10-ysu-mm5-noah-kf-rte-rrtmgp-v1",
       "why": "Morrison two-moment microphysics with rimed ice falling as hail, YSU boundary layer, full RTE+RRTMGP radiation: the one suite matched against WRF, and the engine's own default for this source. Kain-Fritsch on the 12 km grid only; off on the 3 and 1 km grids, where the storms are resolved and a scheme would convect the same air twice. Over the sea the surface layer uses Donelan drag, which levels off in strong wind as measured in hurricanes, with a constant heat and moisture roughness (WRF's tropical cyclone option, isftcflx 1). The default roughness keeps raising the drag as the wind rises, which holds a strong storm's peak wind down."
      },
-     "fitted_grid": "12 km 236 by 264 points (2820 by 3156 km); 3 km 400 by 512 points (1197 by 1533 km); 1 km 504 by 834 points (503 by 833 km); 49 levels",
+     "fitted_grid": "12 km 290 by 318 points (3468 by 3804 km); 3 km 584 by 696 points (1749 by 2085 km); 1 km 504 by 834 points (503 by 833 km); 49 levels",
      "memory": {
-      "need_gib": 24.04,
+      "need_gib": 28.05,
       "budget_gib": 29.58
      },
-     "disk_gib": 94.0,
+     "disk_gib": 99.3,
      "disk_budget_gib": 100,
      "output": {
       "history_interval_s": 10800,
-      "nest_history_interval_s": 10800,
+      "nest_history_interval_s": 7200,
       "keep_checkpoints": 1
      },
-     "disk_basis": "the download, 0.4 GiB of ERA5 files for 11 forcing times; the preparation, 0.1 GiB; the history files, 76.3 GiB, written every 3 hours on the outer grid and every 3 hours on the nests; the one checkpoint the run keeps (two while a new one is written), 12.2 GiB; the rendered pictures, 5.0 GiB; as the engine projects them (gpuwm/disk_budget.py, gpuwm/download_budget.py) from sizes measured on real runs; within this card's 100 GiB disk budget",
+     "disk_basis": "the download, 0.6 GiB of ERA5 files for 11 forcing times; the preparation, 0.2 GiB; the history files, 66.7 GiB, written every 3 hours on the outer grid and every 2 hours on the nests; the one checkpoint the run keeps (two while a new one is written), 16.3 GiB; the rendered pictures, 15.6 GiB; as the engine projects them (gpuwm/disk_budget.py, gpuwm/download_budget.py) from sizes measured on real runs; within this card's 100 GiB disk budget",
      "download": {
-      "bytes": 448687800,
-      "transfer_bytes": 6061000000,
+      "bytes": 635276400,
+      "transfer_bytes": 2059563107,
       "objects": 11,
       "leads": 11,
       "source": "era5",
       "mode": "arco",
-      "preparation_bytes": 128001328,
-      "chain": "experiment"
+      "preparation_bytes": 171121524,
+      "chain": "experiment",
+      "request": {
+       "source": "era5",
+       "cycle": "2015-10-22T00",
+       "hours": 60,
+       "area": "0.20,-122.74,38.09,-85.42",
+       "era5_provider": "arco",
+       "retrieve": true,
+       "cadence": 6
+      }
      },
-     "est_minutes": 810,
-     "est_basis": "estimated from the speed of 1 measured run of this kind of storm on an RTX 5070 Ti (16 GB), scaled by this layout's grid points, time steps and hours; a faster or slower card changes it; the time to all pictures adds the download (0.4 GB of ERA5 files, about 6 minutes at the 17 MB/s measured on 3 downloads of that source on the same machine) and the preparation (about 11 minutes, at the rate measured on 3 preparations of the same kind) and the pictures, about 17 minutes, scaled from the measured run that drew its pictures by this layout's picture frames and grid points",
-     "why": "A 501 by 822 km grid at 1 km holds the eyewall from 14 hours before to 13 hours after the landfall at 2015-10-23 23:00 UTC, with the best-track centre at least 60 km inside its edge the whole time, inside a 3 km grid that holds the storm from 24 hours before that to the end; before then the 12 km grid carries it, which frees the memory the 1 km grid needs.",
-     "what_is_given_up": "The 1 km grid has 90 km around the key hours' track instead of 240 km, so the outer eyewall and the inner rain bands sit nearer its edge; the first 23 hours run at 12 km with a cumulus scheme, so the storm reaches the 3 km grid weaker and less organised than it should be; the nests write every 3 hours instead of every hour and the outer grid writes every 3 hours instead of every hour, to keep the run within this card's 100 GiB disk budget.",
+     "est_minutes": 925,
+     "est_basis": "estimated from the speed of 1 measured run of this kind of storm on an RTX 5070 Ti (16 GB), scaled by this layout's grid points, time steps and hours; a faster or slower card changes it; the time to all pictures adds the download (0.6 GB of ERA5 files, about 9 minutes at the 4 MB/s measured on 3 downloads of that source on the same machine) and the preparation (about 15 minutes, at the rate measured on 3 preparations of the same kind) and the pictures, about 32 minutes, scaled from the measured run that drew its pictures by this layout's picture frames and grid points",
+     "why": "The 3 km grid holds the storm for all 60 hours, so its eyewall and rain bands are resolved from the start, and a 501 by 822 km grid at 1 km holds the eyewall from 14 hours before to 13 hours after the landfall at 2015-10-23 23:00 UTC, with the best-track centre at least 60 km inside its edge the whole time, where the inner core's strength and the damage are decided.",
+     "what_is_given_up": "The 1 km grid has 90 km around the key hours' track instead of 240 km, so the outer eyewall and the inner rain bands sit nearer its edge; the nests write every 2 hours instead of every hour and the outer grid writes every 3 hours instead of every hour, to keep the run within this card's 100 GiB disk budget.",
      "finest_km": 1.0,
      "key_cover_h": [
       14,
@@ -1023,26 +1088,26 @@
       {
        "grid_id": 2,
        "parent_id": 1,
-       "km": 807
+       "km": 855
       },
       {
        "grid_id": 3,
        "parent_id": 2,
-       "km": 346
+       "km": 622
       }
      ],
      "door": "domain",
      "intent": {
       "root_dx_km": 12,
       "chain": "4,3",
-      "buffer_km": "1024,324,0",
+      "buffer_km": "1280,580,0",
       "source": "era5",
       "cycle": "2015-10-22T00",
       "hours": 60,
       "era5_provider": "arco",
       "isftcflx": 1,
       "history_interval_s": 10800,
-      "nest_history_interval_s": 10800,
+      "nest_history_interval_s": 7200,
       "card": "32gb"
      },
      "box": {
@@ -1062,7 +1127,7 @@
       "height_km": 822,
       "dx_km": 12.0,
       "chain": "4,3",
-      "buffer_km": "1024,324,0",
+      "buffer_km": "1280,580,0",
       "era5_provider": "arco"
      },
      "cite": [
@@ -1076,42 +1141,37 @@
      "better_rungs_refused": [
       {
        "rung": "static-12-3-1-m240",
-       "need_gib": 47.73,
-       "reason": "needs 47.73 GiB; this card's budget is 29.58 GiB"
+       "need_gib": 49.39,
+       "reason": "needs 49.39 GiB; this card's budget is 29.58 GiB"
       },
       {
        "rung": "static-12-3-1-m180",
-       "need_gib": 38.92,
-       "reason": "needs 38.92 GiB; this card's budget is 29.58 GiB"
+       "need_gib": 40.29,
+       "reason": "needs 40.29 GiB; this card's budget is 29.58 GiB"
       },
       {
        "rung": "static-12-3-1-m130",
-       "need_gib": 32.62,
-       "reason": "needs 32.62 GiB; this card's budget is 29.58 GiB"
+       "need_gib": 33.78,
+       "reason": "needs 33.78 GiB; this card's budget is 29.58 GiB"
       },
       {
        "rung": "static-12-3key-1-m240",
-       "need_gib": 44.52,
-       "reason": "needs 44.52 GiB; this card's budget is 29.58 GiB"
+       "need_gib": 46.06,
+       "reason": "needs 46.06 GiB; this card's budget is 29.58 GiB"
       },
       {
        "rung": "static-12-3key-1-m180",
-       "need_gib": 35.59,
-       "reason": "needs 35.59 GiB; this card's budget is 29.58 GiB"
+       "need_gib": 36.82,
+       "reason": "needs 36.82 GiB; this card's budget is 29.58 GiB"
       },
       {
        "rung": "static-12-3key-1-m130",
-       "need_gib": 29.29,
-       "reason": "priced at 29.29 GiB of a 29.58 GiB budget: under 5% headroom, so a desktop on the same card could refuse it"
-      },
-      {
-       "rung": "static-12-3-1-m90",
-       "need_gib": 27.08,
-       "reason": "writes 108.2 GiB even at the sparsest allowed output, over this card's 100 GiB disk budget"
+       "need_gib": 30.31,
+       "reason": "needs 30.31 GiB; this card's budget is 29.58 GiB"
       }
      ],
      "est_kind": "estimated",
-     "est_total_minutes": 845
+     "est_total_minutes": 980
     }
    ],
    "cite": [

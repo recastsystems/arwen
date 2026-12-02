@@ -24,6 +24,7 @@
 
 pub mod geotiff;
 pub mod proj;
+pub mod vrt;
 pub mod warp;
 
 use crate::error::{Result, StaticError};

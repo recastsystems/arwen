@@ -100,8 +100,10 @@ def test_sizing_and_emitted_check_use_raw_measurements_before_tier_references(
     expected = scratch.choose_mynn_column_chunk(49, card=card, environ={}).chunk
     monkeypatch.setattr(domain_wizard, "_sizing_phases_for_card",
                         lambda *args, **kwargs: scratch.resolve_mynn_column_chunk(49))
+    # The seam returns (rc, geography_missing_only) since 38df1d7de4; the
+    # chunk resolved inside the pricing context stands in for rc.
     monkeypatch.setattr(domain_wizard, "_check_emitted_config_for_card",
-                        lambda *args, **kwargs: scratch.resolve_mynn_column_chunk(49))
+                        lambda *args, **kwargs: (scratch.resolve_mynn_column_chunk(49), False))
     published = scratch.MYNN_PBL_COLUMN_CHUNK
     profile = object() if measured else None
     assert domain_wizard._sizing_phases(object(), free_bytes=free, vram_gib=gib, profile=profile) == expected
@@ -403,9 +405,24 @@ def test_named_card_polygon_fit_acceptance_matches_the_runtime_budget(
     _resolution, exp, _data = resolve_plan(load_plan(_gui_plan(seed, **draft)), require_inputs=False)
     capsys.readouterr()
     interval = domain_wizard.source_forcing_interval_seconds("gfs")
+    # The runtime's forcing slots, as the `gpuwm go` gate prices them: a
+    # one-domain, one-card run on its chained preparation's head holds one.
+    from gpuwm.ingest.boundary_stream import chained_resident_forcing_slots
+    slots = chained_resident_forcing_slots(exp)
     runtime = pf.estimate_phases(exp, source="gfs", forcing_interval_seconds=interval,
-                                 ingest_forcing_interval_seconds=interval, vram_gib=target_gib)
+                                 ingest_forcing_interval_seconds=interval, vram_gib=target_gib,
+                                 resident_forcing_intervals=slots)
     envelope = runtime.peak_envelope_bytes
+    if headroom_bytes < 0 and runtime.forecast.history_snapshot_bytes:
+        # The history frame's device snapshot only takes the room the card
+        # leaves (preflight.fit_history_snapshot), so "too big by one byte"
+        # is one byte past the forecast with no snapshot at all.
+        with monkeypatch.context() as patch:
+            patch.setattr(pf, "borrowed_history_snapshot_bytes", lambda exp: 0)
+            envelope = pf.estimate_phases(
+                exp, source="gfs", forcing_interval_seconds=interval,
+                ingest_forcing_interval_seconds=interval,
+                vram_gib=target_gib, resident_forcing_intervals=slots).peak_envelope_bytes
     width = scratch._RESOLVED[49].chunk
     free_bytes = envelope + pf.EXTERNAL_MARGIN_BYTES + headroom_bytes
     assert 0 < free_bytes < target["total_bytes"]

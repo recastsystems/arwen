@@ -70,7 +70,8 @@ def _kernel(name):
         record_module("gpuwm.core.noah_forcing", source=_SOURCE, options=(),
                       module=module)
         _MODULE = module
-    return _MODULE.get_function(name)
+    from gpuwm.core.launch_observer import observed
+    return observed(_MODULE.get_function(name), "gpuwm.core.noah_forcing", name)
 
 
 def device_arrays(shape, *arrays) -> bool:

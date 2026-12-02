@@ -873,6 +873,11 @@ def test_all_covers_every_extra_a_forecast_user_needs(declaration, pyproject):
                 "one over the other; CUDA is the default and `--backend "
                 "amd` is the explicit selection (project ruling 2026-11-01: "
                 "an AMD backend from the same kernel source).",
+        "torch": "the experimental PyTorch front for the adjoints "
+                 "(gpuwm.ad.torch); no forecast needs it, and PyTorch is "
+                 "a large install that must match the box CUDA build.",
+        "torch-cu12": "the same PyTorch front, paired with the CUDA 12 "
+                      "CuPy (gpuwm[gpu-cu12]); no forecast needs it.",
         "publish": "maintainer-only mirror publishing, needs credentials "
                    "on a dataset repository no user has",
         "geog": "the PARITY FALLBACK for the high-resolution warp, not "

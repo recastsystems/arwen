@@ -144,14 +144,26 @@ def test_a_start_the_fetchs_own_resolver_refuses_is_that_rows_no_in_its_words(mo
     assert row["why"] == "The download refuses this start and length: --source gfs: the 00Z cycle does not publish f006"
 
 
+def _ncei_answers(head):
+    """``head``, with NCEI's dated GFS archive answering as it does.
+
+    The ncei-1p0 row (32dea003f4) declares no publication delay, so a page asks it about the newest starts too.
+    Its objects are named ``gfs_3_YYYYMMDD_HH00_FFF.grb2``, which no ``.tHHz.`` piece matches, and NCEI answers a
+    start it does not hold with a 404 at once (measured 2026-11-28: no 1-degree object HEADed from Nov 2026 back to
+    2005 was there).  A stand-in that answered those URLs present said a 4-minute-old start was archived.
+    """
+
+    return lambda url: False if "ncei.noaa.gov" in url else head(url)
+
+
 def test_a_newest_start_found_past_an_unheard_host_is_not_called_checked():
     # The 06Z objects go unheard; 00Z is answered present.  00Z certainly downloads, but 06Z may too, so it is not
     # said to be missing.
     document = availability("gfs", 6, now=LIVE)
-    unheard_06z = ProbeSession(head=lambda url: None if ".t06z." in url else True)
+    unheard_06z = ProbeSession(head=_ncei_answers(lambda url: None if ".t06z." in url else True))
     assert page_latest(document, now=LIVE, session=unheard_06z) == {
         "latest": "2026-09-26T00", "basis": "unchecked", "downloads": True, "missing": []}
-    every_answer = ProbeSession(head=lambda url: ".t06z." not in url)
+    every_answer = ProbeSession(head=_ncei_answers(lambda url: ".t06z." not in url))
     assert page_latest(document, now=LIVE, session=every_answer) == {
         "latest": "2026-09-26T00", "basis": "checked", "downloads": True, "missing": ["2026-09-26T06"]}
 
@@ -167,7 +179,7 @@ def test_a_late_nomads_turn_does_not_pull_the_newest_start_back():
             if "nomads" in url:
                 return None if ".t06z." in url else True
             return archive_06z if ".t06z." in url else True
-        return ProbeSession(head=head)
+        return ProbeSession(head=_ncei_answers(head))
 
     assert page_latest(document, now=LIVE, session=late_turn(True)) == {
         "latest": "2026-09-26T06", "basis": "checked", "downloads": True, "missing": []}
@@ -233,7 +245,8 @@ def _unheard_server(tmp_path, monkeypatch, clock, runner=None):
     """A page server on a node whose NOMADS turns a running forecast holds, with the archive mirror silent.
 
     Every NOMADS HEAD goes through the real governor under an hour-long cooldown, so each is refused its turn
-    within the page's budget and nothing is sent; every other host times out.  A test makes the mirror answer by
+    within the page's budget and nothing is sent; NCEI's dated archive answers 404 as it measurably does
+    (:func:`_ncei_answers`); every other host times out.  A test makes the mirror answer by
     putting a piece of a URL in ``answers`` (True present, False a 404), and lets one NOMADS HEAD have its turn
     with a piece that starts ``nomads:``.
     """
@@ -257,6 +270,8 @@ def _unheard_server(tmp_path, monkeypatch, clock, runner=None):
             if found is None:
                 return real(request, timeout=timeout, max_wait_s=max_wait_s,
                             opener=lambda *a, **k: pytest.fail(f"NOMADS was sent {url} past its turn"))
+        elif "ncei.noaa.gov" in url:
+            found = False        # NCEI's dated archive answers a start it does not hold (_ncei_answers)
         else:
             found = next((value for piece, value in answers.items()
                           if not piece.startswith(NOMADS_TURN) and piece in url), None)

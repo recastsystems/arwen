@@ -18,7 +18,7 @@ use rustwx_products::derived::{
     DerivedBatchRequest, NativeContourRenderMode, is_heavy_derived_recipe_slug,
     store_derived_recipe_slugs, store_heavy_recipe_slugs,
 };
-use rustwx_products::direct::{DirectBatchRequest, store_direct_recipe_slugs};
+use rustwx_products::direct::{DirectBatchRequest, store_direct_recipe_slugs_for_all};
 use rustwx_products::places::PlaceLabelOverlay;
 use rustwx_products::shared_context::{DomainSpec, TitleProvenance};
 use rustwx_products::source::ProductSourceMode;
@@ -133,7 +133,7 @@ pub fn partition_products(spec: &str) -> Result<ProductRequest, Box<dyn std::err
     };
     match spec.trim() {
         "all" => Ok(ProductRequest {
-            direct: store_direct_recipe_slugs(),
+            direct: store_direct_recipe_slugs_for_all(),
             derived: derived_catalog()
                 .into_iter()
                 .chain(heavy_catalog())
@@ -144,7 +144,7 @@ pub fn partition_products(spec: &str) -> Result<ProductRequest, Box<dyn std::err
             strict: false,
         }),
         "direct" => Ok(ProductRequest {
-            direct: store_direct_recipe_slugs(),
+            direct: store_direct_recipe_slugs_for_all(),
             derived: Vec::new(),
             generic: Vec::new(),
             windowed: Vec::new(),
@@ -929,7 +929,10 @@ mod tests {
     fn products_keywords_pull_the_catalogs() {
         let all = partition_products("all").unwrap();
         assert!(!all.strict);
-        assert_eq!(all.direct, store_direct_recipe_slugs());
+        assert_eq!(all.direct, store_direct_recipe_slugs_for_all());
+        for slug in rustwx_products::plot_design::NAMED_ONLY_ROWS {
+            assert!(!all.direct.iter().any(|s| s == slug), "{slug} is drawn only when named, never by all");
+        }
         assert!(
             all.generic.is_empty(),
             "the store-independent keyword vocabulary cannot name store variables; \

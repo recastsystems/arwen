@@ -557,7 +557,31 @@ pub fn artifact_identity_from_bytes(bytes: &[u8]) -> ArtifactContentIdentity {
 pub fn artifact_identity_from_path(
     path: &Path,
 ) -> Result<ArtifactContentIdentity, Box<dyn std::error::Error>> {
-    Ok(artifact_identity_from_bytes(&fs::read(path)?))
+    match fs::read(path) {
+        Ok(bytes) => Ok(artifact_identity_from_bytes(&bytes)),
+        // A product a second output took in place of its PNG (data tiles under `RW_OUTPUTS=tiles`) has no
+        // picture: it is published with an empty artifact. THE BREAKAGE THIS PREVENTS: the lanes read the PNG back
+        // for its identity, found none, and the batch reported every such product as failed (an earlier version kept
+        // the PNG on in every tile run for that reason alone).
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound && rustwx_render::sink::taken_by_sink(path) => {
+            Ok(artifact_identity_from_bytes(&[]))
+        }
+        Err(err) => Err(err.into()),
+    }
+}
+
+#[cfg(test)]
+mod tiles_only_tests {
+    use super::*;
+
+    #[test]
+    fn a_product_a_sink_took_is_not_a_missing_file() {
+        let path = std::env::temp_dir().join(format!("tiles-only-{}.png", std::process::id()));
+        assert!(artifact_identity_from_path(&path).is_err(), "a missing picture nobody took is still an error");
+        rustwx_render::sink::note_taken(&path);
+        let id = artifact_identity_from_path(&path).expect("taken by the sink");
+        assert_eq!(id.bytes_len, 0);
+    }
 }
 
 pub fn fetch_key(planned_family: &str, request: &ModelRunRequest) -> String {

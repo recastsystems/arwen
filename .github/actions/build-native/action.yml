@@ -13,6 +13,6 @@ runs:
     - name: build the native tools used by the Python integration tests
       shell: bash
       run: |
-        for workspace in tools/grib1_bridge tools/rustwx tools/region_global_dealias tools/rw_wps tools/wind-table; do
+        for workspace in tools/grib1_bridge tools/rustwx tools/region_global_dealias tools/rw_wps tools/wind-table tools/dfi-runtime tools/tslist_bridge; do
           (cd "$workspace" && cargo build --release --locked --offline)
         done

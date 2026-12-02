@@ -409,7 +409,8 @@ def _module(source: str):
 
 
 def kernel(source: str, entry: str):
-    return _module(source).get_function(entry)
+    from gpuwm.core.launch_observer import observed
+    return observed(_module(source).get_function(entry), "gpuwm.core.acoustic_fusion", entry)
 
 
 def bind(names, *named: tuple) -> tuple:

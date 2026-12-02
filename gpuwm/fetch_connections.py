@@ -7,6 +7,7 @@ Use the same cap and state directory for all engine processes on a box.
 from __future__ import annotations
 
 import contextlib
+import contextvars
 import os
 from pathlib import Path
 import tempfile
@@ -97,6 +98,13 @@ DEFAULT_SLOT_WAIT_S = 1800.0
 #: One process sizing its own pool leaves cap // RESERVE_FRACTION slots for the other gpuwm processes on
 #: the box, so a newcomer finds slots even while this process's slowest transfer runs.
 RESERVE_FRACTION = 5
+#: The share of the box's slots a caller assigned to the fetch running in this context, or None (the
+#: default: the share is sized from the slots free now).  The ensemble door sets it in each member
+#: download's own thread (gpuwm.ensemble.recipe_door._DownloadAdmission).  THE BREAKAGE IT PREVENTS (WOOF
+#: run_d69fe03b6b76beae, ICON-EU time-lagged x7, 26 Nov 2026): downloads started a few seconds apart sized
+#: their pools from the sockets free at their start, so five of seven members fetched 879 objects one at a
+#: time and the run spent 1,754 s fetching what one member fetches in 68-155 s.
+ASSIGNED_SHARE: contextvars.ContextVar = contextvars.ContextVar("gpuwm_fetch_assigned_share", default=None)
 
 
 def _slot_directory() -> Path:
@@ -145,6 +153,11 @@ def process_share() -> int:
     other gpuwm process on the box waited.  At least 1.
     """
     cap = max_connections()
+    assigned = ASSIGNED_SHARE.get()
+    if assigned is not None:
+        # A share the caller assigned (the ensemble door's even split of the box budget): the pool is sized
+        # from it, not from a probe of the slots free this instant; every transfer still leases its slots.
+        return max(1, min(int(assigned), cap))
     return max(1, min(free_slots(), cap) - cap // RESERVE_FRACTION)
 
 

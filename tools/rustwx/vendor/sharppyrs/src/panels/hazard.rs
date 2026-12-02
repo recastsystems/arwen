@@ -48,8 +48,8 @@ fn classify(prof: &Profile, dv: &DerivedParams, style: &SkewTStyle) -> (&'static
     };
     let sfc_lcl = prof.sfcpcl.lclhght;
     let ml_lcl = prof.mlpcl.lclhght;
-    let ml_cin = prof.mlpcl.bminus;
-    let mu_cin = prof.mupcl.bminus;
+    let ml_cin = prof.mlpcl.composite_cin();
+    let mu_cin = prof.mupcl.composite_cin();
     // Surface-based effective layer. The Python compares `ebotm == 0`
     // exactly; our interpolation round-trips through log-pressure and can
     // return ±1e-13 m for a surface-based layer, which silently failed every

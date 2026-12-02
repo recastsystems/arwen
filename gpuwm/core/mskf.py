@@ -311,6 +311,29 @@ def _raise_deferred_status(status: int) -> None:
         raise FloatingPointError(message + deferred_note())
 
 
+#: :func:`launch_mskf` compiles ONE of two images: aercu_opt = 0 (the default)
+#: the aerosol-off specialization, with this numerics mode's own arithmetic
+#: options; aercu_opt > 0 the aerosol column.  Their frames differ (512 B
+#: against 1,440 B on sm_120, NVRTC 13.4.92, fast), so the frame gate and the
+#: estimate read each image (preflight prices the second as ``mskf_aerosol``),
+#: never the generic ``load_module("mskf")`` image, which is the aerosol column
+#: and launches only when aercu_opt > 0.
+_AEROSOL_OFF = (("GPUWM_MSKF_NO_AEROSOL", 1),)
+
+
+def frame_module():
+    """The aercu_opt = 0 image and its source (preflight.PRODUCTION_LOADED_KERNEL_UNITS)."""
+    from gpuwm.core.kernels.no_ftz import load_module_no_ftz, module_recipe_no_ftz
+    return (load_module_no_ftz("mskf", _AEROSOL_OFF),
+            module_recipe_no_ftz("mskf", _AEROSOL_OFF)[0])
+
+
+def aerosol_frame_module():
+    """The aercu_opt > 0 image and its source, priced as ``mskf_aerosol``."""
+    from gpuwm.core.kernels.no_ftz import load_module_no_ftz, module_recipe_no_ftz
+    return load_module_no_ftz("mskf", ()), module_recipe_no_ftz("mskf", ())[0]
+
+
 __all__ = ["DTYPE", "INPUT_2D", "INPUT_3D", "MSKF_DSLOTS", "MSKF_FSLOTS",
            "MSKF_ASLOTS", "MSKF_STATUS_MESSAGES", "MskfPhase", "OUTPUT_2D",
            "OUTPUT_3D", "VERTICAL_LEVEL_BOUNDS", "launch_mskf",

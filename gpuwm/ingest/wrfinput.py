@@ -1548,14 +1548,7 @@ def read_wrfinput(path: str | Path, *, require_complete: bool = True,
             f"{path} has inactive WRF moisture variable(s) for the active "
             f"physics: {extra_moisture}")
     if require_complete:
-        missing = missing_required_wrfinput(raw, cfg)
-        # The public GSD WRF 3.9 registry marks AL/ALB as restart-only.
-        # Cold start recomputes both before physics; retain the missing
-        # fields rather than inventing file values. Warm input still needs
-        # every carried density word.
-        if ("V3.9" in str(attrs.get("TITLE", ""))
-                and int(attrs.get("FLAG_RESTART", 0)) == 0):
-            missing = [name for name in missing if name not in ("AL", "ALB")]
+        missing = missing_required_wrfinput(raw, cfg, attrs=attrs)
         if missing:
             raise ConfigurationRefused(f"{path} is missing mapped WRF variable(s): {missing}")
     mapped = MAPPED_WRFINPUT & set(raw)
@@ -1571,13 +1564,17 @@ def read_wrfinput(path: str | Path, *, require_complete: bool = True,
         soil_recovery=MappingProxyType(soil_recovery))
 
 
-def missing_required_wrfinput(raw: Mapping[str, np.ndarray], cfg) -> list[str]:
+def missing_required_wrfinput(raw: Mapping[str, np.ndarray], cfg, *,
+                              attrs: Mapping[str, object] | None = None
+                              ) -> list[str]:
     """The names a forecast start needs that ``raw`` does not carry.
 
     The completeness half of :func:`read_wrfinput`, on its own so a caller
     that reads a file without starting from it (an analysis exchange, an
     inventory) can still say what a start would lack.  ``cfg`` selects the
-    moisture inventory as it does for the reader.
+    moisture inventory as it does for the reader; ``attrs``, the file's
+    global attributes, carry the one exemption a file declares itself
+    (below), so a caller that passes them reports what the reader refuses.
     """
     required_moisture, _ = active_moisture_inventory(cfg)
     present_moisture = set(raw) & ALL_MOISTURE_WRFINPUT
@@ -1593,7 +1590,16 @@ def missing_required_wrfinput(raw: Mapping[str, np.ndarray], cfg) -> list[str]:
     missing.extend(sorted(
         name for name, alternatives in ALIASES.items()
         if not any(alias in raw for alias in alternatives)))
+    # The public GSD WRF 3.9 registry marks AL/ALB as restart-only.
+    # Cold start recomputes both before physics; retain the missing
+    # fields rather than inventing file values. Warm input still needs
+    # every carried density word.
+    if (attrs is not None and "V3.9" in str(attrs.get("TITLE", ""))
+            and int(attrs.get("FLAG_RESTART", 0)) == 0):
+        missing = [name for name in missing if name not in ("AL", "ALB")]
     return missing
+
+
 def resolve_map_factors(raw):
     """Select positive native directional aliases when legacy factors are zero.
 

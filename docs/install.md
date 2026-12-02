@@ -361,12 +361,30 @@ alone), an interrupted download resumes or restarts, and `--from DIR`
 stages the same bundle -- or the loose artifacts -- from a local
 directory with identical verification, for air-gapped installs.
 `--dest DIR` stages elsewhere; `GPUWM_BRIDGE_ASSET_URL_BASE` points it
-at a mirror. Two setups aimed at one folder (two terminals, or a run's
+at a mirror.
+
+A platform wheel leaves a few tools out and stages each the first time a
+run needs it (`rw_soundings`, the column and sounding renderer, is one),
+reading only that file from this release's bundle on GitHub. A site that
+cannot reach the release, because it is offline or the release's assets
+are not published yet, copies the bundle zip
+(`gpuwm-bridges-v<version>-<platform>.zip`, beside the wheel in the release
+packet) into a folder and sets `GPUWM_BRIDGE_ASSET_URL_BASE` to that folder.
+Every run then reads the tool from there under the same pins, and so does
+`gpuwm fetch-bridges [--partial --artifact NAME]`; `--from FOLDER` does the
+same for one command. Two setups aimed at one folder (two terminals, or a run's
 automatic refresh beside a manual `gpuwm fetch-bridges`) take turns: the
 second waits for the first to finish, then finds the bundle staged and
 fetches nothing. A folder you cannot write is only checked: a complete
 estate there is reported as verified, and an incomplete one is refused
 with the reason.
+
+That folder serves the bridges and kernel images. `gpuwm fetch-tables`
+(the Thompson tables, `--wif`, `--thompson-fork`) uses it only for a table
+file it holds and otherwise goes to each table's pinned public source. An
+offline site puts the table files it needs in that folder, or stages them
+with `gpuwm fetch-tables [--wif] --from DIR`; a refusal names the file, its
+size and SHA-256, and the folder it looked in.
 
 The release workflow generates those pins before it builds the supported
 PyPI wheel and sdist. The GitHub-generated source `.zip` and `.tar.gz`

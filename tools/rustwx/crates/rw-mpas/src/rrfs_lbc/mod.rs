@@ -151,6 +151,8 @@ pub struct IntervalReceipt {
     /// were diagnosed from mass at this time (`[nr, nc, ni]`).
     pub absent_numbers: String,
     pub numbers_from_mass: [u64; 3],
+    /// First-guess RH values below zero read as zero (`hinterp::zero_negative_relhum`).
+    pub relhum_negative_zeroed: u64,
 }
 
 /// The whole run's receipt.
@@ -293,8 +295,8 @@ fn build_lbc_inner(cfg: &LbcConfig) -> MpasResult<LbcReceipt> {
     let levels=stream::independent_levels(&cfg.intervals)?;
     eprintln!("[case9] boundary inventory: {:.3} s (ends {:.1})",inventory_started.elapsed().as_secs_f64(),std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap_or_default().as_secs_f64());
     let jobs=if levels.is_some() {stream::workers(cfg,mesh.n_cells,mesh.n_edges,metrics.n_vert_levels,levels.as_ref().unwrap().scalar_species)} else {1};
-    eprintln!("[case9] boundary workers={jobs}, shared interpolation threads={}, memory budget<=56 GB, independent={}",
-        rayon::current_num_threads(),levels.is_some());
+    eprintln!("[case9] boundary workers={jobs}, shared interpolation threads={}, memory budget {:.1} GB, independent={}",
+        rayon::current_num_threads(),stream::memory_budget() as f64/1e9,levels.is_some());
     // The first time establishes the native caller state and climatology.
     let first=&cfg.intervals[0];
     let (one,file)=build_one_time(cfg,&mesh,&metrics,&header,&aerosol_landmask,first,&mut aerosol_cache,&mut first_guess_cache,None)?;
@@ -392,6 +394,7 @@ fn build_one_time(
     let slabs = read_lbc_met_file(&interval.met_path)?;
     clock.mark("read first-guess file");
     let mut fg = horizontal_pass(&slabs, mesh, cfg, &mut receipt,first_guess_cache.take())?;
+    receipt.relhum_negative_zeroed = crate::init::hinterp::zero_negative_relhum(&mut fg.rh);
     clock.mark("horizontal interpolation");
     let nfg = fg.vert_level.len();
     if let Some(levels)=continuation_levels {

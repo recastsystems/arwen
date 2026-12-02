@@ -537,6 +537,8 @@ def _install(plan_dir: str | Path | None, tag_text: str | None) -> bool:
             elif process_compile:
                 target = _device_arch() if arguments["arch"] == "device" else arguments["arch"]
                 result = _submit_and_wait(arguments, target, _state["replay"])
+                from gpuwm.kernel_aot import count_compile
+                count_compile()  # NVRTC ran in a compile worker, for this thread's request
             else:
                 result = call()
         except BaseException as error:

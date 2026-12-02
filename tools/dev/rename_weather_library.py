@@ -207,11 +207,6 @@ EDITS: tuple[Edit, ...] = (
          "the sidebar's groups, the first named by its heading"),
     Edit("docs/public/GUI.md", "no card memory is used; the storm wiki,\n",
          "no card memory is used; the storm pages,\n", "what works without the assistant"),
-    Edit("README.md",
-         "2.8.0 adds ArWen in your browser, `gpuwm gui`, as a preview beside the desktop\n"
-         "app: a storm wiki of 17 cited events with a best simulation for each card size,",
-         "2.8.0 adds the Weather Library, `gpuwm gui`, as a preview beside the desktop\n"
-         "app: 17 cited storm events with a best simulation for each card size,", "the release paragraph"),
     Edit("docs/dev/WIKI.md", "`/api/wiki/changes`, `/api/wiki/recipe/ID`. All read-only.",
          "`/api/library/changes`, `/api/library/recipe/ID`. All read-only. The same paths\n"
          "with `wiki` in place of `library` answer too: that was their name before the\n"

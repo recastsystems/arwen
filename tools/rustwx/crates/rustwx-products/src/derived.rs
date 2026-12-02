@@ -3512,6 +3512,7 @@ pub(crate) struct DerivedLaneStyle {
     pub render_density: rustwx_render::RenderDensity,
     pub legend: rustwx_render::LegendControls,
     pub title: String,
+    pub empty_note: Option<String>,
 }
 
 /// Resolve the production render styling for one derived/heavy store slug
@@ -3560,6 +3561,7 @@ pub(crate) fn derived_store_variable_style(
             render_density: request.render_density,
             legend: request.legend,
             title: recipe.title().to_string(),
+            empty_note: request.empty_note,
         });
     }
 
@@ -3592,6 +3594,7 @@ pub(crate) fn derived_store_variable_style(
         render_density: artifact.request.render_density,
         legend: artifact.request.legend,
         title: recipe.title().to_string(),
+        empty_note: artifact.request.empty_note,
     })
 }
 

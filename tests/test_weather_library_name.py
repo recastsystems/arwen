@@ -100,19 +100,22 @@ def test_rewording_any_line_an_edit_anchors_on_refuses_nothing_while_no_old_name
             assert len(done.held) == 1 and edit.why in done.held[0]
 
 
-def test_a_reworded_release_paragraph_counts_as_made_and_one_that_names_the_page_a_wiki_is_refused():
-    text = _text("README.md")
-    reworded = text.replace("as a preview beside the desktop", "as the main way to use ArWen beside the desktop")
+def test_a_reworded_guide_sentence_counts_as_made_and_one_that_names_the_page_a_wiki_is_refused():
+    # The guide's sidebar sentence, a live edit.  This test read the README's 2.8.0 release paragraph until
+    # 3091c74378 rewrote the README without it; that edit then anchored on nothing and was removed.
+    rel, why = "docs/public/GUI.md", "the sidebar's groups, the first named by its heading"
+    text = _text(rel)
+    renamed = next(e for e in TOOL.EDITS if e.why == why).new
+    assert renamed in text
+    reworded = text.replace("group of storm pages, your forecasts", "group of past storms, your forecasts")
     assert reworded != text
-    done = _rename("README.md", reworded)
+    done = _rename(rel, reworded)
     assert not done.refusals and done.text == reworded and not done.lines
-    assert done.held == ["edit (the release paragraph): its lines were reworded and hold no old name, so it counts "
-                         "as made"]
-    renamed = next(e for e in TOOL.EDITS if e.why == "the release paragraph").new
-    stale = text.replace(renamed, renamed.replace("adds the Weather Library,", "adds a wiki,"))
+    assert done.held == [f"edit ({why}): its lines were reworded and hold no old name, so it counts as made"]
+    stale = text.replace(renamed, renamed.replace("the **Weather Library** group of", "a wiki of"))
     assert stale != text
-    done = _rename("README.md", stale)
-    assert len(done.refusals) == 1 and "still holds 'wiki' (the old name)" in done.refusals[0]
+    done = _rename(rel, stale)
+    assert len(done.refusals) == 1 and "still holds 'wiki' (the old name)" in done.refusals[0], done.refusals
 
 
 def test_a_reworded_title_that_still_names_the_page_arwen_is_refused():

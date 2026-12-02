@@ -166,7 +166,8 @@ def _kernel(name):
         record_module("gpuwm.core.tendency_coupling", source=_SOURCE, options=(),
                       module=module)
         _MODULE = module
-    return _MODULE.get_function(name)
+    from gpuwm.core.launch_observer import observed
+    return observed(_MODULE.get_function(name), "gpuwm.core.tendency_coupling", name)
 
 
 def ready(state, *arrays, mut=None) -> bool:

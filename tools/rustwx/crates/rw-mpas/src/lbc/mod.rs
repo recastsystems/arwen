@@ -126,7 +126,7 @@ impl PhysicsMode {
     pub fn corrections(self) -> Vec<String> {
         match self {
             PhysicsMode::Exact => Vec::new(),
-            PhysicsMode::Correct => vec!["IN4".to_string(), "IN5".to_string()],
+            PhysicsMode::Correct => vec!["IN4".to_string(), "IN5".to_string(), "IN6".to_string()],
         }
     }
 
@@ -242,6 +242,9 @@ pub struct IntervalReceipt {
     pub one_cell_edges: usize,
     pub out_sha256: String,
     pub seconds: f64,
+    /// IN6, correct mode only: first-guess RH values below zero read as zero (`hinterp::zero_negative_relhum`).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub relhum_negative_zeroed: Option<u64>,
 }
 
 /// The whole run's receipt.
@@ -397,6 +400,10 @@ fn build_one_time(
         check_valid_time(slabs.iter().map(|(slab, _)| slab), &interval.valid_time, &interval.met_path)?;
     }
     let mut fg = horizontal_pass(&slabs, mesh, cfg, &mut receipt)?;
+    // IN6: exact mode keeps the native RH its horizontal stencil returns, negative values included.
+    if cfg.physics_mode == PhysicsMode::Correct {
+        receipt.relhum_negative_zeroed = Some(crate::init::hinterp::zero_negative_relhum(&mut fg.rh));
+    }
     let nfg = fg.vert_level.len();
     if nfg < 2 {
         return Err(MpasError::Refusal(format!(
@@ -1142,7 +1149,7 @@ mod tests {
         assert!(!exact.contains("physics_mode") && !exact.contains("corrections"), "{exact}");
         let correct = serde_json::to_value(receipt(PhysicsMode::Correct)).unwrap();
         assert_eq!(correct["physics_mode"], "correct");
-        assert_eq!(correct["corrections"], serde_json::json!(["IN4", "IN5"]));
+        assert_eq!(correct["corrections"], serde_json::json!(["IN4", "IN5", "IN6"]));
     }
 
     #[test]
@@ -1152,7 +1159,7 @@ mod tests {
         assert!(PhysicsMode::parse("corect").is_err());
         assert_eq!(PhysicsMode::default(), PhysicsMode::Correct);
         assert!(PhysicsMode::Exact.corrections().is_empty());
-        assert_eq!(PhysicsMode::Correct.corrections(), vec!["IN4", "IN5"]);
+        assert_eq!(PhysicsMode::Correct.corrections(), vec!["IN4", "IN5", "IN6"]);
     }
 
     #[test]

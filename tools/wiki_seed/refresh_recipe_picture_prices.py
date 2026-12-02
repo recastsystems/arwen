@@ -73,6 +73,7 @@ def main():
     parser.add_argument("--recipes", type=Path, default=ROOT / "gpuwm/gui/seed/recipes")
     parser.add_argument("--receipt", type=Path, required=True)
     args = parser.parse_args()
+    design.require_renderer_catalog()
     changes = []
     over_budget = []
     for path in sorted(args.recipes.glob("*.json")):

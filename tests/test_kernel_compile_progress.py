@@ -52,6 +52,48 @@ def test_a_compile_is_published_and_a_cache_load_is_not(tmp_path,
     assert second["compile_seconds"] >= first["compile_seconds"]
 
 
+def test_a_module_served_from_prebuilt_images_is_not_published_as_a_compile(tmp_path, monkeypatch):
+    """3.0.8 round 4: a served image is written to the cache too, so counting cache files published
+    "compiling GPU kernels" for every module the prebuilt images served (row 7, TEMPO).  With the image bridge's
+    compile counter on CuPy's NVRTC route, a module is published only when its own thread's requests reached NVRTC."""
+    import sys
+    import threading
+    import types
+
+    from gpuwm import kernel_aot
+
+    def nvrtc(*args, **kwargs):
+        return b"cubin", None
+    compiler = types.SimpleNamespace(_compile_using_nvrtc_no_warning=nvrtc)
+    monkeypatch.setitem(sys.modules, "cupy.cuda.compiler", compiler)
+    assert kernel_aot.bridge_counts() is None
+    kernel_aot._install_compile_counter(compiler)
+    kernel_aot._install_compile_counter(compiler)  # once per process
+    assert compiler._compile_using_nvrtc_no_warning.__wrapped__ is nvrtc
+    monkeypatch.setattr(kernel_aot, "_EVENTS", [])
+    monkeypatch.setenv(notice.CUPY_CACHE_ENV, str(tmp_path))
+    elsewhere = lambda: threading.Thread(target=compiler._compile_using_nvrtc_no_warning, args=("x",))
+    seen = []
+    with progress.event_sink(lambda event, **fields: seen.append(fields)):
+        with notice.observe_module_compile("gpuwm.core.kernels:served"):
+            kernel_aot.mark("aot", "nvrtc.direct.served", 0.01)
+            kernel_aot.mark("jit", "cupy.cache.fell-through-to-the-disk-cache", 0.01)  # a verdict, not a compile
+            (tmp_path / notice.DIRECT_NVRTC_SUBDIR).mkdir()
+            (tmp_path / notice.DIRECT_NVRTC_SUBDIR / "served-image").write_bytes(b"x")
+        with notice.observe_module_compile("gpuwm.core.kernels:compiled"):
+            kernel_aot.mark("aot", "nvrtc.direct.half", 0.01)
+            other = elsewhere(); other.start(); other.join()  # another thread's compile is not this module's
+            compiler._compile_using_nvrtc_no_warning("source")
+            kernel_aot.count_compile()  # a kernel-plan compile worker's
+            (tmp_path / "compiled").write_bytes(b"x")
+        with notice.observe_module_compile("gpuwm.core.kernels:neighbour"):
+            other = elsewhere(); other.start(); other.join()
+            (tmp_path / "written-by-the-other-thread").write_bytes(b"x")
+    assert [fields["module"] for fields in seen] == ["gpuwm.core.kernels:compiled"]
+    assert seen[0]["message"] == "compiling GPU kernels"
+    assert seen[0]["nvrtc_requests"] == 2 and seen[0]["prebuilt_images_loaded"] == 1
+
+
 def test_the_cache_is_scanned_again_only_after_its_directory_changed(
         tmp_path, monkeypatch):
     """A warm cache holds tens of thousands of entries and every module load

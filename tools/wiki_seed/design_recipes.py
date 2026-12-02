@@ -600,7 +600,20 @@ def domain_run(fit, d, run_seconds):
     from dataclasses import fields
     from gpuwm.config import RunConfig
     from gpuwm.domain_wizard import shared_physics
+    from gpuwm.physics_source_defaults import (authored_ruc_defaults, land_scoped_defaults,
+                                               recipe_physics_defaults, recipe_root_defaults)
     shared = shared_physics(fit_profile(fit))
+    # The source's own recipe settings, filled as the domain door fills them (gpuwm.domain_wizard): an HRRR
+    # fit runs with alb_sol = 1, whose three solar-albedo fields every history frame carries.  Left out, the
+    # designer priced an HRRR 1 km nest's history 81.6 MB under the engine's resolve for the same grids.
+    source = fit.get("source") or (fit.get("fetch") or {}).get("source")
+    shared.update(land_scoped_defaults(recipe_physics_defaults(source), shared.get("sf_surface_physics"),
+                                       shared.get("mp_physics")))
+    for key, value in authored_ruc_defaults(shared.get("sf_surface_physics")).items():
+        shared.setdefault(key, value)
+    if not d.get("parent_id"):
+        for key, value in recipe_root_defaults(source).items():
+            shared.setdefault(key, value)
     names = {row.name for row in fields(RunConfig)}
     settings = {key: value for key, value in shared.items() if key in names}
     dx = float(d.get("dx_km") or 3.0) * 1000.0
@@ -635,6 +648,26 @@ def projection(fit, run_seconds, root_s, nest_s) -> dict:
         for i, d in enumerate(domains)])
     return disk_budget.projected_run_bytes(exp, keep_checkpoints=KEEP_CHECKPOINTS, fetch=fit.get("fetch"),
                                            chain=fit.get("chain"), render=True)
+
+
+def require_renderer_catalog():
+    """Refuse to write recipe figures in a process that cannot see the renderer's picture catalog.
+
+    Breakage it prevents: without a renderer (tools/rustwx not built, no packaged bridge) the projection
+    prices pictures from the measured fallback table, 100 products where the renderer a page run draws
+    with offers 164 for a 42 hour run, so every row saved about two fifths of its pictures (6.2 GiB where the
+    run draws 15.6 on a two-grid 42 hour cyclone row) and its output intervals were fitted to a disk the
+    run then overruns. The 3.0.8 regeneration (b5203ac178) was made that way; the designer and the engine
+    agreed with each other in that process, so nothing there said so.
+    """
+    from gpuwm.runplan import render_catalog
+    from gpuwm.rustwx import RENDERER_ENV
+    local = render_catalog().get("local_run")
+    if not isinstance(local, dict) or not isinstance(local.get("products"), list) or not local["products"]:
+        raise SystemExit(
+            "recipe figures need the renderer's picture catalog, and this process finds no renderer: build "
+            f"tools/rustwx (tools/battery/provision_stage1.sh) or set {RENDERER_ENV}; without it the pictures "
+            "are priced from the measured fallback table, which counts fewer products than a run draws")
 
 
 def projected_disk_gib(fit, run_seconds, root_s, nest_s) -> float:
@@ -803,6 +836,7 @@ def choose(ev):
 
 
 if __name__ == "__main__":
+    require_renderer_catalog()
     seed = json.load(open(Path(W) / "gpuwm/gui/seed/wiki-seed.json", encoding="utf-8"))
     only = sys.argv[1:]
     events = [e for e in seed["events"] if not only or e["id"] in only]

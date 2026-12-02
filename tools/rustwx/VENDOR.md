@@ -1991,3 +1991,9 @@ request starting at zero. Partial ranges and resumes still require a
 matching HTTP 206 Content-Range. The existing byte-count and resume
 checks remain in place. This is an original change under this tree's
 MIT licence; no third-party source was added.
+
+## Hodograph band colours public (globe sections, 2026-11-27)
+
+`vendor/sharppyrs/src/panels/hodo.rs`: `TRACE_COLORS` is `pub const` (one word). The globe's native
+sounding draws its hodograph in the sounding renderer's own height-band colours; `rw-columns` reads them from
+here into `columns/sounding-style.json` instead of copying the numbers. Nothing else in the crate changes.

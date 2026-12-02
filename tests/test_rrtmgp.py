@@ -460,8 +460,10 @@ def test_above_model_profile_guard_and_model_flux_slice():
         _extend_above_model_profile(
             play, plev, tlay, tlev, qv, p_top=5000.0, kind="lw",
             pressure_floor=RRTMGP_TOA_PRESSURE_PA, xp=np)
-    with pytest.raises(ValueError, match="128"):
-        _extend_above_model_profile(
+    # 120 model layers + 25 4-hPa layers above a 100 hPa top = 145: refused
+    # as over 128 up to gpuwm 3.0.6; the default route has no such ceiling
+    # (only the stand-alone Planck kernel does, and it refuses on its own).
+    deep = _extend_above_model_profile(
             np.broadcast_to(play[:, :1], (1, 120)),
             np.linspace(100000.0, 10000.0, 121)[None],
             np.broadcast_to(tlay[:, :1], (1, 120)),
@@ -469,6 +471,7 @@ def test_above_model_profile_guard_and_model_flux_slice():
             np.broadcast_to(qv[:, :1], (1, 120)),
             p_top=10000.0, kind="lw",
             pressure_floor=RRTMGP_TOA_PRESSURE_PA, xp=np)
+    assert deep.play.shape == (1, 145)
 
     full_flux = np.arange(2 * 28, dtype=np.float32).reshape(2, 28)
     model_flux = _model_flux_interfaces(full_flux, model_nlay=2, xp=np)

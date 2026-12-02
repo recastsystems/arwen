@@ -111,8 +111,8 @@
    "objects": {"oper-fc": 35620000},
    "measured": "the records the file row's record_index selects, summed from the data.ecmwf.int and Google mirror oper-fc .index files of 2026-10-24 00Z (f000) and 2026-10-27 00Z, 10-28 12Z, 10-29 00Z, 06Z and 12Z at 0, 6, 12, 48, 120 and 360 h, read on 2026-10-29: 28.4 to 35.6 MB of 54.6-63.7 MB, larger kept. Cycles up to 2026-10-20 published larger objects (81-91 MB at f000, 49-56 MB selected)"},
   {"source": "icon-eu", "mode": "full-file",
-   "objects": {"state": 957400, "invariant": 543800},
-   "measured": "mean of 2625 state and 6 invariant objects, 2026-09-26 00Z f00 to f06 hourly, three fetches"},
+   "objects": {"state": 932900, "invariant": 524900, "geometry": 782100},
+   "measured": "DWD's v1 tree (native grid 62, one plain GRIB2 message per object, so message bytes are object bytes), the 2026-11-25 12Z run as tests/fixtures/icon-eu-v1-2026112512-headers.json records it: state is the mean of its 5 pressure-level (949,439 B), 8 single-level (774,276 B) and 5 soil-level (909,951 B) objects weighted by the route's 100, 8 and 17 objects per lead; invariant the mean of FR_LAND and HSURF; geometry the mean of CLAT and CLON. The retired regular-grid tree's objects (957,400 and 543,800 B, 2026-09-26) are not fetched since 9aa9e87b51"},
   {"source": "icon-global", "mode": "full-file",
    "objects": {"state": 3101000, "invariant": 856300, "geometry": 1331000},
    "measured": "Content-Length of all 348 state, 2 invariant and 2 geometry objects of the 2026-09-26 00Z f000 to f006 window at 3 h, read on 2026-09-26"},
@@ -316,13 +316,13 @@
    },
    "icon-eu": {
     "mapping": "rw-wps-icon-eu-regular-grib2.mapping.json",
-    "grid": "1377 x 657, 0.0625 degree regular lat-lon over Europe",
-    "grid_points": 904689,
+    "normalization": "rw-wps-icon-eu-regular-grib2.normalization.json",
+    "grid": "the regular window its normalization sizes around the target: 0.0625 degree steps and a 0.5 degree halo (DWD's v1 tree publishes ICON-EU on its native grid 62 only, remapped by the normalization stage like ICON global)",
     "layers_per_valid_time": 205,
     "soil_layers": 34,
-    "windowed_layers": 120,
+    "windowed_layers": 0,
     "bytes_per_value": 8,
-    "measured": "the engine's frame stream for a real two-time fetch of 2026-09-27 00Z, composed whole by gpuwm_mapped_engine on 2026-09-28 with no atmospheric window: 1,483,689,960 bytes per valid time; its soil column publishes 9 temperature and 8 water layers, and the two volumetric moistures derived from them 8 and 9"
+    "measured": "the window is the one its normalization document computes around the target (the same function the normalization runs); the layers are its mapping's fields and ladder and the soil column the engine wrote for a real two-time fetch of 2026-09-27 00Z (composed by gpuwm_mapped_engine on 2026-09-28 from the retired regular product: 205 layers per valid time; 9 temperature and 8 water soil layers, and the two volumetric moistures derived from them 8 and 9)"
    },
    "icon-d2": {
     "mapping": "rw-wps-icon-d2-grib2.mapping.json",

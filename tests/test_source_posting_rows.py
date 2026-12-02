@@ -130,6 +130,9 @@ def test_the_shapes_are_the_design_s():
     assert {source for source, shape in shapes.items() if shape == "rolling"} == {
         "hrrr", "hrrr-prs", "gfs", "gefs", "rap", "rrfs", "icon-global",
         "icon-eu", "icon-d2", "gem-gdps", "ecmwf-ens", "rrfs-ens",
+        # ECCC's regional and continental GEM rows (b9c9c669cc) post lead
+        # by lead on dd.weather.gc.ca like GDPS.
+        "gem-rdps", "gem-hrdps",
         # The native hybrid products post lead by lead like their
         # pressure-level siblings.
         "hrrr-native", "rap-native"}
@@ -220,7 +223,12 @@ def test_check_4_a_waited_row_with_nothing_to_probe_is_refused(monkeypatch):
 
 def test_check_5_an_index_check_on_a_file_without_an_index_is_refused(monkeypatch):
     document = _document()
+    # The GEFS rows also select their records by the .idx since
+    # fix/gefs-record-subset, and a selecting row without its sidecar is
+    # refused by its own file check first; without the selection only
+    # check 5 is left to refuse it.
     document["routes"]["gefs"]["files"][1]["idx_sidecar"] = None
+    document["routes"]["gefs"]["files"][1].pop("record_index", None)
     with pytest.raises(ValueError, match="pgrb2b declare no idx_sidecar"):
         _rebuild(monkeypatch, document)
     document = _document()

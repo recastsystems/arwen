@@ -9,7 +9,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "gpuwm"
-version = "3.0.6"
+version = "3.0.8"
 description = "Native WRF preprocessing and GPU-native limited-area weather modeling"
 readme = "README.md"
 # The SPDX expression (PEP 639), not `{ file = "LICENSE" }`: the file
@@ -148,7 +148,7 @@ requires-python = ">=3.11"
 dependencies = ["numpy>=2.0", "netCDF4>=1.6", "matplotlib>=3.8",
                 "jsonschema>=4.0", "threadpoolctl>=3.1",
                 "scipy>=1.11", "pyshp>=2.3", "cdsapi>=0.7.7", "psutil>=5.9",
-                "gpuwm-data==3.0.6", "gpuwm-kernels==3.0.6", "gpuwm-kernels-startup==3.0.6"]
+                "gpuwm-data==3.0.8", "gpuwm-kernels==3.0.8", "gpuwm-kernels-startup==3.0.8"]
 keywords = ["WRF", "WPS", "GRIB", "NetCDF", "weather", "CUDA"]
 # No `License ::` classifier: PEP 639 deprecates them outright and
 # setuptools >=77 refuses to combine one with the SPDX expression above.
@@ -234,6 +234,21 @@ gpu-cu13 = ["cupy-cuda13x[ctk]>=14.0", "nvidia-cuda-nvrtc>=13.0,<13.5", "nvidia-
 # Experimental AMD backend; ROCm 7.0 wheel, see docs/amd-backend.md.
 rocm = ['cupy-rocm-7-0==14.2.0; sys_platform == "linux" and platform_machine == "x86_64"']
 gpu = ["gpuwm[gpu-cu12]"]
+# The PyTorch front for the native adjoints (gpuwm.ad.torch, experimental, docs/ad-torch.md).  Opt-in:
+# nothing else in gpuwm imports PyTorch.  PyTorch must be a build for the same CUDA major as CuPy: with a
+# CUDA 12 PyTorch loaded, cupy-cuda13x compiles with PyTorch's NVRTC 12 and no kernel builds (2026-11-25,
+# torch 2.10.0+cu128, which `torch>=2.4` let uv and pip choose beside gpu-cu13).  One extra per CUDA major:
+#     CUDA 13 ... gpuwm[gpu-cu13,torch]       PyPI's Linux builds from 2.11 are CUDA 13 (cuda-toolkit 13.x)
+#     CUDA 12 ... gpuwm[gpu-cu12,torch-cu12]  beside cupy-cuda12x[ctk] (cuda-toolkit 12.x) the resolver keeps
+#                                             a CUDA 12 build: PyPI's up to 2.10, or one from pytorch.org
+# PyPI's Windows builds are CPU only: install PyTorch from pytorch.org (whl/cu130 or whl/cu128) first.
+# A mismatched pair is refused by name (gpuwm.nvrtc_pairing).
+# nvJitLink follows PyTorch's NVRTC, not gpu-cu13's: torch 2.15.0 pins NVRTC 13.2.86 (cuda-toolkit 13.2.2) and lets
+# nvJitLink float (>=13.2.86,<14), so gpu-cu13's <13.5 resolved nvJitLink 13.4.92 beside NVRTC 13.2.86 and the
+# ensemble's batched mixing refused the pair ("no installed nvJitLink matches NVRTC", 3.0.8).  <13.3 resolves
+# 13.2.86 with it; a PyTorch that pins a newer NVRTC resolves an older PyTorch until this line moves with it.
+torch = ["gpuwm[gpu-cu13]", "torch>=2.11", "nvidia-nvjitlink<13.3"]
+torch-cu12 = ["gpuwm[gpu-cu12]", "torch>=2.4"]
 # gpuwm render's mandated science core: derived quantities come from the
 # wrf package (pip distribution wrf-rust).  A RANGE, not an exact pin:
 # `==0.2.35` made `pip install gpuwm[render]` DOWNGRADE a user who already
@@ -575,6 +590,31 @@ exclude = ["tilestream.rescued-tools*", "tilestream.skeptic*", "gpuwm-data*", "g
 # tests/test_package_data_coverage.py fails if any file lands outside these.
 [tool.setuptools.package-data]
 "gpuwm.backend" = ["*.md"]
+# gpuwm.ad: the AD header, the committed generated derivative kernels, the
+# self-test states (about 0.7 MB) and the opt-in reach kernels with their table
+# (kernels/reach, about 2.7 MB).  Compiled by NVRTC at use; no binary.
+"gpuwm.ad" = ["headers/*.cuh", "kernels/generated/*.cu", "kernels/generated/*.json", "fixtures/*.npz",
+            "kernels/reach/*.cu", "kernels/reach/*.json", "kernels/samf/*.cuh", "kernels/samf/*.json"]
+"gpuwm.ad.gfsv17" = ["noahmp/*.cu", "noahmp/*.json", "*.cuh"]
+# The gfs_v17 adjoint twins (experimental, opt-in): the step's forward pins, the radiation twin's taped scalar,
+# the generated drag and photochemistry kernels, the generated kernels of the step after the
+# microphysics (mp_post), the TEMPO twin's AD real and driver.  Without them an installed
+# wheel refuses every gfs_v17 twin (PINS.json missing) or cannot compile it (headers missing).
+"gpuwm.ad.gfs_v17" = ["PINS.json", "mp_post/*.cu", "mp_post/*.json"]
+"gpuwm.ad.gfs_v17.radiation" = ["*.cuh"]
+"gpuwm.ad.gfsv17_drag_photochem" = ["*.cuh", "generated/*.cu", "generated/*.json"]
+"gpuwm.ad.tempo_gfs" = ["*.json", "*.cuh"]
+"gpuwm.ocean.nsst" = ["*.cu"]
+# gpuwm.ad.regional: the hand-written and generated derivative kernels of the
+# regional adjoint (CUDA source, compiled by NVRTC at use; no binary), and
+# PROVEN.json, the card architectures they were proven on.
+"gpuwm.ad.regional" = ["PROVEN.json"]
+"gpuwm.ad.regional.families.dycore_core" = ["*.cu"]
+"gpuwm.ad.regional.families.diff_lbc" = ["*.cu"]
+"gpuwm.ad.regional.families.rrtmgp_rad" = ["*.cu"]
+"gpuwm.ad.regional.families.thompson_mp" = ["*.cuh", "generated/*.cu", "generated/*.json"]
+"gpuwm.ad.regional.families.pbl_sfclay_noah" = ["*.cu", "*.cuh", "generated/*.cu", "generated/*.json"]
+"gpuwm.ad.regional.families.les" = ["*.cu", "generated/*.cu", "generated/*.json"]
 "gpuwm.fddaobs" = ["*.cu", "WRF-NOTICE.txt"]
 "gpuwm.spectral_nudging" = ["*.cu", "*.json", "WRF-NOTICE.txt"]
 "gpuwm.ocean.waves" = ["*.cu", "*.json", "*.md", "backends/*.cu", "backends/*.md", "native/*.rs", "native/*.sh", "native/NETCDF-COPYRIGHT", "examples/*.json"]
@@ -640,7 +680,7 @@ gpuwm = [
 # and this glob is what puts it in the wheel.
 # CAM's generated column ABI is read by the installed allocation/preflight path.
 "gpuwm.core" = ["*.json"]
-"gpuwm.core.kernels" = ["**/*.cu", "**/*.cuh", "**/*.cpp", "**/*.json", "LICENSE-third-party.txt", "**/NOTICE-*.txt"]
+"gpuwm.core.kernels" = ["**/*.cu", "**/*.cuh", "**/*.cpp", "**/*.json", "noahmp_gfs/*.tbl", "LICENSE-third-party.txt", "**/NOTICE-*.txt"]
 # Resident Noah-OWP kernels, their field layout, and upstream redistribution notices.
 "gpuwm.hydro.noahowp" = ["*.cu", "schema.json", "LICENSE", "UPSTREAM-TERMS.md", "NOTICE", "parameters/*.TBL"]
 "gpuwm.ocean.mixed_layer" = ["*.cu", "*.md", "WRF-NOTICE.txt"]
@@ -746,6 +786,7 @@ gpuwm = [
     "data/gecros/oracle/*",
     "data/gfs_pbl/oracle/*",
     "data/keps/oracle/*",
+    "data/keps/wrf471/*",
     "data/lake/oracle/*",
     "data/mrf/oracle/*",
     "data/mynn/oracle/*",

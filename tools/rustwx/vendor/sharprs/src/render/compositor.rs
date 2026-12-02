@@ -339,7 +339,7 @@ pub fn compute_all_params(profile: &Profile) -> ComputedParams {
             effective_srh.unwrap_or(f64::NAN),
             ebwd,
             mlpcl.lclhght,
-            mlpcl.bminus,
+            mlpcl.composite_cin(),
         )
     });
     let scp = effective_bwd
@@ -368,8 +368,8 @@ pub fn compute_all_params(profile: &Profile) -> ComputedParams {
             mlpcl.b3km,
             shear06,
             mlpcl.lclhght,
-            mlpcl.bminus,
-            sfcpcl.bminus,
+            mlpcl.composite_cin(),
+            sfcpcl.composite_cin(),
         )
     });
     let tts = shr06_mag.and_then(|shear06| {
@@ -379,8 +379,8 @@ pub fn compute_all_params(profile: &Profile) -> ComputedParams {
             mlpcl.bplus,
             shear06,
             mlpcl.lclhght,
-            mlpcl.bminus,
-            sfcpcl.bminus,
+            mlpcl.composite_cin(),
+            sfcpcl.composite_cin(),
         )
     });
     let vtp_mod = match (effective_srh, effective_bwd, lr75) {
@@ -389,7 +389,7 @@ pub fn compute_all_params(profile: &Profile) -> ComputedParams {
             esrh,
             ebwd,
             mlpcl.lclhght,
-            mlpcl.bminus,
+            mlpcl.composite_cin(),
             mlpcl.b3km,
             lr75,
         ),
@@ -411,8 +411,8 @@ pub fn compute_all_params(profile: &Profile) -> ComputedParams {
         lr1: lr03.unwrap_or(0.0),
         sfcpcl_lclhght: sfcpcl.lclhght,
         mlpcl_lclhght: mlpcl.lclhght,
-        mlpcl_bminus: mlpcl.bminus,
-        mupcl_bminus: mupcl.bminus,
+        mlpcl_bminus: mlpcl.composite_cin(),
+        mupcl_bminus: mupcl.composite_cin(),
         ebotm: eff_inflow.0,
         scp: scp.unwrap_or(0.0),
         ship: ship.unwrap_or(0.0),
@@ -593,7 +593,7 @@ fn build_param_table(profile: &Profile, p: &ComputedParams) -> ParamTableData {
             cape: finite_or(p.sfcpcl.bplus, nan_or(p.sfc_ecape.cape)),
             cape_3km: finite_or(p.sfcpcl.b3km, nan_or(p.sfc_ecape.cape_3km)),
             cape_6km: finite_or(p.sfcpcl.b6km, nan_or(p.sfc_ecape.cape_6km)),
-            cinh: finite_or(p.sfcpcl.bminus, nan_or(p.sfc_ecape.cinh)),
+            cinh: p.sfcpcl.bminus,
             lcl_m: nan_or(p.sfcpcl.lclhght),
             li: nan_or(p.sfcpcl.li5),
             lfc_m: nan_or(p.sfcpcl.lfchght),
@@ -606,7 +606,7 @@ fn build_param_table(profile: &Profile, p: &ComputedParams) -> ParamTableData {
             cape: finite_or(p.mlpcl.bplus, nan_or(p.ml_ecape.cape)),
             cape_3km: finite_or(p.mlpcl.b3km, nan_or(p.ml_ecape.cape_3km)),
             cape_6km: finite_or(p.mlpcl.b6km, nan_or(p.ml_ecape.cape_6km)),
-            cinh: finite_or(p.mlpcl.bminus, nan_or(p.ml_ecape.cinh)),
+            cinh: p.mlpcl.bminus,
             lcl_m: nan_or(p.mlpcl.lclhght),
             li: nan_or(p.mlpcl.li5),
             lfc_m: nan_or(p.mlpcl.lfchght),
@@ -619,7 +619,7 @@ fn build_param_table(profile: &Profile, p: &ComputedParams) -> ParamTableData {
             cape: finite_or(p.mupcl.bplus, nan_or(p.mu_ecape.cape)),
             cape_3km: finite_or(p.mupcl.b3km, nan_or(p.mu_ecape.cape_3km)),
             cape_6km: finite_or(p.mupcl.b6km, nan_or(p.mu_ecape.cape_6km)),
-            cinh: finite_or(p.mupcl.bminus, nan_or(p.mu_ecape.cinh)),
+            cinh: p.mupcl.bminus,
             lcl_m: nan_or(p.mupcl.lclhght),
             li: nan_or(p.mupcl.li5),
             lfc_m: nan_or(p.mupcl.lfchght),
@@ -698,7 +698,7 @@ fn build_param_table(profile: &Profile, p: &ComputedParams) -> ParamTableData {
     let (dgz_bot, dgz_top) = indices::dgz(profile);
     let dgz_rh = indices::mean_relh(profile, Some(dgz_bot), Some(dgz_top)).unwrap_or(f64::NAN);
     let mean_wind_1_35_ms = mean_wind_mag(p1km, p3500m) * 0.514_444;
-    let wndg = composites::wndg(p.mlpcl.bplus, lr03_table, mean_wind_1_35_ms, p.mlpcl.bminus)
+    let wndg = composites::wndg(p.mlpcl.bplus, lr03_table, mean_wind_1_35_ms, p.mlpcl.composite_cin())
         .unwrap_or(f64::NAN);
     let shr06_mag = mag(p.shr06.0, p.shr06.1);
     let mean06_mag = mag(p.mean_wind_06.0, p.mean_wind_06.1);

@@ -1128,7 +1128,7 @@ bridges, the case data and the card locks can be shared.
   # every account, in the shell it fetches from
   umask 002
   export GPUWM_FETCH_LOCK_ROOT=/srv/shared/locks
-  gpuwm fetch --source gfs --cycle latest --hours 3 --area 25,-110,45,-85 --out /srv/shared/gfs-latest
+  gpuwm fetch --source gfs --cycle latest --hours 3 --area 25,-110,45,-85 --p-top-pa 5000 --out /srv/shared/gfs-latest
   ```
 
   A lock file gpuwm creates in a folder named by `GPUWM_FETCH_LOCK_ROOT`

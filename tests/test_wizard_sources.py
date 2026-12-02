@@ -559,7 +559,18 @@ def test_regional_source_refuses_out_of_coverage_at_plan_time(
 #:
 #: The wizard now answers the same question from the registry before
 #: anything is downloaded, so the two answers have to agree.
-_BATTERY_ICON_EU_PREP_INDEX = (-1263.144, 76.756)
+#:
+#: That product (DWD's regular lat-lon ICON-EU) is retired: since
+#: 9aa9e87b51 ICON-EU arrives on its native grid and is normalized onto a
+#: 0.0625 degree grid whose window is x=0..1405 (lon -24.625..63.1875)
+#: y=0..725 (lat 25.5625..70.875).  The measured corner is the target's,
+#: so it is re-indexed on that grid: x=-1245.144 y=139.756.
+_BATTERY_ICON_EU_PREP_CORNER = (-102.4465, 34.2972)
+_ICON_EU_NORMALIZED_ORIGIN, _ICON_EU_STEP_DEG = (-24.625, 25.5625), 0.0625
+_BATTERY_ICON_EU_PREP_INDEX = tuple(
+    (corner - origin) / _ICON_EU_STEP_DEG
+    for corner, origin in zip(_BATTERY_ICON_EU_PREP_CORNER,
+                              _ICON_EU_NORMALIZED_ORIGIN))
 _BATTERY_DOMAIN = dict(point=(38.5, -97.5), nx=300, ny=300, dx_m=3000.0)
 
 
@@ -586,7 +597,7 @@ def test_plan_time_refusal_agrees_with_the_measured_preparation_refusal():
     for planned_value, measured in zip(planned, _BATTERY_ICON_EU_PREP_INDEX):
         assert abs(planned_value - measured) < 1.0, message
     # And the window itself is quoted exactly as the preparation quoted it.
-    assert "x=0..1376" in message and "y=0..656" in message
+    assert "x=0..1405" in message and "y=0..725" in message
 
 
 def test_a_domain_near_a_regional_edge_warns_instead_of_refusing(
@@ -621,8 +632,9 @@ def test_out_of_coverage_refusal_names_the_offending_corner(tmp_path, capsys):
     assert rc == 2
     assert not out.exists()
     assert "icon-eu" in err
-    assert "29.5" in err and "70.5" in err and "-23.5" in err
-    assert "62.5" in err
+    # The normalized grid's window (9aa9e87b51), as the preparation quotes it.
+    assert "25.5625" in err and "70.875" in err and "-24.625" in err
+    assert "63.1875" in err
 
 
 # ---------------------------------------------------------------------------

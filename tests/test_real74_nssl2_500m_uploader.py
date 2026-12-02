@@ -95,12 +95,23 @@ def change_active(delta):
         stream.flush()
         fcntl.flock(stream, fcntl.LOCK_UN)
 
+def maximum_seen():
+    with counter.open("r", encoding="utf-8") as stream:
+        fcntl.flock(stream, fcntl.LOCK_SH)
+        fields = stream.read().strip().split()
+        fcntl.flock(stream, fcntl.LOCK_UN)
+    return int(fields[1]) if fields else 0
+
 if command == "copyto":
     change_active(1)
     try:
-        # Leave enough overlap to prove four-worker scheduling even on a
-        # heavily loaded CPU reference controller.
-        time.sleep(0.25)
+        # Hold each copy until four have been in flight at once (or 60 s
+        # pass): a fixed sleep let a loaded node start the fourth worker
+        # after the first had finished, and the overlap read 3. A serial
+        # uploader still tops out at 1 and a fifth worker still reads 5.
+        deadline = time.monotonic() + 60.0
+        while maximum_seen() < 4 and time.monotonic() < deadline:
+            time.sleep(0.02)
         shutil.copyfile(sys.argv[2], target_path(sys.argv[3]))
     finally:
         change_active(-1)

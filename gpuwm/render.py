@@ -1267,6 +1267,7 @@ def render_series_rust(paths, *, products: str, timeidx: int | None,
                        section_top_km: float | None = None,
                        fills: list | None = None,
                        context_paths=(),
+                       bounds: str | None = None,
                        ) -> tuple[list[Path], list[str],
                                   list[tuple[str, str]]]:
     """One store over a whole wrfout SERIES; ``(written, failures, skipped)``.
@@ -1340,7 +1341,8 @@ def render_series_rust(paths, *, products: str, timeidx: int | None,
                 section_across_km=section_across_km,
                 section_size=section_size,
                 section_top_km=section_top_km, fills=fills,
-                from_import=imported if imported.is_file() else None)
+                from_import=imported if imported.is_file() else None,
+                bounds=bounds)
             written.extend(batch[0])
             failures.extend(batch[1])
             skipped.extend(batch[2])
@@ -1860,6 +1862,7 @@ def render_wrfouts_rust(paths, *, products: str, timeidx: int | None,
                         section_top_km: float | None = None,
                         fills: list | None = None,
                         series: bool = False, context_paths=(),
+                        bounds: str | None = None,
                         ) -> tuple[list[Path], list[str],
                                    list[tuple[str, str]]]:
     """Rusty Weather engine; ``(written, failures, skipped)``.
@@ -1915,7 +1918,8 @@ def render_wrfouts_rust(paths, *, products: str, timeidx: int | None,
                            streamlines=streamlines, theme=theme, section=section,
                            isotherms=isotherms, section_across_km=section_across_km,
                            section_size=section_size,
-                           section_top_km=section_top_km, fills=fills)
+                           section_top_km=section_top_km, fills=fills,
+                           bounds=bounds)
             if len(group) == 1:
                 batch = render_wrfouts_rust(group, **options)
             else:
@@ -1976,7 +1980,8 @@ def render_wrfouts_rust(paths, *, products: str, timeidx: int | None,
                 streamlines=streamlines, theme=theme, section=section,
                 isotherms=isotherms, section_across_km=section_across_km,
                 section_size=section_size, section_top_km=section_top_km,
-                fills=fills, from_import=imported if imported.is_file() else None)
+                fills=fills, from_import=imported if imported.is_file() else None,
+                bounds=bounds)
         # Filed and recorded in one hold of the manifest's lock: the
         # engine keyed this launch's pictures by the flat names they are
         # about to leave, and the next launch drops any entry whose file
@@ -2016,6 +2021,10 @@ def _rebrand_engine_output(png: Path) -> Path:
     and the pair-compose lead marker (which reads both spellings) are
     untouched.
 
+    The same rename writes the cycle hour in two digits
+    (:func:`gpuwm.render_layout.padded_cycle_hour`): the engine's plain
+    ``{}`` made a 03Z map ``..._3z_f003`` beside a 12Z ``..._12z_...``.
+
     A name the engine did not brand passes through unchanged, and so
     does one whose rename fails -- a drawn image under yesterday's name
     beats a failure over branding.
@@ -2023,8 +2032,8 @@ def _rebrand_engine_output(png: Path) -> Path:
 
     if not png.name.startswith(_ENGINE_FILENAME_PREFIX):
         return png
-    target = png.with_name(
-        OUTPUT_FILENAME_PREFIX + png.name[len(_ENGINE_FILENAME_PREFIX):])
+    target = png.with_name(render_layout.padded_cycle_hour(
+        OUTPUT_FILENAME_PREFIX + png.name[len(_ENGINE_FILENAME_PREFIX):]))
     try:
         os.replace(png, target)
     except OSError:
@@ -3335,7 +3344,8 @@ def _diff_main(args: argparse.Namespace) -> int:
                         overlays=args.overlays, annotate=args.annotate,
                         streamlines=args.streamlines,
                         width=size[0] if size else None,
-                        height=size[1] if size else None))
+                        height=size[1] if size else None,
+                        bounds=args.cf_bounds))
             drawn = render_georef.file_pictures(
                 args.out, drawn,
                 lambda png, token=token: _place_engine_output(
@@ -3681,6 +3691,11 @@ def render_main(args: argparse.Namespace) -> int:
             products = parse_products(args.products)
         if getattr(args, "series", False) and engine != "rust":
             raise ValueError("--series uses the native Rust timeline renderer")
+        if getattr(args, "cf_bounds", None) and engine != "rust":
+            # Breakage it prevents: the zoom would be dropped and the whole
+            # domain drawn under a request for a close-up.
+            raise ValueError("--bounds (a zoomed map) is drawn by the Rust renderer; "
+                             "use --engine rust")
         if getattr(args, "context_wrfout", ()) and not getattr(args, "series", False):
             raise ValueError("context history needs --series")
     except (ValueError, RuntimeError, FileNotFoundError) as exc:
@@ -3842,7 +3857,8 @@ def render_main(args: argparse.Namespace) -> int:
                     section_size=args.section_size,
                     section_top_km=args.section_top_km,
                     series=getattr(args, "series", False),
-                    context_paths=getattr(args, "context_wrfout", ()))
+                    context_paths=getattr(args, "context_wrfout", ()),
+                    bounds=args.cf_bounds)
             except (RuntimeError, ValueError) as exc:
                 print("render: " + explain.render(
                     str(exc), explain=explain.explain_enabled(args),
@@ -3977,7 +3993,9 @@ def register_cli(subparsers) -> None:
     parser.add_argument("--valid", dest="cf_valid", metavar="UTC",
                         help="CF valid time in ISO UTC (default: first record)")
     parser.add_argument("--bounds", dest="cf_bounds", metavar="W,E,S,N",
-                        help="CF geographic extent in degrees, e.g. --bounds=-125,-66,24,50")
+                        help="zoom: draw the map over this geographic extent in degrees, e.g. "
+                             "--bounds=-94.6,-92.8,45.45,46.55; the engine lays out the title and "
+                             "colour bar for the zoomed frame (wrfout, --diff and --cf renders)")
     parser.add_argument("--cf-table", type=Path, metavar="FILE.json",
                         help="CF variable product table (default: packaged production rows)")
     parser.add_argument("--contours", dest="cf_contours", metavar="NAME[,NAME]",

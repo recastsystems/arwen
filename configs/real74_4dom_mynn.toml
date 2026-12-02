@@ -214,13 +214,13 @@ vtable = "${GPUWM_CASE_DATA_ROOT}/WRF_1974_MP55_reference_bundle/era5_grib/Vtabl
 forcing_interval_s = 21600.0
 wps_namelist = "${GPUWM_CASE_DATA_ROOT}/WRF_1974_MP55_reference_bundle/namelists/namelist.wps"
 geog_root = "${GPUWM_CASE_DATA_ROOT}/WRF_1974_MP55_reference_bundle/static/WPS_GEOG"
-# Provenance exception: the retained ERA5 GRIB lacks invariant geopotential,
-# so each grid-specific 12Z WPS met_em SOILHGT is declared from the read-only
-# reference bundle. Fresh cases should use the era5_z_invariant provider.
-source_orography.d01 = "${GPUWM_CASE_DATA_ROOT}/WRF_1974_MP55_reference_bundle/met_em/met_em.d01.1974-04-03_12_00_00.nc"
-source_orography.d02 = "${GPUWM_CASE_DATA_ROOT}/WRF_1974_MP55_reference_bundle/met_em/met_em.d02.1974-04-03_12_00_00.nc"
-source_orography.d03 = "${GPUWM_CASE_DATA_ROOT}/WRF_1974_MP55_reference_bundle/met_em/met_em.d03.1974-04-03_12_00_00.nc"
-source_orography.d04 = "${GPUWM_CASE_DATA_ROOT}/WRF_1974_MP55_reference_bundle/met_em/met_em.d04.1974-04-03_12_00_00.nc"
+# Source orography: the repo-local SOILHGT retained off the reference run's own WPS chain, as
+# configs/real74_4dom.toml declares it (same four grids). The bundle's regenerated met_em
+# SOILHGT equals HGT_M and would silently disable the sfcp_to_sfcp remap (ff7a6aea22).
+source_orography.d01 = "real74/soilhgt.d01.nc"
+source_orography.d02 = "real74/soilhgt.d02.nc"
+source_orography.d03 = "real74/soilhgt.d03.nc"
+source_orography.d04 = "real74/soilhgt.d04.nc"
 source_orography_variable = "SOILHGT"
 sfcp_to_sfcp = true
 co2_vmr = 330.0e-6

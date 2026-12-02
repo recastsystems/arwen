@@ -559,16 +559,17 @@ where
     // the kt conversions apply the same per-element scale as before).
     if let Some(sb) = sb {
         computed.sbcape_jkg = Some(sb.cape_jkg);
-        computed.sbcin_jkg = Some(sb.cin_jkg);
+        // CIN is missing where the parcel has no LFC (rustwx_calc::cin_plane).
+        computed.sbcin_jkg = Some(rustwx_calc::cin_plane(&sb.cin_jkg, &sb.lfc_m));
         computed.sblcl_m = Some(sb.lcl_m);
     }
     if let Some(ml) = ml {
         computed.mlcape_jkg = Some(ml.cape_jkg);
-        computed.mlcin_jkg = Some(ml.cin_jkg);
+        computed.mlcin_jkg = Some(rustwx_calc::cin_plane(&ml.cin_jkg, &ml.lfc_m));
     }
     if let Some(mu) = mu {
         computed.mucape_jkg = Some(mu.cape_jkg);
-        computed.mucin_jkg = Some(mu.cin_jkg);
+        computed.mucin_jkg = Some(rustwx_calc::cin_plane(&mu.cin_jkg, &mu.lfc_m));
     }
     if let Some(values) = shear_01km_ms {
         computed.shear_01km_kt = Some(

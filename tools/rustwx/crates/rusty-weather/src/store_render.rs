@@ -473,6 +473,7 @@ pub fn render_generic_store_variable(
     request.cbar_tick_step = style.cbar_tick_step;
     request.render_density = style.colormap_options.render_density;
     request.legend = style.colormap_options.legend;
+    request.empty_note = style.empty_note;
     request.subtitle_left = Some(subtitle_left);
     request.subtitle_right = Some(subtitle_right);
     request.projected_domain = Some(ProjectedDomain {

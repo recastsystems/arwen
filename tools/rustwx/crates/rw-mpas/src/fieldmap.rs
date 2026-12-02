@@ -166,6 +166,10 @@ pub static FIELD_MAP: &[FieldMapping] = &[
     // MPAS-A's own `olrtoa` (diag stream) through native_history_name.
     f("OLR", Some("olr"), Rank::Surface, "W m-2", "TOA OUTGOING LONG WAVE", FieldSource::History, ""),
     f("SNOWH", Some("snowh"), Rank::Surface, "m", "PHYSICAL SNOW DEPTH", FieldSource::History, ""),
+    // The model's own cloud fraction on its levels, where a history writes it (MPAS-A Registry `cldfrac`, the
+    // radiation's cloud fraction; `--history-field cldfrac`): the cloud-cover charts read it first
+    // (rw-wrfbatch push_level_cloud_cover). Absent from MPAS-A's default history stream.
+    f("CLDFRA", Some("cldfrac"), Rank::Mass3d, "1", "CLOUD FRACTION", FieldSource::History, ""),
     // --- grid geometry the renderer reads ------------------------------------
     f("SINALPHA", None, Rank::Surface, "", "Local sine of map rotation", FieldSource::Constant,
       "0: the emitted U/V/U10/V10 are already earth-relative, so the renderer's grid-to-earth rotation must be the identity"),
@@ -234,7 +238,8 @@ pub static FIELD_MAP: &[FieldMapping] = &[
     f("QVGRAUPEL", Some("volg"), Rank::Mass3d, "m3 kg-1", "Graupel particle volume mixing ratio", FieldSource::History, "mpassit"),
     f("QNWFA", Some("nwfa"), Rank::Mass3d, "kg-1", "water-friendly aerosol number concentration", FieldSource::History, "mpassit"),
     f("QNIFA", Some("nifa"), Rank::Mass3d, "kg-1", "ice-friendly aerosol number concentration", FieldSource::History, "mpassit"),
-    f("CLDFRA_BL", Some("cldfrac_bl"), Rank::Mass3d, "1", "boundary-layer cloud fraction", FieldSource::History, "mpassit"),
+    // Not MPASSIT-only: a render frame carries it too where the history has it, for the cloud-cover charts.
+    f("CLDFRA_BL", Some("cldfrac_bl"), Rank::Mass3d, "1", "boundary-layer cloud fraction", FieldSource::History, ""),
     f("QKE", Some("qke"), Rank::Mass3d, "m2 s-2", "twice the turbulent kinetic energy", FieldSource::History, "mpassit"),
     f("EL_PBL", Some("el_pbl"), Rank::Mass3d, "m", "mixing length", FieldSource::History, "mpassit"),
 ];
@@ -310,6 +315,14 @@ pub fn alternate_carriers(wrf_name: &str) -> &'static [(&'static str, f32)] {
 /// `full` and `surface` render frames keep exactly the fields they had.
 pub const MPASSIT_ONLY: &str = "mpassit";
 
+/// Under `--remap cells` every field keeps its cell's own value (a picture of the mesh's cells) except these: the
+/// model-level winds, whose curl the renderer takes for vorticity. Differentiating a field that is constant over
+/// each cell gives spikes along the cell edges that depend on the grid it was sampled on (check 2: the hex route's
+/// 500 hPa vorticity agreed with its own PNG on 56-67 % of pixels, and each window showed a different texture),
+/// so they come in barycentric over the mesh's own triangles: a field the mesh defines, whose derivative is the
+/// same on every window.
+pub static CELL_LINEAR_FIELDS: &[&str] = &["U", "V"];
+
 pub fn remap_class(wrf_name: &str) -> RemapClass {
     if CONSERVATIVE_FIELDS.contains(&wrf_name) {
         RemapClass::Conservative
@@ -344,18 +357,25 @@ pub fn field_set_allows(field_set: &str, mapping: &FieldMapping) -> bool {
         // deliverables read from them. THE BREAKAGE THIS PREVENTS: wrf-core's
         // cloudfrac reads a missing QCLOUD/QICE as zero, so every cloud-cover
         // map of a surface export (the WOOF site's hex runs) drew clear sky,
-        // and a hex run's point forecast had no cloud.
+        // and a hex run's point forecast had no cloud. The model's own cloud fractions ride for the same maps, which
+        // read them before any diagnosis (rw-wrfbatch push_level_cloud_cover).
         "surface" => matches!(
             mapping.wrf_name,
-            "T" | "P" | "PB" | "QVAPOR" | "PH" | "PHB" | "U" | "V" | "W" | "REFL_10CM" | "QCLOUD" | "QICE"
+            "T" | "P" | "PB" | "QVAPOR" | "PH" | "PHB" | "U" | "V" | "W" | "REFL_10CM" | "QCLOUD" | "QICE" | "CLDFRA"
+                | "CLDFRA_BL"
         ) || matches!(mapping.rank, Rank::Surface | Rank::Soil),
         _ => true,
     }
 }
 
 pub fn field_set_is_known(field_set: &str) -> bool {
-    matches!(field_set, "full" | "surface" | "mpassit")
+    matches!(field_set, "full" | "surface" | "mpassit" | RECORD_FIELD_SET)
 }
+
+/// The field set a kept store is converted with: every row `full` writes, plus every other plane the history and its
+/// diag stream carry, as itself (`history::record_planes`), so a store can draw what the model wrote and not only
+/// what today's product list reads.
+pub const RECORD_FIELD_SET: &str = "record";
 
 #[cfg(test)]
 mod tests {

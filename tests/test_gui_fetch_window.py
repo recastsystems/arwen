@@ -210,10 +210,12 @@ def test_a_named_fetch_spacing_is_the_one_judged():
 
 def test_a_run_whose_files_thin_out_before_the_end_says_how_far_they_go():
     now = datetime(2026, 9, 26, 20, 28)
-    # ICON-EU's 03Z run is hourly only through hour 30; its 00Z run is hourly through hour 78.
-    said = verdict(availability("icon-eu", 48, now=now), "2026-09-26T03", now=now)
+    # ICON-EU's 03Z run reaches hour 51; its 00Z run reaches hour 120 (the fetch route table's horizons, measured
+    # on DWD's v1 tree 2026-11-25; the retired tree's 03Z runs stopped at hour 30).
+    assert verdict(availability("icon-eu", 48, now=now), "2026-09-26T03", now=now)["state"] == "yes"
+    said = verdict(availability("icon-eu", 60, now=now), "2026-09-26T03", now=now)
     assert said["state"] == "no" and said["reason"] == "Starts at 00, 06, 12, 18 UTC for a forecast this long, not at 03."
-    assert verdict(availability("icon-eu", 48, now=now), "2026-09-26T00", now=now)["state"] == "yes"
+    assert verdict(availability("icon-eu", 60, now=now), "2026-09-26T00", now=now)["state"] == "yes"
     # ECMWF IFS files come every 3 hours through hour 144 and every 6 after: a download that names every 3 hours
     # cannot reach hour 168.  Naming no spacing, the window takes every 6 hours past hour 144 by itself (A134).
     assert verdict(availability("ecmwf-open-data", 168, now=now), "2026-09-25T00", now=now)["state"] == "yes"

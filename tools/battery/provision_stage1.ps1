@@ -137,6 +137,14 @@ $Manifest = @(
     # WPS replacement + the mapped-source engine `gpuwm doctor` probes.
     'tools/rw_wps/target/release/gpuwm_mapped_engine.exe'
     'tools/rw_wps/target/release/rw-wps.exe'
+
+    # The DFI runtime (gpuwm/core/dfi_runtime.py): tests/test_dfi_startup_contract.py
+    # refuses without it, and no workspace built it, so the leg read a red.
+    'tools/dfi-runtime/target/release/arwen_dfi.dll'
+
+    # The station time-series writer (gpuwm/tslist_bridge.py): tests/test_tslist_bridge.py.
+    'tools/tslist_bridge/target/release/gpuwm_tslist.dll'
+    'tools/tslist_bridge/target/release/rw_tslist.exe'
 )
 
 function Resolve-RepoRoot {
