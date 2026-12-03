@@ -1,5 +1,24 @@
 # Changelog
 
+## 3.0.9 (2026-12-03)
+
+New:
+- Experimental, opt-in: `GPUWM_FWD_SPEED=1` now also speeds up regional WRF forecasts. It uses single-precision hardware math in the regional physics and dynamics kernels, fewer dynamics launches and allocations, fused physics preparation, reused YSU and MYNN work space, and RUC's 2 m Exner computed on the card. Each part has its own `GPUWM_REGIONAL_*` switch; set one to 0 to keep that part off. It changes forecast values. Strict numerics and `GPUWM_WRF_EXACT=1` refuse it.
+- Experimental, opt-in: `GPUWM_FWD_SPEED=1` runs more of a global `gfs_v17` forecast in binary32: fused physics, RRTMGP in bounded chunks, SA-TKE-EDMF, SAMF and orographic drag on active columns only, and NSST. It also makes `python -m gpuwm.gfs_v17_start` faster. It changes forecast values. It runs on 55-level global meshes at 60 km on one card, 30 km on two cards and 15 km on four, and refuses any other shape by name. docs/gfs-v17.md.
+- Experimental, opt-in: a faster tangent-linear of the GFS v17 physics step. `GPUWM_GFS_V17_ANALYTICAL_AD=1` replays the recorded forward step through binary32 tangent-linear kernels. Its reverse (adjoint) pass does not yet pass the transpose check on a whole 120 km state, so gpuwm-hex's sensitivity commands refuse it by name while the switch is on; without the switch they use the default adjoint. `GPUWM_AD_STABILIZE=1` damps the moist-physics derivatives for long windows and records gradient sizes and any non-finite values; the damped result is an approximate derivative. Long windows are reported as their checks show, not as proven. Forecasts are unchanged. docs/adjoint.md.
+- Experimental, opt-in: the GFS v17 radiation adjoint's longwave and shortwave reverses are generated from the forward kernel, and its finite-difference check handles the shortwave direct beam near `k * mu0 = 1`.
+
+- Experimental, opt-in: `GPUWM_STEP_TIMING=1` (or `=N` for every Nth step) shows where each model step's time goes, stage by stage and domain by domain, in progress.jsonl and report.json.
+- `gpuwm render` draws a product on a fixed value range (`--range 1km_reflectivity=5:75`) or with a colour ladder (`--ladder 1km_reflectivity=nws-reflectivity`, or a ladder file). Overlay labels take a size, markers take triangle, square, diamond and star shapes with a fill, and overlay files can read cities and storm reports from CSV. docs/public/RENDER-OVERLAYS.md.
+Changed:
+- `satmedmf_precision = "single"` (experimental, opt-in) computes its moisture rate with compensated binary32 sums. Its values change.
+- MPAS map products are remapped with a faster nearest-point search and a weight cache kept on disk. A regional mesh cut walks its boundary in parallel.
+
+Fixed:
+- Binary32 GFS v17 surface (`GPUWM_GFS_V17_FP32_POOL=1` or `GPUWM_FWD_SPEED=1`): the ground heat flux and evaporation totals now add up over a run. They never grew. Default runs are unchanged.
+- A theme colour override keyed by the product name as typed (`1km_reflectivity`) now takes effect.
+- A regional mesh cut no longer loops forever when two cells are exactly the same distance from a boundary point. It still picks the same nearest cell everywhere else.
+
 ## 3.0.8 (2026-12-02)
 
 Changed:

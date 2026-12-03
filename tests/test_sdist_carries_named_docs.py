@@ -42,6 +42,8 @@ def test_the_named_pages_exist() -> None:
 def test_the_sdist_carries_every_named_page(monkeypatch: pytest.MonkeyPatch) -> None:
     listed = _sdist_files(monkeypatch)
     named = _named_pages()
-    assert {"docs/adjoint.md", "docs/ad-torch.md", "docs/gfs-v17.md"} <= named
+    # The 3.0.8 notes named these three; a later release names its own pages. The check needs only that the
+    # notes and README name some page, so an empty reading cannot pass by default.
+    assert named, "the newest release note and the README name no docs/ page; the reading found nothing to check"
     absent = sorted(p for p in named if p not in listed)
     assert not absent, f"pages the newest release note names but the sdist lacks (add them to MANIFEST.in): {absent}"

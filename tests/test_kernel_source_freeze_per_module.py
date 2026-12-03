@@ -168,7 +168,7 @@ BASELINE_PINNED: dict[str, str] = {
     "gfs_radiation_inputs": '4ca4e5b9b4aa6457f63705ef66fb16d19552d9c967e289d0739d74b1c359fd13',
     "gfs_rrtmgp": '4261fb575f51eedf161a8b7b03db071f3982776523a251d81e1e24b8ac4f064c',
     # GPUWM_FWD_SPEED=1's binary32 RRTMGP (experimental, opt-in; 3.0.8).
-    "gfs_rrtmgp_fast": '7a80b615b424533e642d20aeca68742d1541bd569c65a8b5c1ccbe653ec75c19',
+    "gfs_rrtmgp_fast": '364ef2ff5122d60fb770d21ef90b1c8d4bcdea04654ad456d17581aba5f7c80c',
     "gfs_surface": '65bf7423d5a389491df56aa40d19171297f0c6e2429083b18a32d092d72e984a',
     "gfs_v17_start": '3416cb2f3f55e99cec500a6d5ba68c0591191d8dccacd081e504e986380e2276',
     "samf_post": 'e0db6b9f933305354c28005511605d6b74433791794eead83487409feff94b12',

@@ -173,6 +173,7 @@ fn sample_place_label() -> ProjectedPlaceLabelOverlay {
             label_offset_y_px: -2,
             label_placement: ProjectedLabelPlacement::AboveRight,
             label_bold: true,
+            label_size_permille: 1000,
         },
     }
 }
@@ -289,7 +290,7 @@ fn supersample_scaling_expands_overlay_dimensions() {
         color: Rgba::new(255, 80, 40),
         radius_px: 5,
         width_px: 2,
-        shape: ProjectedMarkerShape::Plus,
+        shape: ProjectedMarkerShape::Plus, fill: None,
     }];
     opts.contours = vec![ContourOverlay {
         data: vec![500.0, 504.0, 508.0, 512.0],
@@ -441,7 +442,7 @@ fn projected_points_render_visible_marker() {
         color: Rgba::new(255, 50, 20),
         radius_px: 8,
         width_px: 2,
-        shape: ProjectedMarkerShape::Plus,
+        shape: ProjectedMarkerShape::Plus, fill: None,
     }];
     let data = vec![0.5, 1.0, 1.5, 2.0];
 

@@ -192,14 +192,14 @@ bytes are outside the numerical oracle.
   `-ftz=true` to whatever the caller passed, at
   `cupy.cuda.compiler` line 585 (`options += ('-ftz=true',)`), after the
   caller's options, and NVRTC honours the last occurrence.
-  The inventory records 17 distinct caller-supplied option tuples, and 138
-  sites whose options are computed at run time, across the 243 compile sites
+  The inventory records 16 distinct caller-supplied option tuples, and 155
+  sites whose options are computed at run time, across the 263 compile sites
   in the shipped package, each listed here with a site that supplies it:
   - options computed at run time, not a literal tuple --
-    `gpuwm/ad/gfs_v17/radiation/twin.py:126` (self.cp.RawModule), and 137
-    other site(s)
+    `gpuwm/ad/gfs_v17/analytical/rrtmgp_ad_fast.py:744` (self.cp.RawModule),
+    and 154 other site(s)
   - no caller options -- `gpuwm/core/attribute_tracking.py:99`
-    (xp.ElementwiseKernel), and 38 other site(s)
+    (xp.ElementwiseKernel), and 41 other site(s)
   - `-std=c++17` -- `gpuwm/core/acoustic_fusion.py:405` (cp.RawModule), and
     15 other site(s)
   - `--std=c++17` -- `gpuwm/ensemble/batch_perturbation.py:51`
@@ -213,29 +213,27 @@ bytes are outside the numerical oracle.
     4 other site(s)
   - `-fmad=false` -- `gpuwm/core/dycore.py:308` (cp.ElementwiseKernel), and
     3 other site(s)
+  - `-std=c++17` `--fmad=true` --
+    `gpuwm/ad/gfsv17_drag_photochem/photochem.py:39` (cp.RawModule), and 2
+    other site(s)
   - `--std=c++17` `--fmad=false` `-DGPUWM_AD_NO_CONTRACTION=1` --
     `gpuwm/ad/regional/families/dycore_core/handlers.py:34` (cp.RawModule),
     and 1 other site(s)
-  - `-std=c++17` `--fmad=false` -- `gpuwm/core/kernels/__init__.py:1279`
+  - `-std=c++17` `--fmad=false` -- `gpuwm/core/kernels/__init__.py:1333`
     (cp.RawModule), and 1 other site(s)
   - `-std=c++17` `--fmad=false` `--ftz=false` --
     `gpuwm/core/thompson_fork.py:109` (compiler.compile_using_nvrtc), and 1
     other site(s)
-  - `-std=c++17` `--fmad=true` -- `gpuwm/core/gfs_surface_f32.py:297`
-    (cp.RawModule), and 1 other site(s)
   - `--fmad=false` -- `gpuwm/ad/regional/reference.py:132` (cp.RawModule)
   - `--std=c++17` `--use_fast_math` --
     `gpuwm/ocean/waves/backends/voronoi.py:131` (cp.RawModule)
   - `--std=c++17` a target flag built from the device architecture at run
     time -- `gpuwm/ocean/waves/model.py:73` (cp.RawModule)
-  - `-std=c++17` `--fmad=false` `-DGPUWM_AD_NO_CONTRACTION=1` a target flag
-    built from the device architecture at run time --
-    `gpuwm/ad/gfs_v17/radiation/step.py:150` (cp.RawModule)
   - `-std=c++17` `--fmad=true` a target flag built from the device
-    architecture at run time -- `gpuwm/core/gfs_surface_f32.py:122`
+    architecture at run time -- `gpuwm/core/gfs_surface_f32.py:169`
     (cp.RawModule)
   - `-std=c++17` `--maxrregcount=112` --
-    `gpuwm/core/kernels/__init__.py:1251` (cp.RawModule)
+    `gpuwm/core/kernels/__init__.py:1305` (cp.RawModule)
   `R5` and `R1` are kernels inside ONE compiled object -- same device, same
   flags, one compile -- and they did not measure alike, so on this device
   the outcome follows the instruction the compiler emitted rather than the

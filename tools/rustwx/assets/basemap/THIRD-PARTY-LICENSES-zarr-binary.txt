@@ -6401,7 +6401,7 @@ IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM, OUT OF OR IN
 CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
 
 ------------------------------------------------------------------------------
-[ZARR-089] sha256 17d3cb397bc50e21a803080600f02c7d964e5664d2139be9ec5adfecc8936863
+[ZARR-089] sha256 2b787f33a8ac4642849bf98514588029127406cdae09a7b4d1955afd235ab3e7
 As carried by:
   licenses/THIRD-PARTY-LICENSES-bridge-binaries.txt
 ------------------------------------------------------------------------------
@@ -23949,8 +23949,8 @@ All LICENSE, LICENCE, COPYING, COPYRIGHT and NOTICE files at each
 resolved vendored package root are reproduced, deduplicated by raw SHA-256.
 The TUI itself uses the repository Apache-2.0 licence.
 
-tools/arwen-tui/Cargo.toml sha256 7df8a549f09d7e356552b5fe0f443d2c874d2e86a0584b99b29cc0b68e0533b2
-tools/arwen-tui/Cargo.lock sha256 7d8c0432c72a897bd9a2ec1f9e9085fa6ae8cce3f56e7e36830270337bba9718
+tools/arwen-tui/Cargo.toml sha256 8daa10b177fa2a8cce05236adfc17c294bc9a2052b9e1809865e1a44a4a00184
+tools/arwen-tui/Cargo.lock sha256 38aca19a9743d0a4c58d395cc43ee471fa6af327e97584453a41446f65b93c2a
 x86_64-unknown-linux-gnu: 70 external packages
 x86_64-pc-windows-msvc: 67 external packages
 

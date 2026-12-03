@@ -1422,6 +1422,9 @@ fn draw_projected_points(
         let width = point.width_px.max(1);
         match point.shape {
             ProjectedMarkerShape::Circle => {
+                if let Some(fill) = point.fill {
+                    draw::draw_circle_fill_aa(img, x, y, radius, fill);
+                }
                 draw::draw_circle_stroke_aa(img, x, y, radius, point.color, width);
             }
             ProjectedMarkerShape::Plus => {
@@ -1429,6 +1432,10 @@ fn draw_projected_points(
             }
             ProjectedMarkerShape::Cross => {
                 draw::draw_cross_marker_aa(img, x, y, radius, point.color, width);
+            }
+            shape => {
+                let corners = draw::marker_corners(shape, x, y, radius);
+                draw::draw_polygon_marker_aa(img, &corners, point.color, width, point.fill);
             }
         }
     }
@@ -1684,21 +1691,28 @@ fn draw_projected_place_labels(
         };
 
         let bold = place_label.style.label_bold;
+        // A user's label size multiplies the priority's own size factor
+        // (1000 permille leaves it untouched).
+        let text_size_factor = if place_label.style.label_size_permille == 1000 {
+            adjustments.text_size_factor
+        } else {
+            adjustments.text_size_factor * f32::from(place_label.style.label_size_permille) / 1000.0
+        };
         let scale = place_label.style.label_scale.max(1);
         let fitted_label = ellipsize_text_to_width_with_factor(
             label,
             available_width.max(1),
             scale,
-            adjustments.text_size_factor,
+            text_size_factor,
             bold,
         );
         let label_width = measure_text_width_with_factor(
             &fitted_label,
             scale,
-            adjustments.text_size_factor,
+            text_size_factor,
             bold,
         );
-        let label_height = label_line_height_with_factor(scale, adjustments.text_size_factor, bold);
+        let label_height = label_line_height_with_factor(scale, text_size_factor, bold);
         if label_width == 0 || label_height == 0 || label_height > available_height {
             continue;
         }
@@ -1737,7 +1751,7 @@ fn draw_projected_place_labels(
                 adjustments.halo_width_factor,
             ),
             scale,
-            adjustments.text_size_factor,
+            text_size_factor,
             bold,
         );
     }
@@ -2342,7 +2356,7 @@ fn overlay_frame_padding_px(opts: &RenderOpts, layout: &Layout) -> u32 {
                 measure_text_width_with_factor(
                     text,
                     style.label_scale.max(1),
-                    1.0,
+                    f32::from(style.label_size_permille) / 1000.0,
                     style.label_bold,
                 )
             })
@@ -3392,53 +3406,89 @@ fn build_contour_buckets(
     pixel_points: Option<&[Option<(f32, f32)>]>,
     cell_step: usize,
 ) -> Vec<Vec<u32>> {
-    let mut buckets: Vec<Vec<u32>> = vec![Vec::new(); overlay.levels.len()];
-    if overlay.levels.is_empty() {
+    let n_levels = overlay.levels.len();
+    let mut buckets: Vec<Vec<u32>> = vec![Vec::new(); n_levels];
+    if n_levels == 0 {
         return buckets;
     }
     let cell_step = cell_step.max(1);
+    let rows: Vec<usize> = (0..overlay.ny.saturating_sub(cell_step))
+        .step_by(cell_step)
+        .collect();
+    if rows.is_empty() {
+        return buckets;
+    }
+    let nx_end = overlay.nx.saturating_sub(cell_step);
+    let band_rows = (rows.len() / (rayon::current_num_threads() * 2).max(1)).clamp(8, 64);
+    let scan_band = |row_slice: &[usize]| -> Vec<Vec<u32>> {
+        let mut local: Vec<Vec<u32>> = vec![Vec::new(); n_levels];
+        for &j in row_slice {
+            let row_base = j * overlay.nx;
+            for i in (0..nx_end).step_by(cell_step) {
+                let base = row_base + i;
+                if let Some(points) = pixel_points {
+                    if !matches!(
+                        (
+                            points[base],
+                            points[base + cell_step],
+                            points[base + cell_step * overlay.nx + cell_step],
+                            points[base + cell_step * overlay.nx]
+                        ),
+                        (Some(_), Some(_), Some(_), Some(_))
+                    ) {
+                        continue;
+                    }
+                }
 
-    for j in (0..overlay.ny.saturating_sub(cell_step)).step_by(cell_step) {
-        let row_base = j * overlay.nx;
-        for i in (0..overlay.nx.saturating_sub(cell_step)).step_by(cell_step) {
-            let base = row_base + i;
-            if let Some(points) = pixel_points {
-                if !matches!(
-                    (
-                        points[base],
-                        points[base + cell_step],
-                        points[base + cell_step * overlay.nx + cell_step],
-                        points[base + cell_step * overlay.nx]
-                    ),
-                    (Some(_), Some(_), Some(_), Some(_))
-                ) {
+                let Some((min_v, max_v)) = finite_minmax_4(
+                    overlay.data[base],
+                    overlay.data[base + cell_step],
+                    overlay.data[base + cell_step * overlay.nx + cell_step],
+                    overlay.data[base + cell_step * overlay.nx],
+                ) else {
+                    continue;
+                };
+
+                let lo = lower_bound(&overlay.levels, min_v);
+                let hi = upper_bound(&overlay.levels, max_v);
+                if lo >= hi {
                     continue;
                 }
-            }
 
-            let Some((min_v, max_v)) = finite_minmax_4(
-                overlay.data[base],
-                overlay.data[base + cell_step],
-                overlay.data[base + cell_step * overlay.nx + cell_step],
-                overlay.data[base + cell_step * overlay.nx],
-            ) else {
-                continue;
-            };
-
-            let lo = lower_bound(&overlay.levels, min_v);
-            let hi = upper_bound(&overlay.levels, max_v);
-            if lo >= hi {
-                continue;
-            }
-
-            let cell_id = base as u32;
-            for bucket in &mut buckets[lo..hi] {
-                bucket.push(cell_id);
+                let cell_id = base as u32;
+                for bucket in &mut local[lo..hi] {
+                    bucket.push(cell_id);
+                }
             }
         }
+        local
+    };
+    if rayon::current_num_threads() <= 1 || rows.len() <= band_rows || nx_end < 64 {
+        return scan_band(&rows);
     }
-
-    buckets
+    use rayon::prelude::*;
+    let mut partials: Vec<Vec<Vec<u32>>> = rows.par_chunks(band_rows).map(scan_band).collect();
+    if partials.is_empty() {
+        return buckets;
+    }
+    // Reuse band 0's Vecs directly and merge one level at a time, freeing each
+    // band's level buffer immediately so peak live capacity never holds two
+    // complete copies of every level simultaneously.
+    let mut partials_iter = partials.into_iter();
+    let mut merged = partials_iter.next().unwrap();
+    let mut rest: Vec<Vec<Vec<u32>>> = partials_iter.collect();
+    for level in 0..n_levels {
+        let extra: usize = rest.iter().map(|p| p[level].len()).sum();
+        if extra == 0 {
+            continue;
+        }
+        merged[level].reserve_exact(extra);
+        for p in &mut rest {
+            let chunk = std::mem::take(&mut p[level]);
+            merged[level].extend_from_slice(&chunk);
+        }
+    }
+    merged
 }
 
 fn draw_contours_bucketed(

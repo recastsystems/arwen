@@ -628,8 +628,10 @@ def test_the_sdist_ships_the_advertised_installers_and_public_pages(
     expected.update(p for p in docs if p.startswith("docs/public/")
                     and p.endswith(".md") and not p.endswith("-DRAFT.md"))
     for source in ("README.md",):
-        for ref in re.findall(r"docs/[A-Za-z0-9_./-]+",
-                              Path(source).read_text(encoding="utf-8")):
+        text = Path(source).read_text(encoding="utf-8")
+        # An absolute link can name a companion's docs. Only engine pages ship here.
+        text = re.sub(r"https?://(?!github\.com/recastsystems/arwen/)[^\s)]+", "", text)
+        for ref in re.findall(r"docs/[A-Za-z0-9_./-]+", text):
             ref = ref.rstrip(".")
             path = Path(ref)
             assert path.exists(), f"{source} names a missing document: {ref}"
@@ -904,8 +906,7 @@ def test_the_thompson_aerosol_table_reaches_the_wheel(
     missing asset for every user while the constant still claimed otherwise.
 
     The pin is bound to ``AEROSOL_ASSET_REDISTRIBUTED`` so the decision moves
-    in one place: flip that constant back and this test tells you the
-    packaging entry has to move with it.
+    in one place. Changing the constant requires the matching packaging entry to move.
     """
 
     _require_companion_tree()
@@ -962,10 +963,8 @@ def test_the_redistributed_table_is_not_excluded_in_the_pyproject_declaration(
 
     This asserts the DECLARATION rather than the measurement, out of
     ``tomllib`` in the standard library, so it runs everywhere.  The two are
-    complementary and neither replaces the other: this one cannot tell you
-    that the file actually reaches the wheel, and the setuptools one cannot
-    tell you anything at all when setuptools is absent.  Together they fail
-    closed in both environments.
+    complementary. This test checks the declaration in either environment.
+    The setuptools test also checks that the file reaches the wheel.
     """
 
     _require_companion_tree()

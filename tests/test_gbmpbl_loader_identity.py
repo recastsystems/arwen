@@ -25,8 +25,10 @@ def test_shared_loader_is_pinned_after_qualified_port_merges():
     # tests/test_physics_params_kernel_isolation.py checks every route).
     # Re-pinned at the GFS v17 fold (1 Dec 2026): entries for new GFS v17 modules only; the legacy word
     # replays read 0 differing words between the public 3.0.6 base f599e9f388 and the fold in all three families (source-extension.json).
+    # Re-pinned at 3.0.9 (forward speed v2, opt-in): the loader gained the fast_libm switch, off by default;
+    # the legacy word replays read 0 differing words between f599e9f388 and 14fdd50919 in all three families (source-extension.json).
     root = Path(__file__).resolve().parents[1]
-    assert hashlib.sha256((root / "gpuwm/core/kernels/__init__.py").read_bytes()).hexdigest() == "17a3e197d2c9941e1f4e6fcc9a7e435b09ba52a38efafcd7c72dbfb8c94a0917"
+    assert hashlib.sha256((root / "gpuwm/core/kernels/__init__.py").read_bytes()).hexdigest() == "4ed82a1b7863e604320b0a0f029165982ed2023875d206916ceca7e89c8eca36"
 
 
 def test_fast_transcendentals_leave_the_strict_replay_image_unchanged(monkeypatch):
