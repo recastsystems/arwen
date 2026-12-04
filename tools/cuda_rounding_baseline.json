@@ -5031,11 +5031,11 @@
    },
    {
     "file": "gpuwm/ad/kernels.py",
-    "sha256": "99e6a3398c0367fb7cc90c27ab2fd6c20baff7075c5c59072613f97feb193418"
+    "sha256": "edd9f54ec49be73d80c94a974ca799d45890322d8ede09f1d2c6766673459767"
    },
    {
     "file": "gpuwm/ad/reach.py",
-    "sha256": "62938666c9ba0c8c32b4d7cdcc12b1cd5f4eb90cf8bcb518a382a7cdbddd5d33"
+    "sha256": "1a3736e0568b7d32cea91438c4e325204417f941e7a0061464253a6fa4f51d8a"
    },
    {
     "file": "gpuwm/ad/regional/families/acoustic_adv/acoustic_col_ad.py",
@@ -5223,7 +5223,7 @@
    },
    {
     "file": "gpuwm/core/gfs_v17_pool_f32.py",
-    "sha256": "54873a6c53338557b49122d633f35909cb3c234a3093810f9920d54df140eeba"
+    "sha256": "13fd9d663076dcb1ddfbd84dcb0ea2b823b6bb3f6cebe11321ed833be30330e9"
    },
    {
     "file": "gpuwm/core/health_ledger.py",

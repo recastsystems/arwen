@@ -2,7 +2,7 @@
   "command": "python tools/update_tui_license_notice.py (shared registry maintenance: tools/rustwx/VENDOR.md)",
   "locks": {
     "arwen-launchpad": "336137f01e326f7c8baa0cf75d2334a29fbae444e6f5ed0d731ce38094b07e13",
-    "arwen-tui": "38aca19a9743d0a4c58d395cc43ee471fa6af327e97584453a41446f65b93c2a"
+    "arwen-tui": "81cda2431e82f4fcb8b49612e09ef6c4e62309d39f53aeb9c4b80ef7cce050fe"
   },
   "packages": [
     {

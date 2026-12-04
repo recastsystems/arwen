@@ -1,5 +1,11 @@
 # Changelog
 
+## 3.0.10 (2026-12-03)
+
+Changed:
+- Experimental fast mode (`GPUWM_FWD_SPEED=1`) no longer refuses a global `gfs_v17` run for its shape: any mesh, level count and GPU count runs. 3.0.9 admitted three shapes only (60 km on one GPU, 30 km on two, 15 km on four, all L55). Strict numerics still refuses it. Other shapes are not measured by this release (docs/gfs-v17.md).
+- The adjoint's derivative kernels (`gpuwm adjoint-test`, `gpuwm sensitivity`, `gpuwm.ad.reach`, `gpuwm.ad.regional`) no longer refuse a card architecture their checks never ran on: they run, and one warning line per run says so and suggests `gpuwm adjoint-test` there. `--allow-unproven-arch` is still accepted and now only silences that warning. A CUDA major the record names as unchecked, and a kernel the record leaves out on an architecture, are still refused by name (docs/adjoint.md).
+
 ## 3.0.9 (2026-12-03)
 
 New:

@@ -9,18 +9,27 @@ Regional forecasts use fast numerics by default. The setting `GPUWM_WRF_EXACT=1`
 3 km tests of gpuwm 3.0.3 (40 × 40 columns, 50 levels, 15 s steps, single
 precision, one GPU and one process), every compared value matched stock scalar WRF 4.8.0. The recorded engine revisions were `1a4028d1f74` for A071 and `e8e6f5588d6` for A195. The
 verification guide gives the inputs, scheme versions, output fields and
-exclusions. [WRF comparison](https://github.com/recastsystems/arwen/blob/v3.0.9/docs/public/README-EVIDENCE.md#wrf-comparison)
+exclusions. [WRF comparison](https://github.com/recastsystems/arwen/blob/v3.0.10/docs/public/README-EVIDENCE.md#wrf-comparison)
+
+## New in 3.0.10
+
+- The experimental option `GPUWM_FWD_SPEED=1` no longer refuses a global
+  `gfs_v17` run for its shape; only strict numerics is refused. 3.0.9
+  measured three shapes; other shapes are not measured by this release.
+- The adjoint's derivative kernels run on a card architecture their checks
+  never ran on, with one warning line, instead of refusing it.
+  [Changes in 3.0.10](https://github.com/recastsystems/arwen/blob/v3.0.10/CHANGELOG.md)
 
 ## New in 3.0.9
 
 - The experimental option `GPUWM_FWD_SPEED=1` now also speeds up regional WRF
-  forecasts, as well as global `gfs_v17` forecasts on supported meshes. It
-  changes forecast values. [GFS v17 guide](https://github.com/recastsystems/arwen/blob/v3.0.9/docs/gfs-v17.md)
+  forecasts, as well as global `gfs_v17` forecasts. It
+  changes forecast values. [GFS v17 guide](https://github.com/recastsystems/arwen/blob/v3.0.10/docs/gfs-v17.md)
 - An experimental, faster tangent-linear of the GFS v17 physics step:
   `GPUWM_GFS_V17_ANALYTICAL_AD=1` (its adjoint pass is refused for now;
-  `GPUWM_AD_STABILIZE=1` for long windows). [Adjoints and their checks](https://github.com/recastsystems/arwen/blob/v3.0.9/docs/adjoint.md#gfs-v17-column-and-forecast-checks)
+  `GPUWM_AD_STABILIZE=1` for long windows). [Adjoints and their checks](https://github.com/recastsystems/arwen/blob/v3.0.10/docs/adjoint.md#gfs-v17-column-and-forecast-checks)
 - Fixes to the binary32 GFS v17 surface totals and to regional mesh cuts.
-  [Changes in 3.0.9](https://github.com/recastsystems/arwen/blob/v3.0.9/CHANGELOG.md)
+  [Changes in 3.0.9](https://github.com/recastsystems/arwen/blob/v3.0.10/CHANGELOG.md)
 
 ## Get ArWen
 
@@ -28,13 +37,13 @@ exclusions. [WRF comparison](https://github.com/recastsystems/arwen/blob/v3.0.9/
 | --- | --- |
 | [Windows desktop: GUI and TUI](https://github.com/recastsystems/arwen/releases/download/v2.9.0/ArWen-Desktop-1.0.10-Windows-x64.zip) | x86-64 Windows; compatible NVIDIA GPU and driver; internet for first setup |
 | [Linux desktop: GUI and TUI](https://github.com/recastsystems/arwen/releases/download/v2.9.0/ArWen-Desktop-1.0.10-Linux-x64-pip.tar.gz) | x86-64 Linux, glibc 2.39 or newer, such as Ubuntu 24.04; Python 3.11 or newer; X11 or Wayland with working OpenGL |
-| [Integration kit](https://github.com/recastsystems/arwen/releases/download/v3.0.9/ArWen-3.0.9-Integration-Kit.zip) | Developer guide, CLI/plan examples, catalogs, and client design notes |
+| [Integration kit](https://github.com/recastsystems/arwen/releases/download/v3.0.10/ArWen-3.0.10-Integration-Kit.zip) | Developer guide, CLI/plan examples, catalogs, and client design notes |
 
 The desktop archives contain the applications, native map library and map assets;
 Windows includes a graphical setup launcher that downloads a private Python and
 CUDA runtime on first use. The Python package `gpuwm` (below) carries the engine,
 native processing tools and TUI in its Windows and Linux platform wheels. The
-[release notes and checksums](https://github.com/recastsystems/arwen/releases/tag/v3.0.9)
+[release notes and checksums](https://github.com/recastsystems/arwen/releases/tag/v3.0.10)
 list the exact artifacts and qualification records.
 
 ## Install
@@ -42,20 +51,20 @@ list the exact artifacts and qualification records.
 The platform wheels support Python 3.11 or newer on x86-64 Linux and Windows. In an activated virtual environment with a CUDA 13 NVIDIA driver, these commands install the forecast and rendering extras and check the runtime, native tools and physics tables.
 
 ```sh
-python -m pip install 'gpuwm[all-cu13]==3.0.9'
+python -m pip install 'gpuwm[all-cu13]==3.0.10'
 gpuwm doctor
 ```
 
 The corresponding extra for a CUDA 12 driver is `all-cu12`. The smaller `gpu-cu12` and
 `gpu-cu13` extras install just the GPU runtime dependencies. The MPAS forecast commands also require
-`gpuwm-hex==0.7.1` in the same environment.
+`gpuwm-hex==0.7.2` in the same environment.
 
 Pip installs three matching companions automatically. `gpuwm-data` supplies
 physics tables. `gpuwm-kernels` and `gpuwm-kernels-startup` supply prebuilt
 kernel assets. The platform wheels include the core native bridges for
 decoding, preprocessing and rendering. On-demand bridges use the release asset
 bundle. The setup guide covers pre-staging the assets, offline systems,
-source builds and the desktop launchers. [Setup guide](https://github.com/recastsystems/arwen/blob/v3.0.9/docs/public/SETUP.md)
+source builds and the desktop launchers. [Setup guide](https://github.com/recastsystems/arwen/blob/v3.0.10/docs/public/SETUP.md)
 
 From a source checkout, `bash install.sh` on Linux or `powershell -File install.ps1` on Windows builds the native components. The explicit Bash invocation also works when an extracted archive lacks the executable bit and `./install.sh` reports `Permission denied`. For a missing dependency, `gpuwm doctor` gives a remedy as a command or a `#` comment explaining the manual step.
 
@@ -68,7 +77,7 @@ driver the corresponding extra is `all-cu12`.
 ```bash
 python3 -m venv .venv   # on Debian and Ubuntu, first: sudo apt install python3-venv
 . .venv/bin/activate
-python -m pip install 'gpuwm[all-cu13]==3.0.9'
+python -m pip install 'gpuwm[all-cu13]==3.0.10'
 gpuwm fetch-tables   # optional before the first run
 gpuwm fetch-geog
 gpuwm doctor
@@ -92,7 +101,7 @@ For a CUDA 13 driver the corresponding extra is `all-cu13`.
 ```powershell
 py -m venv .venv
 .\.venv\Scripts\Activate.ps1
-python -m pip install 'gpuwm[all-cu12]==3.0.9'
+python -m pip install 'gpuwm[all-cu12]==3.0.10'
 gpuwm fetch-tables   # optional before the first run
 gpuwm fetch-geog
 gpuwm doctor
@@ -105,17 +114,17 @@ internet connection for setup. [Windows desktop download](https://github.com/rec
 
 ### Without an NVIDIA GPU
 
-On a CPU, `python -m pip install gpuwm==3.0.9` installs the base package.
+On a CPU, `python -m pip install gpuwm==3.0.10` installs the base package.
 It can fetch data, prepare inputs with `gpuwm prep --preprocess-backend cpu`,
 run `gpuwm doctor`, render existing output and extract soundings. Forecast
 stepping requires a GPU, including through `gpuwm.core.dycore.step`. NumPy states support preparation and export.
 For a CUDA installation, `gpuwm check` sizes the forecast and `gpuwm doctor` identifies the runtime and matching extra.
-[CPU preparation walkthrough](https://github.com/recastsystems/arwen/blob/v3.0.9/docs/public/WITHOUT-A-GPU.md)
+[CPU preparation walkthrough](https://github.com/recastsystems/arwen/blob/v3.0.10/docs/public/WITHOUT-A-GPU.md)
 
 On supported AMD hardware, the experimental backend is opt-in with
 `--backend amd` or `GPUWM_BACKEND=amd`. The backend guide lists the ROCm
 installation steps, single-card measurements and numerical limits.
-[AMD backend](https://github.com/recastsystems/arwen/blob/v3.0.9/docs/amd-backend.md)
+[AMD backend](https://github.com/recastsystems/arwen/blob/v3.0.10/docs/amd-backend.md)
 
 ## Five-minute quickstart
 
@@ -145,23 +154,23 @@ With the `gfs_v17` suite at 60 km, the 24-hour binary64 forecast from 21 May 202
 
 ## Guides
 
-- Forcing, nests and physics. [Configuration](https://github.com/recastsystems/arwen/blob/v3.0.9/docs/public/CONFIGURATION.md) · [Sources](https://github.com/recastsystems/arwen/blob/v3.0.9/docs/public/SOURCES.md) · [Physics](https://github.com/recastsystems/arwen/blob/v3.0.9/docs/public/PHYSICS.md) · [Smoke and air quality](https://github.com/recastsystems/arwen/blob/v3.0.9/docs/public/SMOKE-AND-AIR-QUALITY.md)
-- WRF inputs, forecast restarts and multi-GPU runs. [Pipeline stages](https://github.com/recastsystems/arwen/blob/v3.0.9/docs/public/PIPELINE-STAGES.md) · [WRF inputs](https://github.com/recastsystems/arwen/blob/v3.0.9/docs/public/WRF-INPUTS.md) · [Multi-GPU guide](https://github.com/recastsystems/arwen/blob/v3.0.9/docs/public/MULTIGPU.md)
-- Sensitivity to the starting state. [Adjoints and their checks](https://github.com/recastsystems/arwen/blob/v3.0.9/docs/adjoint.md) · [PyTorch interface](https://github.com/recastsystems/arwen/blob/v3.0.9/docs/ad-torch.md)
-- Commands, output fields and products. [CLI manual](https://github.com/recastsystems/arwen/blob/v3.0.9/docs/public/CLI-USER-MANUAL.md) · [Output variables](https://github.com/recastsystems/arwen/blob/v3.0.9/docs/public/OUTPUT-VARIABLES.md) · [GRIB2 export](https://github.com/recastsystems/arwen/blob/v3.0.9/docs/grib2-export.md)
+- Forcing, nests and physics. [Configuration](https://github.com/recastsystems/arwen/blob/v3.0.10/docs/public/CONFIGURATION.md) · [Sources](https://github.com/recastsystems/arwen/blob/v3.0.10/docs/public/SOURCES.md) · [Physics](https://github.com/recastsystems/arwen/blob/v3.0.10/docs/public/PHYSICS.md) · [Smoke and air quality](https://github.com/recastsystems/arwen/blob/v3.0.10/docs/public/SMOKE-AND-AIR-QUALITY.md)
+- WRF inputs, forecast restarts and multi-GPU runs. [Pipeline stages](https://github.com/recastsystems/arwen/blob/v3.0.10/docs/public/PIPELINE-STAGES.md) · [WRF inputs](https://github.com/recastsystems/arwen/blob/v3.0.10/docs/public/WRF-INPUTS.md) · [Multi-GPU guide](https://github.com/recastsystems/arwen/blob/v3.0.10/docs/public/MULTIGPU.md)
+- Sensitivity to the starting state. [Adjoints and their checks](https://github.com/recastsystems/arwen/blob/v3.0.10/docs/adjoint.md) · [PyTorch interface](https://github.com/recastsystems/arwen/blob/v3.0.10/docs/ad-torch.md)
+- Commands, output fields and products. [CLI manual](https://github.com/recastsystems/arwen/blob/v3.0.10/docs/public/CLI-USER-MANUAL.md) · [Output variables](https://github.com/recastsystems/arwen/blob/v3.0.10/docs/public/OUTPUT-VARIABLES.md) · [GRIB2 export](https://github.com/recastsystems/arwen/blob/v3.0.10/docs/grib2-export.md)
 
 Sub-kilometer storm diagnostics are not resolved tornado dynamics;
-the [scale note](https://github.com/recastsystems/arwen/blob/v3.0.9/docs/public/RESOLVED-SCALE.md) explains their interpretation.
+the [scale note](https://github.com/recastsystems/arwen/blob/v3.0.10/docs/public/RESOLVED-SCALE.md) explains their interpretation.
 
-The provenance index identifies the upstream sources and verification records for individual physics ports. [Source provenance](https://github.com/recastsystems/arwen/blob/v3.0.9/PROVENANCE.md)
+The provenance index identifies the upstream sources and verification records for individual physics ports. [Source provenance](https://github.com/recastsystems/arwen/blob/v3.0.10/PROVENANCE.md)
 
 ## Report a problem
 
 A problem report includes the gpuwm version, platform, command and error text.
 `gpuwm report RUN --output diagnostics.zip` collects diagnostics for a run.
 The reporting guide lists the contents to review for private information before
-sharing the archive. [Reporting guide](https://github.com/recastsystems/arwen/blob/v3.0.9/docs/public/REPORTING-A-PROBLEM.md) · [GitHub issues](https://github.com/recastsystems/arwen/issues)
+sharing the archive. [Reporting guide](https://github.com/recastsystems/arwen/blob/v3.0.10/docs/public/REPORTING-A-PROBLEM.md) · [GitHub issues](https://github.com/recastsystems/arwen/issues)
 
 ArWen is research software. Use official meteorological services for safety
 warnings. The engine uses the Apache 2.0 license. Third-party components
-retain their terms. [License](https://github.com/recastsystems/arwen/blob/v3.0.9/LICENSE) · [Notices](https://github.com/recastsystems/arwen/blob/v3.0.9/NOTICE)
+retain their terms. [License](https://github.com/recastsystems/arwen/blob/v3.0.10/LICENSE) · [Notices](https://github.com/recastsystems/arwen/blob/v3.0.10/NOTICE)
