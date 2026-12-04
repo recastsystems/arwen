@@ -200,5 +200,29 @@ def test_after_one_file_is_refused_the_rest_are_not_asked(tmp_path):
     assert len(asked) <= 5, sorted(asked)  # f0..f2 and at most the two that were in flight
 
 
+
+def test_a_refused_file_asks_again_before_any_new_file_starts(tmp_path):
+    # 3.0.11 R5 on a loaded node: the refusal's cooldown spanned the other worker's slot poll, that worker took the
+    # one slot first and kept it file after file, and all 13 files were asked before the refusal was settled. A slow
+    # first file puts the cooldown across that poll here, on any machine.
+    def script(n, path):
+        if "f2." in path:
+            return 429, {}, 0
+        return 200, {}, 0.8 if "f0." in path else 0.2
+
+    with Server(script) as server:
+        items = [server.url(f"/f{i}.nc") for i in range(13)]
+
+        def transfer(url, stop):
+            cf._fetch(url, tmp_path / url.rsplit("/", 1)[-1], policy(backoff_seconds=[0.3], wait_budget_seconds=20),
+                      stop=stop)
+            return url
+
+        with pytest.raises(RuntimeError, match="HTTP 429"):
+            cf.transfer_all(items, transfer, 2)
+        order = [path for _, path, _ in server.requests]
+    assert order[-2:] == ["/f2.nc", "/f2.nc"], order  # its second ask came next, and nothing after it
+    assert order.count("/f2.nc") == 2 and len(set(order)) <= 5, order
+
 def test_transfer_all_keeps_order_when_everything_arrives():
     assert cf.transfer_all(list(range(6)), lambda item, stop: item * 2, 3) == [0, 2, 4, 6, 8, 10]

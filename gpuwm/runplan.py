@@ -388,6 +388,11 @@ WARNING_CODES = {
         "process (a head-bound tree whose terrain clock moved runs again "
         "on its sealed preparation); `reason` says why, and the attempt's "
         "outputs are kept beside the new ones",
+    "colour_scales_not_seeded":
+        "a downscaled child run could not copy its parent run's colour "
+        "scales before its first frame (the message carries the file "
+        "error), so its maps keep scales of their own and may not compare "
+        "colour for colour with the parent's",
     "stability_retry":
         "a static nested forecast failed its full-state health check and "
         "bounded checkpoint recovery acted on it: it rewinds to the last "
@@ -1967,13 +1972,24 @@ def _streaming_refusal(exp, chain: str, delivery: str, options, *, root: int,
             "now wires a streamed-domain builder, give it a delivery in "
             "gpuwm.runplan._STREAMING_DELIVERY and a note in "
             "_STREAMING_RESOLUTION_NOTE saying which grid it can stream.")
-    if options.mode != "on" or not nests:
-        return None
-    from gpuwm.core import streaming
+    if options.mode == "on" and nests:
+        from gpuwm.core import streaming
+
+        try:
+            streaming.refuse_streamed_nests(exp, source="this config")
+        except streaming.StreamingRefused as refusal:
+            return str(refusal)
+    # [spectral_numerics] x a streamed domain: both halves are in the TOML,
+    # so plan review answers it before the fetch.  The breakage: the run
+    # loaded, fetched and prepared, then the attach-time raise in
+    # SpectralSeam.validate_domain stopped it.  Every delivery in
+    # _STREAMING_DELIVERY is "tree", so the grids the configuration
+    # declares streamed are the grids this chain streams.
+    from gpuwm.spectral_seam import refuse_streamed_spectral_numerics
 
     try:
-        streaming.refuse_streamed_nests(exp, source="this config")
-    except streaming.StreamingRefused as refusal:
+        refuse_streamed_spectral_numerics(exp)
+    except RuntimeError as refusal:
         return str(refusal)
     return None
 
@@ -3071,6 +3087,11 @@ class RunObserver:
                         if isinstance(valid_time, datetime)
                         else str(valid_time)),
             path=str(path))
+        from gpuwm.progress_log import is_history_frame
+        if not is_history_frame(path):
+            # An auxiliary stream (auxhistN) is announced above and handed
+            # to no frame consumer (progress_log.is_history_frame).
+            return
         export = self._grib2_export
         if export is not None:
             try:

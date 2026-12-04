@@ -719,10 +719,14 @@ _CORE_MODULES = {
 #: and `gpuwm.ensemble.state_sha`, none of which this wheel stages.  Their
 #: only importers are `gpuwm/core/spawn_runner.py` (not in _CORE_MODULES)
 #: and `gpuwm/runtime.py` (already excluded above), so leaving them behind
-#: strands nothing.
+#: strands nothing.  `ranked_spawn.py` is the same kind of module for a
+#: forecast split across cards: it builds a mid-run nest on the selected
+#: slabs of a ranked parent, imports `gpuwm.core.streaming` and the tilestream
+#: gather at module scope, and its only importer is
+#: `gpuwm/prepared_domain_tree_forecast.py`, excluded above.
 _INGEST_EXCLUDES = {"preflight.py", "nest_spawn_init.py",
                     "relocation_init.py", "relocation_continuation.py",
-                    "case_store.py"}
+                    "case_store.py", "ranked_spawn.py"}
 #: `gpuwm/obs/sources.py` is the seam between the ingest lane and the scoring
 #: lane: it builds the scorer's dataclasses and reaches
 #: `gpuwm.verify.obs.contracts` to do it.  RW-WPS ships no verification

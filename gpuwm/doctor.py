@@ -679,9 +679,9 @@ def _host_threads_check() -> Check:
     its own Python thread, and on a GIL build those threads take turns on
     one interpreter lock -- measured 2 cards at 0.78x of one card on 3.12,
     against 33/20/17 s per forecast hour on 1/2/4 cards on free-threaded
-    3.14t.  So every multi-card door refuses on such an interpreter
-    (:func:`gpuwm.free_threading.refuse_multi_card_under_gil`), and this
-    row says so before a run does.  Never blocking: one-card forecasts do
+    3.14t.  So every multi-card door prints one line on such an interpreter
+    and runs (:func:`gpuwm.free_threading.refuse_multi_card_under_gil`), and
+    this row says so before a run does.  Never blocking: one-card forecasts do
     not care, and a GIL build still runs every one-card forecast.
     """
     from gpuwm.free_threading import (MULTI_CARD_GIL_REFUSAL, free_threaded_build,
@@ -730,12 +730,13 @@ def _host_threads_check() -> Check:
               "#   and export PYTHON_GIL=0 in the venv's activate")
     return Check(
         name, "info",
-        f"{interpreter}: {reason}, so gpuwm go/preflight/sim/ensemble refuse "
-        "--devices N>1 here (multi-card slab threads would take turns on the "
-        "lock: 2 cards measured 0.78x of 1); one-card forecasts are unaffected",
+        f"{interpreter}: {reason}, so gpuwm go/preflight/sim/ensemble run "
+        "--devices N>1 here slower than they could (multi-card slab threads take "
+        "turns on the lock: 2 cards measured 0.78x of 1; answers are unchanged); "
+        "one-card forecasts are unaffected",
         remedy,
         action="remake the environment on free-threaded python3.14t with PYTHON_GIL=0 for multi-card forecasts",
-        brief="GIL on: --devices N>1 refused", blocking=False)
+        brief="GIL on: --devices N>1 slow", blocking=False)
 
 
 def _cupy_check() -> Check:

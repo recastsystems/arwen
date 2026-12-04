@@ -4958,7 +4958,8 @@ def write_restart(path, state, cfg, *, run_trackers=None,
                   tree_header: dict | None = None,
                   extra_scratch_slots=(),
                   sealed_forcing_extension: bool = False,
-                  preserved_forcing_prefix: bool = False) -> Path:
+                  preserved_forcing_prefix: bool = False,
+                  reproducible: bool = False) -> Path:
     """Serialize the complete cross-step model state to ``path``.
 
     ``run_trackers`` (optional JSON-able dict) carries the caller's
@@ -4978,7 +4979,8 @@ def write_restart(path, state, cfg, *, run_trackers=None,
             tree_header=tree_header,
             extra_scratch_slots=extra_scratch_slots,
             sealed_forcing_extension=sealed_forcing_extension,
-            preserved_forcing_prefix=preserved_forcing_prefix)
+            preserved_forcing_prefix=preserved_forcing_prefix,
+            reproducible=reproducible)
 
 
 def prepare_restart(path, state, cfg, *, run_trackers=None,
@@ -4986,7 +4988,7 @@ def prepare_restart(path, state, cfg, *, run_trackers=None,
                     extra_scratch_slots=(),
                     sealed_forcing_extension: bool = False,
                     preserved_forcing_prefix: bool = False,
-                    staging=None):
+                    staging=None, reproducible: bool = False):
     """Snapshot what :func:`write_restart` would write; publish it later.
 
     Every validation, the header and the host copy of every array happen
@@ -5013,7 +5015,7 @@ def prepare_restart(path, state, cfg, *, run_trackers=None,
             extra_scratch_slots=extra_scratch_slots,
             sealed_forcing_extension=sealed_forcing_extension,
             preserved_forcing_prefix=preserved_forcing_prefix,
-            owned=True, staging=staging)
+            owned=True, staging=staging, reproducible=reproducible)
     if staging is None:
         return lambda: _publish_restart_payload(path, payload)
     held = [payload]
@@ -5039,12 +5041,14 @@ def _write_restart(path, state, cfg, *, run_trackers=None,
                    tree_header: dict | None = None,
                    extra_scratch_slots=(),
                    sealed_forcing_extension: bool = False,
-                   preserved_forcing_prefix: bool = False) -> Path:
+                   preserved_forcing_prefix: bool = False,
+                   reproducible: bool = False) -> Path:
     path, payload = _restart_payload(
         path, state, cfg, run_trackers=run_trackers,
         tree_header=tree_header, extra_scratch_slots=extra_scratch_slots,
         sealed_forcing_extension=sealed_forcing_extension,
-        preserved_forcing_prefix=preserved_forcing_prefix)
+        preserved_forcing_prefix=preserved_forcing_prefix,
+        reproducible=reproducible)
     return _publish_restart_payload(path, payload)
 
 
@@ -5055,12 +5059,22 @@ def _owned_host(value) -> np.ndarray:
     return np.array(value, copy=True)
 
 
+def restart_header_array(header, *, reproducible=False):
+    """Serialize a restart header with one representation for strict output."""
+    if reproducible:
+        header = dict(header)
+        header.pop("created", None)
+        header.pop(WRITTEN_MODE_HEADER_KEY, None)
+    return np.frombuffer(json.dumps(header, allow_nan=False, sort_keys=reproducible)
+                         .encode("utf-8"), dtype=np.uint8)
+
+
 def _restart_payload(path, state, cfg, *, run_trackers=None,
                      tree_header: dict | None = None,
                      extra_scratch_slots=(),
                      sealed_forcing_extension: bool = False,
                      preserved_forcing_prefix: bool = False,
-                     owned: bool = False, staging=None):
+                     owned: bool = False, staging=None, reproducible: bool = False):
     trajectory = getattr(state, "_trajectory", None)
     trajectory_payload = None if trajectory is None else trajectory.checkpoint_metadata()
     trajectory_header = None if trajectory_payload is None else trajectory_payload[0]
@@ -5229,9 +5243,7 @@ def _restart_payload(path, state, cfg, *, run_trackers=None,
     # back.  A header that cannot express a non-finite clock is a header
     # whose clock cannot poison resume arithmetic after every identity
     # check has already passed.
-    payload = {_HEADER_KEY: np.frombuffer(
-        json.dumps(header, allow_nan=False).encode("utf-8"),
-        dtype=np.uint8)}
+    payload = {_HEADER_KEY: restart_header_array(header, reproducible=reproducible)}
     payload.update(arrays)
     return path, payload
 
@@ -5445,6 +5457,31 @@ def resume_hailcast_version(header: Mapping, cfg, path) -> str:
         "is a diagnostic: the forecast state is unchanged.  Start a new "
         f"forecast to use {live!r}.")
     return stored
+
+
+#: Why a checkpoint pins the time step, and what to do instead.  Printed
+#: when a resume changes ``dt`` (3 Dec 2026: a 200 m run could not move
+#: from a 1 s to a 1.25 s step at an hourly checkpoint, and nothing said
+#: why or what to do).
+DT_RESTART_NOTICE = (
+    "Why the time step is pinned: on a fixed step, the resumed run counts "
+    "the steps already taken as (time since start) / (step).  That count "
+    "is what the physics schedule runs on (radiation, cumulus and the "
+    "other every-N-steps calls), so with a different step it would be a "
+    "number of steps that were never taken.  The checkpoint's state was "
+    "also made by the old step's acoustic substeps and boundary timing.  "
+    "No continued run with a changed step has been checked for stability "
+    "and correctness, so it is refused.  What to do instead: (1) keep the "
+    "checkpoint's step and change only what a restart may change (run "
+    "length, history and checkpoint cadence, history fields, history "
+    "windows, output-only diagnostics); (2) start a new run from the "
+    "beginning with the new step; (3) for a nest, run it alone from its "
+    "parent's saved history or checkpoint with the step you want "
+    "(gpuwm downscale, docs/public/DOWNSCALE.md); (4) if a run should be "
+    "free to change its step, choose the adaptive clock "
+    "(use_adaptive_time_step = true) when the run starts: its checkpoints "
+    "store the real step count and resume at whatever step they reached "
+    "(docs/public/RESTARTS.md).")
 
 
 def _require_config_match(stored_config: dict, cfg, path) -> None:
@@ -5935,6 +5972,8 @@ def _require_config_match(stored_config: dict, cfg, path) -> None:
         # key is the exact arithmetic every earlier checkpoint ran.
         if _correct_mode_run_flip(stored_config, live_config):
             message += "\n" + CORRECT_MODE_RESTART_BREAK_NOTICE
+        if any(item.startswith("dt:") for item in differences):
+            message += "\n" + DT_RESTART_NOTICE
         raise RestartMismatchError(message)
 
 
@@ -7621,7 +7660,8 @@ class PendingTreeCheckpoint:
 def write_tree_restart(directory, model, valid_time: datetime, *,
                        run_trackers_by_grid_id=None,
                        sealed_forcing_extension: bool = False,
-                       auto_epssm=None, defer_publish: bool = False):
+                       auto_epssm=None, defer_publish: bool = False,
+                       reproducible: bool = False):
     """Publish one immutable generation per domain, with d01 last.
 
     ``defer_publish=True`` takes the same snapshot and returns a
@@ -7631,6 +7671,10 @@ def write_tree_restart(directory, model, valid_time: datetime, *,
     ``auto_epssm`` is the grid_ids whose ``epssm`` the model chose
     (:data:`AUTO_EPSSM_HEADER_KEY`); ``None`` reads them off the tree's
     declared experiment, which a door that publishes none passes itself.
+
+    ``reproducible=True`` gives a single-domain archive a stable header.
+    Its publication path still names a unique generation. The forecast
+    report and file modification time retain writer and wall-time metadata.
 
     Every generation has UUID-qualified member names.  Publishing the root
     last makes it the set's commit marker: a crash while writing children
@@ -7658,6 +7702,8 @@ def write_tree_restart(directory, model, valid_time: datetime, *,
     directory.mkdir(parents=True, exist_ok=True)
     nodes = tuple(model.walk_parent_first())
     ids = sorted(int(node.cfg.grid_id) for node in nodes)
+    if reproducible and len(ids) != 1:
+        raise ValueError("reproducible restart output requires one domain")
     trackers = dict(run_trackers_by_grid_id or {})
     if auto_epssm is None:
         auto_epssm = getattr(getattr(model, "_declared_experiment", None),
@@ -7791,7 +7837,12 @@ def write_tree_restart(directory, model, valid_time: datetime, *,
                 node.state, node.cfg.run,
                 path=directory / f"d{int(node.cfg.grid_id):02d}",
                 elapsed=sealed_elapsed)
-    checkpoint_set_id = uuid.uuid4().hex
+    generation = uuid.uuid4().hex
+    # Each singleton still publishes to its own immutable generation path.
+    # Its archived set identity has no sibling generation to disambiguate.
+    checkpoint_set_id = (_json_sha256([model.experiment_fingerprint, ticks, tick_den])
+                         if reproducible else generation)
+    header_options = {"reproducible": True} if reproducible else {}
     published: list[Path] = []
     members: list = []
     lenders: list = []
@@ -7893,7 +7944,7 @@ def write_tree_restart(directory, model, valid_time: datetime, *,
                 tree_header[NEST_LIFECYCLE_HEADER_KEY] = nest_lifecycle
             base = Path(restart_filename(valid_time, f"d{gid:02d}"))
             member = base.with_name(
-                f"{base.stem}__{checkpoint_set_id}{base.suffix}")
+                f"{base.stem}__{generation}{base.suffix}")
             path = directory / member
             streamed = getattr(node.state, "_streamed_domain", None)
             if defer_publish:
@@ -7902,7 +7953,8 @@ def write_tree_restart(directory, model, valid_time: datetime, *,
                     publish, lends = streamed.prepare_restart(
                         path, node.cfg.run, run_trackers=trackers.get(gid),
                         tree_header=tree_header,
-                        extra_scratch_slots=window_slots_by_gid.get(gid, ()))
+                        extra_scratch_slots=window_slots_by_gid.get(gid, ()),
+                        **header_options)
                     members.append(
                         (gid, lambda publish=publish: publish().path))
                     if lends:
@@ -7916,7 +7968,7 @@ def write_tree_restart(directory, model, valid_time: datetime, *,
                         run_trackers=trackers.get(gid), tree_header=tree_header,
                         extra_scratch_slots=window_slots_by_gid.get(gid, ()),
                         sealed_forcing_extension=sealed_forcing_extension,
-                        staging=StagedSnapshot())))
+                        staging=StagedSnapshot(), **header_options)))
                 continue
             if streamed is not None and not sealed_forcing_extension:
                 # Publish the canonical store, without refreshing a full GPU
@@ -7925,7 +7977,8 @@ def write_tree_restart(directory, model, valid_time: datetime, *,
                 paths[gid] = streamed.write_restart(
                     path, node.cfg.run, run_trackers=trackers.get(gid),
                     tree_header=tree_header,
-                    extra_scratch_slots=window_slots_by_gid.get(gid, ())).path
+                    extra_scratch_slots=window_slots_by_gid.get(gid, ()),
+                    **header_options).path
             else:
                 # Resident, or streamed under the sealed extension -- where
                 # node.state was refreshed from the store above (ENG-012).
@@ -7933,7 +7986,8 @@ def write_tree_restart(directory, model, valid_time: datetime, *,
                     path, node.state, node.cfg.run,
                     run_trackers=trackers.get(gid), tree_header=tree_header,
                     extra_scratch_slots=window_slots_by_gid.get(gid, ()),
-                    sealed_forcing_extension=sealed_forcing_extension)
+                    sealed_forcing_extension=sealed_forcing_extension,
+                    **header_options)
             published.append(paths[gid])
     except BaseException:
         # These names are unique to this uncommitted generation, so cleanup

@@ -79,7 +79,7 @@ def _file_sha256(path: str | Path) -> str:
 
 def manifest_entry(runtime_name: str, *, manifest: dict | None = None) -> dict | None:
     doc = load_radiation_fix_manifest() if manifest is None else manifest
-    for group in ("radiation_files", "photochem_files", "merra2_files", "wheel_files"):
+    for group in ("radiation_files", "photochem_files", "merra2_files", "wheel_files", "co2_by_year_files"):
         for entry in doc.get(group, ()):
             if entry.get("runtime_name") == runtime_name or runtime_name in entry.get("aliases", ()):
                 return entry
@@ -294,6 +294,23 @@ def _needed_co2_name(radiation_entries: list[dict], folder: Path, year: int | No
     return None
 
 
+def co2_by_year_entry(year: int | None, *, manifest: dict | None = None) -> dict | None:
+    """The pinned CO2 history table a run of ``year`` reads when ``year`` is older than every always-staged table
+    (radiation_files): the newest of co2_by_year_files at or before ``year``; None for a newer year or none.
+    THE BREAKAGE THIS PREVENTS (4 Dec 2026): the manifest pinned 2020-2025 only, so every gfs_v17 forecast of a year
+    before 2020 (a cfs start of 2 Dec 2019, an ERA5 or GDEX archive start) stopped at its first radiation call with
+    "no CO2 history table at or before 2019", though NOAA keeps a table for every year from 1956."""
+    if year is None:
+        return None
+    doc = load_radiation_fix_manifest() if manifest is None else manifest
+    staged = [_co2_year(e["runtime_name"]) for e in doc.get("radiation_files", ())
+              if e["runtime_name"].startswith(_CO2_PREFIX)]
+    if staged and int(year) >= min(staged):
+        return None
+    older = [e for e in doc.get("co2_by_year_files", ()) if _co2_year(e["runtime_name"]) <= int(year)]
+    return max(older, key=lambda e: _co2_year(e["runtime_name"])) if older else None
+
+
 def stage_gfs_v17_fix_files(*, months=(), year: int | None = None, dest: str | Path | None = None,
                             include_radiation: bool = True, include_photochem: bool = True,
                             url_base: str | None = None, verify: bool = True, urlopen_fn=None,
@@ -334,6 +351,15 @@ def stage_gfs_v17_fix_files(*, months=(), year: int | None = None, dest: str | P
                     continue
             out["radiation"].append(_stage_entry(
                 entry, dest_dir, url_base=url_base, verify=verify, urlopen_fn=urlopen_fn,
+                env_var="GPUWM_GFS_RADIATION_DATA", allow_network=allow_network,
+            ))
+        by_year = co2_by_year_entry(year, manifest=manifest)
+        if by_year is not None:
+            p = None
+            if override_dir is not None and override_dir.is_dir():
+                p = _find_in_dir(override_dir, by_year["runtime_name"], by_year.get("aliases", ()))
+            out["radiation"].append(p if p is not None else _stage_entry(
+                by_year, dest_dir, url_base=url_base, verify=verify, urlopen_fn=urlopen_fn,
                 env_var="GPUWM_GFS_RADIATION_DATA", allow_network=allow_network,
             ))
     if include_photochem:
@@ -404,7 +430,8 @@ def ensure_radiation_data_dir(explicit: str | Path | None = None, *, year: int |
                     verify_fix_file(present, rname, env_var="GPUWM_GFS_RADIATION_DATA")
             elif rname in _CORE_RADIATION_FILES:
                 missing_core.append(entry)
-        has_co2 = _needed_co2_name(manifest["radiation_files"], folder, year) is not None
+        has_co2 = _needed_co2_name(manifest["radiation_files"] + manifest.get("co2_by_year_files", []),
+                                   folder, year) is not None
         if not missing_core and has_co2:
             return str(folder)
         can_fetch = _auto_fetch_enabled() if auto_fetch is None else bool(auto_fetch)
@@ -431,6 +458,10 @@ def ensure_radiation_data_dir(explicit: str | Path | None = None, *, year: int |
                 entry, dest, url_base=url_base, verify=verify, urlopen_fn=urlopen_fn,
                 env_var="GPUWM_GFS_RADIATION_DATA", allow_network=auto_fetch,
             )
+        by_year = co2_by_year_entry(year, manifest=manifest)
+        if by_year is not None:
+            _stage_entry(by_year, dest, url_base=url_base, verify=verify, urlopen_fn=urlopen_fn,
+                         env_var="GPUWM_GFS_RADIATION_DATA", allow_network=auto_fetch)
         return str(dest)
     dest = default_gfs_v17_cache_dir()
     for entry in manifest["radiation_files"]:
@@ -438,6 +469,10 @@ def ensure_radiation_data_dir(explicit: str | Path | None = None, *, year: int |
             entry, dest, url_base=url_base, verify=verify, urlopen_fn=urlopen_fn,
             env_var="GPUWM_GFS_RADIATION_DATA", allow_network=auto_fetch,
         )
+    by_year = co2_by_year_entry(year, manifest=manifest)
+    if by_year is not None:
+        _stage_entry(by_year, dest, url_base=url_base, verify=verify, urlopen_fn=urlopen_fn,
+                     env_var="GPUWM_GFS_RADIATION_DATA", allow_network=auto_fetch)
     return str(dest)
 
 

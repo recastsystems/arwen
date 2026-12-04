@@ -302,13 +302,25 @@ __global__ void remap_gauss_masked_indexed(int n, const double* __restrict__ cla
 """
 
 
-def _start_speed_enabled() -> bool:
-    """The faster start build (indexed ring search, land-only categorical remap, ozone in slabs) is opt-in.
+START_FAST_ENV = "GPUWM_GFS_V17_START_FAST"
 
-    It is on under ``GPUWM_FWD_SPEED=1`` (experimental) and off otherwise, so a plain run builds its start
-    exactly the way 3.0.8 did until a fresh start build at both versions is shown byte-identical.
+
+def _start_speed_enabled() -> bool:
+    """The faster start build: indexed ring search, land-only categorical remap, ozone in slabs.
+
+    Its own switch, ``GPUWM_GFS_V17_START_FAST`` (experimental): ``1`` builds the start the faster way on any run,
+    ``0`` builds it the way 3.0.8 did. Unset, it follows ``GPUWM_FWD_SPEED`` as in 3.0.9 (faster only in fast mode),
+    so a plain run builds its start exactly as before: the two builds are meant to write the same bytes, and that
+    is not yet measured on a full start (sha256 of the start files with the switch at 0 and 1).
     """
-    return os.environ.get("GPUWM_FWD_SPEED", "").strip().lower() in ("1", "true", "yes", "on")
+    raw = os.environ.get(START_FAST_ENV, "").strip().lower()
+    if raw == "":
+        return os.environ.get("GPUWM_FWD_SPEED", "").strip().lower() in ("1", "true", "yes", "on")
+    if raw in ("1", "true", "yes", "on"):
+        return True
+    if raw in ("0", "false", "no", "off"):
+        return False
+    raise ValueError(f"{START_FAST_ENV} must be 0 or 1, got {raw!r}")
 
 
 def _indexed_remap_enabled() -> bool:

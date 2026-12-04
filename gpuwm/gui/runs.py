@@ -146,13 +146,30 @@ def last_words(text: str) -> str | None:
     return (said or lines or [None])[-1]
 
 
+def last_remedy(text: str) -> str | None:
+    """The ``remedy:`` line the engine wrote under its last ``gpuwm ...:`` refusal, or None.
+
+    The command line prints a preparation refusal's remedy on the line after the refusal; a page-started
+    downscale that failed at its geography showed the refusal alone (gpuwm 3.0.6, a SoilGrids HTTP 400),
+    with nothing to do about it.
+    """
+
+    lines = [line.strip() for line in str(text or "").splitlines()
+             if line.strip() and "installed wheel at" not in line]
+    said = [index for index, line in enumerate(lines) if line.startswith("gpuwm ")]
+    if not said:
+        return None
+    after = lines[said[-1] + 1:said[-1] + 2]
+    return after[0] if after and after[0].lower().startswith("remedy:") else None
+
+
 def start_end(record: dict[str, Any], stopped: bool) -> dict[str, Any]:
     """The end of a page-started downscale that wrote nothing of its own: the engine's words from its job log."""
 
     job = record.get("job") if isinstance(record.get("job"), dict) else {}
     jobs_dir = Path(str(job.get("jobs_dir") or "")) if job.get("jobs_dir") else None
     result = read_json(jobs_dir / "result.json", default=None) if jobs_dir is not None else None
-    said = None
+    said = remedy = None
     if jobs_dir is not None:
         try:
             with (jobs_dir / "stderr.log").open("rb") as stream:
@@ -162,12 +179,15 @@ def start_end(record: dict[str, Any], stopped: bool) -> dict[str, Any]:
         except OSError:
             tail = ""
         said = last_words(tail)
+        remedy = last_remedy(tail)
     if stopped:
         message = "Stopped before the finer forecast wrote anything."
+        remedy = None
     else:
         message = plain_message(said) or ("The finer forecast ended before it wrote anything, and its log names "
                                           "no reason.")
-    return {"event": "failed", "stage": "start", "message": message, "remedy": None, "interrupted": stopped,
+        remedy = plain_message(remedy, paragraph=True)
+    return {"event": "failed", "stage": "start", "message": message, "remedy": remedy, "interrupted": stopped,
             "exit_code": (result or {}).get("exit_code") if isinstance(result, dict) else None, "dry_run": False}
 
 
@@ -1306,8 +1326,8 @@ __all__ = [
     "COMMANDS_LOG", "EVENTS", "EventTail", "FOLLOW", "HEARTBEAT", "JOB", "LIBRARY_WARNING", "MANIFEST",
     "PLAN", "QUEUED", "REMOTE", "REMOTE_MANIFEST", "RENDER", "STARTS", "START_SCHEMA", "STATES", "STOP",
     "downscale_grid", "downscale_plan", "LIST_LIMIT", "event_facts", "existing_run", "folder_mtime", "follow_needed",
-    "follower_alive", "grid_facts", "has_frames", "is_run_dir", "iter_runs", "job_alive", "job_of", "last_words",
-    "nest_moves", "number",
+    "follower_alive", "grid_facts", "has_frames", "is_run_dir", "iter_runs", "job_alive", "job_of", "last_remedy",
+    "last_words", "nest_moves", "number",
     "plan_intent", "run_id_of", "run_path", "start_end", "start_record", "start_record_path", "status", "summarize",
     "unreadable",
 ]

@@ -135,6 +135,50 @@ def _gil_notice(ranks, report):
           f"cards take turns on the host: {why}", file=sys.stderr, flush=True)
 
 
+class _RankStepTiming:
+    """Sample the normal asynchronous schedule with same-device clocks."""
+
+    def __init__(self, step, ranks):
+        self.step = step
+        self.ranks = [{} for _ in range(ranks)]
+        self.seams = []
+        self.dispatch_seconds = self.wait_seconds = self.issue_seconds = 0.0
+
+    @staticmethod
+    def mark(stream):
+        import cupy as cp
+
+        event = cp.cuda.Event()
+        event.record(stream)
+        return event
+
+    def report(self, devices):
+        import cupy as cp
+
+        ranks = []
+        for device, row in zip(devices, self.ranks):
+            with cp.cuda.Device(device):
+                ready = row["halo_ready"]
+                if not ready.done:
+                    return None
+                ranks.append({
+                    "card": device,
+                    "launch_ms": 1000 * row["launch_seconds"],
+                    "launch_cpu_ms": 1000 * row["launch_cpu_seconds"],
+                    "step_stream_ms": cp.cuda.get_elapsed_time(row["start"], row["end"]),
+                    "halo_wait_ms": cp.cuda.get_elapsed_time(row["end"], ready),
+                })
+        seams = []
+        for src, dst, transport, device, phase, start, end in self.seams:
+            with cp.cuda.Device(device):
+                seams.append({"src_dev": src, "dst_dev": dst, "actual": transport,
+                              "phase": phase, "ms": cp.cuda.get_elapsed_time(start, end)})
+        return {"step": self.step, "ranks": ranks, "seams": seams,
+                "host_dispatch_ms": 1000 * self.dispatch_seconds,
+                "host_wait_for_ranks_ms": 1000 * self.wait_seconds,
+                "host_exchange_issue_ms": 1000 * self.issue_seconds}
+
+
 class RankedRun(multigpu.MultiGPUDomain):
     """A rank stays resident; host transfers occur only at an exposed seam."""
     ranked = True
@@ -143,7 +187,7 @@ class RankedRun(multigpu.MultiGPUDomain):
                  clock=None, seam="zeros", boundaries=None,
                  check_geography=True, step_mode="threads", halo=None,
                  nest_hook=None, snapshot_limits=None, mynn_column_chunks=None,
-                 _unsafe_short_halo=False, global_keys=()):
+                 _unsafe_short_halo=False, global_keys=(), ready_ranks=None):
         from gpuwm.core.devices import validate_ranked_physics
         validate_ranked_physics(cfg)
         import cupy as cp
@@ -154,6 +198,7 @@ class RankedRun(multigpu.MultiGPUDomain):
             raise RankedRunError(f"unknown ranked step mode {step_mode!r}")
         self.cfg = cfg
         self.step_mode = step_mode
+        self._step_timings = [] if os.environ.get("GPUWM_RANK_TIMING") == "1" else None
         self.nz, self.ny, self.nx = int(cfg.nz), int(cfg.ny), int(cfg.nx)
         self.devices = list(options.device_ids())
         self.ngpu = self.nbuffers = len(self.devices)
@@ -192,6 +237,9 @@ class RankedRun(multigpu.MultiGPUDomain):
                 f"ranked halo {self.halo} is below required halo {need}; "
                 "seam fiction would reach owned forecast cells")
         self.specs = streaming.ranked_specs(cfg, options, halo=self.halo)
+        if ready_ranks is not None and (
+                nest_hook is None or len(ready_ranks) != self.ngpu):
+            raise RankedRunError("spawn must supply one initialized slab per nest rank")
         spec.validate_plan(self.specs, self.ny, self.nx)
         multigpu.validate_forced_plan(cfg, self.specs, self.halo, boundaries,
                                       enforce_halo=not _unsafe_short_halo,
@@ -237,6 +285,7 @@ class RankedRun(multigpu.MultiGPUDomain):
         self.scalars = scalars
         self._clock = dict(scalars)
         self.geography_fields = list(geography)
+        self._window_geography = geography
         self.sub_cfgs = [harness.tile_config(cfg, s.cnx, s.cny) for s in self.specs]
         self.tile_cfg = self.sub_cfgs[0]
         self.tiles = self.states = []
@@ -266,9 +315,16 @@ class RankedRun(multigpu.MultiGPUDomain):
             try:
                 with cp.cuda.Device(dev):
                     t_build = time.perf_counter()
-                    factory = streaming.prepared_tile_state_factory(
-                        template, cfg, tables0=None if tables is None else tables[rank])
-                    tile = factory(self.sub_cfgs[rank])
+                    if ready_ranks is None:
+                        factory = streaming.prepared_tile_state_factory(
+                            template, cfg, tables0=None if tables is None else tables[rank])
+                        tile = factory(self.sub_cfgs[rank])
+                    else:
+                        tile = ready_ranks[rank]
+                        expected = (self.nz, self.specs[rank].cny, self.specs[rank].cnx)
+                        if tile.thp.shape != expected or tile.thp.device.id != dev:
+                            raise RankedRunError(
+                                f"spawn slab must have mass shape {expected} on card {dev}")
                     self.tiles.append(tile)
                     t_build = time.perf_counter() - t_build
                     if int(cfg.bl_pbl_physics) == 5:
@@ -288,16 +344,18 @@ class RankedRun(multigpu.MultiGPUDomain):
                     t_gather = time.perf_counter()
                     driver._pin_scheme_geography(tile)
                     with compute:
-                        gather.gather_tile(geography, tile, self.specs[rank], compute,
-                                           inventory_fn=driver.geography_inventory, nz=self.nz)
+                        if ready_ranks is None:
+                            gather.gather_tile(geography, tile, self.specs[rank], compute,
+                                               inventory_fn=driver.geography_inventory, nz=self.nz)
                         for key, value in flags.items():
                             setattr(tile, key, value)
                         if check_geography and rank == 0:
                             driver.assert_geography_gathered(tile, keys=self.geography_fields)
                         if hook is not None:
                             hook(tile, self.specs[rank], rank, compute)
-                        gather.gather_tile(store, tile, self.specs[rank], compute,
-                                           inventory_fn=self.inventory_fn, nz=self.nz)
+                        if ready_ranks is None:
+                            gather.gather_tile(store, tile, self.specs[rank], compute,
+                                               inventory_fn=self.inventory_fn, nz=self.nz)
                         from tilestream.sfire import configure_tile
                         configure_tile(tile, self.specs[rank])
                         physics.set_carrier_scalars(tile, self._clock)
@@ -361,13 +419,13 @@ class RankedRun(multigpu.MultiGPUDomain):
         self._build_channels()
         self._streams = self.compute_streams
         self.observer = None
-        self.post_step_hook = streaming.refl_handoff_hook()
+        self.post_step_hook = streaming.refl_handoff_hook(dry_history_temperature=True)
         self._closed = self._ahead = self._exposed = False
         # The output road (see download()): which store keys already hold
         # this generation, the in-flight frame download, the per-rank
         # streams it runs on, the callables that release borrowed views of
         # the store before anything writes it again, and the receipt.
-        self._fresh = set()
+        self._fresh = set(store) if ready_ranks is not None else set()
         # Members a frame download copied this generation.  The history
         # writer may still borrow their store views; nothing else can, once
         # this generation's first download has run the store guards.
@@ -390,11 +448,14 @@ class RankedRun(multigpu.MultiGPUDomain):
         self.output_report = dict(full_drains=0, full_drain_seconds=0.0,
                                   window_reads=0, window_read_bytes=0,
                                   window_read_seconds=0.0,
-                                  full_gathers=0, frame_downloads=0,
+                                  exact_force_round_trips=0,
+                                  full_gathers=0, full_gather_issue_seconds=0.0,
+                                  full_gather_device_seconds=0.0, frame_downloads=0,
                                   frame_download_bytes=0, frame_issue_seconds=[],
                                   frame_wait_seconds=[], scratch_zeroes=0,
                                   frame_snapshot_bytes=0, fallback_downloads=0)
         self._caller_events = {}
+        self._gather_timing = []
         self._jobs = [Queue() for _ in self.tiles]
         self._done = Queue()
         self._workers = [Thread(target=self._worker, args=(rank,),
@@ -456,6 +517,14 @@ class RankedRun(multigpu.MultiGPUDomain):
                     transfers_per_exchange=self._transfers_per_exchange,
                     transport=self.transport_report())
 
+    def ranked_timing_report(self):
+        """Read completed event clocks without draining or synchronizing ranks."""
+        if self._step_timings is None:
+            return None
+        rows = [sample.report(self.devices) for sample in self._step_timings]
+        return {"samples": [row for row in rows if row is not None],
+                "pending": rows.count(None)}
+
     def _worker(self, rank):
         placement = self.placements[rank]
         if placement["cpus"]:
@@ -489,10 +558,14 @@ class RankedRun(multigpu.MultiGPUDomain):
             boundaries.interval_at(float(elapsed if clock is None
                                          else clock.elapsed_seconds))
 
-    def _step_rank(self, rank, kwargs, control, step_function=None):
+    def _step_rank(self, rank, kwargs, control, step_function=None, timing=None):
         import cupy as cp
         from gpuwm.core import dycore
         with cp.cuda.Device(self.devices[rank]), self.compute_streams[rank]:
+            if timing is not None:
+                started = perf_counter()
+                cpu_started = time.thread_time()
+                timing["start"] = _RankStepTiming.mark(self.compute_streams[rank])
             tile = self.tiles[rank]
             physics.set_carrier_scalars(tile, self._clock)
             if self._nest_hook is not None and not self._nest_attached[rank]:
@@ -511,6 +584,10 @@ class RankedRun(multigpu.MultiGPUDomain):
             if self.observer is not None:
                 self.observer(tile, self.specs[rank], rank, self.compute_streams[rank])
             self.post_step_hook(tile, self.specs[rank], rank, self.compute_streams[rank])
+            if timing is not None:
+                timing["end"] = _RankStepTiming.mark(self.compute_streams[rank])
+                timing["launch_cpu_seconds"] = time.thread_time() - cpu_started
+                timing["launch_seconds"] = perf_counter() - started
 
     def _require_open(self):
         if self._closed:
@@ -873,14 +950,40 @@ class RankedRun(multigpu.MultiGPUDomain):
         import cupy as cp
         if not self._exposed:
             return
+        self._finish_gather_timing()
+        issued = perf_counter()
+        clocks = []
         for rank, dev in enumerate(self.devices):
             with cp.cuda.Device(dev), self.compute_streams[rank]:
                 from tilestream.sfire import configure_tile
                 configure_tile(self.tiles[rank], self.specs[rank])
+                stream = self.compute_streams[rank]
+                start = _RankStepTiming.mark(stream) if self._step_timings is not None else None
                 gather.gather_tile(self._home, self.tiles[rank], self.specs[rank],
-                    self.compute_streams[rank], inventory_fn=self.inventory_fn, nz=self.nz)
+                    stream, inventory_fn=self.inventory_fn, nz=self.nz)
+                if start is not None:
+                    clocks.append((dev, start, _RankStepTiming.mark(stream)))
+        if clocks:
+            self._gather_timing.append(clocks)
         self._exposed = False
         self.output_report["full_gathers"] += 1
+        self.output_report["full_gather_issue_seconds"] += perf_counter() - issued
+
+    def _finish_gather_timing(self):
+        import cupy as cp
+
+        remaining = []
+        for clocks in self._gather_timing:
+            durations = []
+            for dev, start, end in clocks:
+                with cp.cuda.Device(dev):
+                    if end.done:
+                        durations.append(cp.cuda.get_elapsed_time(start, end) / 1000)
+            if len(durations) == len(clocks):
+                self.output_report["full_gather_device_seconds"] += max(durations)
+            else:
+                remaining.append(clocks)
+        self._gather_timing = remaining
 
     def _exchange_fire(self):
         """Join owned native fire cells, then refill physical refined windows.
@@ -920,116 +1023,67 @@ class RankedRun(multigpu.MultiGPUDomain):
         self.drain(read_only=True)
         return self._home
 
-    def read_windows(self, requests):
-        """Read one FORCE transaction using a cached staged rank batch."""
+    def window_metadata(self, key):
+        """Find a carrier's shape and dtype without reading a host mirror."""
+        return self._window_geography.get(key) if key.startswith('setup/') else self.raw_store.get(key)
+
+    def window_inventory(self, rank, keys):
+        """Resolve live slab arrays and immutable setup for a window batch."""
+        setup = [key for key in keys if key.startswith('setup/')]
+        tile = self.tiles[rank]
+        live = self.inventory_fn(tile, tuple(key for key in keys if key not in setup))
+        if setup:
+            live.update(driver.geography_inventory(tile, setup))
+        return live
+
+    def read_windows(self, requests, *, report_host_bytes=None):
+        """Read one FORCE transaction with exact owned slab windows."""
         from tilestream.window_batch import read_windows
-        return read_windows(self, requests)
+        values, host_bytes = read_windows(self, requests)
+        if report_host_bytes is not None:
+            report_host_bytes(host_bytes)
+        return values
 
-    def read_window(self, key, window):
-        """Read owned slab cells without exposing or refreshing the host store.
-
-        Return None when the canonical store must supply the operand. Use
-        scatter's ownership, including terminal staggered faces and periodic
-        aliases, so every word comes from the same rank as a full drain.
-        One pinned buffer per overlapping rank holds only requested cells.
-        """
-        import math
+    def couple_round_trip(self, *, has_msf):
+        """Apply strict FORCE's state update on the cards that own it."""
         import cupy as cp
+        from gpuwm.core.nest_round_trip import couple_round_trip, round_trip_targets
 
         self._require_open()
-        if self._exposed or not self._ahead or key not in self._home:
-            return None
-        meta = self._home[key]  # Shapes/dtypes only; these values may be stale.
-        if meta.ndim < 2 or key in self.global_keys or key.startswith('fire/'):
-            return None
-        try:
-            kind = gather.classify(meta.shape, self.nz, self.ny, self.nx,
-                                   layers_ok=True)
-        except gather.SpecError:
-            return None
-        if not isinstance(window, tuple) or len(window) != 2:
-            raise ValueError('rank window must be two bounded slices')
-        for sl, extent in zip(window, meta.shape[-2:]):
-            if (not isinstance(sl, slice) or sl.step not in (None, 1)
-                    or sl.start is None or sl.stop is None
-                    or not 0 <= sl.start < sl.stop <= extent):
-                raise ValueError('rank window is outside the domain')
-        y, x = window
-        shape = (*meta.shape[:-2], y.stop-y.start, x.stop-x.start)
-        depth = math.prod(meta.shape[:-2])
-        start = perf_counter()
-        self.sync_compute()
-        # Re-read the selected inventory: physics may rebind carrier arrays.
-        # Plan every rank before issuing any copy, so a missing slab member
-        # can fall back without leaving partially issued transfers behind.
-        ranks = []
-        rects = []
+        self._gather_exposed()
+        changed = set()
         for rank, dev in enumerate(self.devices):
-            blocks = []
-            for src_sl, dst_sl in gather.segments_for(self.specs[rank], 'scatter', kind):
-                sy, sx = src_sl[-2:]
-                dy, dx = dst_sl[-2:]
-                j0, j1 = max(y.start, dy.start), min(y.stop, dy.stop)
-                i0, i1 = max(x.start, dx.start), min(x.stop, dx.stop)
-                if j0 >= j1 or i0 >= i1:
-                    continue
-                blocks.append((sy.start+j0-dy.start, sx.start+i0-dx.start,
-                               j0-y.start, i0-x.start, j1-j0, i1-i0))
-                rects.append((j0-y.start, j1-y.start, i0-x.start, i1-x.start))
-            if not blocks:
-                continue
             with cp.cuda.Device(dev), self.compute_streams[rank]:
-                source = self.inventory_fn(self.tiles[rank], (key,)).get(key)
-            if source is None:
-                return None
-            expected = gather.tile_shape_for(kind, meta.shape,
-                                             self.specs[rank].cny, self.specs[rank].cnx)
-            if (source.shape != expected or source.dtype != meta.dtype
-                    or not source.flags.c_contiguous):
-                return None
-            ranks.append((rank, dev, source, blocks))
-        gather._check_destination_rects(rects, shape, require_full=True,
-                                        what=f'rank window {key}')
-        # Allocation and assembly stay on the caller's coordinator device
-        # and stream. Only exact owned overlaps ever leave a slab.
-        result = cp.empty(shape, dtype=meta.dtype, order='C')
-        coordinator = cp.cuda.get_current_stream()
-        for rank, dev, source, blocks in ranks:
-            count = depth * sum(h*w for _, _, _, _, h, w in blocks)
-            staging = gather.pinned_empty((count,), meta.dtype)
-            pieces = []
-            offset = 0
-            with cp.cuda.Device(dev):
-                stream = self.compute_streams[rank]
-                for sy, sx, dy, dx, h, w in blocks:
-                    size = depth*h*w
-                    host = staging[offset:offset+size].reshape((*meta.shape[:-2], h, w))
-                    offset += size
-                    copy = gather._FieldCopy(
-                        key, kind, int(meta.dtype.itemsize),
-                        cp.cuda.runtime.memcpyDeviceToHost, source.shape, host.shape,
-                        sy, sx, 0, 0, h, w, depth)
-                    plan = gather.TilePlan('scatter', self.specs[rank], [copy], None, (key,))
-                    plan.execute({key: source}, {key: host}, stream)
-                    pieces.append((host, dy, dx, h, w))
-                stream.synchronize()
-            for host, dy, dx, h, w in pieces:
-                copy = gather._FieldCopy(
-                    key, kind, int(meta.dtype.itemsize),
-                    cp.cuda.runtime.memcpyHostToDevice, host.shape, result.shape,
-                    0, 0, dy, dx, h, w, depth)
-                plan = gather.TilePlan('gather', self.specs[rank], [copy], None, (key,))
-                plan.execute({key: host}, {key: result}, coordinator)
-            # Complete uploads before releasing this rank's pinned buffer.
-            # No intermediate device array or conversion kernel is needed.
-            coordinator.synchronize()
-        self.output_report['window_reads'] += 1
-        self.output_report['window_read_bytes'] += int(result.nbytes)
-        self.output_report['window_read_seconds'] += perf_counter() - start
+                tile = self.tiles[rank]
+                tile.has_msf = has_msf
+                targets = round_trip_targets(tile, self.cfg)
+                couple_round_trip(tile, self.cfg, targets)
+                changed.update(f"state/{name}" for name in targets)
+        # The formulas at a slab's outer staggered faces see a local edge.
+        # Fill those halo faces from the rank where the faces are owned.
+        self.exchange_events()
+        self._fresh.difference_update(changed)
+        self._ahead = True
+        self.output_report["exact_force_round_trips"] += 1
+
+    def read_window(self, key, window, *, report_host_bytes=None):
+        """Read one independently owned window."""
+        import cupy as cp
+        from tilestream.window_batch import read_windows, token
+        values, host_bytes = read_windows(self, ((key, window),), single=True)
+        value = values.get(token(key, window))
+        if value is None:
+            return None
+        if report_host_bytes is not None:
+            report_host_bytes(host_bytes)
+        # The next call can reuse the transaction arena.
+        started = perf_counter()
+        result = value.copy()
+        cp.cuda.get_current_stream().synchronize()
+        self.output_report['window_read_seconds'] += perf_counter() - started
         return result
 
     def drain(self, *, read_only=False):
-        import cupy as cp
         if self._closed:
             return
         self._await_download()
@@ -1037,18 +1091,48 @@ class RankedRun(multigpu.MultiGPUDomain):
         # frame the writer still holds views of keeps its bytes.
         self._guard_store()
         self.sync_all()
+        self._finish_gather_timing()
         if self._ahead:
             start = perf_counter()
             self.refresh_arrays()
-            for rank, dev in enumerate(self.devices):
-                with cp.cuda.Device(dev):
-                    gather.scatter_tile(self.tiles[rank], self._home, self.specs[rank],
-                        self.compute_streams[rank], inventory_fn=self.inventory_fn, nz=self.nz)
-            self.sync_compute()
+            self._scatter_to_host()
             self._ahead = False
             self.output_report["full_drains"] += 1
             self.output_report["full_drain_seconds"] += perf_counter() - start
         self._exposed = self._exposed or not read_only
+
+    def read_members(self, names):
+        """Refresh selected host views without exposing the store for writes."""
+        self._require_open()
+        self._await_download()
+        if self._exposed or not self._ahead:
+            return
+        names = [key for key in names
+                 if key not in self._fresh and key not in self.global_keys]
+        if not names:
+            return
+        started = perf_counter()
+        self._guard_store()
+        copied_bytes = self._scatter_to_host(names)
+        self._fresh.update(names)
+        report = self.output_report
+        report["member_reads"] = report.get("member_reads", 0) + 1
+        report["member_read_bytes"] = report.get("member_read_bytes", 0) + copied_bytes
+        report["member_read_seconds"] = report.get("member_read_seconds", 0.) + perf_counter() - started
+
+    def _scatter_to_host(self, names=None):
+        import cupy as cp
+
+        copied_bytes = 0
+        for rank, dev in enumerate(self.devices):
+            with cp.cuda.Device(dev):
+                plan = gather.scatter_tile(self.tiles[rank], self._home, self.specs[rank],
+                    self.compute_streams[rank], names=names,
+                    inventory_fn=self.inventory_fn, nz=self.nz,
+                    domain_shape=(self.ny, self.nx) if names is not None else None)
+                copied_bytes += plan.nbytes
+        self.sync_compute()
+        return copied_bytes
 
     def sync_compute(self):
         import cupy as cp
@@ -1126,9 +1210,8 @@ class RankedRun(multigpu.MultiGPUDomain):
                     self.sync_all()
                     start = perf_counter()
                 schedule = None
+                sample = None
                 if self.step_mode == "threads":
-                    for jobs in self._jobs:
-                        jobs.put((kwargs, physics_control, step_function))
                     # A timed sweep keeps the whole exchange after the step
                     # so the two durations stay separable.  So does a run
                     # whose exchange_events was replaced on the instance: the
@@ -1136,16 +1219,36 @@ class RankedRun(multigpu.MultiGPUDomain):
                     # the delayed-download test replace it, and a sweep that
                     # exchanged behind their back would pass a broken control.
                     replaced = "exchange_events" in vars(self)
+                    if self._step_timings is not None and not timing and not replaced \
+                            and len(self._step_timings) < 128:
+                        sample = _RankStepTiming(self._generation + 1, self.ngpu)
+                        dispatch_started = perf_counter()
+                    if sample is None:
+                        for jobs in self._jobs:
+                            jobs.put((kwargs, physics_control, step_function))
+                    else:
+                        for jobs, rank_timing in zip(self._jobs, sample.ranks):
+                            jobs.put((kwargs, physics_control, step_function, rank_timing))
                     schedule = None if timing or replaced else self.exchange_schedule()
+                    if sample is not None:
+                        schedule.timing = sample
+                        sample.dispatch_seconds = perf_counter() - dispatch_started
                     errors = []
                     for _ in self.tiles:
+                        if sample is not None:
+                            wait_started = perf_counter()
                         rank, exc = self._done.get()
+                        if sample is not None:
+                            sample.wait_seconds += perf_counter() - wait_started
+                            issue_started = perf_counter()
                         if exc is None and schedule is not None and not errors:
                             try:
                                 # This slab's seams move while others still step.
                                 schedule.rank_ready(rank)
                             except BaseException as failure:
                                 exc = failure
+                        if sample is not None:
+                            sample.issue_seconds += perf_counter() - issue_started
                         if exc is not None:
                             errors.append((rank, exc))
                     errors.sort(key=lambda row: row[0])
@@ -1172,7 +1275,12 @@ class RankedRun(multigpu.MultiGPUDomain):
                 if schedule is None:
                     self.exchange_events()
                 else:
+                    if sample is not None:
+                        issue_started = perf_counter()
                     schedule.finish()
+                    if sample is not None:
+                        sample.issue_seconds += perf_counter() - issue_started
+                        self._step_timings.append(sample)
                 self._exchange_fire()
                 if self.smoke_ledger is not None:
                     self.smoke_ledger.end()
@@ -1220,7 +1328,7 @@ class RankedRun(multigpu.MultiGPUDomain):
         self._snapshot_budgets = []
         self._snapshot_done = []
         self._frame_streams = None
-        for batch in getattr(self, '_window_batches', {}).values():
+        for _, batch in getattr(self, '_window_batches', {}).values():
             if batch.done is not None:
                 import cupy as cp
                 with cp.cuda.Device(batch.coordinator_device):

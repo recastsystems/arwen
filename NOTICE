@@ -523,10 +523,10 @@ climatology, the ozone and water-vapour photochemistry forcing) are not in
 this package: they are fetched from NOAA's public bucket noaa-nws-global-pds
 (https://noaa-nws-global-pds.s3.amazonaws.com/fix/) at first use and checked
 by size and sha256 (gpuwm/data/gfs_v17/radiation_fix_manifest.v1.json). The
-C768 soil colour tiles are neither in this package nor fetched or checked by
-it: the start (gpuwm.gfs_v17_start, --soil-color-tile) reads them only when
-the caller gives all six from its own copy of NOAA's fix files. NOAA asks that its data
-be credited; its use here implies no endorsement by or affiliation with NOAA.
+C768 soil colour tiles are separate. The engine reads the local files supplied
+with --soil-color-tile. The gpuwm-hex GFS v17 forecast start fetches the six
+NOAA tiles and checks them against its own SOIL_COLOR_PINS. NOAA asks that its
+data be credited; its use here implies no endorsement by or affiliation with NOAA.
 The MERRA-2 aerosol climatology is derived from NASA GMAO's MERRA-2
 reanalysis; acknowledge NASA GMAO when using it.
 

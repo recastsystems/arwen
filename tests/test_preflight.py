@@ -11,6 +11,7 @@ enforced upper bound instead of a stale note.
 
 from __future__ import annotations
 
+import re
 import argparse
 import ast
 import dataclasses
@@ -5061,7 +5062,11 @@ def test_check_over_budget_envelope_exits_nonzero(capsys, monkeypatch):
     # A HARDER verdict outranks it: a failing gate is still 1, and a
     # fail-closed non-evaluable run is still 2.
     rc = _run_check(["check", str(CONFIG_4DOM), "--budget-gib", "19.5"])
-    assert capsys.readouterr().out.count("OVER BUDGET") == 1
+    # One verdict line; the explained lever sentence may also say why the
+    # card is over budget, and that is not a second verdict.
+    verdicts = [line for line in capsys.readouterr().out.splitlines()
+                if re.match(r"card \d+: OVER BUDGET", line)]
+    assert len(verdicts) == 1, verdicts
     assert rc == 1
     import sys
     monkeypatch.setitem(sys.modules, "cupy", None)
@@ -5173,9 +5178,16 @@ def test_check_cli_reports_observed_peak_envelope(capsys, monkeypatch):
         payload["alloc_estimate_bytes"]
         + payload["non_pool_device_bytes"]
         + pf.ENVELOPE_UNMODELLED_BYTES
-        + math.ceil(pf.ENVELOPE_PER_NEST_FRACTION
-                    * (len(payload["domains"]) - 1)
-                    * payload["alloc_estimate_bytes"]))
+        + payload["envelope_nest_bytes"])
+    # The nest term: the per-nest fraction of the estimate, or the nest
+    # residue on the share outside the largest domain when that is smaller.
+    assert payload["envelope_nest_bytes"] == pf.nest_envelope_term_bytes(
+        pooled_bytes=payload["alloc_estimate_bytes"],
+        domains=len(payload["domains"]),
+        other_domains_share=payload["envelope_other_domains_share"])
+    assert payload["envelope_nest_bytes"] <= math.ceil(
+        pf.ENVELOPE_PER_NEST_FRACTION * (len(payload["domains"]) - 1)
+        * payload["alloc_estimate_bytes"])
     # ...and strictly below what the retired multiplier would have said.
     assert payload["observed_peak_envelope_bytes"] < int(
         payload["footprint_projection_bytes"] * 1.75)
@@ -5347,9 +5359,16 @@ def test_check_cli_prints_the_linux_envelope_factor_when_on_linux(
         payload["alloc_estimate_bytes"]
         + payload["non_pool_device_bytes"]
         + pf.ENVELOPE_UNMODELLED_BYTES
-        + math.ceil(pf.ENVELOPE_PER_NEST_FRACTION
-                    * (len(payload["domains"]) - 1)
-                    * payload["alloc_estimate_bytes"]))
+        + payload["envelope_nest_bytes"])
+    # The nest term: the per-nest fraction of the estimate, or the nest
+    # residue on the share outside the largest domain when that is smaller.
+    assert payload["envelope_nest_bytes"] == pf.nest_envelope_term_bytes(
+        pooled_bytes=payload["alloc_estimate_bytes"],
+        domains=len(payload["domains"]),
+        other_domains_share=payload["envelope_other_domains_share"])
+    assert payload["envelope_nest_bytes"] <= math.ceil(
+        pf.ENVELOPE_PER_NEST_FRACTION * (len(payload["domains"]) - 1)
+        * payload["alloc_estimate_bytes"])
     # And the projection itself dropped the two Windows-pool constants.
     assert payload["footprint_projection_bytes"] == payload[
         "alloc_estimate_bytes"]
@@ -5989,17 +6008,13 @@ def test_the_kf_reservation_stopped_growing_with_the_level_count():
     # The model that IS still level-specialized still grows with nz.
     refl = pf.LEVEL_SPECIALIZED_KERNEL_FRAMES["refl"]
     assert refl.frame_bytes(98) > refl.frame_bytes(49)
-    # The ceiling is still a REFUSAL and not a silent truncation.  It moved
-    # out of the frame model with the row, to the vertical contract that
-    # every door already runs -- and that is where it names KF by name.
-    from gpuwm.physics_compat import (
-        PhysicsVerticalPreflightError,
-        validate_resolved_physics_vertical_levels)
+    # The 128-level ceiling left with the column workspace: 8c642a1923 lifted
+    # the KF, MSKF, YSU and WSM6 level ceilings, so 129 levels pass the
+    # vertical contract every door runs.
+    from gpuwm.physics_compat import validate_resolved_physics_vertical_levels
 
     over = dataclasses.replace(exp.domains[0].run, nz=129)
-    with pytest.raises(PhysicsVerticalPreflightError,
-                       match=r"Kain-Fritsch cumulus requires 8 <= nz <= 128"):
-        validate_resolved_physics_vertical_levels(over)
+    validate_resolved_physics_vertical_levels(over)
 
 
 def test_the_level_specialized_frame_model_agrees_with_every_measurement():
@@ -6254,9 +6269,8 @@ def test_wsm6_is_priced_at_the_tier_its_launcher_compiles_not_at_a_flat_row():
     moved = (profile.reservation_bytes(9008)
              - profile.reservation_bytes(7216))
     assert moved == 467927040                       # +446.2 MiB, measured
-    # Deeper than the deepest compiled tier is a refusal, not a guess.
-    with pytest.raises(ValueError, match="WSM6 requires 2 <= nz <= 80"):
-        frame(96)
+    # Deeper columns compile a deeper tier, priced upward from the measured row.
+    assert frame(96) == 7216 + 112 * (96 - 64)
     # ... and a scheme that does not launch WSM6 never reaches that bound.
     assert frame(96, mp_physics=10) is None
 
@@ -6293,8 +6307,8 @@ def test_the_tiered_frame_model_agrees_with_the_wsm6_measurements():
     from gpuwm.physics_vertical_contract import WSM6_VERTICAL_LEVEL_BOUNDS
     from gpuwm.core.wsm6_constants import (
         WSM6_VERTICAL_LEVEL_BOUNDS as ladder_bounds)
-    assert WSM6_VERTICAL_LEVEL_BOUNDS == ladder_bounds == (2, 80)
-    assert WSM6_VERTICAL_LEVEL_BOUNDS[1] == WSM6_KERNEL_LEVEL_TIERS[-1]
+    assert WSM6_VERTICAL_LEVEL_BOUNDS == ladder_bounds == (2, None)
+    assert wsm6_level_tier(81) == 96
 
 
 def test_the_six_tornado_les_configs_are_the_ones_this_moves():

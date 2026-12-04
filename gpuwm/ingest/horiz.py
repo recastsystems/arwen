@@ -285,7 +285,8 @@ def global_longitude_period_columns(longitude, *, tolerance=1.0e-9):
 #: evaluates.  A declared family is a promise about what the source's
 #: coordinate arrays MEAN, so an unevaluated one has no safe reading --
 #: hence a named refusal here rather than degrees somewhere they are not.
-SUPPORTED_SOURCE_PROJECTIONS = ("lambert_conformal", "rotated_latitude_longitude")
+SUPPORTED_SOURCE_PROJECTIONS = ("lambert_conformal", "rotated_latitude_longitude",
+                                "polar_stereographic")
 
 
 def declared_source_projection(snapshot):

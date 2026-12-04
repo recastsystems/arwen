@@ -4453,6 +4453,7 @@ fn draw_barbs(
     overlay: &BarbOverlay,
     pixel_points: Option<&[Option<(f32, f32)>]>,
     clip_mask: Option<&RgbaImage>,
+    footprint_mask: Option<&RgbaImage>,
 ) {
     if overlay.nx == 0 || overlay.ny == 0 {
         return;
@@ -4528,6 +4529,13 @@ fn draw_barbs(
                     Some(vector) => vector, None => continue,
                 }
             } else { (overlay.u[idx] as f64, overlay.v[idx] as f64) };
+            // The whole glyph, not only its anchor, inside the drawn domain: the anchor test above
+            // let a shaft and its feathers cross the edge of the masked or projected domain.
+            if [clip_mask, footprint_mask].into_iter().flatten().any(|mask| {
+                !barb_glyph_inside_mask(mask, local_x, local_y, u, v, overlay.length_px, overlay.direction_arrows)
+            }) {
+                continue;
+            }
             draw_wind_barb_with_halo(img, overlay, x, y, u, v);
         }
     }
@@ -4644,6 +4652,65 @@ fn draw_wind_barb_with_halo(
         overlay.length_px,
         overlay.width,
     );
+}
+
+/// Whether a barb (or direction arrow) anchored at map-local (x, y) lies wholly inside `mask`.
+/// Samples the outline of the region `draw::draw_wind_barb` can paint: the shaft from the anchor to
+/// the tail, the feathers and pennants on the counterclockwise side out to 0.40 of the shaft and up
+/// to a quarter shaft past the tail.  A calm point is its 2 px dot; an arrow is its centred shaft.
+fn barb_glyph_inside_mask(
+    mask: &RgbaImage,
+    x: f64,
+    y: f64,
+    u: f64,
+    v: f64,
+    length_px: f64,
+    direction_arrows: bool,
+) -> bool {
+    let speed = u.hypot(v);
+    if !speed.is_finite() {
+        return false;
+    }
+    if !mask_contains_local_pixel(mask, x, y) {
+        return false;
+    }
+    let length = length_px.max(0.0);
+    if direction_arrows {
+        if speed <= 0.0 {
+            return true;
+        }
+        let (dx, dy) = (u / speed, -v / speed);
+        let half = length * 0.5;
+        let head = length * 0.28;
+        return [
+            (x + dx * half, y + dy * half),
+            (x - dx * half, y - dy * half),
+            (x + dx * half - head * dx + head * 0.5 * dy, y + dy * half - head * dy - head * 0.5 * dx),
+            (x + dx * half - head * dx - head * 0.5 * dy, y + dy * half - head * dy + head * 0.5 * dx),
+        ]
+        .iter()
+        .all(|&(px, py)| mask_contains_local_pixel(mask, px, py));
+    }
+    if speed < 2.5 {
+        return [(-2.0, 0.0), (2.0, 0.0), (0.0, -2.0), (0.0, 2.0)]
+            .iter()
+            .all(|&(ox, oy)| mask_contains_local_pixel(mask, x + ox, y + oy));
+    }
+    // draw::draw_wind_barb's frame: tail direction t and the feathered side p
+    let (tx, ty) = (-u / speed, v / speed);
+    let (px_, py_) = (-ty, tx);
+    let reach = length * 1.25;
+    let height = length * 0.40;
+    let mut corners = Vec::with_capacity(12);
+    for &(along, side) in &[(0.0, 0.0), (reach, 0.0), (reach, height), (0.0, height)] {
+        corners.push((x + tx * along + px_ * side, y + ty * along + py_ * side));
+    }
+    // the outline's edge midpoints too, so a curved limb between two corners is not missed
+    for k in 0..4 {
+        let (a, b) = (corners[k], corners[(k + 1) % 4]);
+        corners.push(((a.0 + b.0) * 0.5, (a.1 + b.1) * 0.5));
+    }
+    corners.iter().all(|&(cx, cy)| mask_contains_local_pixel(mask, cx, cy))
 }
 
 fn barb_glyph_fits_map_rect(
@@ -5015,8 +5082,25 @@ fn draw_variable_layers(
     let contour_line_ms = contour_start.elapsed().as_millis();
 
     let barb_start = Instant::now();
+    // The projected grid's own footprint: every barb glyph lies wholly inside it.  A frame with no
+    // domain frame (a whole-globe Robinson view) has no other edge, and an anchor on the outermost
+    // row (the poles' flat edges, the limbs) drew its shaft and feathers past the globe's edge.
+    let barb_footprint_mask = if opts.barbs.is_empty() {
+        None
+    } else {
+        match (opts.projected_grid.as_ref(), projected_pixels) {
+            (Some(grid), Some(pixel_points)) => Some(rasterize::rasterize_projected_coverage_mask(
+                grid.ny,
+                grid.nx,
+                pixel_points,
+                layout.map_w,
+                layout.map_h,
+            )),
+            _ => None,
+        }
+    };
     for barb in &opts.barbs {
-        draw_barbs(img, layout, barb, projected_pixels, draw_clip_mask);
+        draw_barbs(img, layout, barb, projected_pixels, draw_clip_mask, barb_footprint_mask.as_ref());
     }
     let barb_ms = streamline_ms.saturating_add(barb_start.elapsed().as_millis());
 

@@ -705,6 +705,11 @@ def test_gpu_a_compiled_module_records_the_source_the_test_rebuilds():
     # The loader is lru_cached, so an earlier test in this process may already
     # hold the module; the record only fires on a real compile.
     load_module.cache_clear()
+    # diff6 compiles through the diffusion loader and its compile site, whose own caches an earlier file in this
+    # process may hold (R6 card1-shards-9 at 4dbc87df93: tests/test_diff6_wrf471_parity.py ran first).
+    from gpuwm.core.kernels import _load_diffusion_module, compile_diffusion_source
+    _load_diffusion_module.cache_clear()
+    compile_diffusion_source.cache_clear()
     load_module("diff6")
     entry = kernel_manifest()["gpuwm.core.kernels:diff6"]
     expected = hashlib.sha256(

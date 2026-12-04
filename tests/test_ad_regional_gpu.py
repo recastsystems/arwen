@@ -213,16 +213,17 @@ def test_spilled_tape_swept_temporaries_and_host_slots_give_the_same_bytes():
 
 @requires_gpu
 def test_a_window_holding_radiation_is_refused_by_name():
-    """storm32's window starts on a radiation call: 2 steps hold its heating and are refused by name.
+    """storm32's window starts on a radiation call: 2 steps hold its heating, and the window runs with one line.
 
     Graupel is not refused: a seed on qg runs and the gradient with respect
     to qg is reported (the storm200 graupel ratio was the float32 engine's
     rounding, docs/adjoint.md).
 
-    Breakage this prevents: the php gradient over such a window is off by a
-    steady few per cent (A1, docs/adjoint.md "Held radiation"); it must stop,
-    recorded or checkpointed, rather than return that gradient.  One step on
-    the call, and radiation every step, still run.
+    The name is the one gpuwm/ad/regional/PROVEN.json records.  Until
+    a53c0d1fdc such a window was refused; since then it runs and says once per
+    process, on stderr, what was measured over it (+3 % / -4.5 % on one card,
+    0.996 / 1.002 on another; docs/adjoint.md "Held radiation").  One step on
+    the call, and radiation every step, run with no line.
     """
     import cupy  # noqa: F401
     code = textwrap.dedent("""
@@ -240,13 +241,13 @@ def test_a_window_holding_radiation_is_refused_by_name():
         assert "qg" in g and "refused_responses" not in a.info, (sorted(g), a.info)
         g = session.Adjoint(C.snapshot(snap), cfg).gradient(1, {"qg": seeds["thp"]})
         assert "qg" in g and bool((g["qg"] != 0).any())
-        msgs = []
+        # Since a53c0d1fdc a window that calls radiation and then holds it runs, with one line on stderr
+        # per process (suite.note_held_radiation; docs/adjoint.md, 'Held radiation').
         for slots in (None, 2):
-            try:
-                session.Adjoint(C.snapshot(snap), cfg).gradient(3, seeds, slots=slots)
-            except RefusedOption as e:
-                msgs.append(str(e))
-        assert len(msgs) == 2 and all("holds that heating at its step 2" in m for m in msgs), msgs
+            a = session.Adjoint(C.snapshot(snap), cfg)
+            g = a.gradient(3, seeds, slots=slots)
+            assert a.info["held_radiation_steps"] == [1, 2], a.info
+            assert "qg" in g, sorted(g)
         st1, cfg1 = C.build_case("storm32-radstep")
         a = session.Adjoint(st1, cfg1)
         a.gradient(3, seeds)
@@ -254,6 +255,7 @@ def test_a_window_holding_radiation_is_refused_by_name():
     """)
     proc = subprocess.run([sys.executable, "-c", code], capture_output=True, text=True, timeout=1200)
     assert proc.returncode == 0, proc.stdout[-4000:] + proc.stderr[-4000:]
+    assert proc.stderr.count("holds that heating from its step 2") == 1, proc.stderr[-4000:]
 
 
 @requires_gpu

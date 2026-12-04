@@ -166,6 +166,10 @@ KNOWN_CARD_VRAM_GIB = {
     "a6000": 48.0, "a5000": 24.0, "a4000": 16.0, "a40": 48.0,
     "a30": 24.0, "a10": 24.0, "a100": 40.0, "h100": 80.0, "h200": 141.0,
     "l40s": 48.0, "l40": 48.0, "l4": 24.0, "t4": 16.0, "v100": 16.0,
+    # RTX PRO 6000 Blackwell (Server, Workstation and Max-Q editions): the
+    # card reports 97,887 MiB, 95.6 GiB (measured on a 4-card host,
+    # 3 Dec 2026), under the 96 GB on the box.
+    "pro6000": 95.6,
 }
 
 _CARD_SIZE_IN_NAME = re.compile(r"(\d+(?:\.\d+)?)\s*gi?b\b")
@@ -6836,16 +6840,17 @@ def _profile_help_default_note() -> str:
     for the rest rather than pretending to enumerate them.
     """
 
-    from gpuwm.physics_menu import SPACING_DEFAULTS
+    from gpuwm.physics_menu import spacing_default_rows
 
     default = resolved_physics_profile(DEFAULT_WIZARD_SOURCE, None)
-    # The default by grid spacing, from its own table, so a row added
-    # there is a clause here with no edit.
+    # The default by grid spacing, from its own rows (the sub-km row, then
+    # the convection-permitting line), so a row added there is a clause
+    # here with no edit.
     by_spacing = "".join(
         f"; a run whose finest grid is under "
         f"{float(row['finest_dx_below_m']) / 1000.0:g} km binds "
         f"{row['profile_id']} instead, on every source whose route admits it"
-        for row in SPACING_DEFAULTS)
+        for row in spacing_default_rows(DEFAULT_WIZARD_SOURCE))
     return (f"(--source {DEFAULT_WIZARD_SOURCE}, the default source, "
             f"binds {default}{by_spacing}; every source has its own "
             "computed default and its own admissible set -- `gpuwm run-plan "

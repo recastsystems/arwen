@@ -59,8 +59,9 @@ pub const TERRAIN_TIME_ALIGNMENTS: [&str; 2] = ["valid_time_exact", "cycle_invar
 
 /// The DECLARED clocks a cross-source binding can run on
 /// (`mapped_composition._BOUND_TIME_ALIGNMENTS`).
-pub const BOUND_TIME_ALIGNMENTS: [&str; 5] = [
+pub const BOUND_TIME_ALIGNMENTS: [&str; 6] = [
     "cycle_invariant_broadcast",
+    "static_broadcast",
     "source_cycle_analysis_broadcast",
     "source_cycle_analysis_select_broadcast",
     "source_cycle_window_start_broadcast",
@@ -1044,7 +1045,8 @@ pub fn plan_bound_fields(
     // GEFS reforecast's land mask, whose GRIB2 says member 1) carries no
     // trajectory, so it lends under any member; refusing it stopped every
     // control-member (c00) reforecast preparation.
-    let static_broadcast = alignment == "cycle_invariant_broadcast";
+    let static_broadcast =
+        alignment == "cycle_invariant_broadcast" || alignment == "static_broadcast";
     if binding.companion.is_none() && donor_member.is_some() && !other.is_empty()
         && !static_broadcast
     {
@@ -1243,6 +1245,24 @@ pub fn plan_bound_fields(
                         naive_isoformat(primary_cycles[0])
                     )));
                 }
+                Some(*entry)
+            }
+            // A donor tied to no forecast cycle at all -- a reanalysis's
+            // fixed-field file, such as NARR's rr-fixed.grb (dated 1979) --
+            // lends its ONE record to every valid time of the series,
+            // whatever cycles the primary times come from.  THE BREAKAGE
+            // THIS PREVENTS: an analysis series has one source cycle per
+            // valid time, so the cycle-invariant broadcast refused NARR's
+            // terrain and land mask as "mixed primary source cycles".
+            "static_broadcast" => {
+                if supplied.len() != 1 {
+                    return Err(frame_invalid(format!(
+                        "contributing source binding {quoted} supplies {} at {}                          valid times; a static broadcast takes exactly one record",
+                        crate::refusal::python_repr(name),
+                        supplied.len()
+                    )));
+                }
+                let (_valid_time, entry) = supplied.iter().next().expect("one record");
                 Some(*entry)
             }
             _ => {
@@ -2122,6 +2142,43 @@ mod tests {
     }
 
     #[test]
+    fn a_static_file_lends_to_every_time_of_an_analysis_series() {
+        // NARR: each analysis is its own cycle (12Z and 15Z), and terrain and
+        // the land mask come from one fixed-field record dated 1979.
+        let first = at("2012-03-02 12:00:00");
+        let second = at("2012-03-02 15:00:00");
+        let fixed = at("1979-11-08 00:00:00");
+        let cycles = BTreeMap::from([((first, None), first), ((second, None), second)]);
+        let names = BTreeSet::new();
+        let header = PrimaryHeader {
+            latitude: &[10.0, 11.0],
+            longitude: &[0.0, 1.0, 2.0],
+            vertical_values: &[],
+            source_cycles: &cycles,
+            direct_names: &names,
+        };
+        let mut donor = collection(&[10.0, 11.0], &[0.0, 1.0, 2.0], vec![]);
+        donor.direct.insert((fixed, None, "land_fraction".into()), field(fixed, "land_fraction", grid(2, 3)));
+        donor.source_cycles.insert((fixed, None), fixed);
+        assert!(plan_bound_fields(&header, &donor, &binding("static_broadcast")).is_ok());
+        // The cycle-invariant clock still refuses a broadcast over two cycles.
+        let refusal = match plan_bound_fields(&header, &donor, &binding("cycle_invariant_broadcast")) {
+            Err(refusal) => refusal,
+            Ok(_) => panic!("accepted"),
+        };
+        assert!(refusal.message.contains("mixed primary source cycles"), "{}", refusal.message);
+        // A static broadcast takes exactly one record.
+        let later = at("1980-01-01 00:00:00");
+        donor.direct.insert((later, None, "land_fraction".into()), field(later, "land_fraction", grid(2, 3)));
+        donor.source_cycles.insert((later, None), later);
+        let refusal = match plan_bound_fields(&header, &donor, &binding("static_broadcast")) {
+            Err(refusal) => refusal,
+            Ok(_) => panic!("accepted"),
+        };
+        assert!(refusal.message.contains("exactly one record"), "{}", refusal.message);
+    }
+
+    #[test]
     fn a_datetime_list_is_spelled_the_way_python_repr_spells_it() {
         let value =
             NaiveDateTime::parse_from_str("2026-08-17 06:00:00", "%Y-%m-%d %H:%M:%S").unwrap();
@@ -2152,6 +2209,20 @@ pub fn register_projected_subset(
         }
         return Err(frame_invalid(
             "projected composition needs both sources on one declared rotated lattice"));
+    }
+    if p.family != d.family {
+        return Err(frame_invalid(format!(
+            "projected composition needs both sources on one projection family; \
+             the primary is {} and the donor {}", p.family, d.family)));
+    }
+    if p.is_polar() {
+        // One declared polar grid shared by both: the exact subset join
+        // needs no registration.  Any other pair is not joined.
+        if p.parameters == d.parameters {
+            return Ok(());
+        }
+        return Err(frame_invalid(
+            "projected composition needs both polar sources on one declared grid"));
     }
     let (Some(p), Some(d)) = (p.parameters, d.parameters) else {
         return Err(frame_invalid("projected composition needs both sources on a declared Lambert grid"));

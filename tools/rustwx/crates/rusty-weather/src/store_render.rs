@@ -518,6 +518,9 @@ pub fn render_generic_store_variable(
         annotations.apply(&mut request);
     }
 
+    // The user's own scale for this plane (`var:NAME`), if one was set
+    // (rustwx_products::plot_design::apply_user_scale).
+    rustwx_products::plot_design::apply_user_scale(&format!("var:{variable}"), &mut request);
     std::fs::create_dir_all(&config.out_dir)?;
     // Same shape as the direct lane's artifact name --
     // `rustwx_{model}_{date}_{cycle}z_f{hour:03}_{domain}_{slug}{_suffix}.png`
@@ -601,7 +604,7 @@ pub(crate) fn generic_subtitle_row(
 /// The one bound: a spelling longer than [`GENERIC_TOKEN_MAX_BYTES`] would
 /// not fit in a filename beside the rest of the engine's name, so only
 /// such a name keeps the truncated-plus-hash form.
-fn generic_variable_output_slug(variable: &str) -> String {
+pub fn generic_variable_output_slug(variable: &str) -> String {
     let mut spelled = String::with_capacity(variable.len() + 4);
     for byte in variable.bytes() {
         if byte.is_ascii_lowercase() || byte.is_ascii_digit() || byte == b'_' {

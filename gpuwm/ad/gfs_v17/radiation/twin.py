@@ -44,7 +44,7 @@ _HEADERS = _ROOT / "gpuwm" / "ad" / "headers"
 # and the twin refuses to build: re-prove the twin, then move the pins.
 PINS = {
     "gpuwm/core/kernels/gfs_rrtmgp.cu": "4261fb575f51eedf161a8b7b03db071f3982776523a251d81e1e24b8ac4f064c",
-    "gpuwm/core/gfs_radiation.py": "c6c6678fbfc0c4436a350cb777de9e4a613a07fe38a247c6698df9fcd15541cb",
+    "gpuwm/core/gfs_radiation.py": "925ace742ceb944a5458b3708cc31dfad5565df6916883f3764faedac7d315d7",
 }
 
 # The only edits made to the forward's text, each required to match exactly once.
@@ -152,7 +152,7 @@ class GfsRadiationTwin(gr.GfsRadiation):
             raise ValueError(f"mode {self.mode!r}: 'tl' or 'ad'")
         self.precision = "double"
         self.cp = cp
-        d = self.data_dir or gr._data_dir()
+        d = gr._data_dir(self.data_dir)
         self.dir = d
         self.lw = gr.load_gas_table(gr._pinned(d, "rrtmgp-data-lw-g128-210809.nc"), "lw")
         self.sw = gr.load_gas_table(gr._pinned(d, "rrtmgp-data-sw-g112-210809.nc"), "sw")

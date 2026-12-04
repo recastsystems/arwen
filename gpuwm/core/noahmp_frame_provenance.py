@@ -74,11 +74,26 @@ ASSUMED_BOUND_WAY_OUT = (
     f"{RECORDINGS_MODULE}")
 
 
-def unit_identities() -> dict[str, str]:
+def unit_identities(*, fast_libm: bool | None = None) -> dict[str, str]:
     """Pricing key -> ``identity_sha256`` of the unit as the tree composes
-    it right now.  What a recording row must match to be used."""
-    return {runtime_unit(name).key: runtime_unit(name).identity()["identity_sha256"]
-            for name in NOAHMP_TRANSLATION_UNITS}
+    it right now.  What a recording row must match to be used.
+
+    ``fast_libm=None`` follows the process's arithmetic (GPUWM_REGIONAL_FAST_LIBM,
+    which compiles the fast-libm source): a recording read from the ordinary
+    image is then stale and the frame is priced at the assumed bound, instead of
+    being called measured for an image it was never read from.  With the switch
+    off this is the ordinary identity, as before.
+    """
+    if fast_libm is None:
+        from gpuwm.core import regional_speed
+        use_fast = regional_speed.fast_libm_enabled()
+    else:
+        use_fast = bool(fast_libm)
+    return {
+        runtime_unit(name, fast_libm=use_fast).key:
+            runtime_unit(name, fast_libm=use_fast).identity()["identity_sha256"]
+        for name in NOAHMP_TRANSLATION_UNITS
+    }
 
 
 def platform_fingerprint(profile) -> dict[str, str] | None:
@@ -309,7 +324,10 @@ def measure_live(*, log=None) -> dict:
         multiprocessor_count=int(props["multiProcessorCount"]),
         max_threads_per_multiprocessor=int(props["maxThreadsPerMultiProcessor"]),
         default_stack_limit_bytes=(0 if cp.cuda.runtime.is_hip else int(cp.cuda.runtime.deviceGetLimit(0))))
-    identities_before = unit_identities()
+    # The reading compiles the ordinary images (fast_libm=False below), so
+    # both identity reads name the ordinary sources too, whatever the
+    # process's switch says (Track 6 audit R3, P1-10).
+    identities_before = unit_identities(fast_libm=False)
     frames: dict[str, int] = {}
     functions: dict[str, dict[str, dict[str, int]]] = {}
     for unit_name in NOAHMP_TRANSLATION_UNITS:
@@ -324,7 +342,7 @@ def measure_live(*, log=None) -> dict:
             rows[symbol] = {key: int(attributes[key]) for key in ATTRIBUTES}
         functions[unit.key] = rows
         frames[unit.key] = max(row["local_size_bytes"] for row in rows.values())
-    if unit_identities() != identities_before:
+    if unit_identities(fast_libm=False) != identities_before:
         raise RuntimeError("the Noah-MP sources changed during the measurement")
     return {
         "method": ("compile_runtime_unit for every NOAHMP_TRANSLATION_UNITS "

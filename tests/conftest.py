@@ -83,7 +83,22 @@ def has_gpu() -> bool:
 
 
 HAS_GPU = has_gpu()
-requires_gpu = pytest.mark.skipif(not HAS_GPU, reason="no CUDA GPU / cupy")
+
+#: The reason ``requires_gpu`` skips with.  It is also how the collection hook
+#: below recognises the decorator: every test carrying it is marked ``gpu``.
+#: Without that mark a test that reaches the card through an engine module
+#: (no cupy in its own source) was skipped on every CPU leg for want of a card
+#: and deselected on every GPU leg for want of the marker, so it ran on no
+#: gate: 55 stage-1 tests across 11 files at 3.0.9 (R5 of 3 Dec 2026), 295
+#: across the tree.
+REQUIRES_GPU_REASON = "no CUDA GPU / cupy"
+requires_gpu = pytest.mark.skipif(not HAS_GPU, reason=REQUIRES_GPU_REASON)
+
+
+def _carries_requires_gpu(item) -> bool:
+    """Whether ``item`` is decorated (or module-marked) with ``requires_gpu``."""
+    return any(mark.kwargs.get("reason") == REQUIRES_GPU_REASON
+               for mark in item.iter_markers("skipif"))
 
 
 def _is_cupy_import(node: ast.AST) -> bool:
@@ -834,6 +849,10 @@ def pytest_collection_modifyitems(config, items):
             # ``originalname`` is the undecorated name for parametrised items.
             name = getattr(item, "originalname", None) or item.name
             detected = name.split("[")[0] in functions
+        if not detected and _carries_requires_gpu(item):
+            # The author declared the card; the -m vocabulary must agree, or
+            # "gpu" legs deselect what "not gpu" legs skip.
+            detected = True
         if detected:
             item.add_marker(pytest.mark.gpu)
         if NO_LOCAL_GPU and (detected
@@ -983,6 +1002,48 @@ def _hydro_door_tools_unprobed_outside_hydro_tests(request, monkeypatch):
     from gpuwm.hydro import door as hydro_door
     monkeypatch.setattr(hydro_door, "probe", lambda row: [
         "hydro provider tools not probed outside the hydro test modules"])
+
+
+@pytest.fixture(autouse=True)
+def _launch_observer_slot_left_as_found():
+    """A test that attaches a launch observer leaves the slot as it found it.
+
+    The slot (``gpuwm.core.launch_observer.OBSERVER``) is process-global.  A
+    test that attached an observer (a regional tape, a limiter counter) and
+    did not detach it left it attached for every later test in the same
+    worker: on the 3.0.11 stage 1, ``GPUWM_THOMPSON_F32=1`` was then refused
+    "while a launch observer is attached" and the loaders handed back watched
+    kernels where the next file asserted plain ones -- reds that only came in
+    file order, never alone.  The slot is emptied, and the loaders' handle
+    caches with it, only when it was empty before the test.
+    """
+
+    from gpuwm.core import launch_observer
+
+    before = launch_observer.OBSERVER
+    yield
+    if before is None and launch_observer.OBSERVER is not None:
+        from gpuwm.ad.observer import detach
+        detach()
+
+
+@pytest.fixture(autouse=True)
+def _seam_handler_slot_left_as_found():
+    """A test that attaches a seam handler leaves the slot as it found it.
+
+    ``gpuwm.core.ad_seams.HANDLER`` is process-global like the launch
+    observer slot above.  A regional adjoint test that left its seam
+    dispatch attached made every later seam test in the worker fail
+    ("a seam handler is already attached"; the slot read as not empty):
+    3.0.11 stage-1 reds that came only in file order.
+    """
+
+    from gpuwm.core import ad_seams
+
+    before = ad_seams.HANDLER
+    yield
+    if before is None and ad_seams.HANDLER is not None:
+        ad_seams.detach()
 
 
 @pytest.fixture(autouse=True)

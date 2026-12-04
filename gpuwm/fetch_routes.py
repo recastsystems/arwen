@@ -147,7 +147,9 @@ ROUTE_TABLE_SHA256 = (
     # says keep_alive, concurrent 10 and a 429/503 throttle row, and its
     # widening samples files of 0.5 MB and more (was 1 MB).
     # 3.0.8: the ICON kept-alive rung's "why" names no machine (the shipped-files scan refused its host words).
-    "d2a0181372b301c444131ec275a22e2fd5ce84f8dca5d5f8d150a34a32cc5054"
+    # Moved by 3.0.11: nam218's two publication eras (the archive's 2017-03-21 12Z
+    # file-name change), the later one refused by name.
+    "0fb974c75946340eeeed6629bdd8a5d136f8e8076a3520c16293c726f5311ffc"
 )
 
 #: Sources whose acquisition predates the route table and keeps its own
@@ -168,6 +170,10 @@ PATH_TOKENS = frozenset({
     "YYYY", "MM", "DD", "HH", "YYYYMMDD", "YYYYMMDDHH", "YYYYMMDDHHMMSS",
     "F", "FF", "FFF", "MEMBER", "FIELD", "field_lower", "FIELD_UPPER",
     "leveltype", "LEVEL", "LEVEL_SUFFIX", "RLEVEL", "RLEVEL_PATH",
+    # The VALID time (cycle + lead): an analysis series (NAM 218, RUC,
+    # NARR) names each object by the time it is valid at, not by a lead
+    # of one run, so a window of analyses is one route row too.
+    "VYYYY", "VMM", "VDD", "VHH", "VYYYYMMDD", "VYYYYMMDDHH",
 })
 
 _TOKEN_RE = re.compile(r"\{([A-Za-z_]+)\}")
@@ -255,6 +261,11 @@ class FileRow:
     #: and the planner refuses two objects of one plan rendering the same
     #: name.  None keeps the key's basename, which every other route uses.
     local: str | None = None
+    #: The member of this object (a plain tar archive) that one valid time
+    #: is composed from, as a path template (``merged_AWIP32.{VYYYYMMDDHH}``
+    #: for NARR, whose archive keeps one tar per day).  None: the whole
+    #: object is the part, which every other route uses.
+    member: str | None = None
 
 
 @dataclass(frozen=True)
@@ -474,6 +485,7 @@ def _file_row(raw: Mapping[str, object]) -> FileRow:
         idx_sidecar=(str(raw["idx_sidecar"]) if raw.get("idx_sidecar")
                      else None),
         magic=str(raw.get("magic", "GRIB")),
+        member=(None if raw.get("member") is None else str(raw["member"])),
         member_index=(MappingProxyType(dict(raw["member_index"]))
                       if raw.get("member_index") else None),
         index_suffix_replaces=(str(raw["index_suffix_replaces"])
@@ -1431,6 +1443,15 @@ def planning_cycles(route: Route) -> tuple[datetime, ...]:
         # cycle (source_adapters.source_for_cycle), which begins in 2017, so
         # every `gefs` request with cycle "latest" was priced as refused.
         floor = _publication_redirect_floor(route.source_id)
+        # A closed archive whose hosts each hold a window of cycles (the
+        # RRFS v1 public retrospectives) holds no 2001 cycle: the stand-in
+        # sits in the newest window, or every `latest` and budget request
+        # was priced as the empty-ladder refusal.
+        windows = [rung.cycle_window
+                   for rung in fetch_endpoints.ladder(route.source_id)]
+        if windows and all(window is not None for window in windows):
+            floor = max(floor, max(datetime.strptime(window[0], "%Y-%m-%dT%H")
+                                   for window in windows))
         stand_ins = []
         for hour in route.cycle_hours:
             cycle = max(datetime(2001, 1, 1), floor).replace(
@@ -1858,6 +1879,8 @@ class PlannedObject:
 class ComposePart:
     role: str
     relpath: str
+    #: The archive member this part is, or None for the whole object.
+    member: str | None = None
 
 
 @dataclass(frozen=True)
@@ -1931,6 +1954,18 @@ def _cycle_context(cycle: datetime) -> dict[str, str]:
         "HH": f"{cycle:%H}", "YYYYMMDD": f"{cycle:%Y%m%d}",
         "YYYYMMDDHH": f"{cycle:%Y%m%d%H}",
         "YYYYMMDDHHMMSS": f"{cycle:%Y%m%d%H}0000",
+    }
+
+
+def _lead_context(cycle: datetime, lead: int) -> dict[str, str]:
+    """The tokens one lead adds: its lead hour and its valid time."""
+
+    valid = cycle + timedelta(hours=int(lead))
+    return {
+        "F": str(lead), "FF": f"{lead:02d}", "FFF": f"{lead:03d}",
+        "VYYYY": f"{valid:%Y}", "VMM": f"{valid:%m}", "VDD": f"{valid:%d}",
+        "VHH": f"{valid:%H}", "VYYYYMMDD": f"{valid:%Y%m%d}",
+        "VYYYYMMDDHH": f"{valid:%Y%m%d%H}",
     }
 
 
@@ -2114,6 +2149,19 @@ def resolve_request(source: str, *, cycle: datetime, hours: int,
     if host is not None:
         route.host(host)          # refuses in the route's own words
     ladder = endpoint_ladder(route, cycle, host=host, now=now)
+    if not ladder:
+        # A closed archive whose hosts each hold a window of cycles (the
+        # RRFS retrospectives' three seasons): a cycle outside every window
+        # is held by no host.  It used to stop on an IndexError here.
+        held = "; ".join(
+            f"{rung.name} {rung.cycle_window[0]}Z to {rung.cycle_window[1]}Z"
+            for rung in fetch_endpoints.ladder(route.source_id)
+            if rung.cycle_window is not None)
+        raise ValueError(
+            f"--source {route.source_id} --cycle {cycle:%Y-%m-%dT%H}: no host "
+            f"of this source holds that cycle."
+            + (f" The hosts hold (end exclusive): {held}." if held else "")
+            + (f" {route.host_note}" if route.host_note else ""))
     chosen = ladder[0]
     member_name, member_token = resolve_member(route, member)
     member_ordinal = None
@@ -2145,17 +2193,25 @@ def resolve_request(source: str, *, cycle: datetime, hours: int,
     #: must never share a local path (:attr:`FileRow.local`).
     local_names: dict[str, str] = {}
 
+    shared_relpaths: dict[object, str] = {}
+    member_of = {row.role: row.member for row in files if row.member is not None}
+
     def emit(row: FileRow, lead: int | None) -> None:
         if lead is not None and (lead < row.lead_min or (row.lead_max is not None and lead > row.lead_max)):
             return
         lead_context = dict(context)
         if lead is not None:
-            lead_context.update({
-                "F": str(lead), "FF": f"{lead:02d}", "FFF": f"{lead:03d}"})
+            lead_context.update(_lead_context(cycle, lead))
         for entry in (_axis_entries(route, row.axis) if row.axis else ({},)):
             key = _render(row.path, {**lead_context, **entry})
             identity = (key, lead) if row.member_index and row.member_index.get("format") == "wgrib2" else key
             if identity in seen:
+                # One object, several valid times (a day's archive): each
+                # lead that names it composes from its own member.
+                if row.member is not None and lead is not None:
+                    shared = shared_relpaths.get(identity)
+                    if shared is not None:
+                        by_role.setdefault(row.role, []).append((lead, shared))
                 continue
             seen.add(identity)
             local = (_render(row.local, {**lead_context, **entry})
@@ -2186,6 +2242,7 @@ def resolve_request(source: str, *, cycle: datetime, hours: int,
                 index_key=index_key, record_index=row.record_index))
             by_role.setdefault(row.role, []).append(
                 (lead if lead is not None else -1, relpath))
+            shared_relpaths[identity] = relpath
 
     # Lead-major, so the pool's in-order admitted prefix is a contiguous
     # run of COMPLETE valid times: an interrupted fetch leaves a series a
@@ -2218,17 +2275,18 @@ def resolve_request(source: str, *, cycle: datetime, hours: int,
     compose: list[ComposeStep] = []
     for row in route.compose:
         for lead in leads:
+            lead_context = dict(context)
+            lead_context.update(_lead_context(cycle, lead))
             parts = tuple(
-                ComposePart(role=role, relpath=relpath)
+                ComposePart(role=role, relpath=relpath,
+                            member=(_render(member_of[role], lead_context)
+                                    if role in member_of else None))
                 for role in row.roles
                 for entry_lead, relpath in by_role.get(role, ())
                 if (entry_lead == lead and role not in step0_roles)
                 or (role in step0_roles and lead == leads[0]))
             if not parts:
                 continue
-            lead_context = dict(context)
-            lead_context.update({
-                "F": str(lead), "FF": f"{lead:02d}", "FFF": f"{lead:03d}"})
             compose.append(ComposeStep(
                 kind=row.kind, name=_render(row.name, lead_context),
                 primary=row.primary, lead=lead, parts=parts))
@@ -3083,6 +3141,7 @@ def run_plan(plan: FetchPlan, *, out: Path, force: bool = False,
     admitted: list[dict] = []
     composed_so_far: list[dict] = []
     remaining: dict[int, int] = {}
+    jobless_done: set[int] = set()
     for group in groups:
         remaining[group] = remaining.get(group, 0) + 1
 
@@ -3108,6 +3167,26 @@ def run_plan(plan: FetchPlan, *, out: Path, force: bool = False,
         _write_sha256sums(out, admitted, composed_so_far)
         on_lead(group, [item for item, owner in zip(admitted, groups)
                         if owner == group], composed_now)
+        # A valid time with no object of its own, read from an archive an
+        # earlier lead fetched (NARR: one tar per day), is composed as soon
+        # as every archive it reads has landed.
+        landed = {obj.relpath for obj, owner in zip(plan.objects, groups)
+                  if not remaining.get(owner)}
+        for lead in sorted({step.lead for step in plan.compose} - set(remaining)):
+            if lead in jobless_done:
+                continue
+            steps = tuple(step for step in plan.compose if step.lead == lead)
+            if not all(part.relpath in landed for step in steps for part in step.parts):
+                continue
+            jobless_done.add(lead)
+            composed_lead = _run_compose(_replace(plan, compose=steps), out,
+                                         progress=progress)
+            composed_so_far.extend(composed_lead)
+            _write_route_manifest(out, _plan_manifest(
+                plan, list(admitted), list(composed_so_far), None,
+                complete=False))
+            _write_sha256sums(out, admitted, composed_so_far)
+            on_lead(lead, [], composed_lead)
 
     try:
         entries, receipt = fetch_pool.run_transfers(
@@ -3213,6 +3292,32 @@ def _endpoint_receipt(plan: FetchPlan,
     }
 
 
+def _part_bytes(out: Path, part: ComposePart) -> bytes:
+    """A compose part's bytes: the whole object, or its named archive member.
+
+    The archive is a plain tar (NARR's day files); the member is read in
+    place, nothing is unpacked beside it.  A member the archive does not
+    hold is refused by name: the archive is the wrong day or incomplete.
+    """
+
+    path = out / part.relpath
+    if part.member is None:
+        return path.read_bytes()
+    import tarfile
+    with tarfile.open(path, mode="r:") as archive:
+        try:
+            info = archive.getmember(part.member)
+        except KeyError:
+            raise ValueError(
+                f"{part.relpath} holds no member {part.member!r}; the archive "
+                "is not the day this valid time needs, or it is incomplete"
+            ) from None
+        handle = archive.extractfile(info)
+        if handle is None:
+            raise ValueError(f"{part.relpath}: member {part.member!r} is not a file")
+        return handle.read()
+
+
 def _composed_already(dest: Path, out: Path, parts) -> tuple[str, int] | None:
     """``(sha256, bytes)`` when ``dest`` already holds exactly the parts' concatenation, else None."""
 
@@ -3222,7 +3327,7 @@ def _composed_already(dest: Path, out: Path, parts) -> tuple[str, int] | None:
         want = hashlib.sha256()
         size = 0
         for part in parts:
-            data = (out / part.relpath).read_bytes()
+            data = _part_bytes(out, part)
             want.update(data)
             size += len(data)
         if dest.stat().st_size != size:
@@ -3234,6 +3339,10 @@ def _composed_already(dest: Path, out: Path, parts) -> tuple[str, int] | None:
     except OSError:
         return None
     return (want.hexdigest(), size) if have.hexdigest() == want.hexdigest() else None
+
+
+def _part_name(part: ComposePart) -> str:
+    return part.relpath if part.member is None else f"{part.relpath}#{part.member}"
 
 
 def _run_compose(plan: FetchPlan, out: Path, *, progress=print) -> list[dict]:
@@ -3262,14 +3371,14 @@ def _run_compose(plan: FetchPlan, out: Path, *, progress=print) -> list[dict]:
             composed.append({
                 "name": step.name, "bytes": already[1],
                 "sha256": already[0], "lead": step.lead,
-                "parts": [part.relpath for part in step.parts]})
+                "parts": [_part_name(part) for part in step.parts]})
             continue
         digest = hashlib.sha256()
         written = 0
         temporary = dest.with_name(dest.name + ".composing")
         with temporary.open("wb") as handle:
             for part in step.parts:
-                data = (out / part.relpath).read_bytes()
+                data = _part_bytes(out, part)
                 handle.write(data)
                 digest.update(data)
                 written += len(data)
@@ -3278,7 +3387,7 @@ def _run_compose(plan: FetchPlan, out: Path, *, progress=print) -> list[dict]:
         composed.append({
             "name": step.name, "bytes": written,
             "sha256": digest.hexdigest(), "lead": step.lead,
-            "parts": [part.relpath for part in step.parts]})
+            "parts": [_part_name(part) for part in step.parts]})
     if composed:
         progress(f"fetch {plan.source_id}: composed {len(composed)} valid "
                  f"time{'' if len(composed) == 1 else 's'} from "

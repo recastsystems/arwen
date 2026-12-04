@@ -1010,9 +1010,14 @@ class NestCoupler:
                 if source.owner is None:
                     from gpuwm.core.nest_round_trip import couple_round_trip
                     couple_round_trip(source.state, config)
+                elif source._ranked is not None:
+                    source._ranked.couple_round_trip(has_msf=source.array("has_msf"))
                 else:
-                    couple_round_trip_canonical(source, config,
+                    writable = NestWindowSource(source.state)
+                    couple_round_trip_canonical(writable, config,
                         chunk_shape=self._transaction_chunk_shape())
+                    self.force_sync_bytes += (writable.host_to_device_bytes
+                                              + writable.device_to_host_bytes)
         if wrf_exact and not bounded_operands:
             # med_force_domain couples both domains in place and uncouples
             # them after the interpolation; strict mode leaves the same
@@ -1021,17 +1026,22 @@ class NestCoupler:
             couple_round_trip(node.state, run)
             couple_round_trip(parent.state, parent.cfg.run)
 
-        if bounded_operands:
-            self.force_sync_bytes += (parent_source.host_to_device_bytes
-                + parent_source.device_to_host_bytes + child_source.host_to_device_bytes
-                + child_source.device_to_host_bytes)
-
         if self.inflow_perturbation is not None:
             # After bdy_interp1 has written every rolling table and
             # before the metadata attach: the theta VALUE tables gain
             # the registered relax-zone increment, in their own coupled
             # units, and nothing else is touched.
-            self.inflow_perturbation.apply_at_force(node, fields)
+            if bounded_operands:
+                self.inflow_perturbation.apply_at_force(
+                    node, fields, child_source=child_source,
+                    parent_source=parent_source)
+            else:
+                self.inflow_perturbation.apply_at_force(node, fields)
+
+        if bounded_operands:
+            self.force_sync_bytes += (parent_source.host_to_device_bytes
+                + parent_source.device_to_host_bytes + child_source.host_to_device_bytes
+                + child_source.device_to_host_bytes)
 
         attach_nest_boundaries(
             node.state, fields, clock=node.clock,

@@ -1,0 +1,62 @@
+# Restarts: what a checkpoint keeps, and what may change
+
+A run with `restart_interval_s` set writes a checkpoint
+(`gpuwmrst_d<NN>_<time>__<id>.npz`) for every domain at that interval.
+`gpuwm run CONFIG --restart <d01 checkpoint>` (or `gpuwm resume CONFIG`)
+continues from it. This page says what may change at that point and what
+may not.
+
+## May change at a restart
+
+| Setting | Where | Effect |
+|---|---|---|
+| `run_seconds` | `[experiment]` | the run goes on to the new end |
+| `history_interval_s` | each `[[domain]]` | history frames are written at the new cadence from the restart on |
+| `history_begin_s`, `history_end_s` | each `[[domain]]` | the window of time that reaches the history files |
+| `output = { ... }` (preset, `history_vars`, `history_drop`) | each `[[domain]]` | which fields the history files hold; a full run may continue trimmed and back |
+| `restart_interval_s` | `[shared]` or a domain | checkpoints keep being written, at the new cadence |
+| output-only diagnostics (`nwp_diagnostics`, `uh_layers`, HAILCAST and the others named in the refusal) | run settings | diagnostics on or off; the model state is not touched |
+| `[tiles]` | `[tiles]` | a domain may continue resident or streamed |
+
+So a run that writes 5-minute output and hourly checkpoints keeps doing
+both after a restart with the same configuration, and a restart may ask
+for more fields (for example `output = { preset = "severe" }` for a full
+3-D frame) or a different cadence.
+
+These rules are in the engine: `CONFIG_RUN_LENGTH_FIELDS` in
+`gpuwm/io/restart.py`, and `RESTART_TOLERATED_RUN_FIELDS`,
+`RESTART_TOLERATED_DOMAIN_FIELDS` and the dropped `output` table in
+`gpuwm/core/model.py`. `tests/test_restart_time_step_rule.py` holds them.
+
+## May not change: everything else, the time step included
+
+Geometry, physics, nesting, the prepared inputs and the time step (`dt`)
+must be those of the run that wrote the checkpoint. A changed setting is
+refused before anything is restored, and the refusal names each one.
+
+**Why the time step is pinned.** On a fixed step, the resumed run counts
+the steps already taken as (time since start) / (step). That count drives
+the physics schedule (radiation, cumulus and the other every-N-steps
+calls), so with a different step it would count steps that were never
+taken. The saved state was also made by the old step's acoustic substeps
+and boundary timing. No continued run with a changed step has been checked
+for stability and correctness, so the engine refuses it and says why.
+
+**What to do instead:**
+
+1. Keep the checkpoint's step, and change only what the table above
+   allows.
+2. Start a new run from the beginning with the new step.
+3. For a nest, run it alone from its parent's saved history or checkpoint
+   with the step you want: `gpuwm downscale` (DOWNSCALE.md).
+4. If a run should be free to change its step, choose the adaptive clock
+   when the run starts (`use_adaptive_time_step = true`). Its checkpoints
+   store the real step count and the step it had reached, and its
+   controller settings (target CFL, step limits) may be changed at a
+   restart; the change is reported in the log.
+
+## Disk
+
+Each checkpoint holds the whole state of its domain, so a large domain
+writes large checkpoints. Delete older checkpoints you will not resume
+from while the run goes on; the engine never deletes them for you.

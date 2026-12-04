@@ -4232,8 +4232,12 @@ def initialize_real(snapshot: HorizontalSnapshot, cfg: RunConfig,
                     landmask=None,
                     boundary_species=(),
                     column_block_rows=None,
-                    receipt_joins=None) -> RealInitResult:
-    """Construct a moist, discretely hydrostatic :class:`DomainState`.
+                    receipt_joins=None,
+                    experimental_dry=False) -> RealInitResult:
+    """Construct a discretely hydrostatic :class:`DomainState`.
+
+    The experimental dry route uses a pressure-level analysis's temperature,
+    pressure and wind with zero water loading and the dry equation of state.
 
     ``receipt_joins``, a list, defers the hydrometeor disposition receipt's
     join to the caller: its slot is reserved in ``hydrometeor_initialization``
@@ -4438,8 +4442,12 @@ def initialize_real(snapshot: HorizontalSnapshot, cfg: RunConfig,
 
     if not isinstance(sfcp_to_sfcp, (bool, np.bool_)):
         raise TypeError("sfcp_to_sfcp must be a boolean")
-    if not cfg.moist:
+    dry = not cfg.moist
+    if dry and not experimental_dry:
         raise ValueError("real initialization requires cfg.moist=True")
+    if dry and (route_name != "cpu" or cfg.mp_physics or cfg.use_theta_m):
+        raise ValueError("experimental dry real initialization requires CPU preprocessing, "
+                         "mp_physics=0 and use_theta_m=0")
     # THE ANALYZED NUMBER INVENTORY IS RESOLVED HERE, before the mp=28
     # floor below, because the floor's question depends on the answer: an
     # analysis carrying its own QNWFA/QNIFA pair opens no climatology, so
@@ -4557,7 +4565,7 @@ def initialize_real(snapshot: HorizontalSnapshot, cfg: RunConfig,
         use_sh_qv = getattr(snapshot, "specific_humidity_authority", False)
     if not isinstance(use_sh_qv, (bool, np.bool_)):
         raise TypeError("use_sh_qv must be boolean")
-    use_sh_qv = bool(use_sh_qv)
+    use_sh_qv = bool(use_sh_qv) and not dry
     if analyzed_species is None:
         analyzed_species = getattr(snapshot, "analyzed_species", None)
     # Every host column helper below splits its arrays into contiguous
@@ -4608,7 +4616,7 @@ def initialize_real(snapshot: HorizontalSnapshot, cfg: RunConfig,
         raise ValueError("analyzed_surface_fields must list distinct declared analyzed mass fields")
     supplied_mass_surfaces = tuple(name for name in decoded_species if name in analyzed_surface_fields)
     if has_specific_humidity:
-        if cfg.mp_physics == 0 and analyzed_species is None:
+        if not dry and cfg.mp_physics == 0 and analyzed_species is None:
             raise ValueError(
                 "native HRRR preparation with mp_physics=0 is refused: "
                 "the MP-off state cannot faithfully retain analyzed "
@@ -4833,11 +4841,12 @@ def initialize_real(snapshot: HorizontalSnapshot, cfg: RunConfig,
     if blocked:
         if has_specific_humidity:
             first_column = _host(fields["PRES"][:, 0:1, 0:1])
-            surface_level = _flag_sh_surface_level(
-                fields["Q2"], first_column, flag_sh_surface_fallback)
-            surface_specific_whole = (
-                np.asarray(fields["Q2"], dtype=np.float64) if surface_level is None
-                else _host(fields["SPFH"][surface_level]).copy())
+            if not dry:
+                surface_level = _flag_sh_surface_level(
+                    fields["Q2"], first_column, flag_sh_surface_fallback)
+                surface_specific_whole = (
+                    np.asarray(fields["Q2"], dtype=np.float64) if surface_level is None
+                    else _host(fields["SPFH"][surface_level]).copy())
         else:
             first_column = np.broadcast_to(
                 np.asarray(snapshot.levels_hpa)[:, None, None] * 100.0,
@@ -4883,7 +4892,17 @@ def initialize_real(snapshot: HorizontalSnapshot, cfg: RunConfig,
         offsets = {"level_order": level_order, "row_offset": start} if blocked else {}
         out = {}
 
-        if has_specific_humidity:
+        if dry:
+            pressure = fields_b.get("PRES")
+            if pressure is None:
+                pressure = np.broadcast_to(
+                    np.asarray(snapshot.levels_hpa)[:, None, None] * 100.0,
+                    (nsource,) + block_shape).copy()
+            if not np.isfinite(pressure).all() or np.any(pressure <= 0.0):
+                raise ValueError("PRES must be finite and positive")
+            surface_qv = np.zeros(block_shape, dtype=np.float64)
+            source_qv = np.zeros_like(pressure)
+        elif has_specific_humidity:
             pressure = fields_b["PRES"]
             if not blocked and (
                     not np.isfinite(pressure).all() or np.any(pressure <= 0.0)):
@@ -4961,7 +4980,7 @@ def initialize_real(snapshot: HorizontalSnapshot, cfg: RunConfig,
         pressure = _ops._ordered_levels(pressure, order)
         source_temperature = _ops._ordered_levels(fields_b["TT"], order)
         source_qv = _ops._ordered_levels(source_qv, order)
-        if use_sh_qv:
+        if dry or use_sh_qv:
             source_rh = None
         elif has_specific_humidity:
             # module_initialize_real.F:1138-1167: FLAG_SH first converts the
@@ -4980,7 +4999,7 @@ def initialize_real(snapshot: HorizontalSnapshot, cfg: RunConfig,
         # the met-source dry surface pressure pd_gc(:,1,:) = p_gc(:,1,:) - intq
         # (integ_moist:7130), i.e. the ORIGINAL met PSFC minus the vapor column.
         surface_pd = fields_b["PSFC"] - intq
-        if use_sh_qv:
+        if dry or use_sh_qv:
             surface_rh = None
         elif has_specific_humidity:
             surface_rh = _ops._mixing_ratio_to_relative_humidity(
@@ -5040,7 +5059,9 @@ def initialize_real(snapshot: HorizontalSnapshot, cfg: RunConfig,
             plan_float32(source_temperature),
             plan_float32(fields_b["T2"]),
             interp_in_logp=True, extrap="temperature")
-        if use_sh_qv:
+        if dry:
+            rh = qv = None
+        elif use_sh_qv:
             qv = mass_vertical_plan.apply(
                 plan_float32(source_qv),
                 plan_float32(surface_qv),
@@ -5052,7 +5073,8 @@ def initialize_real(snapshot: HorizontalSnapshot, cfg: RunConfig,
                 plan_float32(surface_rh),
                 interp_in_logp=True, extrap="constant")
             qv = None
-        total_pressure = mass_vertical_plan.apply(
+        # With no water loading the dry pressure is also the total pressure.
+        total_pressure = dry_pressure if dry else mass_vertical_plan.apply(
             plan_float32(pressure),
             plan_float32(fields_b["PSFC"]),
             interp_in_logp=False, extrap="temperature")
@@ -5108,7 +5130,9 @@ def initialize_real(snapshot: HorizontalSnapshot, cfg: RunConfig,
             temperature_h, total_pressure_h,
             column_workers=column_workers)
         prognostic_qv_floor: dict[str, object] = {}
-        if use_sh_qv:
+        if dry:
+            qv_h = np.zeros_like(total_pressure_h)
+        elif use_sh_qv:
             qv_h = _setup(qv).astype(np.float64)
             if blocked:
                 _refuse_non_finite_prognostic_qv(qv_h, row_offset=start)
@@ -5291,13 +5315,13 @@ def initialize_real(snapshot: HorizontalSnapshot, cfg: RunConfig,
                                      hypsometric_opt=cfg.hypsometric_opt,
                                      column_workers=column_workers))
         base = _ops.upload_base(host_base) if device_route else host_base
-        if use_sh_qv:
+        if not dry and use_sh_qv:
             # WRF use_sh_qv retains the directly interpolated dry-air mixing
             # ratio while diagnosing the final moist-hydrostatic pressure.
             total_pressure_h = _ops._rebalance_moist_pressure(
                 total_pressure_h, moist_total(qv_h), dry_mass, base, coord,
                 column_workers=column_workers)
-        else:
+        elif not dry:
             # WRF diagnoses qv from interpolated RH, then recomputes a
             # hydrostatic pressure and diagnoses qv once more from that pressure.
             # Two passes make the q/pressure coupling converge below FP32 setup
@@ -5584,7 +5608,7 @@ def initialize_real(snapshot: HorizontalSnapshot, cfg: RunConfig,
                                      column_workers=column_workers),
             dtype=state_xp.float32)
         mark_timing("fp32_geopotential_split_and_upload")
-        if not (state_xp is host_numpy and _host_arrays.copy_float32(
+        if not dry and not (state_xp is host_numpy and _host_arrays.copy_float32(
                 state.qv, qv_h, workers=column_workers)):
             state.qv[...] = (plan_float32(qv_h) if device_route else
                              state_xp.asarray(qv_h, dtype=state_xp.float32))
@@ -5672,11 +5696,12 @@ def initialize_real(snapshot: HorizontalSnapshot, cfg: RunConfig,
                         column_workers=column_workers)[:, owned],
                     dtype=np.float32)
                 mark_timing("fp32_geopotential_split_and_upload")
-                qv_b = np.empty(columns["qv_h"].shape, dtype=np.float32)
-                if not _host_arrays.copy_float32(qv_b, columns["qv_h"], workers=column_workers):
-                    qv_b[...] = np.asarray(columns["qv_h"], dtype=np.float32)
-                state.qv[:, owned_start:owned_stop] = qv_b[:, owned]
-                del qv_b
+                if not dry:
+                    qv_b = np.empty(columns["qv_h"].shape, dtype=np.float32)
+                    if not _host_arrays.copy_float32(qv_b, columns["qv_h"], workers=column_workers):
+                        qv_b[...] = np.asarray(columns["qv_h"], dtype=np.float32)
+                    state.qv[:, owned_start:owned_stop] = qv_b[:, owned]
+                    del qv_b
                 for source_name, value in columns["hydrometeors"].items():
                     getattr(state, source_name.lower())[:, owned_start:owned_stop] = (
                         _host_float32(value[:, owned]))
@@ -5737,7 +5762,7 @@ def initialize_real(snapshot: HorizontalSnapshot, cfg: RunConfig,
             # at or below zero, as module_initialize_real.F:4840-4852 does.
             state.ni[...] = state_xp.float32(0.0)
             state.nr[...] = state_xp.float32(0.0)
-    else:
+    elif not dry:
         state.qc[...] = 0.0
         state.qr[...] = 0.0
     if analyzed_species is not None:
@@ -6409,7 +6434,7 @@ def initialize_real(snapshot: HorizontalSnapshot, cfg: RunConfig,
     # becomes Q2 in the physics driver, in wrfinput, and in the prepared
     # cache.  A no-op on the RH lane, whose _saturation_mixing_ratio
     # already returned nothing below this floor.
-    published_surface_qv, surface_qv_floor = (
+    published_surface_qv, surface_qv_floor = ((surface_qv, {}) if dry else
         _ops._floor_flag_sh_surface_mixing_ratio(surface_qv, fields["PSFC"]))
     # The native and preprocessing workers above free on their own threads
     # too; the next forcing time and the companion files start without it.
@@ -6498,7 +6523,7 @@ def hydrostatic_residual(result: RealInitResult) -> np.ndarray:
                       dtype=np.float32).astype(np.float64)
     dry_mass = _host(state.mub2d + state.mup)
     theta = _host(state.total_theta()) if getattr(state, "use_theta_m", 0) else _host(state.thb + state.thp)
-    qv = _host(state.qv)
+    qv = 0.0 if state.qv is None else _host(state.qv)
     pressure = np.asarray(result.total_pressure, dtype=np.float64)
     alpha = (c.RD * theta * (1.0 + c.RVOVRD * qv)
              * pm.power(pressure / c.P0, c.RCP) / pressure)

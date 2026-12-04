@@ -784,9 +784,20 @@ def require_matched_renderer(bridge, *, env_var: str | None = None,
     match = bridge_tree_match(bridge, env_var=env_var, prov=prov)
     refusal = renderer_bridge_refusal(bridge, env_var=env_var, prov=prov,
                                       match=match)
-    if refusal is not None:
-        raise ValueError(refusal)
+    if refusal is not None and str(match.bridge) not in _FOREIGN_NOTED:
+        # Refusal audit, 3 Dec 2026: the gate fired on the commit stamp, not on
+        # the catalog the breakage was about, and refused every render from a
+        # checkout with no local build.  The engine that runs is now named once
+        # and returned for the receipt; a product it does not draw is reported
+        # as skipped by the render itself.
+        _FOREIGN_NOTED.add(str(match.bridge))
+        import sys
+        first = refusal.splitlines()[0].replace("REFUSING: ", "", 1)
+        print(f"gpuwm: warning: {first}", file=sys.stderr, flush=True)
     return match
+
+
+_FOREIGN_NOTED: set = set()
 
 
 # ---------------------------------------------------------------------------

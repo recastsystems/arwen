@@ -133,7 +133,22 @@
    "measured": "Content-Length (HEAD) of every routed object of the 2026-10-28 12Z cycle: 151 state objects at PT000H (mean 1,744,149 B) and 151 at PT003H (mean 1,441,348 B), and the 2 analysis-invariant objects; read 2026-10-29"},
   {"source": "gem-rdps", "mode": "full-file",
    "objects": {"state": 423125, "analysis-invariant": 131817, "terrain": 301793},
-   "measured": "Content-Length (HEAD) of every routed object of the 2026-10-28 12Z PT000H lead: 174 state, 2 analysis-invariant and 1 terrain object; read 2026-10-29"}
+   "measured": "Content-Length (HEAD) of every routed object of the 2026-10-28 12Z PT000H lead: 174 state, 2 analysis-invariant and 1 terrain object; read 2026-10-29"},
+  {"source": "hrrr-ak", "mode": "full-file",
+   "objects": {"wrfprs": 132100000, "vegetation_surface": 600000},
+   "measured": "whole objects fetched from noaa-hrrr-bdp-pds on 2026-12-03 for the 2026-12-02 00Z cycle: wrfprs f00 to f06 122.8-132.0 MB (7 objects), the wrfsfc f00 vegetation donor 0.58 MB, larger kept"},
+  {"source": "nam", "mode": "full-file",
+   "objects": {"awphys": 63800000},
+   "measured": "whole awphys objects from noaa-nam-pds: fetched 2026-12-03 for 2021-12-10 18Z f00 to f12 every 3 h, 54.3-60.6 MB (5 objects); Content-Length of 2025-07-15 00Z f36 63.8 MB and 2026-11-03 06Z f84 62.2 MB read the same day, larger kept"},
+  {"source": "nam218", "mode": "full-file",
+   "objects": {"awphys00": 54300000},
+   "measured": "the 2012-03-02 12Z and 18Z analyses fetched from NCAR's d609000 on 2026-12-03 were 23.9-24.5 MB; the same awphys00 product in noaa-nam-pds at 2021-12-10 18Z was 54.3 MB, kept so later years are not priced low"},
+  {"source": "rrfs-public", "mode": "full-file",
+   "objects": {"prslev": 973800000},
+   "measured": "whole prslev objects fetched from noaa-rrfs-pds retro_output_final/spring on 2026-12-03 for 2024-05-06 18Z f000 to f006: 912.5-973.8 MB (7 objects), larger kept"},
+  {"source": "narr", "mode": "full-file",
+   "objects": {"day": 465900000, "fixed": 2800000},
+   "measured": "Content-Length read 2026-12-03 from NCAR's d608000 OSDF door: merged_AWIP32 day tars of 1979-01-01, 2012-03-02 and 2019-07-15 462.2-465.9 MB, FIXED/rr-fixed.grb 2.77 MB, larger kept"}
  ],
  "preparation": {
   "prepared:hrrr": {

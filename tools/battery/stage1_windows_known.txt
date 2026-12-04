@@ -1,0 +1,2 @@
+# Stage 1 tests that fail on the public Windows CPU job, one per line: node id | why it fails on Windows.
+# Each runs there as a strict expected failure (tools/battery/stage1_select.py); a fixed one fails the job until it leaves this list.

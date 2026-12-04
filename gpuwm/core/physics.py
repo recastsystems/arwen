@@ -92,6 +92,7 @@ from gpuwm.core.physics_inventory import (
     radiation_boundary_flux_names,
     _HMIX_K_DIAG_NAMES,
     hmix_k_diag_names,
+    inactive_les_tendency_components,
     microphysics_scratch_slots,
     physics_driver_required,
     physics_enabled,
@@ -1516,11 +1517,11 @@ def _validate_native_kf_result(
 def _held_zero_tendency_views(state, components):
     """One backing for structurally zero held components, never active rates.
 
-    Radiation has no momentum or moisture producer; held KF has no momentum
-    producer. Their consumers only read these arrays (expiry may clear zero
-    to zero). Keep the logical arrays for restart/streaming compatibility,
-    with contiguous prefixes of one zero backing. Active/composed tendencies
-    must never borrow this storage.
+    Radiation and held KF have components with no producer, and an inactive
+    LES PBL or cumulus stack has no producer at all. Consumers only read these
+    arrays (expiry may clear zero to zero). Keep the logical restart and
+    streaming arrays as contiguous prefixes of one zero backing. Active and
+    composed tendencies each keep their own storage.
     """
     nz, ny, nx = state.p.shape
     shapes = {name: ((nz, ny, nx + 1) if name == "ru" else
@@ -1564,23 +1565,20 @@ class PhysicsTendencies:
             ) -> "PhysicsTendencies":
         nz, ny, nx = state.p.shape
 
-        def scalar():
-            return cp.zeros((nz, ny, nx), dtype=DTYPE)
-
         unknown = set(optional_components) - {"rqr", "rqi", "rqs", "rw"}
         if unknown:
             raise ValueError(f"unknown optional tendency components {unknown}")
-        if set(shared_zero_components) - {"ru", "rv", "rqv", "rqc"}:
+        if set(shared_zero_components) - {"ru", "rv", "rtheta", "rqv", "rqc"}:
             raise ValueError("only structurally zero held components may share")
         shared = _held_zero_tendency_views(state, shared_zero_components)
         def zero(name, shape):
             return shared[name] if name in shared else cp.zeros(shape, dtype=DTYPE)
         result = cls(zero("ru", (nz, ny, nx + 1)),
-                     zero("rv", (nz, ny + 1, nx)), scalar(),
+                     zero("rv", (nz, ny + 1, nx)), zero("rtheta", (nz, ny, nx)),
                      zero("rqv", (nz, ny, nx)), zero("rqc", (nz, ny, nx)))
         for name in optional_components:
-            setattr(result, name, cp.zeros((nz + 1, ny, nx), dtype=DTYPE)
-                    if name == "rw" else scalar())
+            shape = (nz + 1, ny, nx) if name == "rw" else (nz, ny, nx)
+            setattr(result, name, cp.zeros(shape, dtype=DTYPE))
         return result
 
     def materialize(self, components: tuple[str, ...]) -> None:
@@ -2653,14 +2651,17 @@ class PhysicsDriver:
         pbl_initial_components = (
             composed_components if physics_reuses_pbl_composition(cfg)
             else pbl_components)
+        inactive_components = inactive_les_tendency_components(cfg)
         self.pbl_tendencies = PhysicsTendencies.zeros(
             state, optional_components=pbl_initial_components +
-            (("rw",) if cfg.bl_pbl_physics == SASE_PBL_SCHEME else ()))
+            (("rw",) if cfg.bl_pbl_physics == SASE_PBL_SCHEME else ()),
+            shared_zero_components=inactive_components)
         self.radiation_tendencies = PhysicsTendencies.zeros(
             state, shared_zero_components=("ru", "rv", "rqv", "rqc"))
         self.cumulus_tendencies = PhysicsTendencies.zeros(
             state, optional_components=cumulus_components,
-            shared_zero_components=(("ru", "rv") if cfg.cu_physics == 1 else ()))
+            shared_zero_components=(("ru", "rv") if cfg.cu_physics == 1
+                                    else inactive_components))
         self.shallow_tendencies = None
         # Rebuilt per-driver CUDA scratch; retained CAM state lives in fields.
         self._cam_workspace = None
@@ -7987,7 +7988,8 @@ class PhysicsDriver:
                 if self.sase_active:
                     self.call_counts["sase"] += 1
             else:
-                self.pbl_tendencies = PhysicsTendencies.zeros(state)
+                self.pbl_tendencies = PhysicsTendencies.zeros(
+                    state, shared_zero_components=inactive_les_tendency_components(cfg))
 
         # Ocean time follows each atmosphere step, independently of STEPBL.
         ocean = getattr(self, "ocean", None)

@@ -342,11 +342,11 @@ RESOLVED: dict[str, tuple[str, str]] = {
     # face cache moved both launchers 89 lines down; the registry now cites
     # :1579 and :1677.  Anchors unchanged.)
     # (3.0.9 opt-in speed fold: five lines added above both launchers; the
-    # registry now cites :1584 and :1682.  Anchors unchanged.)
-    "gpuwm/core/dycore.py:1584": (
+    # registry now cites :1585 and :1683 after the 3.0.11 refusal fold.  Anchors unchanged.)
+    "gpuwm/core/dycore.py:1585": (
         "gpuwm/core/dycore.py",
         "WRF v4.6.1 km_opt=2:"),
-    "gpuwm/core/dycore.py:1682": (
+    "gpuwm/core/dycore.py:1683": (
         "gpuwm/core/dycore.py",
         "WRF v4.6.1 km_opt=3:"),
 }

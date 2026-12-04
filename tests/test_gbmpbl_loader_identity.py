@@ -27,8 +27,13 @@ def test_shared_loader_is_pinned_after_qualified_port_merges():
     # replays read 0 differing words between the public 3.0.6 base f599e9f388 and the fold in all three families (source-extension.json).
     # Re-pinned at 3.0.9 (forward speed v2, opt-in): the loader gained the fast_libm switch, off by default;
     # the legacy word replays read 0 differing words between f599e9f388 and 14fdd50919 in all three families (source-extension.json).
+    # Re-pinned at 3.0.10 (Track 6 audit fixes; opt-in thompson_f32 unit, LES closure libm, binary32 sfclay rescue under fast libm): compile notices carry the manifest key, and an explicit
+    # fast_libm=True is refused under GPUWM_WRF_EXACT=1; module_source() of all 354 kernels/*.cu units is
+    # byte-identical to 7e598eb6da with the switch off.
+    # Re-pinned at 3.0.11 (the refusal removals let the loader lift its in-file limits): the legacy word
+    # replays read 0 differing words between 7e598eb6da and 8d60782023 in all three families (source-extension.json).
     root = Path(__file__).resolve().parents[1]
-    assert hashlib.sha256((root / "gpuwm/core/kernels/__init__.py").read_bytes()).hexdigest() == "4ed82a1b7863e604320b0a0f029165982ed2023875d206916ceca7e89c8eca36"
+    assert hashlib.sha256((root / "gpuwm/core/kernels/__init__.py").read_bytes()).hexdigest() == "90a19e6e5b741cf4a2e4bdac6fc733b8d289af4d093b1de555bd7f02f7635041"
 
 
 def test_fast_transcendentals_leave_the_strict_replay_image_unchanged(monkeypatch):

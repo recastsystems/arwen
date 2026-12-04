@@ -612,6 +612,43 @@ tests/test_prepared_trace_gas.py
 tests/test_runtime_store_initialization.py
 tests/test_slab_nest.py
 
+# 3.0.11: the requires_gpu cells of stage-1 files.  tests/conftest.py now
+# marks every requires_gpu test gpu.  Before, these card tests skipped on stage 1 (no card visible there)
+# and were deselected here (no marker): 37 tests in these six files ran on no gate (3.0.9 R5, 3 Dec 2026).
+# Their CPU cells stay on stage 1; test_advect_wrf_exact.py has none and left stage 1.
+tests/test_advect_wrf_exact.py
+tests/test_gwdo_kim_wrf480_parity.py
+tests/test_kernel_manifest.py
+tests/test_sfclayrev_wrf461_parity.py
+tests/test_urban_ucm_noahmp_wrf471_parity.py
+tests/test_urban_ucm_wrf471_parity.py
+
+# 3.0.11: requires_gpu files that were on no gate list at all.  With
+# requires_gpu now marking gpu they collect here; on a test host's R6 environment (RTX 5070 Ti, 3 Dec 2026)
+# these 20 files gave 207 passed, 6 skipped (per-card pins and strict-only arms) and one rotted tripwire,
+# repaired in the same change.  tests/test_ftz_receipt.py stays off until its table has a row for the
+# gate cards (its committed table does not reproduce on sm_120).
+tests/test_gbmpbl_wrf461_parity.py
+tests/test_gsl_drag_wrf461_column_oracle.py
+tests/test_interpolation_support.py
+tests/test_mskf_handoffs.py
+tests/test_mynn_noah_surface_identity.py
+tests/test_noahmp_device_wiring.py
+tests/test_noahmp_leaf_batches_cuda.py
+tests/test_noahmp_nest.py
+tests/test_noahmp_nested_lifecycle.py
+tests/test_noahmp_option_lifecycle.py
+tests/test_noahmp_sflx_pre_batch_cuda.py
+tests/test_noahmp_slab_libm.py
+tests/test_noahmp_vegeflux_cuda.py
+tests/test_p3_2cat_gpu.py
+tests/test_p3_wrf461_3mom_oracle_gpu.py
+tests/test_sbu_ylin_port.py
+tests/test_sfclayrev_wrf480_tofd_parity.py
+tests/test_smallstep_wrf_exact.py
+tests/test_surface_certified_identity.py
+tests/test_surface_moisture_diagnostic.py
+
 # ---------------------------------------------------------------------------
 # The cumulus reference family occupies shard 2 at the explicit marker.
 # Membership stays separate for reporting; both shards execute on the same

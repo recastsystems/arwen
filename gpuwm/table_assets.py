@@ -608,7 +608,7 @@ def _cleanup_interrupted(root: Path, asset: TableAsset) -> None:
 
     pattern = re.compile(r"^\." + re.escape(asset.filename)
                          + r"\.fetch-partial-(\d+)-[0-9a-f]{32}"
-                         + r"(?:\.encoded)?(?:\.part-(\d+)-\d+)?$")
+                         + r"(?:\.encoded)?(?:\.part-(\d+)-\d+|\.rwpart(?:\.json)?)?$")
     def alive(pid):
         if pid is None:
             return False
@@ -711,6 +711,10 @@ def _fetch_asset_from_url(root: Path, asset: TableAsset, url: str, *, compressio
                 counter.close()
                 temp.unlink(missing_ok=True)
                 encoded.unlink(missing_ok=True)
+                # This staging name is never used again, so the chunks a
+                # failed Rust transfer kept for a resume are dropped here.
+                for name in (temp.name + ".rwpart", temp.name + ".rwpart.json"):
+                    temp.with_name(name).unlink(missing_ok=True)
         _cleanup_interrupted(root, asset)
     return final
 

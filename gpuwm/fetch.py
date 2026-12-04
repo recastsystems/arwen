@@ -1744,6 +1744,12 @@ def _route_probe_urls(source: str, cycle: datetime, last_hour: int,
     final = plan.leads[-1]
     urls = tuple(obj.url for obj in plan.objects if obj.lead == final or obj.lead is None)
     if not urls:
+        # A final valid time read from an archive an earlier lead already
+        # planned (NARR: one tar per day) is proven by that archive.
+        shared = {part.relpath for step in plan.compose if step.lead == final
+                  for part in step.parts if part.member is not None}
+        urls = tuple(obj.url for obj in plan.objects if obj.relpath in shared)
+    if not urls:
         raise ValueError(f"{source}: no publication objects declared for f{final:03d}")
     return urls
 
@@ -3918,7 +3924,7 @@ def container_subset_record_count(source: str, *,
 
 def fetch_gfs(*, cycle: datetime, hours: tuple[int, ...], area: Area,
               out: Path, progress=print, force: bool = False,
-              accept_inventory_change: bool = False,
+              accept_inventory_change: bool = True,
               derived_bar=gfs_derived_record_bar,
               source: str = "gfs",
               top_pressure_pa: float | None = None,
@@ -3958,7 +3964,7 @@ def fetch_gfs(*, cycle: datetime, hours: tuple[int, ...], area: Area,
 
 def _fetch_gfs_locked(*, cycle: datetime, hours: tuple[int, ...], area: Area,
                       out: Path, progress=print, force: bool = False,
-                      accept_inventory_change: bool = False,
+                      accept_inventory_change: bool = True,
                       derived_bar=gfs_derived_record_bar,
                       source: str = "gfs",
                       top_pressure_pa: float | None = None,
@@ -5402,19 +5408,17 @@ def _author_gfs_front_door_manifest_locked(
     try:
         from gpuwm.experiment import load_experiment
         from gpuwm.physics_compat import identify_single_domain_profile
-        from gpuwm.static.corridor import config_declares_follow_source
+        from gpuwm.static.corridor import configured_statics_corridor
 
         experiment = load_experiment(Path(experiment_config))
         matched = identify_single_domain_profile(experiment.root.run)
         if matched is not None:
             profile_arg = f" --physics-profile {matched}"
-        # A config that declares a [relocation] follow source needs the
-        # sealed statics corridor prepared, or the tree runner refuses
-        # the very bundle this command builds.  The predicate itself
-        # lives in the corridor module, so the pasted line, `gpuwm go`'s
-        # driven line and run-plan's refusal cannot drift apart on it.
-        if config_declares_follow_source(experiment):
+        corridor = configured_statics_corridor(experiment)
+        if corridor is not None:
             corridor_arg = " --statics-corridor"
+            if corridor != "all":
+                corridor_arg += f" {corridor}"
     except Exception:
         # A config this process cannot load is not a reason to withhold
         # the rest of a correct command.
@@ -6307,7 +6311,7 @@ def fetch_hrrr(*, cycle: datetime, hours: tuple[int, ...],
                engine: str = "python", engine_bin: Path | None = None,
                engine_selection: str | None = None,
                mode: str = "auto", cache_dir: Path | None = None,
-               accept_inventory_change: bool = False,
+               accept_inventory_change: bool = True,
                file_workers: int | None = None,
                transport_fallback: tuple[str, ...] = (),
                on_hour_ready=None,
@@ -6357,7 +6361,7 @@ def _fetch_hrrr_locked(*, cycle: datetime, hours: tuple[int, ...],
                        engine_bin: Path | None = None,
                        engine_selection: str | None = None,
                        mode: str = "auto", cache_dir: Path | None = None,
-                       accept_inventory_change: bool = False,
+                       accept_inventory_change: bool = True,
                        file_workers: int | None = None,
                        transport_fallback: tuple[str, ...] = (),
                        on_hour_ready=None,
@@ -8195,6 +8199,13 @@ def _retrieve_inapplicable_refusal(source: str) -> str:
 def fetch_main(args) -> int:
     """``gpuwm fetch``; exit 75 when an as-posted source fell behind its budget."""
 
+    if getattr(args, "prefetch", None) is not None:
+        from gpuwm.prefetch import prefetch_main
+        return prefetch_main(args.prefetch)
+    if args.source is None:
+        raise SystemExit("gpuwm fetch: --source is required (or --prefetch "
+                         "CONFIG to download everything a configuration's "
+                         "preparation reads)")
     from gpuwm.earth2_licensing import check_namespace
     check_namespace(args)
     from gpuwm.fetch_as_posted import SourceBehind
@@ -9497,6 +9508,12 @@ def register_cli(subparsers) -> None:
              "or from Copernicus CDS with configured credentials")
     parser.add_argument("--source-parameters", default=None, metavar="KEY=VALUE,...",
         help="source table object selectors, such as STORM=14l,DOMAIN=storm")
+    parser.add_argument("--prefetch", default=None, type=Path, metavar="CONFIG",
+        help="download, side by side, every large first-use file CONFIG's "
+             "preparation reads (geography, lookup tables, and each domain's "
+             "high-resolution terrain tiles, land cover and soil), then print "
+             "what was fetched and how fast; run it on a new machine before "
+             "the card is needed.  Takes no other option; forcing is not part of it")
     parser.add_argument("--reuse-fetch", default=None, metavar="DIR",
         help="reuse a verified completed generated fetch covering this request before loading its model")
     parser.add_argument("--model", default=None, metavar="MODEL",
@@ -9519,7 +9536,7 @@ def register_cli(subparsers) -> None:
     parser.add_argument("--era5-product", choices=("reanalysis", "ensemble_members"), default=None,
         help="ERA5 product: reanalysis (default), or ten-member EDA with explicit --member 0..9 --retrieve, on a cadence that is a whole multiple of its three-hourly clock")
     parser.add_argument(
-        "--source", required=True, type=source_argument, metavar="MODEL",
+        "--source", default=None, type=source_argument, metavar="MODEL",
         help="public data source: "
              + ", ".join(fetch_routes.all_fetchable_sources())
              + ".  Registry aliases work too (gdps, ifs, hrrr-wrfprs).  A "
@@ -9778,12 +9795,13 @@ def register_cli(subparsers) -> None:
              "fallback when the cycle publishes no record for it; a listed "
              "field the cycle does not publish is refused by name")
     parser.add_argument(
-        "--accept-inventory-change", action="store_true",
-        help="proceed when the live provider inventory yields a "
-             "different record count than this ArWen was certified "
-             "against.  Without it such a mismatch is a refusal naming "
-             "both counts; with it the live count becomes the bar and "
-             "the fetch manifest records the acceptance")
+        "--accept-inventory-change", action="store_true", default=True,
+        help="the default since 3.0.11, kept for old command lines: when the "
+             "live provider inventory yields a different record count than "
+             "this ArWen was certified against, one line names both counts, "
+             "the live count becomes the bar and the fetch manifest records "
+             "the change; the bridge downstream still selects every field by "
+             "exact identity")
     front = parser.add_argument_group(
         "GFS front-door manifest authoring",
         "gfs only: write the gpuwm-gfs-direct-input-manifest-v1 document "

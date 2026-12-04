@@ -2701,9 +2701,11 @@ tests/test_hrrr_masked_aerosol_pair.py
 # latitudes/longitudes" while holding them.
 tests/test_metem_wif_grid.py
 
+# 3.0.11: requires_gpu implies the gpu marker (tests/conftest.py); the scratch-module check.
+tests/test_requires_gpu_marker.py
+
 # Selected-stack coverage; collection decides the CPU and GPU legs.
 tests/test_acoustic_adaptation.py
-tests/test_advect_wrf_exact.py
 tests/test_aerosol_fill_receipt.py
 tests/test_combo_sweep_generator.py
 tests/test_combo_sweep_round2_fixes.py
@@ -3454,3 +3456,22 @@ tests/test_rrtmgp_fwd_v2.py
 # 3.0.9: the record-and-replay adjoint and its long-window stabilisation (CPU tests).
 tests/test_ad_gfs_v17_record_replay.py
 tests/test_ad_gfs_v17_stabilize_cpu.py
+# REASON: GitHub issue #6 (Windows, HRRR fetch stopped on [WinError 5] when the
+# runtime-surface append renamed its copy over a soil file another handle held).
+tests/test_runtime_surface_windows_replace.py
+
+# REASON: GitHub issue #9 (a nest loop switched its 2 m temperature colour scale between
+# frames); held scales, the --scale option and RUSTWX_SCALES refusals. Three cases start the
+# real renderer and skip without rw_wrfbatch.
+tests/test_colour_scales.py
+# REASON: gpuwm go --dry-run on a split or nudged configuration fetched and prepared its
+# source; the dry-run tests block the network and the preparation.
+tests/test_nudging_config.py
+# REASON: GitHub issue #12 (SoilGrids WCS HTTP 400): the soil refusal names the cache folder,
+# the copied-folder route, --parent-terrain and enabled = false.
+tests/test_soilgrids_refusal_remedy.py
+# 3.0.11: gfs_v17 forward package (start clock, restore refusals, lid layers, start-build switch).
+tests/test_gfs_v17_start_clock.py
+tests/test_gfs_v17_restore_state_rejects.py
+tests/test_gfs_v17_lid.py
+tests/test_gfs_v17_start_fast_switch.py

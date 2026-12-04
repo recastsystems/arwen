@@ -785,6 +785,8 @@ pub fn declared_lambert_axes(
 fn declared_template(declaration: &GridDeclaration) -> Option<u16> {
     if declaration.is_lambert() {
         Some(30)
+    } else if declaration.is_polar() {
+        Some(20)
     } else if declaration.is_rotated() {
         Some(1)
     } else {
@@ -841,6 +843,65 @@ fn require_declared_rotated_grid(
     Ok(())
 }
 
+/// `require_declared_grid` for a declared polar-stereographic grid (GDT
+/// 3.20): every Section 3 number the declaration states, at 1e-6, and the
+/// projection centre on the pole of the declared true latitude.
+fn require_declared_polar_grid(
+    message: &Grib2Message,
+    index: usize,
+    declaration: &GridDeclaration,
+    source: &str,
+) -> Result<()> {
+    let parameters = declaration
+        .parameters
+        .as_ref()
+        .expect("polar declarations carry parameters");
+    let grid = &message.grid;
+    let mut mismatched: Vec<String> = Vec::new();
+    let mut compare_float = |key: &str, observed: f64, declared: f64| {
+        if (observed - declared).abs() > 1e-6 {
+            mismatched.push(format!("{key}: declared {declared}, observed {observed}"));
+        }
+    };
+    if !published_first_point(declaration, grid.lat1, grid.lon1) {
+        compare_float("lat1", grid.lat1, parameters.lat1);
+        compare_float("lon1", grid.lon1, parameters.lon1);
+    }
+    compare_float("dx_m", grid.dx, parameters.dx_m);
+    compare_float("dy_m", grid.dy, parameters.dy_m);
+    compare_float("lad", grid.lad, parameters.latin1);
+    compare_float("lov", grid.lov, parameters.lov);
+    if grid.nx as i64 != parameters.nx {
+        mismatched.push(format!("nx: declared {}, observed {}", parameters.nx, grid.nx));
+    }
+    if grid.ny as i64 != parameters.ny {
+        mismatched.push(format!("ny: declared {}, observed {}", parameters.ny, grid.ny));
+    }
+    if grid.shape_of_earth as i64 != parameters.shape_of_earth {
+        mismatched.push(format!(
+            "shape_of_earth: declared {}, observed {}",
+            parameters.shape_of_earth, grid.shape_of_earth
+        ));
+    }
+    let south = grid.projection_center_flag & 0x80 != 0;
+    if south != (parameters.latin1 < 0.0) {
+        mismatched.push(format!(
+            "projection centre: declared the {} pole, observed the {} pole",
+            if parameters.latin1 < 0.0 { "south" } else { "north" },
+            if south { "south" } else { "north" }
+        ));
+    }
+    if !mismatched.is_empty() {
+        mismatched.sort();
+        return Err(grid_mismatch(format!(
+            "GRIB2 field {index} in {source} is not on the declared \
+             polar_stereographic grid; {}",
+            mismatched.join("; ")
+        )));
+    }
+    Ok(())
+}
+
 /// `mapped_source._require_declared_grib2_grid`.
 fn require_declared_grid(
     message: &Grib2Message,
@@ -850,6 +911,10 @@ fn require_declared_grid(
 ) -> Result<()> {
     if declaration.is_rotated() {
         require_declared_rotated_grid(message, index, declaration, source)?;
+        return require_declared_wind_basis(message, index, declaration, source);
+    }
+    if declaration.is_polar() {
+        require_declared_polar_grid(message, index, declaration, source)?;
         return require_declared_wind_basis(message, index, declaration, source);
     }
     let parameters = declaration

@@ -1,9 +1,14 @@
-//! `rw_rrfs_upp`: RRFS v2's downstream GRIB2 (the UPP field set of
-//! rrfs_mpas_postcntrl_L60, in prslev / natlev / testbed files) from
-//! WRF-shaped frames on the output grid (MPASSIT layout).
+//! `rw_rrfs_upp`: RRFS v2's GRIB2 field set (prslev / natlev / testbed
+//! files) from WRF-shaped frames on the output grid (MPASSIT layout).
 //!
 //! usage: rw_rrfs_upp --out DIR [--dt SECONDS] [--bits N] [--post-device gpu|auto|cpu]
-//!                    [--prefix NAME] [--bucket-seconds S] --frames F1 [F2 ...]
+//!                    [--prefix NAME] [--bucket-seconds S] [--profile-json FILE]
+//!                    [--file-name PATTERN] --frames F1 [F2 ...]
+//!
+//! `--profile-json` replaces the built-in RRFS field set with one read at run
+//! time (same schema; NAM's awphys set is one); `--file-name` writes every
+//! message of a frame, in profile order, to one file
+//! (`nam.t{HH}z.awphys{FF}.tm00.grib2`).
 //!
 //! Frames are processed in the order given (bucket fields difference
 //! consecutive frames); each frame uses every core and the GPU.  A manifest
@@ -20,7 +25,10 @@ fn main() {
         bits: 16,
         post_device: "gpu".into(),
         prefix: "hexrrfs".into(),
+        profile_json: None,
+        file_name: None,
     };
+    let mut print_profile = false;
     let mut frames: Vec<std::path::PathBuf> = Vec::new();
     let mut args = std::env::args().skip(1).peekable();
     while let Some(a) = args.next() {
@@ -32,21 +40,34 @@ fn main() {
             "--post-device" => opts.post_device = val(),
             "--prefix" => opts.prefix = val(),
             "--bucket-seconds" => opts.bucket_seconds = val().parse().expect("--bucket-seconds"),
+            "--profile-json" => opts.profile_json = Some(val().into()),
+            "--file-name" => opts.file_name = Some(val()),
             "--frames" => {
                 while let Some(n) = args.peek() {
                     if n.starts_with("--") { break; }
                     frames.push(args.next().unwrap().into());
                 }
             }
-            "--profile" => {
-                // Print the field set and exit.
-                for f in rrfs_upp::profile() {
-                    println!("{}\t{}\t{}.{}.{}\t{}\t{:?}", f.datset, f.shortname, f.discipline, f.category, f.number, f.level_type, f.levels);
-                }
+            "--profile" => print_profile = true,
+            // the profile features this build reads (woof-nam checks before a nest product run): two-field U/V
+            // messages (pair_next), the output-grid mask (mask_carrier), conformal ABSV and the NAM nest arms
+            "--capabilities" => {
+                println!("pair_next mask_carrier absv_conformal nam_hiresf_1 nam_inventory_1");
                 return;
             }
             other => { eprintln!("unknown flag {other}"); std::process::exit(2) }
         }
+    }
+    let prof = match rrfs_upp::load_profile(opts.profile_json.as_deref()) {
+        Ok(p) => p,
+        Err(e) => { eprintln!("{e}"); std::process::exit(2) }
+    };
+    if print_profile {
+        // Print the field set and exit.
+        for f in &prof.fields {
+            println!("{}\t{}\t{}.{}.{}\t{}\t{:?}", f.datset, f.shortname, f.discipline, f.category, f.number, f.level_type, f.levels);
+        }
+        return;
     }
     if frames.is_empty() {
         eprintln!("--frames is required");
@@ -62,7 +83,7 @@ fn main() {
     let mut records = Vec::new();
     let t0 = std::time::Instant::now();
     for f in &frames {
-        match rrfs_upp::export_frame(f, &opts, &mut devices, &gpu, &mut carry) {
+        match rrfs_upp::export_frame(f, &opts, &mut devices, Some(&gpu), &mut carry) {
             Ok(r) => {
                 println!("{}", serde_json::json!({"event": "frame", "source": f.display().to_string(), "seconds": r["seconds"], "files": r["files"]}));
                 records.push(r);
@@ -70,7 +91,7 @@ fn main() {
             Err(e) => { eprintln!("{}: {e}", f.display()); std::process::exit(1) }
         }
     }
-    let manifest = serde_json::json!({"profile": rrfs_upp::PROFILE, "frames": records, "seconds": t0.elapsed().as_secs_f64()});
+    let manifest = serde_json::json!({"profile": prof.name, "frames": records, "seconds": t0.elapsed().as_secs_f64()});
     std::fs::write(opts.out.join("rrfs-upp-manifest.json"), serde_json::to_string_pretty(&manifest).unwrap()).expect("write manifest");
 }
 

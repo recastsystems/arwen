@@ -942,12 +942,14 @@ class StoreFrame:
                        **{row: (key, "fields/xland", "fields/lakemask")
                           for row, key in _OCEAN_DIAGNOSTIC_ROWS.items()}}
 
-    def store_keys(self) -> tuple[str, ...]:
+    def store_keys(self, *, temperature_snapshot=False) -> tuple[str, ...]:
         """Every store member :meth:`fields` reads, in frame order."""
         keys = []
         for name in self.plan.order:
             kind = self.plan.source[name]
-            if kind == SOURCE_CARRIER:
+            if name == "T" and temperature_snapshot:
+                keys.append("scratch/wrf_history_t")
+            elif kind == SOURCE_CARRIER:
                 keys.append(self.plan.origin[name])
             elif kind == SOURCE_DERIVED:
                 # An optional input (the lake mask) a run does not hold is not read.
@@ -979,7 +981,7 @@ class StoreFrame:
         np.copyto(dst, array)
         return dst
 
-    def fields(self) -> dict[str, np.ndarray]:
+    def fields(self, *, temperature_snapshot=False) -> dict[str, np.ndarray]:
         """The frame, in the device frame's field order.
 
         MUST be called at a sweep boundary.  ``run_tiled``'s ring mode has
@@ -993,7 +995,9 @@ class StoreFrame:
         out: dict[str, np.ndarray] = {}
         for name in plan.order:
             kind = plan.source[name]
-            if kind == SOURCE_CARRIER:
+            if name == "T" and temperature_snapshot:
+                out[name] = store["scratch/wrf_history_t"]
+            elif kind == SOURCE_CARRIER:
                 out[name] = self._carrier(name)
             elif kind == SOURCE_SETUP:
                 out[name] = self._statics[name]
@@ -1087,9 +1091,10 @@ class DeferredStoreFrame:
 
     deferred = True
 
-    def __init__(self, frame: StoreFrame, wait):
+    def __init__(self, frame: StoreFrame, wait, *, temperature_snapshot=False):
         self._frame = frame
         self._wait = wait
+        self._temperature_snapshot = temperature_snapshot
         self.names = tuple(n for n in frame.plan.order
                            if frame.plan.source[n] != SOURCE_DRIVER_DIAGNOSTIC)
         self.nbytes = frame.nbytes()
@@ -1102,6 +1107,8 @@ class DeferredStoreFrame:
         waited = self._wait()
         #: Seconds the writer thread waited for this frame's D2H download.
         self.wait_seconds = waited if isinstance(waited, (int, float)) else None
+        if self._temperature_snapshot:
+            return self._frame.fields(temperature_snapshot=True)
         return self._frame.fields()
 
 

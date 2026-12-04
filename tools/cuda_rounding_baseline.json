@@ -209,7 +209,7 @@
     "call_sha256": "1d0d937da06a6808c7ad9d4a73092f139cac04cc62f0dbea598ed7d7a0a44802",
     "constructor": "RawModule",
     "factory": "__post_init__",
-    "factory_sha256": "a1939da36cff5b04f11455c11c96f2f40e9e37b2eb48b9af9b29642b49959814",
+    "factory_sha256": "109ecaff5d0beed8d8e06ea318d6de3a9fe181782f93fcdc1f03f9ae61d61abd",
     "file": "gpuwm/ad/gfs_v17/radiation/twin.py",
     "status": "unresolved"
    },
@@ -393,7 +393,7 @@
     "call_sha256": "37881c729e420089c69ce148522a221aa377f85c9859b3682246bf6d9b7d85ed",
     "constructor": "RawModule",
     "factory": "_load_keps_register_limited",
-    "factory_sha256": "39d9acf1b25f101ccccd341c45b28a4eac2e332d17ecffcb1735790346bbb8df",
+    "factory_sha256": "6ba4972bf1acd0b5ef64b0c2744dc27c9f9d1022b1ebd7d9a5e60c8299dbe887",
     "file": "gpuwm/core/kernels/__init__.py",
     "status": "unresolved"
    },
@@ -425,7 +425,7 @@
     "call_sha256": "3957e371b27af5f861015dfe55fbd992cc94ff675a63b7fc7e6ed4f510d7dbce",
     "constructor": "RawModule",
     "factory": "__post_init__",
-    "factory_sha256": "acf13573e9b9fe1533ad7e732f095e789545181c134369a4b894f1c6b147b4ac",
+    "factory_sha256": "5d78dcef85755651895d29bc3f804b6cbc95e7d01953a5aeaab543ce2b779459",
     "file": "gpuwm/core/gfs_radiation.py",
     "status": "unresolved"
    },
@@ -704,6 +704,14 @@
    {
     "call_sha256": "6437704ec5ff7f94fb7fdedb9078b91eba7e33c7d857c3e7e0daab9bef7534d2",
     "constructor": "RawModule",
+    "factory": "_function",
+    "factory_sha256": "c0febad6f8447dbd0bffea78377d83f2f55c40266b230cff14fd4892480d88d9",
+    "file": "gpuwm/ad/regional/smag_branches.py",
+    "status": "unresolved"
+   },
+   {
+    "call_sha256": "6437704ec5ff7f94fb7fdedb9078b91eba7e33c7d857c3e7e0daab9bef7534d2",
+    "constructor": "RawModule",
     "factory": "_get_ysu_held_ad_kernel",
     "factory_sha256": "32b8b97fa0ae5ba416498cb4347e65e20591298c54f243cf12140a43f022f9b0",
     "file": "gpuwm/ad/regional/families/pbl_sfclay_noah/handlers.py",
@@ -881,7 +889,7 @@
     "call_sha256": "728c08832a08a2f705458d4ae9ee1c50b8479f9eef2e955448e90d4bd6293e4a",
     "constructor": "RawModule",
     "factory": "_load_urban_module_without_ftz",
-    "factory_sha256": "c5d4eed0e33de5241c31e930d7daf90baed8b747c1b09e206fe05f00426369dd",
+    "factory_sha256": "805c80b726ce00c51c88d549722ce87a981a5183c68d98c3b92588f48c7988c3",
     "file": "gpuwm/core/kernels/__init__.py",
     "status": "unresolved"
    },
@@ -897,7 +905,7 @@
     "call_sha256": "728c08832a08a2f705458d4ae9ee1c50b8479f9eef2e955448e90d4bd6293e4a",
     "constructor": "RawModule",
     "factory": "load_module_int_defines",
-    "factory_sha256": "db29cb2ca254e35ce68d8f0ad84508b99be2c7b9c2aa64c966f4498aa963bdfa",
+    "factory_sha256": "66be31a80326cb5031cd6b7363e88e1b3a0950e33771a2395be7fe4560cac538",
     "file": "gpuwm/core/kernels/__init__.py",
     "status": "unresolved"
    },
@@ -969,7 +977,7 @@
     "call_sha256": "7acdadc790ad9d4cf0da7f64ad15ed8b7c06609dc3752dabaaa58b439df8afbf",
     "constructor": "compile_using_nvrtc",
     "factory": "_kf_module",
-    "factory_sha256": "b7f60989b2d49fd65caecacb0ed7ca5f0dbc768b8bbf0f85969733e9a9d1a593",
+    "factory_sha256": "296c45308463813c5317ec506883ed5edacfc70c763bd6b730844081e48da8d6",
     "file": "gpuwm/core/kf.py",
     "status": "unresolved"
    },
@@ -1345,7 +1353,7 @@
     "call_sha256": "94fc74c619b11b54e099de381ce10a55867bf82b5f2451d8748c597dca06b3ff",
     "constructor": "RawModule",
     "factory": "_load_module_int_defines_without_fmad",
-    "factory_sha256": "24ea400e250ca4c9e3911dc087a6ec9a5f027a6e71ddba07e3f86a436e75d37a",
+    "factory_sha256": "a9311e4697d010e470ae2b0dbb475b74738c22bc604af23464d55792e707c580",
     "file": "gpuwm/core/kernels/__init__.py",
     "status": "unresolved"
    },
@@ -1704,8 +1712,8 @@
    {
     "call_sha256": "c52e1709acf8330250138c5f631682b24b697fe9cae6d752931e66982e2a5c5f",
     "constructor": "compile_using_nvrtc",
-    "factory": "load_module_no_ftz",
-    "factory_sha256": "c8ca30dc5347f670da29042c26ba0d9979d4234bdce8351168f2cb4b13f226de",
+    "factory": "_compile_module_no_ftz",
+    "factory_sha256": "8a1813ba729cefeb253b4230d17052228e3ebf12896d72bc6955017b44678bcb",
     "file": "gpuwm/core/kernels/no_ftz.py",
     "status": "unresolved"
    },
@@ -2153,11 +2161,11 @@
   "cuda_files": [
    {
     "file": "gpuwm/ad/gfs_v17/mp_post/gfs_mp_post_ad.cu",
-    "sha256": "7b36b67b107b1839910f3dcf885abb5dfdc53c3d08a44fd16aef4e7a5d976b5e"
+    "sha256": "2b042add84be95cd2e899f22896ce1ea25e176a1e3faf41806bcfeb8b7331223"
    },
    {
     "file": "gpuwm/ad/gfs_v17/mp_post/gfs_mp_post_tl.cu",
-    "sha256": "3129041d2f37399d996b6f53168e428893170b2423c7a710c713eab3485b7bf9"
+    "sha256": "3d8dc82c6725ebb9642636e59e39c664d26f2228b091e3074a4c272819cbb6d7"
    },
    {
     "file": "gpuwm/ad/gfs_v17/radiation/gfs_rad_df32.cuh",
@@ -2661,7 +2669,7 @@
    },
    {
     "file": "gpuwm/ad/regional/families/diff_lbc/smag2d_ad.cu",
-    "sha256": "6feb6f4d6d4aba702c8ce7c5dbe354355d36896f42030feee07ecd31563f77b5"
+    "sha256": "d89a57fedb9f3d0b5fe6b940721a692a6a6d2692625a45793f7b3e0fc25e778a"
    },
    {
     "file": "gpuwm/ad/regional/families/dycore_core/kernels_bwd.cu",
@@ -2741,7 +2749,7 @@
    },
    {
     "file": "gpuwm/ad/regional/families/thompson_mp/generated/thompson_ad_generated.cu",
-    "sha256": "2a3b6e1369a8052213d4bba016009807b3963d2425bfaaa5758723b94bdab432"
+    "sha256": "b3c43aba082a6a67ba2d3bdc14b2bb37e054485a728e8219b77ab8188e351f37"
    },
    {
     "file": "gpuwm/ad/regional/families/thompson_mp/thompson_ad_support.cuh",
@@ -4991,11 +4999,11 @@
    },
    {
     "file": "gpuwm/ad/gfs_v17/radiation/step.py",
-    "sha256": "9a39894230d063b5096ed4e84e1aac57c7da102ee97256944aef75409a2851cc"
+    "sha256": "946b09fe6309f6257f79497bd0cb79bf280887214c6c36dfc39ab84b1de7025e"
    },
    {
     "file": "gpuwm/ad/gfs_v17/radiation/twin.py",
-    "sha256": "8cb7dc927d0df6cec695b4d0a9997440ba3ddaea46cc466d163ae5a8a8c33d3e"
+    "sha256": "5aacd2ee620dd5e837b1785e68875244612a48983994c2186141d021a837318e"
    },
    {
     "file": "gpuwm/ad/gfsv17/noahmp_fast.py",
@@ -5031,11 +5039,11 @@
    },
    {
     "file": "gpuwm/ad/kernels.py",
-    "sha256": "edd9f54ec49be73d80c94a974ca799d45890322d8ede09f1d2c6766673459767"
+    "sha256": "dcb4d5c1d0aa96a9b3e2f1771681229ef1dd00907148ef309614a7f8ebb940d8"
    },
    {
     "file": "gpuwm/ad/reach.py",
-    "sha256": "1a3736e0568b7d32cea91438c4e325204417f941e7a0061464253a6fa4f51d8a"
+    "sha256": "4e0562878acf33cc7d1f4f914601bedf7253711d42176d88cc0dbf86f3f7631d"
    },
    {
     "file": "gpuwm/ad/regional/families/acoustic_adv/acoustic_col_ad.py",
@@ -5059,11 +5067,11 @@
    },
    {
     "file": "gpuwm/ad/regional/families/diff_lbc/handlers.py",
-    "sha256": "31ffa283cd69e2b9995d7e702f12803e8b3fe3d25e81e720a6313eb38c49eb0c"
+    "sha256": "fbaa582143f75b5ea2f3882c658cfbbcab7f04b6cb47a0820bbff87cdf69ecec"
    },
    {
     "file": "gpuwm/ad/regional/families/dycore_core/handlers.py",
-    "sha256": "472f6f08bf7212a305b86c4b6cedaf8bb3c35ddabafb75b06271f1776cc2782a"
+    "sha256": "a7ef987ffd70e5e3748b861facc0c511dd1b71844649cd9ec30783124ce700b0"
    },
    {
     "file": "gpuwm/ad/regional/families/elementwise_glue/handlers.py",
@@ -5071,19 +5079,19 @@
    },
    {
     "file": "gpuwm/ad/regional/families/les/handlers.py",
-    "sha256": "6203133f095e5f224754d898e5880bc23a9ecdf35f1437218743e3b39fc7d80f"
+    "sha256": "d290c4165a39f60f897c02533b6bb971d2127a77ae23f8259320ede32b0a911e"
    },
    {
     "file": "gpuwm/ad/regional/families/pbl_sfclay_noah/handlers.py",
-    "sha256": "eea7721f5c8121aedea33216d60a071a2e104427927f52fab29e2c93c27e4283"
+    "sha256": "5b32ae5363445d780fc136ffc59309c5ba98d4d4894f49c903668fddebd5270a"
    },
    {
     "file": "gpuwm/ad/regional/families/rrtmgp_rad/handlers.py",
-    "sha256": "f8f6fb1432ee38a4dc5d811269176a291c45b910c73b00597b3906667b70f8fd"
+    "sha256": "f8ff043db31d83d57386fcab3dc8aacc342e47a201674c9f6af71a88eba137ff"
    },
    {
     "file": "gpuwm/ad/regional/families/thompson_mp/handlers.py",
-    "sha256": "02cf6e99f9008215fe6229114247d341c0f2eb35447f22a33bfab22c28360239"
+    "sha256": "59c94cb3fdea16e258239ec79fe3f94b70b867ae374650f5db3feea9f8d54ccc"
    },
    {
     "file": "gpuwm/ad/regional/recorder.py",
@@ -5092,6 +5100,10 @@
    {
     "file": "gpuwm/ad/regional/reference.py",
     "sha256": "0d91204444d36b335b725bac2471a12d62db9bb6cb5154ff3075e4cacd5896d6"
+   },
+   {
+    "file": "gpuwm/ad/regional/smag_branches.py",
+    "sha256": "c6ae8af93448c6b80798d21b27895db742d3d32384463024e4b8cbcad16866b9"
    },
    {
     "file": "gpuwm/ad/samf_host_probe.py",
@@ -5111,7 +5123,7 @@
    },
    {
     "file": "gpuwm/backend/__init__.py",
-    "sha256": "c8ddb157987b7eeccb888fb1e97d2235ce8178266e129f1d2f70c90b965b82bc"
+    "sha256": "c90e09cdc8db58659373bf09a7258d88228ae69d6a29d2944a0b2c124e6bc6d3"
    },
    {
     "file": "gpuwm/compiler_metadata.py",
@@ -5155,7 +5167,7 @@
    },
    {
     "file": "gpuwm/core/dycore.py",
-    "sha256": "298861c24e58e198bb04e6061904a5e00e6fce9bb1e02af49d1388660908f97c"
+    "sha256": "35ba8e5967d20145d0bdb6e71d6f16916aa3cec5d305203424dfba8141e2cf32"
    },
    {
     "file": "gpuwm/core/etanew.py",
@@ -5191,11 +5203,11 @@
    },
    {
     "file": "gpuwm/core/gfs_radiation.py",
-    "sha256": "c6c6678fbfc0c4436a350cb777de9e4a613a07fe38a247c6698df9fcd15541cb"
+    "sha256": "925ace742ceb944a5458b3708cc31dfad5565df6916883f3764faedac7d315d7"
    },
    {
     "file": "gpuwm/core/gfs_radiation_fast.py",
-    "sha256": "8533fcd19b5f23d02377fa37b185925538ae9ce201b4628a824d3dc7d36aa289"
+    "sha256": "6e12aacefc212e27e84af73397d481ef17c0b9ade6675644c38de0f1ff5ebbb5"
    },
    {
     "file": "gpuwm/core/gfs_radiation_inputs.py",
@@ -5223,11 +5235,11 @@
    },
    {
     "file": "gpuwm/core/gfs_v17_pool_f32.py",
-    "sha256": "13fd9d663076dcb1ddfbd84dcb0ea2b823b6bb3f6cebe11321ed833be30330e9"
+    "sha256": "ce0eb58fab557b48b70cf9442616c14e2a40d463dfb8b934ca71ff0f8a36383f"
    },
    {
     "file": "gpuwm/core/health_ledger.py",
-    "sha256": "6c2e1151bff171375889aa88052cda0a44eda61e9b9166118868cb9e2d688083"
+    "sha256": "28abbd69b1fe1d643801475ad6ce4e6eeaa2006d7c6222d47e2c7673c5a1d773"
    },
    {
     "file": "gpuwm/core/ieee_module.py",
@@ -5243,23 +5255,23 @@
    },
    {
     "file": "gpuwm/core/kernels/__init__.py",
-    "sha256": "4ed82a1b7863e604320b0a0f029165982ed2023875d206916ceca7e89c8eca36"
+    "sha256": "90a19e6e5b741cf4a2e4bdac6fc733b8d289af4d093b1de555bd7f02f7635041"
    },
    {
     "file": "gpuwm/core/kernels/no_ftz.py",
-    "sha256": "d8d0aba8f0209e4ebc1a405a8218346f03e08d05eefc26076a3df819df134e13"
+    "sha256": "f99ae1dcf173836cada1ac4d4832dc0832e87db8f8ac30466203fc82758b058d"
    },
    {
     "file": "gpuwm/core/kf.py",
-    "sha256": "5e1b0193f5cd04ce06255d360284c70b716d7f1e2c222574976129d0022b637a"
+    "sha256": "570cd268bdde89b931f34addfa36423b4eb0b08cfb74345792f4302ca063e76f"
    },
    {
     "file": "gpuwm/core/microphysics.py",
-    "sha256": "0c95611d0ccda040546199bef8a65e2c38b17899a53ee9b66293be3d3f73cf3a"
+    "sha256": "47d8447d339f3eb9663a7ca986bf653c2f24dce17c6e12f6f233ca5ce91276c4"
    },
    {
     "file": "gpuwm/core/microphysics_transition.py",
-    "sha256": "9838064df913df1f5b45d665be89a26da81ba9670e381a44277b4b78f39a3e41"
+    "sha256": "1d11bafa0894d9c3008bca69cdea220d6f03e05fac216daa679d1681833d52f3"
    },
    {
     "file": "gpuwm/core/moist.py",
@@ -5291,7 +5303,7 @@
    },
    {
     "file": "gpuwm/core/nest_interp.py",
-    "sha256": "864baa07b20f6c34392fb57457897477b516e7ab6675d69c7dc2a6bb7f99d559"
+    "sha256": "0611c0badad7a5d037f4bc78ccd7f73085bcec96cf30e7cf401c658215f7a380"
    },
    {
     "file": "gpuwm/core/noah_forcing.py",
@@ -5319,7 +5331,7 @@
    },
    {
     "file": "gpuwm/core/noahmp_frame_provenance.py",
-    "sha256": "6b2110ae29f09f0abfd945946063a32576d6138497d64a5200955a7d79a4e7ab"
+    "sha256": "855430b03d6f21ab6c6f4fffffafc39a2c6d81b1697b8c6cd858fb0855ffb81b"
    },
    {
     "file": "gpuwm/core/noahmp_gfs.py",
@@ -5335,7 +5347,7 @@
    },
    {
     "file": "gpuwm/core/noahmp_slab_libm.py",
-    "sha256": "69920807a05a6fe6f3da472717614a4582fbbfdb853f27b4fad1448206865008"
+    "sha256": "4bb7d1bd8d678a2f6589834f12c88206fcea050a54856109d0cfd433facd771a"
    },
    {
     "file": "gpuwm/core/noahmp_snow_tinit.py",
@@ -5375,19 +5387,19 @@
    },
    {
     "file": "gpuwm/core/physics.py",
-    "sha256": "efc4ccc5f27f559d1e7db46b0fe49bc48810a5d05a212bb389ea4fb823e01537"
+    "sha256": "201af9198edb6bc8c7a673d9721a0c521a9527c1f962e85884668ef541db1dbc"
    },
    {
     "file": "gpuwm/core/preflight.py",
-    "sha256": "51fa2334dbf561b5d46a13504153ef6c2622dc7679494bb1959f655eaad6c8bf"
+    "sha256": "fb92800b66d18b41700b2a7b4d8277be2a34d02fc0228fdc3b751237c45c6966"
    },
    {
     "file": "gpuwm/core/refl.py",
-    "sha256": "42ce90e7e0d34e4212ece1119d324ada248cd47704c7c9418ab74692435382de"
+    "sha256": "cd7f0b4ef8d3253348748eee1e4ec5609eff58137ddb92adc8aa385a32763282"
    },
    {
     "file": "gpuwm/core/regional_speed.py",
-    "sha256": "8b70cc82db442dd8dfe8e31c2bc9456436ac3bd1a90c58f9f145176f3cf05217"
+    "sha256": "775af12a3dbaa63559e362f9923c99825b83b903595a46b7e0cc47e47f5a38f7"
    },
    {
     "file": "gpuwm/core/rrtm_lw.py",
@@ -5487,7 +5499,7 @@
    },
    {
     "file": "gpuwm/core/storm_tracking.py",
-    "sha256": "a7f050f8d064d585964ef88f5ed95c85fb69b9888bff617196797b1f5f01916d"
+    "sha256": "281294a8d157a8a14719339930683decc1973feeb586cf7ea2adaea82a93dd59"
    },
    {
     "file": "gpuwm/core/surface_ocean.py",
@@ -5551,7 +5563,7 @@
    },
    {
     "file": "gpuwm/doctor.py",
-    "sha256": "5251f14e655701855030e971e70cb38448f9ffd89bd2ee91f409a925e05524ba"
+    "sha256": "8a7a3820981df5807fc950ae3ab4f071ded4428b5c59c0ff685c80bda3bd6bd8"
    },
    {
     "file": "gpuwm/ensemble/batch_fluxes.py",
@@ -5583,7 +5595,7 @@
    },
    {
     "file": "gpuwm/ensemble/batch_physics.py",
-    "sha256": "0f7b45ec5122d4dda6de0e5270f3f707441e6c670596eecc3be64a9e7382ebcf"
+    "sha256": "175b01add80a90985c43e73d97a701629559f3e5fbbbb983faa5912d38e23f92"
    },
    {
     "file": "gpuwm/ensemble/batch_physics_init.py",
@@ -5631,7 +5643,7 @@
    },
    {
     "file": "gpuwm/gfs_v17_start.py",
-    "sha256": "4cf5db2be82578e82e3d249862cf9387c6d6094e029c0c147c5621f4a9e3679f"
+    "sha256": "29393a5de1999e38c95c79422bd2d5eb2e86da7d2995be6debc7071110511a67"
    },
    {
     "file": "gpuwm/hip_doctor.py",
@@ -5679,7 +5691,7 @@
    },
    {
     "file": "gpuwm/knobs/physics.py",
-    "sha256": "b9430ace159b2532d1ada1cd6e06d89b50218283e1e46a37bb51116b5fc72f7a"
+    "sha256": "f03a03e19b95d34ecaa45b421b2e81f0b6d8c85ac94a8fd6f8226994652345da"
    },
    {
     "file": "gpuwm/nextgen/inundation.py",
@@ -5783,7 +5795,7 @@
    },
    {
     "file": "gpuwm/tuning_member.py",
-    "sha256": "23c242f009e5818445954d6626d3bac88538d6ea1506f398f4014f7c58e563ac"
+    "sha256": "4ffcfca7fca80e4142c73c7bf78475a27ae6a3d7a0d3fd4bc41359337dce7530"
    },
    {
     "file": "gpuwm/verify/advect_oracle.py",
@@ -6034,6 +6046,14 @@
    {
     "file": "gpuwm/ad/regional/reference.py",
     "sha256": "a4e2987e9f2b6dee595de933be361e8cd18e0ef755e4fabfdd14e1cfd909fb52"
+   },
+   {
+    "file": "gpuwm/ad/regional/smag_branches.py",
+    "sha256": "69e6952994475669dd7ba4d605f3c03cbd7fa5722c5c076186861c2dab318c38"
+   },
+   {
+    "file": "gpuwm/ad/regional/smag_branches.py",
+    "sha256": "b0e699cb7abb428592f7b4e25b99658ae465d67cbc7003d078c373c165ee35fe"
    },
    {
     "file": "gpuwm/ad/samf_host_probe.py",
@@ -23648,7 +23668,7 @@
    },
    "source_sha256": "036777fb81487eb34caa038d25628ff5951ee7278f4041b880ab1ef2c1cc7e15"
   },
-  "literal:gpuwm/ad/regional/families/pbl_sfclay_noah/handlers.py:628": {
+  "literal:gpuwm/ad/regional/families/pbl_sfclay_noah/handlers.py:631": {
    "assessment": "static_diagnostic_only",
    "coverage": "compiled",
    "dataflow_differences": {
@@ -24582,7 +24602,7 @@
    },
    "source_sha256": "aa3255ad884eddc46748ca4e4232188cc3a22c415444c5b956f7dc7dd3c70246"
   },
-  "literal:gpuwm/ensemble/batch_physics.py:525": {
+  "literal:gpuwm/ensemble/batch_physics.py:527": {
    "assessment": "static_diagnostic_only",
    "coverage": "compiled",
    "dataflow_differences": {
@@ -25050,7 +25070,7 @@
    },
    "source_sha256": "171a81f81ec8a761f6de3876dbbab65232e3955fb3191df9e9d62db83ab59d18"
   },
-  "literal:gpuwm/gfs_v17_start.py:368": {
+  "literal:gpuwm/gfs_v17_start.py:380": {
    "assessment": "static_diagnostic_only",
    "coverage": "compiled",
    "dataflow_differences": {
@@ -25371,7 +25391,7 @@
    },
    "source_sha256": "35a706f71cd5deec3e97f3102b38e2351221d05f35a394a2047313d41892c221"
   },
-  "literal:gpuwm/tuning_member.py:261": {
+  "literal:gpuwm/tuning_member.py:275": {
    "assessment": "static_diagnostic_only",
    "coverage": "compiled",
    "dataflow_differences": {

@@ -26,7 +26,7 @@ import yaml
 ROOT = pathlib.Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT))
 
-from tools.battery import python_floor, run_must_run_gates, run_stage1  # noqa: E402
+from tools.battery import python_floor, run_must_run_gates, run_stage1, stage1_select  # noqa: E402
 
 #: The modules that reached cupy only through a sibling test module.
 SIBLING_CARD_MODULES = ("tests/test_noahmp_cold_start_device.py",
@@ -215,6 +215,92 @@ def test_stage1_runner_passes_the_full_union_without_shell_translation(tmp_path,
     assert run_stage1.main(["--root", str(root), "--minimum", "1", "--", *arguments]) == 0
     assert calls == [([sys.executable, "-m", "pytest", *arguments, "tests/test_release.py",
                       "tests/test_publication.py", *run_stage1.CONTRACT_FILES], {"cwd": root})]
+
+
+def test_stage1_runner_hands_a_long_list_to_pytest_by_folder(tmp_path, monkeypatch):
+    # 3.0.8 and 3.0.9's public Windows CPU job selected 1,122 and 1,131 files and passed every path on one command
+    # line; Windows refused it with WinError 206 before pytest started, so the job ran no test.
+    names = [f"tests/test_long_{index:04d}_{'x' * 40}.py" for index in range(1200)]
+    root = _stage1_root(tmp_path, "".join(name + "\n" for name in names))
+    for name in names:
+        (root / name).write_text("def test_x(): pass\n", encoding="utf-8")
+    monkeypatch.setattr(run_stage1, "publication_files", lambda root: [])
+    seen = []
+
+    def call(command, **kwargs):
+        listing = pathlib.Path(kwargs["env"][stage1_select.LIST_VARIABLE])
+        seen.append((command, kwargs, listing.read_text(encoding="utf-8").splitlines()))
+        return 0
+
+    monkeypatch.setattr(run_stage1.subprocess, "call", call)
+    arguments = ["-q", "-n", "4", "-m", "not gpu and not slow and not network"]
+    assert run_stage1.main(["--root", str(root), "--minimum", "1", "--", *arguments]) == 0
+    (command, kwargs, listed), = seen
+    assert command == [sys.executable, "-m", "pytest", "-p", stage1_select.PLUGIN, *arguments, "tests"]
+    assert len(subprocess.list2cmdline(command)) < run_stage1.COMMAND_LINE_BUDGET
+    assert listed == [*names, *run_stage1.CONTRACT_FILES] and kwargs["cwd"] == root
+    assert kwargs["env"][stage1_select.ROOT_VARIABLE] == str(root.resolve())
+
+
+def _select_tree(tmp_path, listed):
+    (tmp_path / "tests").mkdir()
+    for index in range(4):
+        (tmp_path / "tests" / f"test_file_{index}.py").write_text("def test_x(): pass\n", encoding="utf-8")
+    listing = tmp_path / "files.txt"
+    listing.write_text("".join(name + "\n" for name in listed), encoding="utf-8")
+    environment = {**os.environ, stage1_select.LIST_VARIABLE: str(listing),
+                   stage1_select.ROOT_VARIABLE: str(tmp_path.resolve()), "PYTHONPATH": str(ROOT)}
+    return subprocess.run([sys.executable, "-m", "pytest", "-q", "-p", "no:cacheprovider", "-p", stage1_select.PLUGIN,
+                           "tests"], cwd=tmp_path, env=environment, capture_output=True, text=True, timeout=300)
+
+
+def test_the_selection_plugin_collects_only_the_listed_files(tmp_path):
+    result = _select_tree(tmp_path, ["tests/test_file_0.py", "tests/test_file_2.py"])
+    assert result.returncode == 0, result.stdout + result.stderr
+    assert "2 passed" in result.stdout
+
+
+def test_the_selection_plugin_stops_on_a_listed_file_it_never_collected(tmp_path):
+    result = _select_tree(tmp_path, ["tests/test_file_0.py", "tests/sub/test_elsewhere.py"])
+    assert result.returncode != 0
+    assert "tests/sub/test_elsewhere.py" in result.stdout + result.stderr
+
+
+def _known_tree(tmp_path, known):
+    (tmp_path / "tests").mkdir()
+    (tmp_path / "tests" / "test_known.py").write_text(
+        "def test_fails():\n    assert False\n\n\ndef test_passes():\n    pass\n", encoding="utf-8")
+    listing = tmp_path / "known.txt"
+    listing.write_text("# a comment\n" + "".join(row + "\n" for row in known), encoding="utf-8")
+    environment = {**os.environ, stage1_select.KNOWN_VARIABLE: str(listing), "PYTHONPATH": str(ROOT)}
+    environment.pop(stage1_select.LIST_VARIABLE, None)
+    return subprocess.run([sys.executable, "-m", "pytest", "-q", "-p", "no:cacheprovider", "-p", stage1_select.PLUGIN,
+                           "tests"], cwd=tmp_path, env=environment, capture_output=True, text=True, timeout=300)
+
+
+def test_a_known_windows_failure_runs_and_is_reported_as_expected(tmp_path):
+    result = _known_tree(tmp_path, ["tests/test_known.py::test_fails | asserts False"])
+    assert result.returncode == 0, result.stdout + result.stderr
+    assert "1 passed, 1 xfailed" in result.stdout
+
+
+def test_a_known_failure_that_passes_fails_the_run(tmp_path):
+    result = _known_tree(tmp_path, ["tests/test_known.py::test_fails | asserts False",
+                                    "tests/test_known.py::test_passes | listed by mistake"])
+    assert result.returncode != 0
+    assert "XPASS(strict)" in result.stdout
+
+
+def test_a_known_failure_that_is_not_collected_stops_the_run(tmp_path):
+    result = _known_tree(tmp_path, ["tests/test_known.py::test_gone | removed"])
+    assert result.returncode != 0
+    assert "tests/test_known.py::test_gone" in result.stdout + result.stderr
+
+
+def test_the_windows_known_failure_list_reads_and_names_a_reason_for_each_test():
+    rows = stage1_select.known_failures(ROOT / run_stage1.KNOWN_WINDOWS)
+    assert all(nodeid.startswith(("tests/", "tilestream/")) and "::" in nodeid for nodeid in rows)
+    assert all(reason for reason in rows.values())
 
 
 def test_stage1_runner_holds_the_declared_minimum(tmp_path, monkeypatch, capsys):

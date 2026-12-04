@@ -31,6 +31,14 @@ import venv
 import zipfile
 
 MANIFEST = "PUBLICATION-ASSETS.json"
+#: PyPI's per-file upload cap as Warehouse enforces it: ``MAX_FILESIZE = 100 * ONE_MIB`` with ``ONE_MIB = 1024 * 1024``
+#: (warehouse/constants.py), a project's limit is the larger of that and its own (warehouse/packaging/models.py,
+#: ``upload_limit_size``), and an upload is refused only when ``file_size > file_size_limit``
+#: (warehouse/forklift/legacy.py). The same number as tools/verify_release_artifacts.PYPI_FILE_CAP_BYTES; this file
+#: runs alone as publish.yml's controller, so it cannot import it. Breakage it prevents: a distribution PyPI would
+#: refuse, found only after the GitHub release is public. 3.0.11: this gate read the cap as 100,000,000 B and refused
+#: the packet's 100,344,077 B Linux wheel, which PyPI accepts.
+PYPI_FILE_CAP_BYTES = 104_857_600
 BRIDGE_MANIFEST = "bridge-bundle-manifest.json"
 PROJECTS = ("gpuwm-data", "gpuwm-kernels", "gpuwm-kernels-startup", "gpuwm")
 SHA256 = re.compile(r"[0-9a-f]{64}\Z")
@@ -138,7 +146,8 @@ def load_manifest(document: dict, tag: str, commit: str, repository: str) -> dic
     }
     require(set(pypi_rows) == expected, "PyPI manifest must declare exactly the three engine wheels, engine sdist and all three companion wheel/sdist pairs")
     for row in pypi_rows.values():
-        require(row["bytes"] < 100_000_000, f"distribution exceeds the release size gate: {row['filename']}")
+        require(row["bytes"] <= PYPI_FILE_CAP_BYTES,
+                f"distribution exceeds PyPI's per-file cap of {PYPI_FILE_CAP_BYTES:,} B: {row['filename']} is {row['bytes']:,} B")
     native = {BRIDGE_MANIFEST, f"gpuwm-bridges-{tag}-linux-x86_64.zip", f"gpuwm-bridges-{tag}-win-x86_64.zip"}
     require(native <= set(github_rows), "GitHub manifest is missing the native bundles or bridge-bundle-manifest.json")
     carried = document.get("carried_physics")

@@ -126,7 +126,7 @@ def _blocks(n: int) -> int:
     return (n + THREADS - 1) // THREADS
 
 
-def _module():
+def _module(*, fast_libm: bool | None = None):
     """Compile ``noahmp_libm_slab`` as the three-part unit it is, per card.
 
     ``compile_runtime_unit`` loads the image with ``cupy.cuda.function.Module``
@@ -137,16 +137,22 @@ def _module():
     """
     import cupy as cp
 
-    from gpuwm.core import regional_speed
-    fast_libm = regional_speed.fast_libm_enabled()
+    # The caller's already-resolved mode is used when given: _kernel() read
+    # the switch once for its own key, and a second read here could pair a
+    # handle cached under one mode with a module compiled in the other.
+    if fast_libm is None:
+        from gpuwm.core import regional_speed
+        use_fast = regional_speed.fast_libm_enabled()
+    else:
+        use_fast = bool(fast_libm)
     device = cp.cuda.runtime.getDevice()
-    mkey = (device, fast_libm)
+    mkey = (device, use_fast)
     module = _MODULE_CACHE.get(mkey)
     if module is None:
         module = compile_runtime_unit(
             _MODULE_NAME,
             module_key=f"gpuwm.core.noahmp_slab_libm:{_MODULE_NAME}",
-            fast_libm=fast_libm)
+            fast_libm=use_fast)
         _MODULE_CACHE[mkey] = module
     return module
 
@@ -165,7 +171,7 @@ def _kernel(name: str):
     fast_libm = regional_speed.fast_libm_enabled()
     key = (cp.cuda.runtime.getDevice(), name, fast_libm)
     if key not in _KERNEL_CACHE:
-        _KERNEL_CACHE[key] = _module().get_function(name)
+        _KERNEL_CACHE[key] = _module(fast_libm=fast_libm).get_function(name)
     return _KERNEL_CACHE[key]
 
 

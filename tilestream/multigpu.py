@@ -291,8 +291,12 @@ class MultiGPUError(RuntimeError):
 def plan_split(nx: int, ny: int, halo: int, gx: int = 2, gy: int = 1,
                periodic: bool = True, *,
                periodic_x: bool | None = None,
-               periodic_y: bool | None = None) -> list[_spec.TileSpec]:
+               periodic_y: bool | None = None,
+               shares=None) -> list[_spec.TileSpec]:
     """One :class:`tilestream.spec.TileSpec` per sub-domain, on a ``gy x gx`` grid.
+
+    ``shares`` (experimental, opt-in): relative interior widths along the one
+    split axis, in rank order; ``None`` keeps the even cut byte for byte.
 
     Row-major order (``ty`` outer, ``tx`` inner), the same order
     ``spec.plan_tiles`` uses.
@@ -346,6 +350,24 @@ def plan_split(nx: int, ny: int, halo: int, gx: int = 2, gy: int = 1,
 
     xb = [(t * nx) // gx for t in range(gx)] + [nx]
     yb = [(t * ny) // gy for t in range(gy)] + [ny]
+    if shares is not None:
+        weights = [float(w) for w in shares]
+        if gx > 1 and gy > 1:
+            raise ValueError("shares cut one axis; a 2-D split has two")
+        count, extent = (gx, nx) if gx > 1 else (gy, ny)
+        if count == 1 or len(weights) != count or min(weights) <= 0.0:
+            raise ValueError(
+                f"shares {weights} must give one positive width per sub-domain "
+                f"of the split axis ({count})")
+        total, acc, bounds = sum(weights), 0.0, [0]
+        for w in weights[:-1]:
+            acc += w
+            bounds.append(int(round(extent * acc / total)))
+        bounds.append(extent)
+        if gx > 1:
+            xb = bounds
+        else:
+            yb = bounds
     for axis, bounds, count in (("x", xb, gx), ("y", yb, gy)):
         if count == 1:
             continue
@@ -1275,6 +1297,7 @@ class _ExchangeSchedule:
             {g: [k for k, ch in group if ch.seam.dst_gpu == g] for g in range(self.n)}
             for group in self.phases]
         self.finished = False
+        self.timing = None
 
     def _gate(self, p, g):
         """The event a round-``p`` operation on device ``g`` waits behind."""
@@ -1299,6 +1322,7 @@ class _ExchangeSchedule:
         import cupy as cp
 
         dom, ev = self.dom, self.ev
+        timing = self.timing
         progress = True
         while progress:
             progress = False
@@ -1311,11 +1335,21 @@ class _ExchangeSchedule:
                             continue
                         with cp.cuda.Device(ch.src_dev):
                             dom.copy_streams[s].wait_event(gate)
+                            if timing is not None:
+                                pack_started = timing.mark(dom.copy_streams[s])
                             if dom.batched_seam_copies:
                                 ch.pack_batched(dom.arrays[s], dom.copy_streams[s])
                             else:
                                 ch.pack(dom.arrays[s], dom.copy_streams[s].ptr)
+                            if timing is not None:
+                                copy_started = timing.mark(dom.copy_streams[s])
+                                timing.seams.append((ch.src_dev, ch.dst_dev, ch.transport,
+                                    ch.src_dev, "pack", pack_started, copy_started))
                             ch.transfer(dom.copy_streams[s].ptr)
+                            if timing is not None:
+                                timing.seams.append((ch.src_dev, ch.dst_dev, ch.transport,
+                                    ch.src_dev, "send", copy_started,
+                                    timing.mark(dom.copy_streams[s])))
                             ev["arrived"][k].record(dom.copy_streams[s])
                         self.sent.add(k)
                         progress = True
@@ -1326,11 +1360,23 @@ class _ExchangeSchedule:
                         with cp.cuda.Device(ch.dst_dev):
                             dom.unpack_streams[d].wait_event(ev["arrived"][k])
                             dom.unpack_streams[d].wait_event(gate)
+                            trace_receive = timing is not None and ch.transport == "host"
+                            if trace_receive:
+                                copy_started = timing.mark(dom.unpack_streams[d])
                             ch.transfer_finish(dom.unpack_streams[d].ptr)
+                            if timing is not None:
+                                unpack_started = timing.mark(dom.unpack_streams[d])
+                                if trace_receive:
+                                    timing.seams.append((ch.src_dev, ch.dst_dev, ch.transport,
+                                        ch.dst_dev, "receive", copy_started, unpack_started))
                             if dom.batched_seam_copies:
                                 ch.unpack_batched(dom.arrays[d], dom.unpack_streams[d])
                             else:
                                 ch.unpack(dom.arrays[d], dom.unpack_streams[d].ptr)
+                            if timing is not None:
+                                timing.seams.append((ch.src_dev, ch.dst_dev, ch.transport,
+                                    ch.dst_dev, "unpack", unpack_started,
+                                    timing.mark(dom.unpack_streams[d])))
                         self.received.add(k)
                         progress = True
                 if p < self.last:
@@ -1368,6 +1414,8 @@ class _ExchangeSchedule:
                 dom.compute_streams[g].wait_event(ev["packed"][g])
                 for h in range(self.n):
                     dom.compute_streams[g].wait_event(ev["unpacked"][h])
+                if self.timing is not None:
+                    self.timing.ranks[g]["halo_ready"] = self.timing.mark(dom.compute_streams[g])
         self.finished = True
 
 

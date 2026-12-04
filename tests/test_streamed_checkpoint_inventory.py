@@ -35,3 +35,29 @@ def test_streamed_checkpoint_classifies_extra_output_without_dropping_state(monk
             tmp_path / "restart.npz", arrays, object(), setup=object(),
             template_state=object(), scalars={"elapsed_seconds": 0.0}, check_pinned=False)
     assert not (tmp_path / "restart.npz").exists()
+
+
+def test_streamed_checkpoint_uses_domain_lightning_ratio(monkeypatch, tmp_path):
+    from gpuwm.core.gsd_diagnostics import domain_lightning_threat_host
+
+    ltg1 = np.array([[2., 40.], [1., 1.]], dtype=np.float32)
+    ltg2 = np.array([[80., 2.], [1., 20.]], dtype=np.float32)
+    local_threat = np.column_stack([
+        domain_lightning_threat_host(ltg1[:, i], ltg2[:, i]) for i in range(2)
+    ])
+    arrays = {"scratch/ltg1_max": ltg1, "scratch/ltg2_max": ltg2,
+              "scratch/ltg3_max": local_threat.copy()}
+    expected = domain_lightning_threat_host(ltg1, ltg2)
+    assert not np.array_equal(local_threat, expected)
+    monkeypatch.setattr(physics_inventory, "carrier_manifest", lambda state: arrays)
+
+    def inspect_header(setup, template, stored, elapsed):
+        np.testing.assert_array_equal(stored["scratch/ltg3_max"], expected)
+        raise ReachedValidatedHeader
+
+    monkeypatch.setattr(restart_stream, "domain_header_view", inspect_header)
+    with pytest.raises(ReachedValidatedHeader):
+        restart_stream.write_streamed_restart(
+            tmp_path / "restart.npz", arrays, object(), setup=object(),
+            template_state=object(), scalars={"elapsed_seconds": 0.0}, check_pinned=False)
+    np.testing.assert_array_equal(arrays["scratch/ltg3_max"], local_threat)

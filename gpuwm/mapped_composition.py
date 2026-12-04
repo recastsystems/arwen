@@ -232,8 +232,11 @@ _SOIL_PAIR = ("soil_temperature", "volumetric_soil_moisture")
 #: and carries it: a forecast started at its cycle gets the same analysis
 #: record, a time-lagged member started at lead L gets its own run's state
 #: at L instead of an analysis three to seventeen hours stale.
+#: ``static_broadcast`` takes the ONE record of a donor tied to no cycle
+#: (a reanalysis's fixed fields, NARR's rr-fixed.grb) to every valid time,
+#: an analysis series' many source cycles included.
 _BOUND_TIME_ALIGNMENTS = frozenset({
-    "valid_time_exact", "cycle_invariant_broadcast",
+    "valid_time_exact", "cycle_invariant_broadcast", "static_broadcast",
     "source_cycle_analysis_broadcast", "source_cycle_analysis_select_broadcast",
     "source_cycle_window_start_broadcast",
 })
@@ -1433,6 +1436,14 @@ def _compose_bound_fields(
                     "initialization state from the SAME cycle's analysis"
                 )
             carrier = supplied[analysis_time]
+        elif alignment == "static_broadcast":
+            if len(supplied) != 1:
+                raise ValueError(
+                    f"contributing source binding {binding_name!r} supplies "
+                    f"{name!r} at {len(supplied)} valid times; a static "
+                    "broadcast takes exactly one record"
+                )
+            carrier = next(iter(supplied.values()))
         else:  # cycle_invariant_broadcast
             if len(primary_cycles) != 1:
                 raise ValueError(

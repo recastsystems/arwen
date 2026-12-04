@@ -2957,6 +2957,34 @@ def test_sealed_tree_restart_extends_root_and_restores_rebuilt_child(
     assert resumed_child.coupler.valid is False
 
 
+def test_reproducible_single_domain_restart_keeps_unique_generation_paths(
+        monkeypatch, tmp_path):
+    from gpuwm.stream import _checkpoint_set
+
+    def single_domain(seed):
+        model, start = _sealed_tree_fixture(
+            monkeypatch, forcing_count=2, run_seconds=3600.0, payload_seed=seed)
+        root = model.root
+        root.children.clear()
+        model.walk_parent_first = lambda: iter((root,))
+        model.nodes_by_grid_id.pop(2)
+        return model, start + timedelta(hours=1)
+
+    source, valid_time = single_domain(31)
+    first = restart.write_tree_restart(tmp_path / "a", source, valid_time,
+                                       reproducible=True)
+    second = restart.write_tree_restart(tmp_path / "b", source, valid_time,
+                                        reproducible=True)
+    assert first.name != second.name
+    assert first.read_bytes() == second.read_bytes()
+    assert len(_checkpoint_set(first, role_prefix="checkpoint")) == 1
+    resumed, _ = single_domain(91)
+    validated = restart._validate_restart(second, resumed.root.state,
+                                         resumed.root.cfg.run)
+    assert validated.header["elapsed_ticks"] == 3600
+    np.testing.assert_array_equal(validated.stored["state/u"], source.root.state.u)
+
+
 def test_tree_restart_at_exactly_the_stop_tick_reports_a_complete_run(
         monkeypatch, tmp_path):
     """A restore point that IS the stop tick means the run finished.

@@ -252,6 +252,7 @@ downscale_register_cli = _lazy_register("gpuwm.downscale")
 fetch_register_cli = _lazy_register("gpuwm.fetch")
 fire_static_register_cli = _lazy_register("gpuwm.static.sfire")
 fire_ideal_register_cli = _lazy_register("gpuwm.fire_ideal")
+les_batch_register_cli = _lazy_register("gpuwm.ensemble.les_batch")
 ideal_plan_register_cli = _lazy_register("gpuwm.ideal_plan")
 geog_register_cli = _lazy_register("gpuwm.geog_assets")
 go_register_cli = _lazy_register("gpuwm.go_cli")
@@ -486,6 +487,32 @@ def _layer(error: BaseException, args) -> str:
                   command=f"gpuwm {args.command}")
 
 
+def _carried_remedy(error: BaseException) -> str | None:
+    """The remedy line a preparation refusal carries, for the print boundary.
+
+    A :class:`~gpuwm.ingest.source_coverage.PreparationRefusal` keeps its
+    remedy apart from its message, and the doors that run preparation in
+    process (``gpuwm downscale``) reach this boundary with it.  Breakage it
+    prevents (gpuwm 3.0.6, 2026-11-29): a 333 m downscale whose SoilGrids
+    download failed printed the failure alone, so neither the terminal nor
+    the local page said what to do.  ``None`` for any other error, for a
+    message that already states a remedy, and for the class's generic
+    ``gpuwm prep`` remedy, which names a door the reader did not run.
+    """
+
+    from gpuwm.ingest.source_coverage import PreparationRefusal
+
+    if not isinstance(error, PreparationRefusal):
+        return None
+    remedy = getattr(error, "remedy", None)
+    if (not isinstance(remedy, str) or not remedy.strip()
+            or remedy == PreparationRefusal.remedy
+            or "remedy:" in str(error).lower()):
+        return None
+    remedy = remedy.strip()
+    return remedy if remedy.lower().startswith("remedy:") else "remedy: " + remedy
+
+
 def _run_description() -> str:
     """`gpuwm run --help`, told what 2.5.0 moved around it.
 
@@ -566,6 +593,8 @@ def _register_run_parser(sub):
                           "Absent writes every scheduled checkpoint")
     run.add_argument("--products", dest="render_products", default=None,
                      help="WRF inputs: comma-separated map products, or none")
+    from gpuwm.colour_scales import add_argument as add_scale_argument
+    add_scale_argument(run)
     from gpuwm.verification_visuals import add_argument as add_verification_argument
     add_verification_argument(run)
     run.add_argument("--benchmark", action="store_true",
@@ -708,6 +737,7 @@ def build_parser(*, render_only: bool = False, preset_only: bool = False,
     fire_static_register_cli(sub)
     _lazy_register("gpuwm.fire_ignition")(sub)
     fire_ideal_register_cli(sub)
+    les_batch_register_cli(sub)
     ideal_plan_register_cli(sub)
     cds_credentials_register_cli = _lazy_register("gpuwm.cds_credentials")
     cds_credentials_register_cli(sub)
@@ -1399,6 +1429,9 @@ def _dispatch_argv(argv: list[str] | None = None) -> int:
         # already one sentence -- which is most of them.
         print(f"gpuwm {args.command}: "
               + _layer(error, args), file=sys.stderr)
+        remedy = _carried_remedy(error)
+        if remedy is not None:
+            print(remedy, file=sys.stderr)
         return 2
     except HighresRefusal as error:
         # [static.highres] refusals are user-facing documented outcomes
@@ -1614,6 +1647,10 @@ def _dispatch(args) -> int:
 
 
 def _dispatch_with_outputs(args) -> int:
+    # `--scale` (go, run, downscale, render): every render this process
+    # starts inherits the user's scales (gpuwm.colour_scales).
+    from gpuwm import colour_scales
+    colour_scales.install(args)
     if args.command in ("check", "fetch", "stream", "fetch-geog", "domain", "render",
                         "enprod", "downscale", "doctor", "fetch-tables",
                         "fetch-bridges", "setup", "prep", "sim", "go", "adapt",

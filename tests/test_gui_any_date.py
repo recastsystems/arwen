@@ -45,6 +45,13 @@ def test_a_time_still_to_come_and_an_hour_the_model_does_not_run_are_said_plainl
 
 
 
+#: NAM 218 analyses: NCAR's copy starts 2012-01-01 and NCEI's older copy (the
+#: second door) has no measured start yet (NCEI answered 503 when the row was
+#: written), so a 1999 start is "unknown", not "yes" and not "no".
+# nam218 left this set in 3.0.11: its publication eras begin 2012-01-01 on every door, so 1999 is a plain no.
+_ANALYSIS_SERIES_START_UNRECORDED: set[str] = set()
+
+
 def test_a_1999_start_is_no_for_every_downloaded_source_but_the_reanalyses():
     """Every runnable source whose bytes come from a declared transport answers a plain no for 1999, never "may have
     it": a maybe let the page accept a start that could only fail at the download."""
@@ -59,7 +66,15 @@ def test_a_1999_start_is_no_for_every_downloaded_source_but_the_reanalyses():
         if not document["transports"]:
             continue
         said = verdict(document, "1999-05-03T18", now=NOW)
-        if adapter.record_kind == "reanalysis":
+        if adapter.source_id in _ANALYSIS_SERIES_START_UNRECORDED:
+            # An analysis archive one of whose doors has no measured start:
+            # the page says so and lets the download answer, never "yes".
+            assert said["state"] == "unknown", (adapter.source_id, said)
+            assert "not recorded" in said["why"], (adapter.source_id, said)
+        elif adapter.source_id == "nam218":
+            # An analysis archive whose publication eras begin 2012-01-01 on every door (3.0.11).
+            assert said["state"] == "no" and "2012-01-01" in said["why"], (adapter.source_id, said)
+        elif adapter.record_kind == "reanalysis":
             assert said["state"] == "yes", adapter.source_id
         else:
             assert said["state"] == "no" and said["why"], (adapter.source_id, said)

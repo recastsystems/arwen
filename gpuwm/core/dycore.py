@@ -31,6 +31,7 @@ from __future__ import annotations
 from functools import lru_cache
 import math
 import os
+import sys
 
 from gpuwm.core.state import cp
 from gpuwm.forecast_gpu import require_forecast_gpu
@@ -3420,15 +3421,18 @@ def launch_diff6(f, tend, mut, c1, c2, factor: float, dt: float, opt: int,
         use_cached_ones = (not WRF_EXACT and regional_speed.dycore_fast_enabled())
     else:
         use_cached_ones = False
+    # Unit map factors made here outlive a graph capture of this call
+    # (retain_if_capturing): a replay otherwise read and wrote freed pool
+    # addresses that later arrays had taken.
     msfu_arg = (msfu if msfu is not None
                 else (_cached_unit_msf((ny, nx + 1)) if use_cached_ones
-                      else cp.ones((ny, nx + 1), dtype=DTYPE)))
+                      else _retain_if_capturing(cp.ones((ny, nx + 1), dtype=DTYPE))))
     msfv_arg = (msfv if msfv is not None
                 else (_cached_unit_msf((ny + 1, nx)) if use_cached_ones
-                      else cp.ones((ny + 1, nx), dtype=DTYPE)))
+                      else _retain_if_capturing(cp.ones((ny + 1, nx), dtype=DTYPE))))
     msft_arg = (msft if msft is not None
                 else (_cached_unit_msf((ny, nx)) if use_cached_ones
-                      else cp.ones((ny, nx), dtype=DTYPE)))
+                      else _retain_if_capturing(cp.ones((ny, nx), dtype=DTYPE))))
     # WRF: dzthresh = diff_6th_thresh*9.81*dx (the routine's literal 9.81)
     # Its dx is reconstructed from REAL rdx, rather than kept in binary64.
     dzthr_x = (DTYPE(thresh) * DTYPE(9.81)
@@ -3458,6 +3462,7 @@ def launch_diff6(f, tend, mut, c1, c2, factor: float, dt: float, opt: int,
 
 
 from gpuwm.core.device_cache import cuda_cache as _cuda_cache
+from gpuwm.core.device_cache import retain_if_capturing as _retain_if_capturing
 
 
 @_cuda_cache(maxsize=24, ready=True)
@@ -3471,8 +3476,9 @@ def _cached_unit_msf(shape: tuple[int, int]):
         return np.ones(shape, dtype=DTYPE)
     stream = cp.cuda.get_current_stream()
     if stream.ptr and stream.is_capturing():
-        # Never publish an unexecuted fill from inside a graph capture.
-        return cp.ones(shape, dtype=DTYPE)
+        # Never publish an unexecuted fill from inside a graph capture; the
+        # captured fill's array is kept alive for the graph's replays.
+        return _retain_if_capturing(cp.ones(shape, dtype=DTYPE))
     return _cached_unit_msf_ready(shape, np.dtype(DTYPE).str)
 
 
@@ -3891,6 +3897,8 @@ def _prepare_sumflux_launch(name: str, targets: tuple, sources: tuple = (),
 # Imported beside its one user, so the dycore.py lines the physics registry
 # cites (tools/check_registry_citations.py) do not move.
 from weakref import WeakKeyDictionary  # noqa: E402
+
+_ACOUSTIC_GRAPH_OPEN_NOTED: list = []
 
 #: GPUWM_ACOUSTIC_GRAPH=1 (opt-in, experimental): per DomainState and RK
 #: stage, the captured CUDA graph of that stage's acoustic substeps.  Weak
@@ -4927,12 +4935,8 @@ def step(state: DomainState, cfg: RunConfig, *, acoustic: bool = True,
             "microphysics heating")
     # Surface_w and acoustic advance_w_phi receive physical boundary flags;
     # their open-face terrain donors no longer wrap through the opposite side.
-    if cfg.diff_6th_opt == 1 and state.qv is not None:
-        raise ValueError(
-            "diff_6th_opt=1 (non-monotonic) with moisture is not allowed: "
-            "the unlimited 6th-order fluxes are applied outside the "
-            "PD-limited transport and can drive qv/qc/qr negative; use "
-            "the monotonic diff_6th_opt=2")
+    # diff_6th_opt=1 with moisture is admitted as in WRF (validate_run_config
+    # prints its one line); with moist_mix6_off no moist row is filtered.
     if not acoustic and physics_enabled(cfg):
         raise NotImplementedError(
             "non-timesplit physics requires the acoustic RK3 path "
@@ -5134,8 +5138,14 @@ def step(state: DomainState, cfg: RunConfig, *, acoustic: bool = True,
     # captured CUDA graph (_replay_acoustic_graph).  Off for open lateral
     # boundaries and for the stage a mass-flux observer reads.
     from gpuwm.core import regional_speed as _regional_speed
-    use_acoustic_graph = (_regional_speed.acoustic_graph_enabled()
-                          and not (cfg.open_x or cfg.open_y))
+    use_acoustic_graph = _regional_speed.acoustic_graph_enabled()
+    if use_acoustic_graph and (cfg.open_x or cfg.open_y):
+        use_acoustic_graph = False
+        if not _ACOUSTIC_GRAPH_OPEN_NOTED:
+            _ACOUSTIC_GRAPH_OPEN_NOTED.append(True)
+            print("gpuwm: GPUWM_ACOUSTIC_GRAPH is set but this domain has open lateral "
+                  "boundaries, which the captured acoustic graph does not cover; the "
+                  "acoustic substeps run uncaptured", file=sys.stderr, flush=True)
     for istage, (nsub, dtau) in enumerate(stages):
         zero_tendencies()
         if not (istage == 0 and _wrf_reuse_diagnostics(state)):

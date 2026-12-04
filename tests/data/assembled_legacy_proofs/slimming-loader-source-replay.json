@@ -1,15 +1,15 @@
 {
   "schema": "measured-slimming-loader-source-replay-v1",
-  "base": "f599e9f3883aa7dd7ed22b64ccf232030498916b",
-  "tip": "14fdd509197984bef647da3d4ab7f0f4e752afee",
+  "base": "7e598eb6da098e1d3b519e4fff953c7437bb8af6",
+  "tip": "8d607820234ce654e773534e910030d83acd0d84",
   "source": "gpuwm/core/kernels/__init__.py",
   "before": {
-    "bytes": 95542,
-    "sha256": "d4b811d6d2e06171b4f5500e30b57470a5ed4fd969fcafd328d5e6396c786cdc"
-  },
-  "after": {
     "bytes": 104755,
     "sha256": "4ed82a1b7863e604320b0a0f029165982ed2023875d206916ceca7e89c8eca36"
+  },
+  "after": {
+    "bytes": 107493,
+    "sha256": "90a19e6e5b741cf4a2e4bdac6fc733b8d289af4d093b1de555bd7f02f7635041"
   },
   "generator": "tools/assembled_legacy_replay.py",
   "generator_sha256": "f53f4c541b052cdbef7ad554f8aae5b4c624e91a2b40515496b2523bea9e42fb",
@@ -40,29 +40,29 @@
     }
   },
   "artifacts": {
-    "base-coordinate/source-audit.json": "b9d5b3aae1d34002b061074e43730e8a0ea9dfde514941d3964da39f7534b9ef",
-    "base-coordinate/direct-native-proof.json": "b71ec6c3000bc093bc30f34d8997b470bed4f0466c14f47de2a3c3c8b9c9bde9",
-    "tip-coordinate/source-audit.json": "7bebae1cb8d196cace7a6678a07fc5bd9c0aca0b68ab2b066748df3ec03512bf",
-    "tip-coordinate/direct-native-proof.json": "f37820b8016b7bcecd1f5cee28b02e2a51d20be4a9eb45f4875bb1be24e3b38c",
-    "base-drivers/source-audit.json": "049fe823fcef01cb075036e97ab40b31077a32e017796fc81c0854e9a01e54c1",
+    "base-coordinate/source-audit.json": "75a9f1b6ba5b4c3d98a53df9d95d14b852296c3afe6f24a79c42a04cf9bbe6a8",
+    "base-coordinate/direct-native-proof.json": "889442bf254444f85886ca44cddbf84b0159e54f2385c596215f66376093bcd1",
+    "tip-coordinate/source-audit.json": "4cec0c0eacf68b5dbcc2d091ab0eb18ca661df6c70feb9cd6b548f211c5a85e5",
+    "tip-coordinate/direct-native-proof.json": "c31548be3d3f776f342f75f2364d3d810896b7af14ea506e2d03c6b8043037d4",
+    "base-drivers/source-audit.json": "089556a733eb92b9cdb339100e05bb548cccb1c6b13a771bd17d474251907e2d",
     "base-drivers/horizontal-driver.json": "a001e539de1bc38636bec3b80d57ebdb0d5211bce5d6ebf6492bde9519f755ef",
     "base-drivers/vertical-driver.json": "07c75fcaf07809815c417931b38e2706936e50c8fe35e2ccc2eaf1ff814b9b08",
     "base-drivers/km-mutations.json": "1d087b7a09b8e2765d214b64847559d135fdba9c7ec7ee11663cfe82aee30d38",
-    "tip-drivers/source-audit.json": "3dcc194365cce56a24fa7b60a0905c4ddfe554f03b2ea51fdcf61ac43783d583",
+    "tip-drivers/source-audit.json": "697dc95e28fd059101beff6dec832c0d05fd71642684aa767929e4165706c25c",
     "tip-drivers/horizontal-driver.json": "a001e539de1bc38636bec3b80d57ebdb0d5211bce5d6ebf6492bde9519f755ef",
     "tip-drivers/vertical-driver.json": "07c75fcaf07809815c417931b38e2706936e50c8fe35e2ccc2eaf1ff814b9b08",
     "tip-drivers/km-mutations.json": "1d087b7a09b8e2765d214b64847559d135fdba9c7ec7ee11663cfe82aee30d38",
-    "base-acoustic/source-audit.json": "c2b8de426a71ab2d94f7f41c446cad5b90fc9ac077516435e240276c707ac17f",
-    "base-acoustic/acoustic-published-default-proof.json": "69223756a76186d72da64a2b11f13a048c6541fecb9180013bdcb880e02adf06",
-    "tip-acoustic/source-audit.json": "83738af3a18b85325c36b436cdc96901709d968c1764f41e251196095783ce3d",
-    "tip-acoustic/acoustic-published-default-proof.json": "d5103aaaf903db33ef7ad2a88b4769f0e29a72ce70af36bf24f1fc884bf42627"
+    "base-acoustic/source-audit.json": "3b9dbc735f217533021e399c08f29ffdf6dc720c3e9485430f6c0b43be1566ff",
+    "base-acoustic/acoustic-published-default-proof.json": "5e6f2689de8c7617021f63b534947bd4aa571a28abac3fbb117aebf5eff2056f",
+    "tip-acoustic/source-audit.json": "dfbeea53a03134c9f6b2434251d82e22dbf2a6ac41b7e0de897550dac59397f7",
+    "tip-acoustic/acoustic-published-default-proof.json": "d096b718ba18ddc9157cf2aa92f925c51ff5faac44ec35cc20d5c27fb660def6"
   },
   "ysu_comment_transition": {
-    "before": "cf74efe50f9613ad69fe41a052bd3867fb057a34c0a6adc3a8cd656cc1159686",
+    "before": "21a4a38e2682777da75c5634f5ff94d68aa52ed9d6a416acc2dbfec03b9570ba",
     "after": "21a4a38e2682777da75c5634f5ff94d68aa52ed9d6a416acc2dbfec03b9570ba",
     "raw_after": "a707e08230d605193406ed43ad43c8c534d3e5b5aa449871f32aeb5688c3a730",
     "held_by": "tests/test_mp8_frozen.py",
-    "identical_without_comments": false
+    "identical_without_comments": true
   },
   "capture_identity": {
     "device": "b'NVIDIA GeForce RTX 5070 Ti'",
@@ -120,12 +120,12 @@
   "moved_sources": {
     "gpuwm/core/dycore.py": {
       "sealed": {
-        "bytes": 291755,
-        "sha256": "a5b9c5190579d84f3e4cf8e5d8b4f2a97e018acfb7d654d9198bf6532c5612c3"
-      },
-      "after": {
         "bytes": 293197,
         "sha256": "298861c24e58e198bb04e6061904a5e00e6fce9bb1e02af49d1388660908f97c"
+      },
+      "after": {
+        "bytes": 293871,
+        "sha256": "35ba8e5967d20145d0bdb6e71d6f16916aa3cec5d305203424dfba8141e2cf32"
       }
     }
   },

@@ -949,6 +949,11 @@ _PHYSICS_ALLOCATION_INVENTORY = {
         'launch_gsfcgce4ice': 2,
     },
     'gpuwm/core/thompson.py': {},
+    # GPUWM_THOMPSON_F32=1 (experimental, opt-in): no allocation site the scanner
+    # counts. _binary32_table keeps one binary32 copy of each float64 Thompson
+    # table it is handed, once per card and address, so the bound is half the
+    # bytes of those tables; release_tables() drops them.
+    'gpuwm/core/thompson_f32.py': {},
     # THE SIX mp_physics=28 MODULES.  Entered here by the commit that merged
     # the port onto this line, which is the commit that first made them
     # visible to this scanner; the port itself predates the inventory.
@@ -1716,7 +1721,7 @@ _PHYSICS_ALLOCATION_INVENTORY['gpuwm/core/mp_column_schemes.py'] = {'launch_colu
 _PHYSICS_ALLOCATION_INVENTORY['gpuwm/core/mrf.py'] = {'launch_mrf': 6, 'validate_mrf_outputs': 1}
 
 # Driver held-state construction adds one row-driven persistent allocation site. Initialization adds selector-gated GSW, BMJ, TEMF, EEPS and column-cumulus surface/level fields, priced by field inventories.
-_PHYSICS_ALLOCATION_INVENTORY['gpuwm/core/physics.py'] = {'couple_sase_w_tendency': 1, '_held_zero_tendency_views': 1, 'scalar': 1, 'zero': 2, 'zeros': 1, 'materialize': 2, 'couple_column_tendencies': 1, '_physics_exner': 1, '_prepare_atmosphere': 1, '_prepare_atmosphere_fused': 5, '__init__': 23, 'zero_surface': 1, '_run_radiation': 1, '_run_cumulus': 8, '_compose_tendencies': 1, '_run_sfclay': 4, '_run_myj_pbl': 1, '_run_ysu': 2, '_scalar_pblmix_rates': 1, '_run_shinhong': 2, '_run_sase': 2, '_zero_accumulator': 1, '_attach_urban': 2, 'initialize_physics': 59, '_run_keps': 1, '_run_qnse_pbl': 1}
+_PHYSICS_ALLOCATION_INVENTORY['gpuwm/core/physics.py'] = {'couple_sase_w_tendency': 1, '_held_zero_tendency_views': 1, 'zero': 2, 'zeros': 1, 'materialize': 2, 'couple_column_tendencies': 1, '_physics_exner': 1, '_prepare_atmosphere': 1, '_prepare_atmosphere_fused': 5, '__init__': 23, 'zero_surface': 1, '_run_radiation': 1, '_run_cumulus': 8, '_compose_tendencies': 1, '_run_sfclay': 4, '_run_myj_pbl': 1, '_run_ysu': 2, '_scalar_pblmix_rates': 1, '_run_shinhong': 2, '_run_sase': 2, '_zero_accumulator': 1, '_attach_urban': 2, 'initialize_physics': 59, '_run_keps': 1, '_run_qnse_pbl': 1}
 
 # Streaming column cumulus packs one tile geography plane in float64 per call.
 _PHYSICS_ALLOCATION_INVENTORY['gpuwm/core/streaming.py'] = {'__init__': 3, '_twin_column_cumulus': 1}

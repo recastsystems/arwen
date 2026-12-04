@@ -154,6 +154,7 @@ def test_store_frame_downloads_exactly_what_fields_reads():
     source = inspect.getsource(StoreFrame.fields)
     read = set(re.findall(r'store\["([^"]+)"\]', source))
     declared = {key for keys in StoreFrame._DERIVED_INPUTS.values() for key in keys}
+    declared.add("scratch/wrf_history_t")
     assert read == declared, (read, declared)
     # THM is the USE_THETA_M=0 record, derived as T is (2.9.1).
     # OCEAN_SST/OCEAN_SST_CHANGE are the coupled ocean's masked history rows (2.9.4).
@@ -176,6 +177,38 @@ def test_deferred_frame_waits_then_assembles_once():
     assert order == ["wait", "fields"]
     with pytest.raises(RuntimeError, match="assembled once"):
         deferred.materialize()
+
+
+@pytest.mark.parametrize("direct", [False, True])
+def test_ranked_root_frame_downloads_solve_end_temperature(direct):
+    from tilestream.output import DeferredStoreFrame, SOURCE_CARRIER, SOURCE_DERIVED, StoreFrame
+
+    frame = StoreFrame.__new__(StoreFrame)
+    source = SOURCE_CARRIER if direct else SOURCE_DERIVED
+    frame.plan = SimpleNamespace(order=("T",), source={"T": source},
+                                 shape={"T": (1, 2, 3)}, dtype={"T": np.float32})
+    snapshot = np.arange(6, dtype=np.float32).reshape(1, 2, 3)
+    frame._store = {"scratch/wrf_history_t": snapshot}
+    assert frame.store_keys(temperature_snapshot=True) == ("scratch/wrf_history_t",)
+    result = DeferredStoreFrame(frame, lambda: None, temperature_snapshot=True).materialize()
+    assert result["T"] is snapshot
+
+
+def test_newborn_radiation_flag_is_independent_of_step_cadence():
+    from gpuwm.core.physics_step_control import PhysicsStepControl
+
+    driver = SimpleNamespace(radiation_due_override=None, force_radiation_next_step=True)
+    # The canonical state can share the rank-zero driver.
+    rank = SimpleNamespace(physics=driver)
+    control = PhysicsStepControl.from_driver(driver)
+    driver.force_radiation_next_step = False
+    control.apply(rank)
+    assert driver.force_radiation_next_step
+    assert driver.radiation_due_override is None
+    # The physics call consumes the one-shot flag.
+    driver.force_radiation_next_step = False
+    PhysicsStepControl.from_driver(driver).apply(rank)
+    assert not driver.force_radiation_next_step
 
 
 def test_host_frame_composition_order_is_one_rule():

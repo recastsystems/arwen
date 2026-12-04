@@ -131,6 +131,30 @@ pub struct WrfProcessOptions {
     /// ([`crate::keep_profile`]); off everywhere else, so no other plan changes.
     #[serde(default)]
     pub keep_frame_planes: bool,
+    /// The `var:NAME@LEVEL` and `var:obs_radar_*` planes a render asks for
+    /// (crate::wrf_level_planes, crate::observed_radar): computed on any
+    /// plan, whole or scoped.  Empty, as on every plan that names none, no
+    /// such plane is computed and the run key is unchanged.
+    #[serde(default)]
+    pub asked_planes: Vec<String>,
+}
+
+/// The computed-on-request planes a product list names (see
+/// [`WrfProcessOptions::asked_planes`]).
+pub fn asked_planes_for_products(products: &str) -> Vec<String> {
+    let mut names: Vec<String> = products
+        .split(',')
+        .filter_map(|term| term.trim().strip_prefix("var:"))
+        .filter(|name| {
+            name.contains('@')
+                || *name == crate::observed_radar::LOWEST_TILT
+                || *name == crate::observed_radar::COMPOSITE
+        })
+        .map(str::to_string)
+        .collect();
+    names.sort();
+    names.dedup();
+    names
 }
 
 /// The store names a scoped import keeps whatever the products read.
@@ -157,6 +181,7 @@ impl Default for WrfProcessOptions {
             snow_since: None,
             required_fields: None,
             keep_frame_planes: false,
+            asked_planes: Vec::new(),
         }
     }
 }
@@ -3512,6 +3537,45 @@ fn read_wrf_products(
     };
     let mut since = tail_started;
     push_stored_planes(&mut fields, stored_read, shape, progress);
+    // `var:NAME@LEVEL`: a 3-D field on a height, pressure or model level a
+    // render names (crate::wrf_level_planes).  Only on request.
+    let mut asked: Vec<String> =
+        options.asked_planes.iter().chain(options.required_fields.iter().flatten()).cloned().collect();
+    asked.sort();
+    asked.dedup();
+    if !asked.is_empty() {
+        let required = &asked;
+        let (planes, notes) = crate::wrf_level_planes::planes(file, timeidx, required);
+        for plane in planes {
+            if plane.values.len() == shape.len() {
+                fields.derived.push(OwnedDerivedField { name: plane.name, units: plane.units, values: plane.values });
+            }
+        }
+        fields.notes.extend(notes);
+        // `var:obs_radar_lowest_tilt` / `var:obs_radar_composite`: observed
+        // radar gridded onto this frame (crate::observed_radar).
+        if required.iter().any(|name| name == crate::observed_radar::LOWEST_TILT || name == crate::observed_radar::COMPOSITE) {
+            let valid = file
+                .times()
+                .ok()
+                .and_then(|times| times.get(timeidx).cloned())
+                .and_then(|stamp| crate::observed_radar::parse_valid(&stamp));
+            match (valid, file.xlat(timeidx), file.xlong(timeidx)) {
+                (Some(valid), Ok(lat), Ok(lon)) if lat.len() == shape.len() && lon.len() == shape.len() => {
+                    let spec = std::env::var(crate::observed_radar::VOLUMES_ENV).ok();
+                    let (planes, notes) = crate::observed_radar::planes(&lat, &lon, valid, required, spec.as_deref());
+                    for (name, values) in planes {
+                        fields.derived.push(OwnedDerivedField { name, units: "dBZ".to_string(), values });
+                    }
+                    for note in notes {
+                        progress(String::clone(&note));
+                        fields.notes.push(note);
+                    }
+                }
+                _ => fields.notes.push("observed radar: the frame's valid time or coordinates could not be read".into()),
+            }
+        }
+    }
 
     tail_stage(&mut *progress, "stored-planes", &mut since);
     // Cloud cover, low, middle, high and total, from the model levels (push_level_cloud_cover): the model's own
@@ -5449,6 +5513,14 @@ fn processing_profile_suffix(options: &WrfProcessOptions) -> String {
         // Hashed only when set, so every plan without it keeps its run key.
         if normalized.keep_frame_planes {
             hash = profile_hash_update(hash, b"keep-frame-planes-v1\0");
+        }
+    }
+    // Hashed only when set, so every plan that asks for none keeps its run key.
+    if !normalized.asked_planes.is_empty() {
+        hash = profile_hash_update(hash, b"asked-planes-v1\0");
+        for name in &normalized.asked_planes {
+            hash = profile_hash_update(hash, &(name.len() as u64).to_le_bytes());
+            hash = profile_hash_update(hash, name.as_bytes());
         }
     }
     if normalized.viewer_2d {

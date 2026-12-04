@@ -3,7 +3,7 @@ import hashlib
 import json
 from pathlib import Path
 
-SOURCE_EXTENSION_SHA = '9ac4bd0deb35317f7696958f5979e2fc583ae122fed3a8c311d1c7149dcacdea'
+SOURCE_EXTENSION_SHA = 'b21ae62a5ec341babe16cbcc2f560884e1b2c643e996312acedc6993bf923274'
 DIFFUSION_CACHE_EXTENSION_SHA = "7c25859ca56cc0bece13349224df0e20d4633ba01829bf8fafda2c4cbece6400"
 
 PROOF_SHAS = {
@@ -223,7 +223,10 @@ def _source_extension(root, name, before, after, schema=None):
         # Re-measured for the GFS v17 fold (1 Dec 2026; the loader gained new-module entries only):
         # base f599e9f388 against 69d7120511, zero differing words in all three families on an RTX 5090
         # (sm_120), CuPy 14.2.0, NVRTC 13.4, GPUWM_NUMERICS=strict; no pin changes. Base unchanged.
-        assert replay["base"] == "f599e9f3883aa7dd7ed22b64ccf232030498916b"
+        # Re-measured for 3.0.11 (4 Dec 2026; the folds moved the loader and dycore.py): base 3.0.9
+        # (7e598eb6da) against 8d60782023, zero differing words in all three families on an RTX 5070 Ti
+        # (sm_120), NVRTC 13.4, GPUWM_NUMERICS=strict (a5caa6216b). Previously f599e9f388.
+        assert replay["base"] == "7e598eb6da098e1d3b519e4fff953c7437bb8af6"
         assert replay["measurements"] == measured["measurements"]
         assert replay["numerics"] == "strict"
         assert replay["generator"] == "tools/assembled_legacy_replay.py"

@@ -453,7 +453,10 @@ def canonical_store_digest(store, scalars, clock, *,
     """
     if scope not in ("trajectory", "full"):
         raise ValueError(f"unknown canonical digest scope {scope!r}")
+    from gpuwm.core.gsd_diagnostics import finalize_host_lightning_carriers
+
     manifest = _canonical_store_manifest(store)
+    finalize_host_lightning_carriers(manifest)
     if scope == "trajectory":
         for member in CHILD_DUTY_SCRATCH_MEMBERS:
             manifest.pop(member, None)

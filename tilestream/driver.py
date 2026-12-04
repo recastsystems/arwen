@@ -599,6 +599,12 @@ def geography_inventory(obj, names=None) -> dict:
                 value = getattr(scheme, field, None)
                 if isinstance(value, (cp.ndarray, np.ndarray)):
                     out[f"{prefix}/{field}"] = value
+        # WRF v4.8.0 kim_tofd's VAR plane (PhysicsDriver.sfclay_varf): a
+        # static (ny, nx) input the revised MM5 surface layer reads column
+        # by column, gathered like the drag statistics.
+        varf = getattr(phys, "sfclay_varf", None)
+        if isinstance(varf, (cp.ndarray, np.ndarray)):
+            out["sfclay/varf"] = varf
         terrain_drag = getattr(phys, "terrain_drag", None)
         # Both lanes' gathers name the same keys; an object without the
         # TerrainDrag accessor is covered by the attribute walk above.

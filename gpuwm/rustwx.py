@@ -557,7 +557,9 @@ RENDERER_ABI_MARKER = (
     "gpuwm-rw-wrfbatch-difference-v2\t--diff-against\t--diff-inputs-json\t"
     "--diff-label-a\t--diff-label-b\t--diff-labels\t"
     "--diff-sheet\tDIFFERENCE\tdiffering_cells\tRUSTWX_DIFFERENCE_TABLE\t"
-    "gpuwm-rw-wrfbatch-scale-override-v1\t--range\t--ladder")
+    "gpuwm-rw-wrfbatch-scale-override-v1\t--range\t--ladder\t"
+    "gpuwm-rw-wrfbatch-observed-radar-v1\t--radar-volumes\t"
+    "obs_radar_lowest_tilt\tobs_radar_composite")
 
 #: The generic product families, read OUT of the pinned marker rather
 #: than listed again beside it.  The marker is the contract a built
@@ -1188,6 +1190,22 @@ RADAR_COLORS_ENV = "RUSTWX_RADAR_COLORS"
 #: so every worker and sibling binary draws the same bar.
 RANGES_ENV = "RUSTWX_RANGES"
 LADDERS_ENV = "RUSTWX_LADDERS"
+
+#: NEXRAD level II volumes (files or folders, ``;``-separated) the
+#: renderer grids onto each frame for ``var:obs_radar_lowest_tilt`` and
+#: ``var:obs_radar_composite``. ``gpuwm render --radar-volumes`` sets it.
+RADAR_VOLUMES_ENV = "RUSTWX_RADAR_VOLUMES"
+
+
+def radar_volumes_env(volumes) -> dict[str, str]:
+    """The environment row for ``--radar-volumes`` values, paths made
+    absolute; nothing given returns nothing."""
+    paths = []
+    for value in volumes or ():
+        for part in str(value).replace(",", ";").split(";"):
+            if part.strip():
+                paths.append(str(Path(part.strip()).resolve()))
+    return {RADAR_VOLUMES_ENV: ";".join(paths)} if paths else {}
 
 
 def scale_override_env(ranges, ladders) -> dict[str, str]:
@@ -2025,6 +2043,8 @@ def run_renderer(renderer: Path, wrfout: Path, *, store_root: Path,
                  fills: list | None = None,
                  from_import: Path | None = None,
                  bounds: str | None = None,
+                 scales=None,
+                 scale_hold: Path | None = None,
                  ) -> tuple[list[Path], list[str],
                             list[tuple[str, str]]]:
     """Render one wrfout file into ``out_dir``; (written, failures, skipped).
@@ -2059,7 +2079,7 @@ def run_renderer(renderer: Path, wrfout: Path, *, store_root: Path,
         section=section, isotherms=isotherms,
         section_across_km=section_across_km, section_size=section_size,
         section_top_km=section_top_km, fills=fills, from_import=from_import,
-        bounds=bounds)
+        bounds=bounds, scales=scales, scale_hold=scale_hold)
 
 
 RESIDENT_ENSEMBLE_ABI = (
@@ -2380,9 +2400,16 @@ def run_renderer_series(renderer: Path, wrfouts, *, store_root: Path,
                         from_import: Path | None = None,
                         threads: int | None = None,
                         bounds: str | None = None,
+                        scales=None,
+                        scale_hold: Path | None = None,
                         ) -> tuple[list[Path], list[str],
                                    list[tuple[str, str]]]:
     """One invocation over a whole wrfout SERIES, into ONE store.
+
+    ``scales`` (``--scale`` terms) and ``scale_hold`` (the run folder's
+    ``colour-scales``) reach the renderer by environment
+    (:func:`gpuwm.colour_scales.environment`): the user's fixed scales, and
+    the folder where the run holds each map's scale from its first frame.
 
     ``rw_wrfbatch``'s CLI has always taken ``wrfout...``; what this adds
     is a Python caller that uses it.  :func:`run_renderer` renders one
@@ -2497,7 +2524,10 @@ def run_renderer_series(renderer: Path, wrfouts, *, store_root: Path,
         command.extend(("--section-top-km", repr(float(section_top_km))))
     command.extend(str(path) for path in inputs)
     try:
-        environment = renderer_env()
+        from gpuwm import colour_scales
+
+        environment = colour_scales.environment(
+            renderer_env(), scales=scales, hold=scale_hold)
         if threads is not None:
             if type(threads) is not int or threads < 1:
                 raise ValueError("renderer threads must be a positive integer")

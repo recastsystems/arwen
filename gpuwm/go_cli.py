@@ -152,6 +152,23 @@ def checked_config_fetch_cycle(fetch_table: dict, *, start_time=None):
     from gpuwm.fetch import parse_cycle
     from gpuwm.initial_source import boundary_fetch_request
 
+    initial = fetch_table.get("initial_source")
+    if initial:
+        # Only the staged (mapped-source) chain fetches and decodes a separate
+        # analysis (runplan._staged_chain).  Breakage it prevents: the HiresW
+        # CONUS row (source "gfs", initial_source "rap") ran on 2.9.12 from the
+        # GFS lead it was fetching, with no word that the RAP analysis it asked
+        # for was never read (box hiresw-arw-proof, 2026-11-06).
+        from gpuwm.source_drivability import candidate_route_chain
+        source = str(fetch_table["source"])
+        chain = candidate_route_chain(source)
+        if chain != "prepared:staged":
+            raise GoRefusal(
+                f"[fetch].initial_source = {initial!r} is read only by the staged "
+                f"(mapped-source) chain; source {source!r} runs the {chain} chain, "
+                f"which would start from {source}'s own lead and never read the "
+                f"{initial} analysis. Next: take the boundaries from a mapped "
+                "source (gfs-pressure for GFS 0.25) or remove initial_source.")
     fetch_table = boundary_fetch_request(fetch_table)
 
     raw = str(fetch_table["cycle"])
@@ -541,7 +558,7 @@ def plan_from_config(config: Path, *, outdir: Path | None = None,
 
     from gpuwm.experiment import load_experiment
     from gpuwm.physics_compat import identify_single_domain_profile
-    from gpuwm.static.corridor import config_declares_follow_source
+    from gpuwm.static.corridor import configured_statics_corridor
 
     config = Path(config)
     if not config.is_file():
@@ -837,6 +854,7 @@ def plan_from_config(config: Path, *, outdir: Path | None = None,
         except ValueError as refusal:
             raise GoRefusal(str(refusal)) from None
         wps_namelist = Path(root) / "route-inputs" / wps_namelist.name
+    statics_corridor = configured_statics_corridor(experiment)
     plan = {
         "config": config,
         "wps_namelist": wps_namelist,
@@ -938,14 +956,8 @@ def plan_from_config(config: Path, *, outdir: Path | None = None,
         # Preparation does not branch; the forecast does.
         "runner": (TREE_RUNNER_MODULE if domain_count > 1
                    else RUNNER_MODULE),
-        # A config that declares a [relocation] follow source needs the
-        # sealed statics corridor prepared, or the forecast stage will
-        # refuse the very bundle stage 4 just built.  Derived from the
-        # config here so the chain stays config-driven end to end, and
-        # through the corridor module's own predicate so this door, the
-        # printed rw-wps line and run-plan's refusal all read the same
-        # sentence out of one place.
-        "statics_corridor": config_declares_follow_source(experiment),
+        "statics_corridor": statics_corridor is not None,
+        "statics_corridor_selection": statics_corridor,
         # What the lakes will start from, said before anything is spent
         # (defect 5 of the 2026-11-12 runner list: an auto lake request
         # that failed was one stderr line and the plan never named it).
@@ -1282,6 +1294,10 @@ def prepare_command(plan: dict, bridge: Path, *, manifest: Path | None,
                              *(("--preprocess-backend-reason", reason)
                                if reason is not None else ())]
 
+    corridor = plan.get("statics_corridor_selection")
+    corridor_flags = ["--statics-corridor"] if plan.get("statics_corridor") else []
+    if corridor_flags and corridor not in (None, "all"):
+        corridor_flags.append(corridor)
     return [sys.executable, "-m", "gpuwm.source_cli",
             "--source", plan["source"],
             "--gfs-series", str(plan["data"] / f"{plan['source']}-series.tsv"),
@@ -1301,10 +1317,7 @@ def prepare_command(plan: dict, bridge: Path, *, manifest: Path | None,
             *_profile_flags(plan),
             "--geog-root", str(geog_root),
             *preprocessing,
-            # The config declared a follow source, so the bundle must
-            # carry the sealed statics corridor or stage 5 refuses it.
-            *(["--statics-corridor"] if plan.get("statics_corridor")
-              else []),
+            *corridor_flags,
             "--output-root", str(plan["prepared"])]
 
 
@@ -1889,6 +1902,16 @@ def render_command(plan: dict, frames: list[Path] | None = None, *,
     section = plan.get("render_section")
     if section:
         command.append(f"--section={section}")
+    # The user's colour scales (`--scale`, gpuwm.colour_scales), so a
+    # printed line draws what the run drew.
+    from gpuwm.colour_scales import active_terms
+    command += [f"--scale={term}" for term in active_terms()]
+    # Where the run holds its maps' colour scales, when the render draws
+    # into a scratch folder of its own (the frames drawn as they land, the
+    # first frame): the run's folder, so every frame takes one scale.
+    hold = plan.get("scale_hold")
+    if hold:
+        command.append(f"--scale-hold={hold}")
     if not listed:
         for frame in context_frames or ():
             command += ["--context-wrfout", str(frame)]
@@ -4203,7 +4226,8 @@ def memory_gate(plan: dict, *, vram_gib: float | None = None,
         exp = replace(exp, devices=DeviceOptions.from_mapping(plan["devices"]))
     if getattr(getattr(exp, "devices", None), "enabled", False):
         from gpuwm.core.devices import probe_devices, validate_device_count
-        from gpuwm.core.devices_memory import devices_gate, include_preparation
+        from gpuwm.core.devices_memory import (devices_fit_advice, devices_gate,
+                                               include_preparation)
         from gpuwm.core.preflight import estimate_devices, host_available_bytes
         measured = probe_devices()
         if measured is not None:
@@ -4230,13 +4254,22 @@ def memory_gate(plan: dict, *, vram_gib: float | None = None,
                 exp, vram_gib=vram_gib, forcing_intervals=intervals, source=source,
                 profiles=profiles, budgets=budgets,
                 forcing_interval_seconds=interval or DEFAULT_FORCING_INTERVAL_SECONDS)
-        gate = devices_gate(estimate, budgets=budgets,
-                            host_budget=host_available_bytes())
+        host_budget = host_available_bytes()
+        gate = devices_gate(estimate, budgets=budgets, host_budget=host_budget)
         include_preparation(
-            gate, exp, source=source, budgets=budgets, host_budget=host_available_bytes(),
+            gate, exp, source=source, budgets=budgets, host_budget=host_budget,
             forcing_intervals=intervals, forcing_interval_seconds=interval or
             DEFAULT_FORCING_INTERVAL_SECONDS, ingest_forcing_interval_seconds=interval,
             vram_gib=vram_gib)
+        if gate["refuse"]:
+            advice = devices_fit_advice(
+                exp, budgets=budgets, measured=measured, host_budget=host_budget,
+                source=source, preparation_source=source, forcing_intervals=intervals,
+                forcing_interval_seconds=interval or DEFAULT_FORCING_INTERVAL_SECONDS,
+                ingest_forcing_interval_seconds=interval, vram_gib=vram_gib)
+            if advice:
+                gate["fit_advice"] = advice
+                gate["verdict"] += "\n" + advice
         gate["device_probe"] = measured
         return gate
     # This gate is about THIS machine -- it is the last thing between the
@@ -4399,6 +4432,8 @@ def memory_gate(plan: dict, *, vram_gib: float | None = None,
     # The card's budget is the forecast's and the card's alone; the host
     # side is said beside it with its own number (decode clause below).
     verdict = _card_budget_words(phases.verdict(budget))
+    if peak > free:
+        verdict = f"card 0: {verdict}"
     if pool_lease_note:
         verdict = verdict.replace("GiB card budget", "GiB pool lease budget")
         verdict += "; " + pool_lease_note
@@ -4436,8 +4471,28 @@ def memory_gate(plan: dict, *, vram_gib: float | None = None,
     if streamed_host_refusal is not None:
         refuse = True
         verdict += "; and " + streamed_host_refusal
+    fit_advice = None
+    if (peak > free and getattr(phases, "binding_phase", None) == "forecast"
+            and not phases.streamed_forecast and preparation_refusal is None):
+        from gpuwm.core.devices import DevicesRefused, probe_devices
+        from gpuwm.core.devices_memory import devices_fit_advice
+        try:
+            fit_advice = devices_fit_advice(
+                exp, measured=probe_devices(), budgets={0: free},
+                host_budget=host["budget_bytes"], source=source,
+                preparation_source=source, forcing_intervals=forcing_intervals,
+                forcing_interval_seconds=forcing_interval or DEFAULT_FORCING_INTERVAL_SECONDS,
+                ingest_forcing_interval_seconds=forcing_interval, vram_gib=vram_gib,
+                profile=profile)
+        except (DevicesRefused, subprocess.TimeoutExpired):
+            pass
+        if fit_advice:
+            if plan.get("split_needs_prepared_input"):
+                fit_advice += " with gpuwm sim after preparing the inputs with gpuwm prep"
+            verdict += "\n" + fit_advice
     return {
         "verdict": verdict,
+        **({"fit_advice": fit_advice} if fit_advice else {}),
         "refuse": refuse,
         "warn": peak > budget or not phases.ingest_priced,
         "free_bytes": free,
@@ -4474,6 +4529,20 @@ def _card_budget_words(verdict: str) -> str:
     """
 
     return verdict.replace(" GiB budget", " GiB card budget")
+
+
+def _print_dry_run_fit_advice(args, plan, *, experiment=None):
+    """Keep the one-card dry run usable when its optional probe is unavailable."""
+    from gpuwm.local_gpu import no_local_gpu
+
+    if getattr(args, "no_memory_gate", False) or no_local_gpu():
+        return
+    try:
+        advice = memory_gate(plan, experiment=experiment).get("fit_advice")
+    except (GoRefusal, ValueError, subprocess.TimeoutExpired):
+        return
+    if advice:
+        print(advice)
 
 
 def _preparation_host(phases) -> dict:
@@ -4690,6 +4759,15 @@ def _require_forecast_device() -> None:
             "process may not open the local card and no forecast can run. "
             f"Next: unset {NO_LOCAL_GPU_ENV} and launch again",
             checked.detail))
+    if checked.brief in ("compile timed out", "CUDA probe unavailable"):
+        # Not a measured failure: the probe did not finish (a busy or
+        # shared box compiles slowly the first time) or could not start.
+        # The forecast compiles the same kernels and stops by name if a
+        # header is really missing, so this is one line, not a refusal.
+        print(f"gpuwm go: GPU readiness not judged ({checked.brief}): "
+              f"{checked.detail}; the forecast compiles its kernels itself "
+              "and stops by name if one cannot", file=sys.stderr, flush=True)
+        return
     if checked.status != "verified":
         raise GoRefusal(layered(
             f"GPU readiness is {checked.status}: {checked.brief or checked.detail}. "
@@ -5126,13 +5204,16 @@ def _registered_launch(args, *, config: Path, payload: dict,
         from gpuwm.core.devices import describe_split
         print("go: " + describe_split(exp))
     print(_lake_state_sentence(exp, area=fetch.get("area")))
+    memory_plan = {"config": config, "source": source, "cadence": fetch.get("cadence"),
+                   "split_needs_prepared_input": declared_inputs and bundle is None}
     if args.dry_run:
         if getattr(getattr(exp, "devices", None), "enabled", False):
-            gate = memory_gate({"config": config, "source": source,
-                                "cadence": fetch.get("cadence")}, experiment=exp)
+            gate = memory_gate(memory_plan, experiment=exp)
             print(gate["verdict"])
             if gate["refuse"]:
                 raise GoRefusal(memory_refusal_text(gate))
+        else:
+            _print_dry_run_fit_advice(args, memory_plan, experiment=exp)
         if bundle is not None:
             for warning in resolution["warnings"]:
                 print("warning: " + warning["action"], file=sys.stderr)
@@ -5176,8 +5257,7 @@ def _registered_launch(args, *, config: Path, payload: dict,
         _require_forecast_device()
     if (bundle is None and not prepare_only
             and not getattr(args, "no_memory_gate", False)):
-        gate = memory_gate({"config": config, "source": source,
-                            "cadence": fetch.get("cadence")}, experiment=exp)
+        gate = memory_gate(memory_plan, experiment=exp)
         print(f"go: memory -- {gate['verdict']}")
         streamed = _streams_instead(args, gate, config, payload)
         if streamed is not None:
@@ -7494,6 +7574,8 @@ def _go_prepared_main(args, *, observer=None) -> int:
             print(gate["verdict"])
             if gate["refuse"]:
                 raise GoRefusal(memory_refusal_text(gate))
+        else:
+            _print_dry_run_fit_advice(args, plan)
         # The same geography refusal the launch makes before its fetch:
         # a dry run that printed six stages over an unusable WPS_GEOG
         # tree described a run that refuses.
@@ -8407,6 +8489,8 @@ def _add_go_arguments(parser) -> None:
                              "--products` takes")
     from gpuwm.verification_visuals import add_argument as add_verification_argument
     add_verification_argument(parser)
+    from gpuwm.colour_scales import add_argument as add_scale_argument
+    add_scale_argument(parser)
     parser.add_argument("--grib2", action="store_true",
                         help="write native surface and pressure-level GRIB2 as each frame lands, "
                              "then <run>/grib2-grib2.zip")

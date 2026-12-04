@@ -2758,8 +2758,18 @@ run is **FAIL** on all four domains
 so the runs are not bit-identical ([VERIFICATION.md](VERIFICATION.md)).
 Below 1 km, the current automatic
 choice is the Thompson/MYNN/RUC suite described above, where the source
-route can initialize RUC. Neither automatic choice has a current
-whole-forecast matched WRF comparison established by the July run.
+route can initialize RUC. From 1 km up to 4 km (the convection-permitting
+line, `physics_menu.CONVECTION_PERMITTING_BELOW_M`), a domain with no
+`--physics-profile` runs the HRRR route's suite,
+`thompson-mp28-mynn-gsd41-mynn-ruc-rrtmg-legacy-v1` (Thompson
+aerosol-aware, MYNN, RUC, legacy RRTMG, no cumulus), on every source whose
+route admits it; a source whose route refuses it keeps its own default,
+and `gpuwm cyclone-setup` keeps the MM5 surface layer its `--isftcflx`
+needs. The reason is the radar picture: Morrison's wet-snow reflectivity
+drew a 45-55 dBZ shield over stratiform rain that MRMS saw at 20-35 dBZ
+(CHANGELOG 3.0.11 has the cases and their scope). Neither automatic choice
+has a current whole-forecast matched WRF comparison established by the
+July run.
 
 ## Selecting an experimental scheme
 
@@ -3008,8 +3018,8 @@ with Grell-Freitas, SASE on the revised MM5 surface layer, and the three
 large-eddy closures (1.5-order TKE, 3D Smagorinsky, constant K). None of
 them reads anything source-specific, so none of them is a source's
 choice to make, and every source that names any suite at all names all
-six. On the prepared single-domain route that is sixty of its
-sixty-one sources; the other one is the caller-supplied composition row,
+six. On the prepared single-domain route that is sixty-five of its
+sixty-six sources; the other one is the caller-supplied composition row,
 which names no suite because the caller states the physics. A source
 with no measured suite of its own is not emptied: it reports the suites
 that route names for every source it HAS measured, with the limitation
@@ -3514,10 +3524,13 @@ category is urban, the urban type map and the
 10 m wind override stay WRF's. It is not WRF's rule and is off until it beats
 WRF's against station observations. Urban options 2 and 3 are
 refused, as WRF refuses them (module_check_a_mundo.F:505-518). A nest that
-moves or is spawned mid-run, and a domain that streams through `[tiles]`, are
-refused with mosaic on when the experiment loads or the stream is built: each
-rebuilds the physics without the tiles, which only the initialization doors
-build. Stock-WRF export does not inventory mosaic land state. Off mode retains
+moves or is spawned mid-run is refused with mosaic on when the experiment
+loads: it rebuilds the physics without the tiles, which only the
+initialization doors build. The offline child (`gpuwm downscale`) is refused
+with mosaic on for the same reason. A domain that streams through `[tiles]`
+or splits through `[devices]` runs mosaic (experimental, 3.0.10): each tile
+buffer or slab builds its tiles with the initialization door's builder and
+is filled with the domain's tiles. Stock-WRF export does not inventory mosaic land state. Off mode retains
 the existing Noah path.
 
 Noah mosaic: three declared divergences from WRF v4.7.1, each a WRF defect,

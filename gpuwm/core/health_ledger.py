@@ -186,12 +186,35 @@ class HealthLedger:
         i = self._index.get(site)
         if i is None:
             if len(self._index) >= int(self._slots.size):
-                raise RuntimeError(
-                    f"health ledger is full at {self._slots.size} sites; "
-                    f"cannot add {site!r}")
+                self._grow(site)
             i = len(self._index)
             self._index[site] = i
         return i
+
+    def _grow(self, site: str) -> None:
+        """Double the site slots (64 was a starting size, not a limit).
+
+        Refused only inside a CUDA graph capture, where a new buffer would
+        leave the captured records writing the old one and a flag would be
+        lost: that is a missed health stop, so it is named.
+        """
+        import cupy as cp
+
+        with cp.cuda.Device(self._device):
+            stream = cp.cuda.get_current_stream()
+            try:
+                capturing = bool(stream.is_capturing())
+            except (AttributeError, RuntimeError):
+                capturing = False
+            if capturing:
+                raise RuntimeError(
+                    f"health ledger is full at {self._slots.size} sites and "
+                    f"{site!r} is first recorded inside a CUDA graph capture, "
+                    "where growing it would leave the captured records writing "
+                    "the old slots; build the ledger with a larger capacity")
+            grown = cp.zeros(2 * int(self._slots.size), dtype=self._slots.dtype)
+            grown[: self._slots.size] = self._slots
+            self._slots = grown
 
     def record(self, site: str, status, describe: Callable[[int], None]) -> None:
         """OR ``status[0]`` into ``site``'s slot.  Device-to-device, capturable."""

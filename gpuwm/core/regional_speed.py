@@ -51,6 +51,12 @@ YSU_REUSE_ENV = "GPUWM_REGIONAL_YSU_REUSE"
 RUC_DEVICE_EXNER_ENV = "GPUWM_REGIONAL_RUC_DEVICE_EXNER"
 MYNN_SCRATCH_ENV = "GPUWM_REGIONAL_MYNN_SCRATCH"
 
+#: EXPERIMENTAL, its own switch (GPUWM_FWD_SPEED does not turn it on): the large-eddy
+#: closure units' software libm (calculate_N2, tke_km and the km_opt=5 closure call WOOF's
+#: float32 glibc words, whose powf/expf/logf run in binary64) replaced by CUDA's binary32
+#: libm.  The units keep their IEEE division/sqrt and no-FMA compile; only the libm changes.
+LES_FAST_LIBM_ENV = "GPUWM_REGIONAL_LES_FAST_LIBM"
+
 ALL_SUBSWITCH_ENVS = (
     FAST_LIBM_ENV,
     DYCORE_FAST_ENV,
@@ -60,16 +66,45 @@ ALL_SUBSWITCH_ENVS = (
     MYNN_SCRATCH_ENV,
 )
 
+#: Switches that change no arithmetic (launch fusion, YSU workspace reuse, MYNN
+#: scratch reuse): under strict numerics they are turned off with one line
+#: rather than refused (refusal audit, 3 Dec 2026).
+INERT_UNDER_STRICT = frozenset((DYCORE_FAST_ENV, YSU_REUSE_ENV, MYNN_SCRATCH_ENV))
+_INERT_NOTED: set[str] = set()
+
 _TRUTHY = frozenset(("1", "true", "yes", "on"))
 _FALSY = frozenset(("0", "false", "no", "off"))
 _LEGACY_FALSY = frozenset(("0", "false", "no", "off", ""))
 
 
+def wrf_exact_requested() -> bool:
+    """True when the WRF-exact proof mode is on, read without importing anything.
+
+    The environment word decides; a ``gpuwm.wrf_exact`` module that is already
+    imported is honoured too (its ``ENABLED`` is the process's answer).
+    """
+    if os.environ.get("GPUWM_WRF_EXACT", "0").strip() == "1":
+        return True
+    import sys
+    exact = sys.modules.get("gpuwm.wrf_exact")
+    return bool(getattr(exact, "ENABLED", False)) if exact is not None else False
+
+
+def refuse_under_wrf_exact(what: str) -> None:
+    """Raise when ``what`` (a fast source or switch) is asked for in a WRF-exact process."""
+    if wrf_exact_requested():
+        raise ValueError(
+            f"{what} is refused under strict numerics (--numerics strict / GPUWM_WRF_EXACT=1)")
+
+
 def _resolve_mode(numerics_mode: str | None = None) -> str:
+    # WRF-exact is checked before an explicit mode: the breakage it prevents is
+    # fast_libm_enabled("fast") returning True inside a GPUWM_WRF_EXACT=1 process
+    # (Track 6 audit R2/R3, P1-4), which handed fast sources to an exact replay.
+    if wrf_exact_requested():
+        return "strict"
     if numerics_mode is not None:
         return str(numerics_mode).strip().lower()
-    if os.environ.get("GPUWM_WRF_EXACT", "0").strip() == "1":
-        return "strict"
     from gpuwm import numerics
     return numerics.mode()
 
@@ -94,6 +129,15 @@ def _switch_enabled(sub_env: str, numerics_mode: str | None = None) -> bool:
         )
     if raw_on:
         if mode == "strict":
+            if sub_env in INERT_UNDER_STRICT:
+                # These three change scheduling and buffer reuse, not arithmetic;
+                # a strict proof run left with one set in its shell runs with it off.
+                if sub_env not in _INERT_NOTED:
+                    _INERT_NOTED.add(sub_env)
+                    import sys
+                    print(f"gpuwm: {sub_env}=1 is ignored under strict numerics; running with it off",
+                          file=sys.stderr, flush=True)
+                return False
             raise ValueError(
                 f"{sub_env}=1 is refused under strict numerics (--numerics strict / GPUWM_WRF_EXACT=1)"
             )
@@ -105,6 +149,17 @@ def _switch_enabled(sub_env: str, numerics_mode: str | None = None) -> bool:
 
 def fast_libm_enabled(numerics_mode: str | None = None) -> bool:
     return _switch_enabled(FAST_LIBM_ENV, numerics_mode)
+
+
+def les_fast_libm_enabled(numerics_mode: str | None = None) -> bool:
+    """``GPUWM_REGIONAL_LES_FAST_LIBM=1`` alone turns it on; refused under strict numerics."""
+    raw = os.environ.get(LES_FAST_LIBM_ENV, "").strip().lower()
+    if raw not in _TRUTHY:
+        return False
+    if _resolve_mode(numerics_mode) == "strict":
+        raise ValueError(
+            f"{LES_FAST_LIBM_ENV}=1 is refused under strict numerics (--numerics strict / GPUWM_WRF_EXACT=1)")
+    return True
 
 
 def dycore_fast_enabled(numerics_mode: str | None = None) -> bool:
@@ -197,6 +252,13 @@ FAST_LIBM_MODULES = frozenset({
     "morrison_aero_refl",
 })
 
+#: Large-eddy closure units under GPUWM_REGIONAL_LES_FAST_LIBM (not GPUWM_REGIONAL_FAST_LIBM):
+#: smag2d holds km_opt=2/3's calculate_N2 and tke_km, km5 the km_opt=5 closure.
+LES_FAST_LIBM_MODULES = frozenset({
+    "smag2d",
+    "km5",
+})
+
 #: MYNN PBL units whose own source defines ``mynn_glibc_*`` before its kernels.
 FAST_LIBM_MYNN_PBL_MODULES = frozenset({
     "mynn_pbl",
@@ -217,7 +279,7 @@ ALL_KERNEL_FAST_LIBM_MODULES = (
 
 def fast_libm_defines_for_header(name: str, header: str) -> str:
     """Macro aliases emitted immediately after ``header`` for regional fast-libm mode."""
-    if name not in FAST_LIBM_MODULES:
+    if name not in FAST_LIBM_MODULES and name not in LES_FAST_LIBM_MODULES:
         return ""
     if header == "glibc_flt32.cuh":
         return (
@@ -385,6 +447,29 @@ def rewrite_acoustic_fast_libm(source: str) -> str:
             f"GPUWM_REGIONAL_FAST_LIBM: expected 2 acoustic Rayleigh sinf anchors, found {count}"
         )
     return source.replace(_ACOUSTIC_SINF_ANCHOR, _ACOUSTIC_SINF_FAST)
+
+
+_SFCLAY_RESCUE_WIDE = (
+    "return AD_NARROW(log(AD_WIDEN(num)) - log(zd));",
+    "return (float)(log((double)num) - log(zd));",
+)
+_SFCLAY_RESCUE_FAST = "return logf(num) - logf(fmaxf(z0, 1.1754943508222875e-38f));"
+
+
+def rewrite_sfclay_rescue_fast_libm(source: str) -> str:
+    """The surface layer's non-finite-log rescue in binary32 (fast libm only).
+
+    ``ALOG(num/z0)`` that overflows binary32 (z0 at or below num/FLT_MAX, or z0 <= 0) is rescued
+    as ``log(num) - log(max(z0, FLT_MIN))``; the ordinary build does that in binary64 to keep
+    subnormal roughness distinct, which leaves 1,814 binary64 instructions in sfclay_column's
+    fast-libm image.  In fast libm the floor is applied in binary32: a subnormal z0 then reads as
+    FLT_MIN (|log| about 87 instead of up to 103), on a path that runs only when the binary32
+    logarithm is not finite.
+    """
+    out = source
+    for wide in _SFCLAY_RESCUE_WIDE:
+        out = out.replace(wide, _SFCLAY_RESCUE_FAST)
+    return out
 
 
 def active_summary(numerics_mode: str | None = None) -> dict[str, bool]:

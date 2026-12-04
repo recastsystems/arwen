@@ -617,6 +617,15 @@ class GeogFetchError(RuntimeError):
     """An operational fetch failure with its remedy in the message."""
 
 
+class GeogResumeRefused(GeogFetchError):
+    """A resume the server answered at another offset.
+
+    The partial file is kept untouched for the user to move aside, so the
+    fallback to another source does not run: it would restart the same
+    file and overwrite the partial the message promises is kept.
+    """
+
+
 def geog_datasets() -> tuple[str, ...]:
     """Every dataset ``fetch-geog`` can stage, in canonical order."""
     return tuple(archive.dataset for archive in GEOG_ARCHIVES)
@@ -1228,7 +1237,7 @@ def _download_archive_serial(url: str, dest: Path, *, expected_bytes: int,
                              else response_headers.get("Content-Range") or "")
                 start = _content_range_start(raw_range)
                 if start != offset:
-                    raise GeogFetchError(
+                    raise GeogResumeRefused(
                         f"{label}: resume asked for bytes {offset}- and the "
                         f"server answered 206 with Content-Range "
                         f"{raw_range!r}, which does not start there; the "
@@ -1986,12 +1995,45 @@ def _fetch_geog_locked(*, root: Path, datasets: tuple[str, ...], source: str,
                      "and pin-verified -- reusing")
             observed, pinned = expected_sha256, True
         else:
-            record = download_archive(url, dest, expected_bytes=expected_bytes,
-                             progress=progress, label=label,
-                             strict_size=not (allow_drift
-                                              and actual_source == "ncar"),
-                             urlopen_fn=urlopen_fn,
-                             expected_sha256=expected_sha256)
+            # Every source of one archive, in order: the mirror serves the
+            # NCAR archive's pinned bytes, so when it refuses or stops the
+            # same pin is asked of NCAR (and a stopped Rust download
+            # resumes there).  An explicit base URL is the only source.
+            tries = [actual_source]
+            served_by = next((item.available_sources for item in GEOG_ARCHIVES
+                              if item.filename == filename), ())
+            if (actual_source == "hf" and "ncar" in served_by
+                    and not (os.environ.get(GEOG_URL_BASE_ENV) or "").strip()):
+                tries.append("ncar")
+            failures = []
+            for index, try_source in enumerate(tries):
+                url = archive_url(filename, try_source)
+                try:
+                    record = download_archive(
+                        url, dest, expected_bytes=expected_bytes,
+                        progress=progress, label=label,
+                        strict_size=not (allow_drift and try_source == "ncar"),
+                        urlopen_fn=urlopen_fn,
+                        expected_sha256=expected_sha256)
+                except GeogResumeRefused:
+                    raise
+                except (GeogFetchError, OSError) as error:
+                    failures.append(f"[{index + 1}] {url} -> "
+                                    + " ".join(str(error).split())[:300])
+                    if index + 1 < len(tries):
+                        progress(f"fetch-geog {label}: {url} failed; asking "
+                                 f"{archive_url(filename, tries[index + 1])}")
+                    continue
+                actual_source = try_source
+                break
+            else:
+                raise GeogFetchError(
+                    f"{label}: no source served {filename} "
+                    f"({expected_bytes:,} bytes, SHA-256 {expected_sha256}): "
+                    + "; ".join(failures)
+                    + f".  To fix it by hand, put that archive at {dest} "
+                    "(copied from a machine that has it) and run the same "
+                    "command again: it is checked against the pin and used")
             if record is not None:
                 observed, pinned = record["sha256"], True
             else:

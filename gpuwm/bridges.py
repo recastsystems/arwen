@@ -247,7 +247,7 @@ BRIDGE_ABI_MARKERS = {
     "gpuwm_mapped_engine": (
         b"gpuwm-mapped-engine-abi frameset=gpuwm-mapped-frameset-v1 "
         b"height-interfaces=1 window-fields=omega bound-clocks=window-start "
-        b"grib2-drt=0,2,3,4,40,41,42,50,51,61,200"),
+        b"grib2-drt=0,2,3,4,40,41,42,50,51,61,200,40000,40010"),
     # The static-field builder cdylib (tools/rustwx/crates/static-fields),
     # the default engine for the WPS-geogrid-equivalent statics from the
     # static-rust-port lanes on.  A library, so the literal is an

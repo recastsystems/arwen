@@ -1057,7 +1057,7 @@ def mask_donor_index(n_child: int, ratio: int, pos: int):
 
 def interp_mask_field(cfld, *, nri, nrj, i_parent_start, j_parent_start,
                       child_landuse, parent_landuse, flag_category,
-                      child_shape=None):
+                      child_shape=None, window=None):
     """WRF's masked surface/soil nest interpolator, host side.
 
     ``interp_mask_field`` (interp_fcn.F:4075-4275) -- the interpolator the
@@ -1112,6 +1112,10 @@ def interp_mask_field(cfld, *, nri, nrj, i_parent_start, j_parent_start,
 
     ci, dx = mask_donor_index(nx_child, nri, i_parent_start)
     cj, dy = mask_donor_index(ny_child, nrj, j_parent_start)
+    if window is not None:
+        sy, sx = window
+        ci, dx, cj, dy = ci[sx], dx[sx], cj[sy], dy[sy]
+        child_lu = child_lu[window]
     ny_par, nx_par = parent_lu.shape
     if ci.min() < 0 or cj.min() < 0 or ci.max() + 1 > nx_par - 1 \
             or cj.max() + 1 > ny_par - 1:

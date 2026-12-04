@@ -255,7 +255,9 @@ test refuses any drift between the two.
 | `rap-native` | `rap-awp130bgrb` |
 | `hrrr-native` | `hrrr-mapped-native` |
 | `rap` | `rap-awip32` |
-| `nam` | -- |
+| `nam` | `nam-12km`, `nam12`, `nam-awphys` |
+| `nam218` | `nam-218`, `nam218-analysis`, `namanl` |
+| `narr` | `narr-221`, `narr-a` |
 | `hiresw` | `hires` |
 | `href` | `href-conus` |
 | `sref` | -- |
@@ -265,7 +267,7 @@ test refuses any drift between the two.
 | `rrfs` | `rrfs-ops` |
 | `rrfs-ens` | `rrfsens` |
 | `rrfs-a` | `rrfsa` |
-| `rrfs-public` | -- |
+| `rrfs-public` | `rrfs-retro`, `rrfs-retrospective` |
 | `refs` | `rrfs-ensemble` |
 | `rrfs-firewx` | `firewx` |
 | `wrf` | `wrf-gdex`, `wrf-arw` |

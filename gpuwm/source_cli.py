@@ -2549,23 +2549,23 @@ def _apply_configuration_preprocess_default(args: argparse.Namespace) -> None:
 
 
 def _apply_configuration_statics_default(args: argparse.Namespace) -> None:
-    """Seal the statics that the configured following nests require."""
+    """Seal the statics that moving and dormant nests require."""
     if getattr(args, "statics_corridor", None) is not None:
         return
     path = getattr(args, "experiment_config", None)
     if path is None:
         return
     from gpuwm.experiment import load_experiment
+    from gpuwm.static.corridor import configured_statics_corridor
     try:
         experiment = load_experiment(path)
     except (OSError, ValueError, TypeError, KeyError, RuntimeError):
         # Preserve the preparation route's own configuration diagnostics.
         return
-    if (experiment.relocation.follow is not None
-            or any(domain.follow is not None for domain in experiment.domains)):
-        args.statics_corridor = "all"
-        print("prep: sealing statics corridors required by the configured "
-              "following nests (--statics-corridor).", file=sys.stderr)
+    args.statics_corridor = configured_statics_corridor(experiment)
+    if args.statics_corridor is not None:
+        print(f"prep: sealing nest statics corridors for "
+              f"--statics-corridor {args.statics_corridor}.", file=sys.stderr)
 
 
 def _stage_configuration_wif(args: argparse.Namespace) -> None:

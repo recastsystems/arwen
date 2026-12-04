@@ -192,12 +192,12 @@ bytes are outside the numerical oracle.
   `-ftz=true` to whatever the caller passed, at
   `cupy.cuda.compiler` line 585 (`options += ('-ftz=true',)`), after the
   caller's options, and NVRTC honours the last occurrence.
-  The inventory records 16 distinct caller-supplied option tuples, and 155
-  sites whose options are computed at run time, across the 263 compile sites
+  The inventory records 16 distinct caller-supplied option tuples, and 156
+  sites whose options are computed at run time, across the 264 compile sites
   in the shipped package, each listed here with a site that supplies it:
   - options computed at run time, not a literal tuple --
     `gpuwm/ad/gfs_v17/analytical/rrtmgp_ad_fast.py:744` (self.cp.RawModule),
-    and 154 other site(s)
+    and 155 other site(s)
   - no caller options -- `gpuwm/core/attribute_tracking.py:99`
     (xp.ElementwiseKernel), and 41 other site(s)
   - `-std=c++17` -- `gpuwm/core/acoustic_fusion.py:405` (cp.RawModule), and
@@ -211,7 +211,7 @@ bytes are outside the numerical oracle.
     (compiler.compile_using_nvrtc), and 5 other site(s)
   - `--std=c++11` -- `gpuwm/hydro/module_history.py:72` (cp.RawModule), and
     4 other site(s)
-  - `-fmad=false` -- `gpuwm/core/dycore.py:308` (cp.ElementwiseKernel), and
+  - `-fmad=false` -- `gpuwm/core/dycore.py:309` (cp.ElementwiseKernel), and
     3 other site(s)
   - `-std=c++17` `--fmad=true` --
     `gpuwm/ad/gfsv17_drag_photochem/photochem.py:39` (cp.RawModule), and 2
@@ -219,7 +219,7 @@ bytes are outside the numerical oracle.
   - `--std=c++17` `--fmad=false` `-DGPUWM_AD_NO_CONTRACTION=1` --
     `gpuwm/ad/regional/families/dycore_core/handlers.py:34` (cp.RawModule),
     and 1 other site(s)
-  - `-std=c++17` `--fmad=false` -- `gpuwm/core/kernels/__init__.py:1333`
+  - `-std=c++17` `--fmad=false` -- `gpuwm/core/kernels/__init__.py:1360`
     (cp.RawModule), and 1 other site(s)
   - `-std=c++17` `--fmad=false` `--ftz=false` --
     `gpuwm/core/thompson_fork.py:109` (compiler.compile_using_nvrtc), and 1
@@ -233,7 +233,7 @@ bytes are outside the numerical oracle.
     architecture at run time -- `gpuwm/core/gfs_surface_f32.py:169`
     (cp.RawModule)
   - `-std=c++17` `--maxrregcount=112` --
-    `gpuwm/core/kernels/__init__.py:1305` (cp.RawModule)
+    `gpuwm/core/kernels/__init__.py:1332` (cp.RawModule)
   `R5` and `R1` are kernels inside ONE compiled object -- same device, same
   flags, one compile -- and they did not measure alike, so on this device
   the outcome follows the instruction the compiler emitted rather than the

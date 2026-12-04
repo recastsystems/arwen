@@ -11,21 +11,45 @@ the workflow, and no native-dependent file loses its Linux selection.
 
 Paths are passed directly to pytest, avoiding Windows CRLF shell translation.
 A missing or duplicate entry refuses before collection, naming lost coverage.
+
+Windows refuses a command line longer than 32,767 characters (CreateProcess),
+and the selected list is longer than that: the public Windows CPU job of 3.0.8
+and 3.0.9 stopped with ``[WinError 206] The filename or extension is too long``
+before pytest started, so it ran no test at all and reported only the launch
+failure. A list whose command line would pass COMMAND_LINE_BUDGET characters is
+written to a file and collected by folder: pytest gets the folders that hold
+the files, and the plugin tools/battery/stage1_select.py ignores every test
+module the list does not name and stops the run if a named one was not
+collected. On Windows the tests named in KNOWN_WINDOWS, each with the reason it fails there, run as strict
+expected failures (see stage1_select). (Handing pytest the 1,131 paths in an ``@FILE`` was tried first: on
+Windows pytest 9.2 compares every file argument with every sibling through
+samefile(), and each worker was still collecting after 24 minutes.)
 """
 from __future__ import annotations
 
 import argparse
+import os
 import pathlib
 import subprocess
 import sys
+import tempfile
+
+if __package__ in (None, ""):
+    sys.path.insert(0, str(pathlib.Path(__file__).resolve().parents[2]))
+from tools.battery import stage1_select  # noqa: E402
 
 ROOT = pathlib.Path(__file__).resolve().parents[2]
+KNOWN_WINDOWS = "tools/battery/stage1_windows_known.txt"
 MANIFEST = "tools/battery/stage1_files.txt"
 NATIVE_MANIFEST = "tools/battery/stage1_native_files.txt"
 # These controls keep the public job coupled to the maintained release list.
 CONTRACT_FILES = ("tests/test_ci_workflow.py", "tests/test_public_ci_contract.py",
                   # CPU-only SASE budgeting must never import the CuPy launcher.
                   "tests/test_sase_preflight_no_cupy.py")
+#: Characters a pytest command line may take before the file list moves into an
+#: argument file. Windows caps a whole command line at 32,767; this leaves room
+#: for the interpreter path and the passthrough options.
+COMMAND_LINE_BUDGET = 30_000
 
 
 def listed_files(root: pathlib.Path = ROOT, manifest: str = MANIFEST) -> list[str]:
@@ -127,8 +151,30 @@ def main(argv: list[str] | None = None) -> int:
         return 2
     print(f"Stage 1: {len(stage1)} declared files; {len(files)} selected on {args.platform} "
           "with publication and CI controls", flush=True)
-    return subprocess.call([sys.executable, "-m", "pytest", *passthrough, *files], cwd=args.root)
-
+    environment = dict(os.environ)
+    plugin = []
+    known = pathlib.Path(args.root) / KNOWN_WINDOWS
+    if args.platform == "windows" and known.is_file():
+        count = len(stage1_select.known_failures(known))
+        environment[stage1_select.KNOWN_VARIABLE] = str(known.resolve())
+        plugin = ["-p", stage1_select.PLUGIN]
+        print(f"Stage 1: {count} tests named in {KNOWN_WINDOWS} fail on Windows for the reason given there; they run "
+              "and are reported as expected failures, and one that passes fails the run", flush=True)
+    command = [sys.executable, "-m", "pytest", *plugin, *passthrough, *files]
+    if len(subprocess.list2cmdline(command)) <= COMMAND_LINE_BUDGET:
+        if plugin:
+            return subprocess.call(command, cwd=args.root, env=environment)
+        return subprocess.call(command, cwd=args.root)
+    folders = sorted({str(pathlib.PurePosixPath(name).parent) for name in files})
+    with tempfile.TemporaryDirectory(prefix="stage1-files-") as folder:
+        listing = pathlib.Path(folder) / "stage1-files.txt"
+        listing.write_text("".join(name + "\n" for name in files), encoding="utf-8")
+        print(f"Stage 1: the {len(files)} selected paths are collected from {', '.join(folders)} through {listing} "
+              f"(as arguments the command line would pass {COMMAND_LINE_BUDGET:,} characters)", flush=True)
+        environment.update({stage1_select.LIST_VARIABLE: str(listing),
+                            stage1_select.ROOT_VARIABLE: str(pathlib.Path(args.root).resolve())})
+        return subprocess.call([sys.executable, "-m", "pytest", "-p", stage1_select.PLUGIN, *passthrough, *folders],
+                               cwd=args.root, env=environment)
 
 if __name__ == "__main__":
     raise SystemExit(main())

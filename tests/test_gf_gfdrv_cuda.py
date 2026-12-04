@@ -119,7 +119,11 @@ def exact(fixture):
 
 @pytest.mark.gpu
 def test_strict_driver_computes_stock_normalization_without_pins():
-    """Actual scalar-build factors are computed without runtime pins."""
+    """Actual scalar-build factors are computed without runtime pins.
+
+    The words are the correctly rounded composition the kernel documents (gf.cu, docs/gf_gamma_known_delta.md):
+    binary32 Gamma(a + b) / (Gamma(a) * Gamma(b)) with each Gamma correctly rounded; the CPU gives the same words.
+    """
     from gpuwm.wrf_exact import ENABLED
     if not ENABLED:
         pytest.skip("stock operation sequence is the strict arithmetic arm")
@@ -135,7 +139,7 @@ extern "C" __global__ void normalization_probe(const float *a, const float *b, f
     r = cp.zeros(2, cp.float32)
     probe.get_function("normalization_probe")((1,), (2,), (a,b,r))
     np.testing.assert_array_equal(cp.asnumpy(r).view(np.uint32),
-                                  np.array([0x40cd2e4b, 0x439edc76], np.uint32))
+                                  np.array([0x40cd2e4a, 0x439edc77], np.uint32))
 
 
 def _lev(drv, name):

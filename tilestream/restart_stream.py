@@ -195,7 +195,6 @@ from __future__ import annotations
 
 import contextlib
 import dataclasses
-import json
 import os
 import time
 from pathlib import Path
@@ -675,7 +674,8 @@ def write_streamed_restart(path, store, cfg, *, scalars, setup,
                            check_pinned: bool = True,
                            tree_header: dict | None = None,
                            extra_scratch_slots=(), stochastic_binding=None,
-                           archive_state=None, feedback_state=None) -> StreamedRestartInfo:
+                           archive_state=None, feedback_state=None,
+                           reproducible=False) -> StreamedRestartInfo:
     """Write a gpuwm restart file from a pinned host store now.
 
     :func:`prepare_streamed_restart` followed at once by its publication;
@@ -686,7 +686,8 @@ def write_streamed_restart(path, store, cfg, *, scalars, setup,
         template_state=template_state, run_trackers=run_trackers, drop=drop,
         check_pinned=check_pinned, tree_header=tree_header,
         extra_scratch_slots=extra_scratch_slots,
-        stochastic_binding=stochastic_binding, archive_state=archive_state, feedback_state=feedback_state)()
+        stochastic_binding=stochastic_binding, archive_state=archive_state,
+        feedback_state=feedback_state, reproducible=reproducible)()
 
 
 def prepare_streamed_restart(path, store, cfg, *, scalars, setup,
@@ -694,7 +695,7 @@ def prepare_streamed_restart(path, store, cfg, *, scalars, setup,
                              check_pinned: bool = True,
                              tree_header: dict | None = None,
                              extra_scratch_slots=(), stochastic_binding=None,
-                             archive_state=None, feedback_state=None):
+                             archive_state=None, feedback_state=None, reproducible=False):
     """Snapshot a gpuwm restart file of a pinned host store. No device state.
 
     Every refusal, the header and the member list are decided HERE; the
@@ -778,6 +779,9 @@ def prepare_streamed_restart(path, store, cfg, *, scalars, setup,
                 "run streams from, and that store is pinned.  Pass "
                 "check_pinned=False for a host-array store that was never "
                 "streamed.")
+
+    from gpuwm.core.gsd_diagnostics import finalize_host_lightning_carriers
+    finalize_host_lightning_carriers(arrays)
 
     from gpuwm.core.nest_accumulation import capture as capture_nest_archive
     # The nest accumulation archive is domain-level: a streamed run holds it
@@ -897,8 +901,8 @@ def prepare_streamed_restart(path, store, cfg, *, scalars, setup,
             header["array_manifest"][key] = {"shape": list(host.shape), "dtype": str(host.dtype)}
             payload[key] = host
     header_seconds = time.perf_counter() - t0
-    body = {restart._HEADER_KEY: np.frombuffer(
-        json.dumps(header, allow_nan=False).encode("utf-8"), dtype=np.uint8)}
+    body = {restart._HEADER_KEY: restart.restart_header_array(
+        header, reproducible=reproducible)}
     body.update(payload)
 
     def publish() -> StreamedRestartInfo:
