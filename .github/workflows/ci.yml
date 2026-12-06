@@ -97,8 +97,11 @@ jobs:
             platform: windows
     runs-on: ${{ matrix.os }}
     # Stage 1 on the two-worker ubuntu runner took just over 120 min at 2.9.0 (public ci run 38684507300 was
-    # cancelled at 99% with no failure), so the bound is 180, the GPU job's.
-    timeout-minutes: 180
+    # cancelled at 99% with no failure), so the bound became 180. It outgrew 180 too: the 3.0.10 push run
+    # 47286369032 was cancelled at [ 94%] (build-native took 25 of its 180 min), as were the two push runs before it
+    # and the nightly runs of 3 and 4 Dec 2026 (one at [ 79%] after a 39 min native build);
+    # 3.0.11 selects 1,268 files to 3.0.10's 1,260. The bound is 300, under the hosted runner's 360 min job limit.
+    timeout-minutes: 300
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:

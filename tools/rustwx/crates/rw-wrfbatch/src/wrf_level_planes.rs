@@ -97,6 +97,13 @@ fn parse_parts(variable: &str, spec: &str) -> Result<(String, Level), String> {
 }
 
 /// The units a plane of `variable` is stored in.
+///
+/// A WRF `QN...` field (QNWFA, QNIFA, QNCLOUD, QNRAIN, QNICE ...) is a
+/// number per kilogram, not a mass mixing ratio, so it is `kg-1`, as the
+/// section route has it (`section::units_and_scale`).  Labelled `kg kg-1`
+/// it was drawn as `g kg-1` and scaled by 1000, so the bar spoke a unit the
+/// field does not have and a `--range` or `--ladder` in the field's own
+/// unit drew one flat colour.
 fn units_for(variable: &str) -> &'static str {
     match variable {
         "W" | "U" | "V" => "m s-1",
@@ -104,6 +111,7 @@ fn units_for(variable: &str) -> &'static str {
         "temperature" | "theta" => "K",
         "pressure" => "hPa",
         "height" | "PH" | "PHB" => "m",
+        name if name.starts_with("QN") => "kg-1",
         name if name.starts_with('Q') => "kg kg-1",
         _ => "",
     }
@@ -259,6 +267,23 @@ mod tests {
             let err = parse(bad).unwrap().unwrap_err();
             assert!(err.contains(bad), "{bad}: {err}");
         }
+    }
+
+    #[test]
+    fn a_number_concentration_is_per_kilogram_and_never_drawn_in_grams() {
+        use rustwx_products::viewer::{generic_style_for_store_variable, grams_per_kilogram};
+        for name in ["QNWFA", "QNIFA", "QNCLOUD", "QNRAIN", "QNICE"] {
+            assert_eq!(units_for(name), "kg-1", "{name}");
+            assert_eq!(grams_per_kilogram(units_for(name)), None, "{name}");
+        }
+        // The 3 km case's QNWFA at k1 runs about 8e11 to 2.3e12 per kg: the
+        // bar states that unit on a decade, with no thousand-fold into grams.
+        let style = generic_style_for_store_variable("QNWFA@k1", units_for("QNWFA"), Some((8.0e11, 2.3e12)));
+        assert!(!style.display_units.contains("g kg-1"), "{}", style.display_units);
+        assert!(style.display_units.ends_with("kg-1"), "{}", style.display_units);
+        // A mass mixing ratio is still drawn in grams per kilogram.
+        assert_eq!(units_for("QVAPOR"), "kg kg-1");
+        assert_eq!(grams_per_kilogram(units_for("QCLOUD")), Some((1000.0, "g kg-1")));
     }
 
     #[test]

@@ -2338,7 +2338,7 @@ _GFS_SURFACE_PUBLISH = (
 
 #: Soil layers a history frame reads (smois, tslb, sh2o; gfs-sfcf soilw/soilt), from the GFS host's Noah-MP
 #: state, written at land columns only (the driver's own water and ice convention is kept elsewhere).
-#: THE BREAKAGE THIS PREVENTS (gv17-gefs, 4 Dec 2026, 60 km L55 6 h from GFS and from two GEFS members):
+#: THE BREAKAGE THIS PREVENTS (4 Dec 2026, 60 km L55 6 h runs from GFS and from two GEFS members):
 #: smois and tslb in every gfs_v17 history frame, and soilw1-4 / soilt1-4 in gfs-sfcf, were the start's values
 #: at every cell at every hour (max change 0.0), because the soil lives in the host's pool and was never
 #: copied out. The soil maps showed the start, and no soil spin-down could be seen.
@@ -2376,7 +2376,7 @@ def _xp(a):
 def _seed_gfs_surface_from_start(path, fields, ncol, *, cells=None, nmesh=None) -> None:
     """The 0 h history frame's land state from the gfs_v17 start (the state the GFS host starts from).
 
-    THE BREAKAGE THIS PREVENTS (gv17-gefs, 4 Dec 2026): the 0 h frame of every gfs_v17 run showed the init's
+    THE BREAKAGE THIS PREVENTS (4 Dec 2026): the 0 h frame of every gfs_v17 run showed the init's
     decoded snow (the ncep-gfs decode writes twice the snow water: median ratio 2.000 against the analysis) and
     the init's soil, and from 1 h on the host's own; land-mean snow on the maps jumped 36.0 -> 73.3 kg m-2 between
     0 h and 1 h while the model's snow never jumped."""

@@ -13,6 +13,7 @@ import hashlib
 import json
 import os
 import shutil
+import sys
 import urllib.request
 import uuid
 from pathlib import Path
@@ -311,6 +312,24 @@ def co2_by_year_entry(year: int | None, *, manifest: dict | None = None) -> dict
     return max(older, key=lambda e: _co2_year(e["runtime_name"])) if older else None
 
 
+def _stage_co2_by_year(entry: dict, dest_dir: Path, year: int, **staging) -> Path:
+    """Stage the by-year CO2 history table a run before 2020 reads, and say so.
+
+    One line when the table is staged (not when it was already in the cache):
+    the run's own year chose a table the release does not carry, so the reader
+    is told which one came in.  Breakage it closes (3.0.11 fresh-install walk):
+    a 2018 gfs_v17 run staged co2historicaldata_2018.txt with no line, and the
+    table was named only in the physics provenance JSON.
+    """
+    target = Path(dest_dir) / entry["runtime_name"]
+    present = target.is_file()
+    staged = _stage_entry(entry, Path(dest_dir), env_var="GPUWM_GFS_RADIATION_DATA", **staging)
+    if not present:
+        print(f"note: gfs_v17 radiation: staged the CO2 history table {entry['runtime_name']} "
+              f"for a {int(year)} start into {Path(dest_dir)}", file=sys.stderr, flush=True)
+    return staged
+
+
 def stage_gfs_v17_fix_files(*, months=(), year: int | None = None, dest: str | Path | None = None,
                             include_radiation: bool = True, include_photochem: bool = True,
                             url_base: str | None = None, verify: bool = True, urlopen_fn=None,
@@ -358,9 +377,9 @@ def stage_gfs_v17_fix_files(*, months=(), year: int | None = None, dest: str | P
             p = None
             if override_dir is not None and override_dir.is_dir():
                 p = _find_in_dir(override_dir, by_year["runtime_name"], by_year.get("aliases", ()))
-            out["radiation"].append(p if p is not None else _stage_entry(
-                by_year, dest_dir, url_base=url_base, verify=verify, urlopen_fn=urlopen_fn,
-                env_var="GPUWM_GFS_RADIATION_DATA", allow_network=allow_network,
+            out["radiation"].append(p if p is not None else _stage_co2_by_year(
+                by_year, dest_dir, year, url_base=url_base, verify=verify, urlopen_fn=urlopen_fn,
+                allow_network=allow_network,
             ))
     if include_photochem:
         for entry in manifest["photochem_files"]:
@@ -460,8 +479,8 @@ def ensure_radiation_data_dir(explicit: str | Path | None = None, *, year: int |
             )
         by_year = co2_by_year_entry(year, manifest=manifest)
         if by_year is not None:
-            _stage_entry(by_year, dest, url_base=url_base, verify=verify, urlopen_fn=urlopen_fn,
-                         env_var="GPUWM_GFS_RADIATION_DATA", allow_network=auto_fetch)
+            _stage_co2_by_year(by_year, dest, year, url_base=url_base, verify=verify,
+                               urlopen_fn=urlopen_fn, allow_network=auto_fetch)
         return str(dest)
     dest = default_gfs_v17_cache_dir()
     for entry in manifest["radiation_files"]:
@@ -471,8 +490,8 @@ def ensure_radiation_data_dir(explicit: str | Path | None = None, *, year: int |
         )
     by_year = co2_by_year_entry(year, manifest=manifest)
     if by_year is not None:
-        _stage_entry(by_year, dest, url_base=url_base, verify=verify, urlopen_fn=urlopen_fn,
-                     env_var="GPUWM_GFS_RADIATION_DATA", allow_network=auto_fetch)
+        _stage_co2_by_year(by_year, dest, year, url_base=url_base, verify=verify,
+                           urlopen_fn=urlopen_fn, allow_network=auto_fetch)
     return str(dest)
 
 

@@ -2504,12 +2504,15 @@ def fetch_on_demand(artifact: str) -> bool:
 def _fetch_on_demand_locked(artifact: str) -> bool:
     from gpuwm import bridge_assets
     from gpuwm.bridge_partial import fetch_partial
-    from gpuwm.explain import warn
-
     destination = default_bridge_dir()
-    warn(f"{artifact} is fetched on demand: the platform wheel does not carry "
-         f"it, so its pinned copy is being staged from this release's bundle "
-         f"into {destination} before this run continues")
+    # Ordinary first-use staging, said as a progress line.  It was a
+    # `warning:` (3.0.11 fresh-install walk: every first run printed
+    # "warning: rw_soundings is fetched on demand ..."), which read as
+    # something wrong with a run that was doing what it should.  A failure
+    # is still said, by the door's own refusal (on_demand_failure).
+    print(f"note: staging {artifact} on first use: the platform wheel does "
+          f"not carry it, so its pinned copy is fetched from this release's "
+          f"bundle into {destination}", file=sys.stderr, flush=True)
     bundle = None
     try:
         pins = bridge_assets.load_pins()

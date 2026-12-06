@@ -242,6 +242,7 @@ pub(super) fn build_render_request(
     });
     request.projected_lines = projected.lines;
     request.projected_polygons = projected.polygons;
+    request.projected_place_labels.extend(projected.labels);
     request.inverse_raster_projection = projected.inverse_raster_projection;
     let contour_prepare_start = Instant::now();
     if overlay_only {

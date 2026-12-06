@@ -773,7 +773,7 @@ impl KdTree {
     /// Whether this tree holds exactly `mesh`'s cell centres, in its cell order, as
     /// [`Self::build_from_mesh`] converts them (bit for bit).
     ///
-    /// THE BREAKAGE THIS PREVENTS (Astra R4 P1-7): a caller-supplied tree was checked by its length only, so a tree of
+    /// THE BREAKAGE THIS PREVENTS: a caller-supplied tree was checked by its length only, so a tree of
     /// another mesh with the same cell count answered "which cell is this point in" for this one.
     pub fn is_built_from(&self, mesh: &MeshCoordinates) -> bool {
         self.points.len() == mesh.n_cells()

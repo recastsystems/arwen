@@ -3534,6 +3534,19 @@ UNMEASURED_KERNEL_MODULES = frozenset({
     "rrtmg_sw", "rrtmg_lw_chain", "rrtmg_lw_chain_coalesced", "rrtmg_lw_zbatched",
     "rrtmg_lw_taugb02_10_11_12", "rrtmg_lw_taugb03_05",
     "rrtmg_lw_taugb06_09", "rrtmg_lw_taugb13_16",
+    # 3.0.12: the default McICA route clear-column skip compiles only appended to
+    # rrtmg_mcica_wrf.cu, in its own module (rrtmg_mcica._mcica_cloudy_module); its two
+    # kernels keep their state in registers (tests/test_rrtmg_mcica_cloudy_gpu.py bounds
+    # them at the stock kernels 512 B).
+    "rrtmg_mcica_cloudy",
+    # GPUWM_RRTMG_FAST (3.0.12, experimental, opt-in): its two kernel units compile only
+    # appended to the fast shortwave and longwave modules (rrtmg_fast.sw_fast_source /
+    # lw_fast_source); a default forecast never builds them.
+    "rrtmg_fast_sw", "rrtmg_fast_lw",
+    # GPUWM_DYCORE_FAST_DEFORMATION and GPUWM_DYCORE_FAST_ADVECTION (3.0.12, experimental,
+    # opt-in): each compiles only appended to its ordinary unit (dycore_fast.unit_source);
+    # a default forecast never builds them.
+    "smag_deform_fast", "pd_advection_fast",
     # BEP+BEM's column kernel needs urban_bem.cuh and the glibc headers
     # gpuwm/core/urban_bem.py composes; priced as urban_bem_composed.
     "urban_bep_bem",
@@ -7270,6 +7283,11 @@ def scratch_slot_registry(cfg: RunConfig, *,
     slots.update(acoustic_mu_pp_old=s2, acoustic_th_pp_old=m,
                  acoustic_c2a=m, acoustic_a=fl, acoustic_alpha=fl,
                  acoustic_gamma=fl)
+    # GPUWM_DYCORE_FAST_ACOUSTIC=1 (experimental, opt-in): the stage's
+    # reference mass divergence, kept for its later substeps (acoustic.py).
+    from gpuwm.core.dycore_fast import ACOUSTIC_ENV, requested
+    if requested(ACOUSTIC_ENV):
+        slots["acoustic_dmdt_rf_cache"] = s2
     from gpuwm.wrf_exact import ENABLED as wrf_exact
     if wrf_exact:
         slots["acoustic_wrf_muts"] = s2
@@ -7330,6 +7348,13 @@ def scratch_slot_registry(cfg: RunConfig, *,
             slots.update(pd_fxl=xs, pd_fxc=xs, pd_fyl=ys, pd_fyc=ys,
                          pd_fzl=fl, pd_fzc=fl)      # moist.py:283-288
             slots["moist_pd_q0"] = m                # moist.py:197
+            # moist.py launch_pd_renorm_apply under GPUWM_DYCORE_FAST_ADVECTION=1
+            # (experimental, opt-in): each cell's PD scale, formed once.
+            from gpuwm.core.dycore_fast import ADVECTION_ENV, requested
+            if requested(ADVECTION_ENV):
+                slots["pd_scale"] = m
+                # moist._fast_pd_stage: each cell's low-order divergence.
+                slots["pd_divlow"] = m
         if chem_on and cfg.chem_adv_opt == 2:
             from gpuwm.core.chem_context import (
                 MONO_IMPLICIT_SLOT, MONO_SCRATCH_SLOTS,
@@ -8631,7 +8656,7 @@ SCRATCH_SLOT_LIFETIME_AUDIT = (
         ("acoustic_mu_pp_old", "acoustic_th_pp_old", "acoustic_c2a",
          "acoustic_a", "acoustic_alpha", "acoustic_gamma", "acoustic_mudf",
          "acoustic_cqu", "acoustic_cqv", "acoustic_cqw",
-         "openbc_upp_faces", "openbc_vpp_faces"),
+         "openbc_upp_faces", "openbc_vpp_faces", "acoustic_dmdt_rf_cache"),
         "write_before_read",
         "gpuwm/core/acoustic.py:115-190,223-235; gpuwm/core/dycore.py:1452-1464",
         "substep histories/coefficient/filter slots are seeded in their stage; "
@@ -8771,7 +8796,7 @@ SCRATCH_SLOT_LIFETIME_AUDIT = (
     ScratchSlotLifetime(
         ("moist_pd_q0", "moist_rq_t", "moist_absent_mass",
          "pd_fxl", "pd_fxc", "pd_fyl",
-         "pd_fyc", "pd_fzl", "pd_fzc"), "write_before_read",
+         "pd_fyc", "pd_fzl", "pd_fzc", "pd_scale", "pd_divlow"), "write_before_read",
         "gpuwm/core/moist.py:197-203,247-308; "
         "gpuwm/core/moist.py::absent_mass_plane",
         "source copies, tendencies, and six PD fluxes are filled before "
@@ -10518,7 +10543,16 @@ def noahmp_lsm_cache_shapes(cfg: RunConfig) -> dict[str, tuple[int, ...]]:
 
     if device_route(cfg):
         from gpuwm.core.snicar_memory import option_cache_shapes
+        from gpuwm.core.noahmp_runtime import graph_columns, GRAPH_POOL_BYTES_PER_COLUMN
+        graph = graph_columns(cfg)
         return {
+            # The Noah-MP CUDA graph (on by default) keeps its slab working
+            # set in a private pool on the card between calls.  The breakage
+            # this price prevents: a forecast admitted at the edge of a card
+            # that ran with the eager slab stopping out of memory once the
+            # graph holds that set (measured +114 MiB at 32,000 columns).
+            **({"noahmp_lsm/cuda_graph_pool": (graph, GRAPH_POOL_BYTES_PER_COLUMN)}
+               if graph else {}),
             **option_cache_shapes(cfg),
             **({"noahmp_lsm/snow_papers_optics": (283703, 4)}
                if cfg.opt_alb == 3 else {}),
@@ -14450,7 +14484,7 @@ def forget_live_device_local_memory_profile() -> None:
     """Drop the process's cached live read (a test that swaps the runtime
     under the module, or a caller that knows the device changed)."""
     _LIVE_DEVICE_PROFILE.clear()
-def _warn_unmet_run_preparation(exp) -> None:
+def _warn_unmet_run_preparation(exp, config=None) -> None:
     """One line per machine precondition this install does not meet.
 
     THE SAME POSTURE as the table warning above, for the same reason, and
@@ -14468,10 +14502,22 @@ def _warn_unmet_run_preparation(exp) -> None:
 
     try:
         from gpuwm.config import experiment_preparation_refusals
+        from gpuwm.preparation_assets import wif_pending_note
 
-        unmet = experiment_preparation_refusals(exp)
+        # The monthly aerosol dataset a `gpuwm go` of this config stages
+        # itself before its forecast is not a gap: it is said as a note
+        # with what the run will do.  Breakage it closes (3.0.11 fresh
+        # install): `gpuwm domain` and `gpuwm check` warned that the
+        # default 3 km suite's aerosol would drain unless the user ran
+        # `gpuwm fetch-tables --wif`, though the run staged it anyway.
+        staged_by_run = _run_acquired_wif_domains(exp, config)
+        unmet = experiment_preparation_refusals(
+            exp, pending_wif_domains=staged_by_run)
+        note = wif_pending_note(staged_by_run)
     except Exception:  # pragma: no cover - never let an advisory throw
         return
+    if note is not None:
+        print(f"note: {note}", file=sys.stderr)
     if not unmet:
         return
     from gpuwm.explain import warn
@@ -14482,6 +14528,24 @@ def _warn_unmet_run_preparation(exp) -> None:
                  "that is not this one, which is why it reports the gap "
                  "and continues.  `gpuwm go` and `gpuwm run` refuse it "
                  "before they fetch anything.")
+
+
+def _run_acquired_wif_domains(exp, config) -> tuple[int, ...]:
+    """The domains a `gpuwm go` of ``config`` stages the aerosol dataset for."""
+
+    if config is None:
+        return ()
+    import tomllib
+
+    from gpuwm.preparation_assets import run_acquired_wif_domains
+
+    try:
+        fetch = tomllib.loads(Path(config).read_text(encoding="utf-8-sig")).get("fetch")
+    except (OSError, ValueError):
+        return ()
+    if not isinstance(fetch, dict):
+        return ()
+    return run_acquired_wif_domains(exp, fetch)
 
 
 def live_device_local_memory_profile() -> DeviceLocalMemoryProfile | None:
@@ -15108,7 +15172,7 @@ def _check_main(args) -> int:
         # Said once: a narrowed re-price (below) walks this far again.
         _warn_unstaged_physics_tables(exp)
         if prepared is None:
-            _warn_unmet_run_preparation(exp)
+            _warn_unmet_run_preparation(exp, getattr(args, "config", None))
     # Declared-budget sizing is deliberately portable and needs no GPU.
     # A check of this machine must prove kernels can run before allocating
     # a forecast or claiming its measured memory budget is usable.

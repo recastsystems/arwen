@@ -1525,6 +1525,13 @@ complete `[case_data]` table also accepts it). Other
 inland water (enclosed water that is not a land-use lake) keeps the inland-water
 reach either way, and the preparation log counts the cells it fills.
 
+The 2 m temperature, dew point, relative humidity and mixing ratio over
+inland water use the same reach. A reservoir with no source water within it
+keeps the source's own 2 m air over that place, as WPS metgrid interpolates
+it, instead of the air over the nearest source water, which can be another
+basin hundreds of kilometres away; the preparation log counts these cells.
+The native HRRR route does the same for its 2 m temperature and mixing ratio.
+
 GFS carries no ice for a lake it does not resolve, so the GFS route starts its
 lakes from an observed snow and ice analysis: the NOAA/NESDIS IMS daily
 Northern Hemisphere analysis (NSIDC data set G02156, 1 km, with 4 km as the

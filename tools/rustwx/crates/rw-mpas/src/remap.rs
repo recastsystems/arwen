@@ -980,7 +980,7 @@ impl<'a> ProductRemap<'a> {
                 "bound linear remap does not match this mesh or window weights identity".to_string(),
             ));
         }
-        // THE BREAKAGE THIS PREVENTS (Astra R4 P1-7): the conservative quadrature asks this tree which cell each
+        // THE BREAKAGE THIS PREVENTS: the conservative quadrature asks this tree which cell each
         // sample is in; a tree of another mesh with the same cell count passed the length check and drew one mesh's
         // water with another's cells.
         if !tree.is_built_from(mesh) {
@@ -1269,7 +1269,7 @@ fn remap_digest(nearest: &str, linear: &LinearWeights, conservative: &Conservati
 // A checksum-valid entry whose nearest cell, triangle, overlap or sample
 // count differs from what the live mesh gives is refused (a cache miss, then
 // rebuilt and healed). The entry's stored digests are compared against these
-// recomputed tables; they are never the reference (Astra R4 P0-3: an entry
+// recomputed tables; they are never the reference (before 3.0.10 an entry
 // carried its own expected digests, so a swapped in-range cell or a permuted
 // overlap row was accepted). `distance_km`, the masks, `pixel_area`,
 // `sampled_cell_area` and `area_unit` come from the live mesh and window.
@@ -2565,7 +2565,7 @@ mod tests {
         (mesh, topo, spacing)
     }
 
-    /// THE BREAKAGE THESE PREVENT (Astra R4 P0-3): a checksum-valid entry that carries its own expected digests.
+    /// THE BREAKAGE THESE PREVENT: a checksum-valid entry that carries its own expected digests.
     /// Each forgery below is written by the cache's own writer with every digest recomputed to match, so only a
     /// check against the live mesh can refuse it. On 3.0.9 all three were accepted.
     #[test]

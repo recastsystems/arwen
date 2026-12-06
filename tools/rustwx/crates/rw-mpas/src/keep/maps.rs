@@ -528,7 +528,7 @@ pub fn resolve_window(spec: &str, parts: &MeshParts) -> MpasResult<Window> {
 /// under `--remap cells`: the nearest-cell map, its footprint, the boundary zone hidden unless kept, and the triangle
 /// weights.
 ///
-/// `weights` and `linear` are private (Astra R4 P1-7): the sealed [`crate::remap::BoundLinear`] token binds the triangle
+/// `weights` and `linear` are private: the sealed [`crate::remap::BoundLinear`] token binds the triangle
 /// weights to this view's nearest map, and two same-shaped views' public `linear` fields could be exchanged before the
 /// token was taken, carrying one window's triangles under the other's identity. Read them through
 /// [`PreparedView::weights`] and [`PreparedView::linear`].

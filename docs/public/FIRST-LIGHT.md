@@ -35,7 +35,7 @@ the shape of the path will not.
 |---|---|
 | `git clone` (local) | 3.0 s |
 | `python -m venv` + `pip install -e gpuwm-data` + `pip install -e '.[gpu-cu12,render]'` | ~25 s cached; a fresh machine downloads ~150 MB (numpy, matplotlib, netCDF4, CuPy) |
-| Optional `gpuwm fetch-tables` (stage Thompson tables ahead of first use, a one-time ~243 MiB release-asset download from a checkout, SHA-256 verified; a no-op once staged) | connection-speed bound; instant when already present |
+| Optional `gpuwm fetch-tables` (stage Thompson tables ahead of first use, a one-time ~243 MiB release-asset download from a checkout, SHA-256 verified; a no-op once staged). `--wif` adds WRF's monthly aerosol climatology (`QNWFA_QNIFA_SIGMA_MONTHLY.dat`, 225 MB), which the default suite finer than 4 km reads; without it the first such run stages it itself before its forecast, or stops by name when it cannot | connection-speed bound; instant when already present |
 | `cargo build --release --locked --offline` in `tools/grib1_bridge` | ~8 s (vendored workspace, no network) |
 | `cargo build --release --locked --offline` in `tools/rustwx` (the production render engine; `--no-render` skips it) | 67 s from clean (measured 2026-07-29, same box; vendored workspace, no network) |
 | `cargo build --release --locked --offline` in `tools/arwen-tui`, `tools/zarr_bridge`, `tools/rw_wps` and `tools/region_global_dealias` (terminal, Zarr reader, mapped decode engine, dealiasing library) | 114 s together from clean, 78 s of it the Zarr reader (measured 2026-09-27 on a Linux node; vendored, no network) |
@@ -68,7 +68,7 @@ git clone https://github.com/recastsystems/arwen gpuwm && cd gpuwm
 python -m venv .venv && source .venv/bin/activate
 python -m pip install -e gpuwm-data
 python -m pip install -e '.[gpu-cu12,render]'   # or gpu-cu13
-gpuwm fetch-tables     # optional: the first Thompson run stages missing tables
+gpuwm fetch-tables --wif   # optional: the first run stages missing tables and the aerosol climatology
 gpuwm fetch-geog       # WPS_GEOG static tree: ~1.3 GB down, ~16 GB unpacked
 for workspace in tools/grib1_bridge tools/rustwx tools/arwen-tui tools/zarr_bridge tools/rw_wps tools/region_global_dealias tools/nextgen_hydrofabric tools/nextgen_forcing tools/nextgen_verify tools/hydro_world tools/hydro_world_params tools/nextgen_reservoir_prepare tools/hydro_world_init tools/ocean_prepare tools/rw-bathy tools/wind-table tools/nextgen_output tools/rw_icechunk tools/cam_tables tools/waves_data tools/dfi-runtime tools/tslist_bridge tools/aerosol_grid tools/storm_merge tools/tc_vitals tools/tc_frames_io tools/tc-verify; do
   (cd "$workspace" && cargo fetch --locked && cargo build --release --locked --offline)
@@ -83,7 +83,7 @@ git clone https://github.com/recastsystems/arwen gpuwm; cd gpuwm
 python -m venv .venv; .\.venv\Scripts\Activate.ps1
 python -m pip install -e gpuwm-data
 python -m pip install -e '.[gpu-cu12,render]'   # or gpu-cu13
-gpuwm fetch-tables     # optional: the first Thompson run stages missing tables
+gpuwm fetch-tables --wif   # optional: the first run stages missing tables and the aerosol climatology
 gpuwm fetch-geog       # WPS_GEOG static tree: ~1.3 GB down, ~16 GB unpacked
 foreach ($workspace in 'tools\grib1_bridge', 'tools\rustwx', 'tools\arwen-tui', 'tools\zarr_bridge', 'tools\rw_wps', 'tools\region_global_dealias', 'tools\nextgen_hydrofabric', 'tools\nextgen_forcing', 'tools\nextgen_verify', 'tools\hydro_world', 'tools\hydro_world_params', 'tools\nextgen_reservoir_prepare', 'tools\hydro_world_init', 'tools\ocean_prepare', 'tools\rw-bathy', 'tools\wind-table', 'tools\nextgen_output', 'tools\rw_icechunk', 'tools\cam_tables', 'tools\waves_data', 'tools\dfi-runtime', 'tools\tslist_bridge', 'tools\aerosol_grid', 'tools\storm_merge', 'tools\tc_vitals', 'tools\tc_frames_io', 'tools\tc-verify') {
   Push-Location $workspace; cargo fetch --locked; cargo build --release --locked --offline; Pop-Location

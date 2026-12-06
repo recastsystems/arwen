@@ -1480,6 +1480,81 @@ def chem_boundary_rows(state, cfg, names):
     return has, tables, dtbc
 
 
+def _upload_weights_pinned(resident, packed, fcx, gcx) -> bool:
+    """Both Davies rows into ``packed`` with one pinned asynchronous copy.
+
+    Under an adaptive clock dt moves almost every step, so the weights are
+    rebuilt almost every step, on every rank.  The two ``cp.asarray`` uploads
+    and the two row-copy kernels they replace cost a pinned staging
+    allocation, two copies, two event records and two launches per rebuild
+    on the stepping thread.  The bytes are the same: ``_weights`` returns
+    float32 rows, copied as they are.
+
+    Two pinned host buffers per resident and boundary width alternate, and a
+    buffer is rewritten only after the event behind its previous copy has
+    completed: rewriting one whose copy is still queued -- the host runs ahead
+    of the card -- would hand the card the NEXT dt's weights for this step.
+    The buffers of one width are kept when another width is uploaded (one
+    resident serves every width of its boundary fields): dropping them while
+    a copy out of them is still queued would let the pinned pool hand that
+    memory to the next allocation, and the copy would land rows that are not
+    its own.  The copy is queued on
+    the current stream, where the stock row copies ran, so the boundary
+    kernels that read ``packed`` stay ordered after it.
+
+    Returns False, and the caller keeps the stock uploads, when ``packed`` is
+    not a C-contiguous float32 CuPy array (the CPU shims in the tests), when
+    ``cupy`` has no streams (tools/health_field_census.py binds it to NumPy,
+    whose arrays pass the type check) or when the current stream is capturing
+    a CUDA graph: a captured copy would re-read the pinned buffer at every
+    replay, after later dts rewrote it.
+    """
+    import cupy as cp
+
+    ndarray = getattr(cp, "ndarray", None)
+    get_stream = getattr(getattr(cp, "cuda", None), "get_current_stream", None)
+    if (ndarray is None or get_stream is None or not isinstance(packed, ndarray)
+            or packed.dtype != np.float32 or not packed.flags.c_contiguous
+            or packed.ndim != 2 or packed.shape[0] != 2):
+        return False
+    stream = get_stream()
+    try:
+        capturing = bool(stream.is_capturing())
+    except (AttributeError, RuntimeError):
+        capturing = False
+    if capturing:
+        return False
+    width = int(packed.shape[1])
+    stagings = getattr(resident, "_weight_staging", None)
+    if stagings is None:
+        stagings = resident._weight_staging = {}
+    staging = stagings.get(width)
+    if staging is None:
+        buffers = []
+        for _ in range(2):
+            memory = cp.cuda.alloc_pinned_memory(2 * width * 4)
+            buffers.append((memory, np.frombuffer(memory, np.float32, 2 * width)
+                            .reshape(2, width)))
+        staging = {"buffers": buffers, "next": 0, "events": [None, None]}
+        stagings[width] = staging
+    index = staging["next"]
+    staging["next"] = index ^ 1
+    event = staging["events"][index]
+    if event is not None:
+        event.synchronize()
+    host = staging["buffers"][index][1]
+    host[0] = fcx
+    host[1] = gcx
+    cp.cuda.runtime.memcpyAsync(int(packed.data.ptr), int(host.ctypes.data),
+                                int(host.nbytes), cp.cuda.runtime.memcpyHostToDevice,
+                                stream.ptr)
+    if event is None:
+        event = staging["events"][index] = cp.cuda.Event(block=False,
+                                                          disable_timing=True)
+    event.record(stream)
+    return True
+
+
 def _resident_weights(state, width, spec_zone, relax_zone, dt, spec_exp, *,
                       wrf_real=False, timescale_s=0.0):
     import cupy as cp
@@ -1523,8 +1598,9 @@ def _resident_weights(state, width, spec_zone, relax_zone, dt, spec_exp, *,
         # number.
         reused = slot in resident.scratch_slots
         packed = _lbc_scratch(state, (2, int(width)), slot)
-        packed[0] = cp.asarray(fcx, dtype=cp.float32)
-        packed[1] = cp.asarray(gcx, dtype=cp.float32)
+        if not _upload_weights_pinned(resident, packed, fcx, gcx):
+            packed[0] = cp.asarray(fcx, dtype=cp.float32)
+            packed[1] = cp.asarray(gcx, dtype=cp.float32)
         hit = (packed[0], packed[1])
         resident.weights[key] = hit
         resident.scratch_slots.add(slot)

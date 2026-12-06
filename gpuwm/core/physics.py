@@ -3307,7 +3307,11 @@ class PhysicsDriver:
                     self.fields, cp.asarray(cosine).reshape(self.fields["albedo"].shape),
                     initialize=initialize)
             radiation_fields = dict(radiation_fields, albedo=self.fields["albsol"])
-        result = self.radiation_callable(
+        # A split run's rank computes its owned columns and takes the halo
+        # from its neighbours (gpuwm.core.radiation_columns); else as called.
+        from gpuwm.core.radiation_columns import call_radiation
+        result = call_radiation(
+            self.radiation_callable,
             atmosphere=atmosphere, fields=radiation_fields, state=radiation_state, cfg=cfg)
         if not isinstance(result, RadiationResult):
             raise TypeError("radiation callable must return RadiationResult")

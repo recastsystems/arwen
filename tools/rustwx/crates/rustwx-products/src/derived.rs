@@ -2021,6 +2021,7 @@ fn build_render_artifact_with_contour_mode(
     });
     request.projected_lines = projected.lines.clone();
     request.projected_polygons = projected.polygons.clone();
+    request.projected_place_labels.extend(projected.labels.iter().cloned());
     apply_source_raster_policy(source, &mut request);
     maybe_apply_native_contour_fill_for_mode(
         recipe,
@@ -2389,6 +2390,7 @@ fn build_render_artifact_with_contour_mode_profiled(
     });
     request.projected_lines = projected.lines.clone();
     request.projected_polygons = projected.polygons.clone();
+    request.projected_place_labels.extend(projected.labels.iter().cloned());
     apply_source_raster_policy(source, &mut request);
     let request_base_build_ms = request_base_build_start.elapsed().as_millis();
 
@@ -3554,6 +3556,7 @@ pub(crate) fn derived_store_variable_style(
         lines: Vec::new(),
         polygons: Vec::new(),
         inverse_raster_projection: None,
+        labels: Vec::new(),
     };
     let values = vec![0.0_f64; grid.shape.len()];
 

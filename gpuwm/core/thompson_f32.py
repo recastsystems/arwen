@@ -140,8 +140,17 @@ def install_launch_router() -> None:
         ordinary = _thompson.get_kernel
 
         def router(name, func, *rest):
-            if name == UNIT and not rest and enabled():
-                return get_kernel(func)
+            if name == UNIT and not rest:
+                from gpuwm.core import thompson_fast_pow
+                fast_pow = thompson_fast_pow.enabled()
+                if enabled():
+                    if fast_pow:
+                        # Both switches: the binary32 unit of the algebraic-power source.
+                        return _Binary32Launch(thompson_fast_pow.get_kernel(
+                            func, thompson_fast_pow.F32_UNIT))
+                    return get_kernel(func)
+                if fast_pow:
+                    return thompson_fast_pow.get_kernel(func)
             return ordinary(name, func, *rest)
 
         router._thompson_f32_router = True

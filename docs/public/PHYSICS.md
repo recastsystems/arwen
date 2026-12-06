@@ -1247,9 +1247,14 @@ WIF/aerosol-input option pair. The old refusal does not make a real-data
 comparison impossible. Such a comparison still needs matched inputs and
 a retained result; its absence limits the evidence label. ArWen does couple
 `nwfa`/`nifa` from the lateral boundary when its aerosol initial state came
-from WRF's monthly WIF climatology; without that dataset a domain with
-external lateral boundaries is refused at the run door, before step 0,
-rather than run into the depletion described below.
+from WRF's monthly WIF climatology. The run doors (`gpuwm go`, `gpuwm prep`,
+`gpuwm run`) stage that dataset (`QNWFA_QNIFA_SIGMA_MONTHLY.dat`, 225 MB,
+into `~/.gpuwm/wif`, once) themselves before the forecast starts, with the
+download `gpuwm fetch-tables --wif` makes; when it cannot be fetched, a
+domain with external lateral boundaries is refused at the run door, before
+step 0, naming the command and the offline ways in, rather than run into
+the depletion described below. `[shared] mp28_aerosol_source = 'synthetic'`
+is the deliberate way to run without it.
 
 Through 2.7.5 that coupling stopped one operator short. The lateral
 relaxation and the per-step boundary tendency reached `nwfa`/`nifa`, but the
@@ -3029,7 +3034,7 @@ the four sources that declare a suite list.
 The aerosol-aware Thompson suite is named beside them on both prepared
 routes, for the same sources. Its initialization is built like any
 other suite's: nc, nr and ni start at exact zero and nwfa/nifa come from
-WRF's monthly WIF climatology, which the fetch stage acquires before any forcing; a run that opts out
+WRF's monthly WIF climatology, which `gpuwm go` stages with its own line before it claims the run folder or fetches any forcing; a run that opts out
 (`[fetch] wif = false`) or names a missing file is refused by name before anything is fetched, with
 `mp28_aerosol_source = 'synthetic'` offered as the way out.
 

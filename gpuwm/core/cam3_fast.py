@@ -61,3 +61,4 @@ def fast_source(source):
             depth+=(source[at]=='{')-(source[at]=='}');at+=1
         source=source[:start]+source[at:]
     return source
+

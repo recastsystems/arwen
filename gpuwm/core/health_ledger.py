@@ -108,7 +108,8 @@ class HealthLedger:
     and the default leaves room.
     """
 
-    def __init__(self, capacity: int = 64, *, label: str = "") -> None:
+    def __init__(self, capacity: int = 64, *, label: str = "",
+                 stream=None) -> None:
         import cupy as cp
 
         self._slots = cp.zeros(int(capacity), dtype=cp.uint32)
@@ -119,8 +120,48 @@ class HealthLedger:
         self.drains = 0
         self._device = int(cp.cuda.runtime.getDevice())
         self._pending = None
-        self._poll_stream = None
+        # ``stream`` pins the stream drain() reads on.  A rank ledger records
+        # on its rank's NON-BLOCKING compute stream and is drained from the
+        # executor's thread, whose current stream on that card is the legacy
+        # default stream: that stream does not order against a non-blocking
+        # one, so a read there could copy the slots before the rank's last
+        # record and miss its flag.  ``None`` (every one-card ledger) keeps
+        # the historical choice: the stream current at the first poll/drain.
+        self._poll_stream = stream
         self.polls = 0
+        # Ledgers drained with this one (see attach()).
+        self._children: list[HealthLedger] = []
+
+    def attach(self, child: "HealthLedger") -> None:
+        """Drain ``child`` whenever this ledger drains.
+
+        The [devices] road runs each rank's step on a worker thread and card
+        of its own (tilestream.ranks.RankedRun).  Each rank records into its
+        own ledger on its own card -- record() ORs into slots on the card the
+        ledger was built on and edits its site dicts without a lock, so one
+        ledger shared by concurrent ranks on several cards is not safe -- and
+        the executor's step ledger owns their drains.  So a rank's refusal
+        is raised where a one-card run raises it, as a DeferredHealthError
+        at the step drain or at an output, checkpoint or final boundary.
+        """
+        if child is not self and all(c is not child for c in self._children):
+            self._children.append(child)
+
+    def detach(self, child: "HealthLedger") -> None:
+        """Stop draining ``child`` (its owner drained it and is closing)."""
+        self._children = [c for c in self._children if c is not child]
+
+    def discard(self) -> None:
+        """Drop the site descriptions and any pending snapshot, unread.
+
+        For a ledger nobody will drain again (a rank ledger whose caller
+        ledger was replaced by a retried leg's).  A failed drain keeps its
+        descriptions, and those closures may own full atmospheric input
+        generations; the ledger itself can outlive its owner inside a kept
+        exception's traceback, so they are released here, not left to it.
+        """
+        self._pending = None
+        self._describe.clear()
 
     def poll(self) -> None:
         """Queue one pinned status copy and inspect completed copies only.
@@ -246,7 +287,26 @@ class HealthLedger:
 
         Clearing happens BEFORE the raise so a caller that catches and
         continues does not re-raise the same historical failure for ever.
+        Attached ledgers are drained too, every one of them even when an
+        earlier one raised, so a recovery that catches the first refusal is
+        not handed a second rank's flag from the same failed step at its
+        next drain; the first refusal (own slots, then ranks in order) is
+        raised.
         """
+        if not self._children:
+            self._drain_own()
+            return
+        failure = None
+        for ledger in (self, *self._children):
+            try:
+                ledger._drain_own()
+            except BaseException as error:  # noqa: BLE001 - re-raised below
+                if failure is None:
+                    failure = error
+        if failure is not None:
+            raise failure
+
+    def _drain_own(self) -> None:
         import cupy as cp
 
         with cp.cuda.Device(self._device), (

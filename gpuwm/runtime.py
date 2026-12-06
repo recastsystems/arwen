@@ -5698,8 +5698,10 @@ def integrate_prepared_case(
     rainc_lat = None
     rainc_lon = None
     if state.physics.rainc is not None:
-        rainc_host = (np.asarray(stepper.store["scratch/cu_rainc"])
-                      if streamed else cp.asnumpy(state.physics.rainc))
+        # A ``store = "device"`` member is a device array: copied, not
+        # ``np.asarray``-ed (which refuses one).
+        rainc_host = (cp.asnumpy(stepper.store["scratch/cu_rainc"]) if streamed
+                      else cp.asnumpy(state.physics.rainc))
         j, i = np.unravel_index(int(np.argmax(rainc_host)),
                                 rainc_host.shape)
         rainc_max = float(rainc_host[j, i])

@@ -9401,9 +9401,8 @@ def validate_fetch_hints(table: dict, *, source: str) -> None:
             if refusal is not None:
                 raise ValueError(refusal)
         if crop_keys and not fetch_accepts_area(name):
-            raise ValueError(f"{', '.join(crop_keys)} names a crop `gpuwm fetch --source {name}` refuses. "
-                "This source publishes whole objects without a subsetting service; "
-                "`gpuwm prep` maps them onto the namelist geometry.")
+            raise CropNotOffered(crop_not_offered_refusal(
+                name, crop_keys, command_line=source == COMMAND_LINE_HINTS, where=prefix))
         if area is not None and (point is not None or radius is not None):
             raise ValueError("--area and --point/--radius-km are mutually exclusive")
         if (point is None) != (radius is None):
@@ -9460,8 +9459,44 @@ def validate_fetch_hints(table: dict, *, source: str) -> None:
                 raise ValueError("HRRR is hourly; --cadence must be 1 or omitted")
             # A latest/unspecified request may select a long synoptic cycle.
             hrrr_forecast_hours(1 if hours is None else hours, cycle or datetime(2000, 1, 1), start)
+    except CropNotOffered:
+        raise
     except (ValueError, TypeError, OverflowError) as error:
         raise ValueError(f"{prefix}: {error}") from error
+
+
+class CropNotOffered(ValueError):
+    """A crop asked of a source that is published only as whole files."""
+
+
+#: How each crop key is spelled on the command line.
+_CROP_FLAGS = {"area": "--area", "point": "--point", "radius_km": "--radius-km"}
+
+
+def crop_not_offered_refusal(name: str, crop_keys, *, command_line: bool,
+                             where: str) -> str:
+    """The refusal for a crop (``--area``, ``--point``) on a whole-file source.
+
+    Breakage it prevents: the source has no subsetting service, so a crop
+    could only be applied after the whole grid had been downloaded, which
+    is what `gpuwm prep` does anyway; accepting it would promise a smaller
+    download that never happens.  The sentence used to be assembled from
+    the table key and the door's prefix ("the fetch command line: area
+    names a crop `gpuwm fetch --source nam218` refuses."), which read as
+    garbled; it now names the flag the user typed and the way on.
+    """
+
+    if command_line:
+        flags = " and ".join(_CROP_FLAGS.get(key, key) for key in crop_keys)
+        return (f"gpuwm fetch --source {name} takes no {flags}: {name} is "
+                "published as whole files with no subsetting service, so the "
+                "whole grid is downloaded and `gpuwm prep` cuts it to the "
+                f"domain. Run the same command without {flags}.")
+    keys = " and ".join(crop_keys)
+    return (f"{keys} in {where} does not apply to source = {name!r}: it is "
+            "published as whole files with no subsetting service, so the whole "
+            "grid is downloaded and `gpuwm prep` cuts it to the domain. Remove "
+            f"{keys} from [fetch].")
 
 
 def source_argument(value: str) -> str:

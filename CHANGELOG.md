@@ -1,5 +1,192 @@
 # Changelog
 
+## 3.0.12 (2026-12-06)
+
+New:
+- Experimental, opt-in: `GPUWM_RRTMG_FAST=1` runs legacy RRTMG (`ra_rrtmg_variant = "rrtmg_legacy"`) with a one-kernel
+  shortwave solver, a one-kernel longwave march that sums across the block, and binary32 hardware math. A radiation
+  call took 127 ms against 142 to 154 ms on a 16 GB card of compute capability 12.0 on the 3 km 200 x 160 x 49 case with classic
+  Thompson, YSU, revised MM5 and Noah-MP; at 3 h it moved 2 m temperature by RMS 0.0053 K (largest 0.16 K).
+- Experimental, opt-in: `GPUWM_THOMPSON_FAST_POW=1` computes classic Thompson's (`mp_physics = 8`) constant-exponent
+  powers as products and cube roots. On the same case at 3 h it moved 2 m temperature by RMS 0.0050 K (largest
+  0.17 K). Only classic Thompson reads it; an `mp_physics = 28` run is unchanged by it.
+- Experimental, opt-in: `GPUWM_DYCORE_FAST_ACOUSTIC=1` runs the acoustic substep's two column kernels fused, keeping
+  the stage's reference mass divergence and solving the vertical in two passes. On the same case at 3 h it moved 2 m
+  temperature by RMS 0.0050 K (largest 0.16 K).
+- Experimental, opt-in: `GPUWM_DYCORE_FAST_ADVECTION=1` forms each scalar face flux once, multiplies by reciprocals,
+  fuses the first two Runge-Kutta stages' moisture update into the advection kernel, and runs the last stage's
+  positive-definite limiter as three kernels (two more domain-sized buffers in the memory plan). On the same case at
+  3 h it moved 2 m temperature by RMS 0.0052 K (largest 0.16 K).
+- Experimental, opt-in: `GPUWM_DYCORE_FAST_DEFORMATION=1` forms the `km_opt = 4` Smagorinsky deformation tensors in
+  one contracted-arithmetic kernel: 0.36 ms against 0.68 ms on 48 x 160 x 200 fields on that card. On the same
+  case at 3 h it moved 2 m temperature by RMS 0.0055 K (largest 0.17 K).
+- Each of the five changes forecast values and is off by default; `GPUWM_FWD_SPEED=1` does not turn it on. Strict
+  numerics and `GPUWM_WRF_EXACT=1` refuse each by name where the scheme reads it (the three dycore switches at their
+  first use, after the first history frame), and the regional adjoint refuses all but `GPUWM_RRTMG_FAST`.
+  docs/regional-fast.md.
+
+Changed:
+- Split runs (`[devices]`) whose slabs step on their own threads exchange the fields each Runge-Kutta stage advances
+  between the stages, so a slab's halo covers one stage instead of the whole step: 12 cells instead of 22 on the 3 km
+  200 x 160 x 49 HRRR-route case. With the other split-run changes below, the median step of two slabs sharing one
+  16 GB card of compute capability 12.0 on that case went from 60.7 and 61.9 ms to 58.0 and 58.2 ms (two runs each). Chemistry (`chem_sets`),
+  the fire grid (`ifire = 2`) and the `sequential` step mode keep the whole-step halo. History and checkpoint arrays
+  are unchanged, in default and strict numerics. docs/public/MULTIGPU.md.
+- The exchange after each step of a split run leaves out the carriers no slab reads in its halo (accumulators,
+  history-only diagnostics, static geography, the shared zero radiation components, cumulus tendencies with no
+  cumulus scheme, PBL tendencies when the PBL runs every step, and outside strict numerics the diagnostics each step
+  rebuilds): 100 of 299 carriers on the 3 km HRRR-route case, where with the narrower halo the bytes it moves between
+  two slabs fell from 89.8 MB to 28.9 MB. Sea-ice and ocean carriers stay on it whenever such a model runs. Forecast
+  values are unchanged; the receipt counts the carriers moved and left out.
+- With three or more slabs along an axis that does not wrap, the axis is cut so every slab computes the same width,
+  halo included. Forecast values are unchanged.
+- A split run spends less host time on every step: each slab's seam arrays are read where they live, a seam's copy
+  table is uploaded again only when its arrays move, a step whose adaptive time step changed no longer waits for
+  every card first, and the Davies weights go to the card in one pinned asynchronous copy. Forecast values are
+  unchanged.
+- A split run with legacy RRTMG computes radiation on each slab's own columns and copies the halo columns from the
+  slabs that own them, instead of computing them twice. Forecast values are unchanged.
+- Legacy RRTMG runs its longwave radiance march and flux sums as one kernel in the same order, and McICA draws and
+  walks subcolumns only in columns with cloud. Forecast values are unchanged. On the 3 km case with classic Thompson,
+  YSU and Noah-MP a radiation call took 142 to 154 ms instead of 170 to 178 ms on one 16 GB card of compute capability 12.0 (three runs each),
+  and on two slabs of the HRRR-route case 193 to 194 ms instead of 245 to 256 ms with the owned-column change above.
+- Noah-MP steps only its land columns, from a column list built once, when no step changes the surface type (no
+  prognostic sea ice, ocean model or `sst_update`), and skips the glacier unit on a domain with no glacier. Forecast
+  values are unchanged.
+- Noah-MP's land step replays one CUDA graph per domain and card from its third step on, under a fixed or an adaptive
+  time step. With the land-column change above, a Noah-MP call on the 3 km case took 1.43 to 1.44 ms instead of 3.4 to
+  4.1 ms on one 16 GB card of compute capability 12.0 (three runs each). It takes a grid or rank of up to 262,144 columns in one chunk, whatever
+  `GPUWM_NOAHMP_SLAB_CHUNK` sets for the eager step, and keeps the step's working arrays on the card (174 MiB for the
+  3 km case's 32,000 columns on a 24 GB card of compute capability 8.9), which the memory preflight prices at 8,192 bytes a column.
+  `GPUWM_NOAHMP_CUDA_GRAPH=0` (or `false`, `off`, `no`) turns it off; another value is refused by name. History and
+  checkpoints are the eager step's bytes in default and strict numerics. docs/manual/03-physics.md.
+- `diff_opt = 1` horizontal mixing writes its rows whole, eight scalar rows to a launch, with no zeroing passes. The
+  radiation guards read a device flag instead of compiling a CuPy reduction inside the forecast. A domain whose ocean
+  ice lies in only some row slabs builds its start state once instead of twice. Forecast values are unchanged. With
+  all the changes above, the median step of the 3 km case with classic Thompson, YSU and Noah-MP on one 16 GB card of compute capability 12.0
+  was 29.45 to 29.54 ms against 31.94 to 32.89 ms for 3.0.11 on the same inputs (three runs each); the HRRR-route
+  case's step is unchanged (51.24 to 51.58 ms against 51.33 to 51.51 ms).
+- The public CI's Linux CPU job may run 300 minutes instead of 180: Stage 1 on its two-worker runner no longer
+  finished inside 180.
+
+Fixed:
+- Under strict numerics (`GPUWM_WRF_EXACT=1`) a split run (`[devices]`) completes. It stopped after writing its
+  history and checkpoints: first with RestartManifestError on the history frame flag `_wrf_history_has_children`, and
+  with that classified, at the end-of-run seal, because the split road's setup fingerprint hashed the strict T
+  carrier's base theta instead of the preparation's.
+- On a split run (`[devices]`) the physics schemes' health words are read once per step from each rank's own ledger, as
+  on one card, instead of at every scheme site. A sick rank's refusal reaches the health recovery as on one card.
+- Experimental, opt-in `[devices]` runs: under transport `auto` on a machine whose cards span NUMA nodes, card pairs
+  joined by NVLink (directly or through NVSwitch, read in both directions) keep peer copies; pairs with no NVLink there
+  stay staged. 3.0.11 staged every cross-card pair through host memory on such a machine. The receipt's `auto_reason`
+  says why each pair took its path, and says so when the NVLink state could not be read. docs/public/MULTIGPU.md.
+- The Noah-MP CUDA graph (`GPUWM_NOAHMP_CUDA_GRAPH=1` in 3.0.11) under an adaptive time step: the step and the surface
+  layout's addresses were baked into each capture, so a new graph and memory pool were built on most steps and the old
+  pools were not freed; on the 3 km case it ran out of memory on a 16 GB card. One graph now serves every step.
+- With the Noah-MP graph, two ranks on one card, or a parent and its nest, keep a graph each instead of replacing each
+  other's on every step; a capture refused by CUDA runs that step without the graph and is tried again (after three
+  refusals the domain runs without it and says so); another thread's work on the default stream no longer breaks the
+  one-time capture; rank threads build their graphs one at a time; and a glacier column that appears after the
+  capture is solved.
+- A split run (`[devices]`) wrote a different `W_MEAN` from the one-card run in every history frame under
+  `nwp_diagnostics = 1` with the adaptive clock: its slabs divided the window's accumulation by elapsed time over the
+  current dt, which is not the step count once dt changes. The slabs now take the domain's step counter. On the 3 km
+  HRRR-route case (200 x 160 x 49, 3 h), split over two ranks on one card, every history field is now byte-identical
+  to the one-card run's.
+- A split run's checkpoints (`[devices]`), and a one-card `[tiles]` run's, held zeros for `UP_HELI_MAX`, `HAIL_MAX2D`
+  and `HAIL_MAXK1` under `nwp_diagnostics = 1`: the reset after each history frame did not see that the native NWP
+  package resets these windows itself on the next step. Both roads' checkpoints, and so their final state digests,
+  now hold the resident run's values. History frames are unchanged, and a split forecast resumed from such a
+  checkpoint was not affected. The `[tiles]` road is opt-in for one domain, and the tree door picks it by itself when
+  a tree does not fit the card.
+- A split run's checkpoints, and a one-card `[tiles]` run's, lacked legacy RRTMG's ozone grid (`radiation/o33d_grid`),
+  and both refused to resume any one-card resident checkpoint of a legacy RRTMG run ("carries 1 members this store has
+  no slot for"). Both now carry the grid (a split run assembles it from its slabs, a `[tiles]` run from each tile
+  window after each radiation call) and resume a resident checkpoint; a resident run resumes theirs.
+- A one-card `[tiles]` run's final state digest left out the Davies weights (`scratch/lbc_weights_0`) in default
+  numerics, so it never equalled the resident run's digest of the same state. On the 3 km HRRR-route case (GFS 3 Dec
+  2026 12Z, 3 h) a one-card `[tiles]` run now matches the resident run in all four history files, every array of its
+  three hourly checkpoints and the final state digest; resumed from either road's 14 UTC checkpoint on either road, it
+  writes the same 15 UTC history file.
+- A run resumed from a checkpoint written at a history frame now writes the same REFD_MAX in its next frame, and the
+  same checkpoints after it, as the run that was not interrupted, on one card and split over ranks. Microphysics
+  computes the reflectivity only at history frames, REFD_MAX takes the maximum with the reflectivity held from the
+  last one, and checkpoints did not carry that held field, so the first step after such a resume used zero. On the
+  plain 3 km HRRR-route case with checkpoints every 20 minutes, resumed at 14 UTC, the 15 UTC REFD_MAX differed in
+  5,055 of 32,000 points, by up to 33.23 dBZ. Every other window and accumulated field was already equal.
+  Checkpoints now carry `scratch/refl_10cm`, one 3-D field (1.5% more bytes on that case). An uninterrupted run
+  writes the same history as before. A checkpoint written before this release still resumes as it did, and prints
+  one line when it was written at a history frame of a run with the native NWP window (`nwp_diagnostics = 1`, GSD
+  diagnostics off): REFD_MAX in its first frame then covers only the steps after the resume. The GSD REFD_MAX does
+  not read the held field, so a GSD run prints nothing. A 3.0.11 one-card resident run resumes a checkpoint of this release; a 3.0.11 split or `[tiles]`
+  run refuses it, naming `scratch/refl_10cm`. Native WRF 4.7.1 does not carry this field in its restart file either,
+  so a resumed run now equals its own uninterrupted run, not a natively restarted `wrf.exe` run.
+- A one-card `[tiles]` run with `store = "device"` (`--tiles '{"mode":"on","store":"device"}'`) stopped at its first
+  history frame (`TypeError: Unsupported type <class 'numpy.ndarray'>`), and past that at its first reflectivity
+  frame and its first checkpoint. It now runs to the end: on the plain 3 km HRRR-route case its four history files
+  are byte-identical to the `store = "host"` and resident runs, and a run resumed from its own checkpoint writes the
+  same frames as the uninterrupted run. docs/public/TILES.md.
+- Under strict numerics (`GPUWM_WRF_EXACT=1`) a one-card `[tiles]` run completes. 3.0.11 stopped it before its first
+  history frame with RestartManifestError on `_wrf_history_has_children`, and with that classified it wrote the moist
+  potential temperature as `T` under `use_theta_m = 1`. It now writes the resident run's history files and
+  checkpoints, byte for byte on the plain 3 km HRRR-route case and on the 3 km case with classic Thompson, YSU and
+  Noah-MP (`use_theta_m = 1`).
+- A one-card `[tiles]` run under strict numerics resumed from its own checkpoint now steps on from the carried strict
+  mass. The streamed checkpoint reader, which split runs share, kept the resumed store's mark that this mass was not
+  yet produced, so the first step derived it again: on the plain 3 km HRRR-route case a `[tiles]` run resumed at
+  14 UTC wrote another 15 UTC frame than the uninterrupted run (209 of 313 checkpoint arrays differed). It now writes
+  the uninterrupted run's 15 UTC frame, checkpoint and final state digest.
+- A lake or reservoir the driving model does not resolve no longer starts with another basin's air. On the GFS, ERA5
+  and mapped routes the 2 m temperature and humidity of such an inland water cell took the nearest source water
+  anywhere (on the GFS for a central Plains domain, the Gulf of Mexico or the northern lakes), and the lowest model
+  levels of that column were interpolated from it. Inland water now takes no source water farther than 3 km and keeps
+  the source's 2 m air over that place, as WPS metgrid does; the native HRRR route does the same for T2 and Q2. On the
+  plain 3 km HRRR-route case (200 x 160 x 49 at 39N 98W, GFS 3 Dec 2026 12Z) the start's 2 m temperature over its 101
+  inland water cells went from 33.5 to 71.3 F to 43.5 to 58.6 F, the same as native WPS and real.exe on the same
+  files, and every land cell's start is unchanged. A forecast with such water cells changes from its start.
+  docs/public/CONFIGURATION.md.
+- `gpuwm render` draws idealized (`MAP_PROJ = 0`) WRF histories, such as those `gpuwm les-batch run` writes, on
+  kilometre axes; it refused every one of them on the missing `XLAT`.
+- `gpuwm render` draws a number concentration at a level (`var:QNWFA@k1`, `var:QNIFA@500m` and every other `QN...`
+  field) in its own unit, per kilogram; it labelled such a field `g kg-1` and scaled it by 1000, so a `--range` or
+  `--ladder` given in the field's unit drew one flat colour.
+- When the on-demand sounding renderer cannot be staged, its warning is printed whole; it was cut at 400 characters,
+  before the variable an offline site sets.
+- Stage 1 tests that needed files a public checkout does not have (the MP10 source pins, `RELEASE-EXCLUDE.txt`, the
+  WIF climatology) or sized their pool from the whole host run in a public checkout, and the CUDA rounding audit's
+  compile-site hashes hold on Python 3.11.
+- A run finer than 4 km takes the aerosol-aware Thompson suite (`mp_physics = 28`), which reads WRF's monthly aerosol
+  climatology (`QNWFA_QNIFA_SIGMA_MONTHLY.dat`). `gpuwm go` now stages it, with a line on the terminal, before it claims
+  the run folder or fetches forcing, on the GFS route and on the HRRR, NAM 218 and staged routes; it was fetched inside
+  the fetch stage with its lines kept in the stage log. When it cannot be fetched the run stops there by name, with
+  `gpuwm fetch-tables --wif` and the offline ways in, and `gpuwm prep` stops at once on the same failure instead of
+  after decoding. `gpuwm run`'s refusal on the same failure now also names the mirror variable
+  `$GPUWM_TABLE_ASSET_URL_BASE`. `[shared] mp28_aerosol_source = 'synthetic'` is the deliberate way to run without it.
+- `gpuwm domain` and `gpuwm check` say in a note that the run stages the aerosol climatology itself, instead of warning
+  that the aerosol drains unless `gpuwm fetch-tables --wif` is run by hand; `[fetch] wif = false` keeps the warning.
+  The README's install lines and the first-run and physics pages name `gpuwm fetch-tables --wif`.
+- `gpuwm fetch --prefetch CONFIG` reads a config written by `gpuwm domain` (it stopped with the missing `[case_data]`
+  refusal) and lists the aerosol climatology when the config's suite reads it.
+- `gpuwm go` on the NAM 218, HRRR and staged routes ends with the `forecast validity`, `time to first plot` and
+  `launch to done` lines the GFS route prints.
+- `gpuwm fetch --area` (or `--point`) on a source published only as whole files, such as `nam218`, is refused in a
+  sentence that names the flag and says to run without it; the old sentence was assembled from the table key.
+- Staging `rw_soundings` (or another tool fetched on demand) on first use prints a `note:` line instead of a
+  `warning:`.
+- A downloaded release asset (a bridges bundle or a first-run kernel pack) that arrives whole at another size than
+  its pin is refused as another file of that name, which a re-run fetches again; it was called an incomplete file and
+  the user was told to re-run.
+- A `gfs_v17` run before 2020 prints one line naming the CO2 history table it staged for its year.
+
+Known issues:
+- A first run from empty kernel caches still compiles kernels the shipped first-run packs do not hold: on the plain
+  3 km HRRR-route run on a 24 GB card of compute capability 8.9, 138 of 384 compile requests (113 of 343 with 3.0.11), in the run's kernel
+  pre-warm (19 s; 18 s with 3.0.11). Later runs read the kernel cache.
+- The split-run changes in this release were run with every rank on one card; no run on two or more physical cards
+  backs them in this release.
+- `gpuwm les-batch` writes T2, Q2, TH2 and OLR as zeros in each member's first history frame, as in 3.0.11, which
+  stretches a colour scale held across the series.
+
 ## 3.0.11 (2026-12-04)
 
 New:
@@ -144,8 +331,7 @@ Fixed:
 - The preprocessing-only package no longer stages the multi-card nest builder, which reached the forecast
   executor and stopped the package build.
 - A run with no `--physics-profile` whose finest grid is finer than 4 km takes the HRRR route's suite (`thompson-mp28-mynn-gsd41-mynn-ruc-rrtmg-legacy-v1`: Thompson aerosol-aware, MYNN, RUC, legacy RRTMG) on every source whose route admits it (rrfs, gfs, ecmwf-open-data, era5, aifs and the others); through 3.0.10 it ran Morrison, YSU, Noah and RTE+RRTMGP with its cumulus retired. Morrison's wet-snow reflectivity drew a 45-55 dBZ shield over stratiform rain that radar saw at 20-35 dBZ: on RRFS 25 Nov 2026 18Z at 3 km over Missouri and Illinois, 84,000-121,000 km2 at or above 40 dBZ at +2 to +6 h where MRMS had 0-585, with the same rain. On four 12 h cases scored against MRMS, NOHRSC and METAR (New York snow, Iowa convection, the Sierra, a dry Plains day), the 40 dBZ area went from 14.7, 2.2 and 89 times MRMS to 2.0, 1.2 and 16 times; on the Iowa day Morrison's 12 h rain was closer to MRMS (0.99 against 0.80). The suite costs about 1.24 times Morrison per forecast hour and about 1.34 times its card memory at 316 x 306 x 49. Below 1 km the sub-km suite still binds first, coarser runs keep Morrison with Kain-Fritsch, a source whose route refuses the suite keeps its own default, `gpuwm cyclone-setup` keeps the MM5 surface layer its `--isftcflx` needs, and Morrison stays selectable by name (`--physics-profile morrison-mp10-ysu-mm5-noah-kf-rte-rrtmgp-v1 --cumulus grid` reproduces the old plain run). docs/public/PHYSICS.md.
-- A split run's restart and final state digest carried each slab's own lightning maxima; they now carry the domain's,
-  so a split run's restart is byte-identical to the one-card run's.
+- A split run's restart and final state digest carried each slab's own lightning maxima; they now carry the domain's.
 - Split nests in strict numerics: the first FORCE no longer fails on a read-only source, intermediate nest history
   frames keep strict rounding, and a newborn split nest reuses the first radiation update as the resident driver does.
 - Inflow perturbation on a split large-eddy nest read the wrong boundaries; it now reads the live rank boundaries.
@@ -165,6 +351,9 @@ Fixed:
 - GRIB2 files that use NCEP's old template numbers for JPEG2000 and PNG packing (40000, 40010) are read.
 - `gpuwm fetch-geog` asks NCAR for the same archive under the same pin when the project's mirror refuses or stops.
   Before, a fresh install stopped at the mirror's refusal.
+- 20CRv3 fetches: a file the archive refused (HTTP 429) asks again before any new file of the same fetch starts.
+  Under load its retry waited behind the other worker's requests, so the fetch asked for every remaining file
+  before the refusal was settled.
 - The public Windows CPU test job ran no test: its file list passed the Windows command-line limit. The listed files
   are now collected by folder.
 - Wind barbs on a map no longer cross the edge of the drawn domain, the edge of a whole-globe map included.

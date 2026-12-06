@@ -2097,15 +2097,19 @@ def download_bundle(url: str, dest: Path, *, expected_bytes: int,
         progress(f"gpuwm fetch-bridges: resuming at {offset:,} B of "
                  f"{expected_bytes:,} B")
     request = Request(url, headers=headers)
+    received = [0]
+    declared = None
     try:
         with urlopen_fn(request) as response:
             status = getattr(response, "status", None)
+            declared = _declared_length(response)
             mode = "ab" if (offset and status == 206) else "wb"
             if offset and status != 206:
                 progress("gpuwm fetch-bridges: the server ignored the "
                          "resume range; restarting the download")
             fetch_guard.receive(response, dest, mode,
-                                block_bytes=_BLOCK_BYTES)
+                                block_bytes=_BLOCK_BYTES,
+                                on_bytes=lambda count: received.__setitem__(0, count))
     except fetch_guard.LocalWriteFailed as failure:
         # Before the network handlers: a file this computer would not
         # write used to read "download failed ...; a re-run resumes".
@@ -2121,10 +2125,30 @@ def download_bundle(url: str, dest: Path, *, expected_bytes: int,
     size = dest.stat().st_size
     if size != expected_bytes:
         dest.unlink(missing_ok=True)
+        if declared is not None and received[0] == declared:
+            # The server sent the whole object it holds: a complete file of
+            # another size (another release's asset under this name, or a
+            # mirror ahead of or behind this release), which a re-run fetches
+            # again.  Calling it incomplete sent users to re-run for nothing.
+            raise BridgeAssetError(
+                f"{url} holds a complete file of {size:,} B, not the "
+                f"pinned {expected_bytes:,} B: another build of this file, "
+                "not an incomplete download; it was removed, and a re-run "
+                "fetches the same file again")
         raise BridgeAssetError(
             f"downloaded {size:,} B from {url}, expected "
             f"{expected_bytes:,} B; the incomplete file was removed -- "
             "re-run to fetch it again")
+
+
+def _declared_length(response) -> int | None:
+    """The response's ``Content-Length``, or ``None`` when it declares none."""
+    headers = getattr(response, "headers", None)
+    value = None if headers is None else headers.get("Content-Length")
+    try:
+        return None if value is None else int(value)
+    except (TypeError, ValueError):
+        return None
 
 
 # ---------------------------------------------------------------------------

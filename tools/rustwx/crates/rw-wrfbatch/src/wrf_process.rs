@@ -2974,28 +2974,7 @@ fn read_wrf_products(
     // Validate hostile/corrupt dimensions before xlat/xlong can allocate
     // coordinate planes. GridShape owns the shared desktop cell ceiling.
     let shape = GridShape::new(file.nx, file.ny).map_err(|err| err.to_string())?;
-    let lat = file
-        .xlat(timeidx)
-        .map_err(|err| format!("Read XLAT from {} failed: {err}", path.display()))?;
-    let lon = file
-        .xlong(timeidx)
-        .map_err(|err| format!("Read XLONG from {} failed: {err}", path.display()))?;
-    if lat.len() != shape.len() || lon.len() != shape.len() {
-        return Err(format!(
-            "WRF {} grid mismatch: expected {} cells, got lat {} lon {}",
-            path.display(),
-            shape.len(),
-            lat.len(),
-            lon.len()
-        ));
-    }
-    let grid = LatLonGrid::new(
-        shape,
-        lat.iter().map(|value| *value as f32).collect(),
-        lon.iter().map(|value| *value as f32).collect(),
-    )
-    .map_err(|err| err.to_string())?;
-    let projection = wrf_projection(file);
+    let (grid, projection) = wrf_horizontal_grid(file, path, timeidx, shape)?;
 
     let mut fields = WrfHourFields {
         grid: grid.clone(),
@@ -3223,14 +3202,7 @@ fn read_wrf_products(
                         if let Ok(terrain) = file.terrain(timeidx) {
                             if terrain.len() == values.len() {
                                 let terrain: Vec<f32> = terrain.iter().map(|&z| z as f32).collect();
-                                crate::mslp_smoothing::display_mslp(
-                                    &mut values,
-                                    &terrain,
-                                    &grid.lat_deg,
-                                    &grid.lon_deg,
-                                    grid.shape.nx,
-                                    grid.shape.ny,
-                                );
+                                display_mslp_on_grid(&mut values, &terrain, grid, projection.as_ref());
                             }
                         }
                         push_canonical_values(
@@ -3814,14 +3786,7 @@ fn push_model_own_planes(
     // Sea-level pressure, smoothed over high ground exactly as the computed one is (crate::mslp_smoothing).
     let smoothed = |mut values: Vec<f32>| {
         if let Some(terrain) = &terrain {
-            crate::mslp_smoothing::display_mslp(
-                &mut values,
-                terrain,
-                &grid.lat_deg,
-                &grid.lon_deg,
-                grid.shape.nx,
-                grid.shape.ny,
-            );
+            display_mslp_on_grid(&mut values, terrain, grid, projection.as_ref());
         }
         values
     };
@@ -5330,6 +5295,158 @@ pub(crate) fn wrf_product_slug(base: &str) -> Option<&'static str> {
 pub(crate) fn wrf_projection(file: &WrfFile) -> Option<GridProjection> {
     let map_proj = file.global_attr_i32("MAP_PROJ").ok()?;
     projection_from_attributes(map_proj, |name| file.global_attr_f64(name).ok())
+}
+
+/// Sea-level pressure smoothed over high ground for display
+/// ([`crate::mslp_smoothing`]), on the grid's own spacing: a Cartesian
+/// model plane's coordinates are kilometres, which the latitude-longitude
+/// smoother would read as degrees.
+fn display_mslp_on_grid(
+    values: &mut [f32],
+    terrain: &[f32],
+    grid: &LatLonGrid,
+    projection: Option<&GridProjection>,
+) {
+    match projection {
+        Some(GridProjection::Cartesian { dx_m, dy_m }) => {
+            crate::mslp_smoothing::display_mslp_on_plane(
+                values,
+                terrain,
+                grid.shape.nx,
+                grid.shape.ny,
+                dx_m.min(*dy_m),
+            );
+        }
+        _ => {
+            crate::mslp_smoothing::display_mslp(
+                values,
+                terrain,
+                &grid.lat_deg,
+                &grid.lon_deg,
+                grid.shape.nx,
+                grid.shape.ny,
+            );
+        }
+    }
+}
+
+/// The horizontal grid of one WRF-shaped frame and the projection it is
+/// drawn in: the file's own XLAT/XLONG on its map projection, or, for a
+/// Cartesian model plane, the plane itself ([`wrf_cartesian_plane`]).
+pub(crate) fn wrf_horizontal_grid(
+    file: &WrfFile,
+    path: &Path,
+    timeidx: usize,
+    shape: GridShape,
+) -> Result<(LatLonGrid, Option<GridProjection>), String> {
+    if let Some(plane) = wrf_cartesian_plane(file, timeidx) {
+        let plane = plane.map_err(|err| format!("WRF {}: {err}", path.display()))?;
+        let grid = cartesian_plane_grid(shape, &plane)?;
+        return Ok((grid, Some(plane)));
+    }
+    let lat = file
+        .xlat(timeidx)
+        .map_err(|err| format!("Read XLAT from {} failed: {err}", path.display()))?;
+    let lon = file
+        .xlong(timeidx)
+        .map_err(|err| format!("Read XLONG from {} failed: {err}", path.display()))?;
+    if lat.len() != shape.len() || lon.len() != shape.len() {
+        return Err(format!(
+            "WRF {} grid mismatch: expected {} cells, got lat {} lon {}",
+            path.display(),
+            shape.len(),
+            lat.len(),
+            lon.len()
+        ));
+    }
+    let grid = LatLonGrid::new(
+        shape,
+        lat.iter().map(|value| *value as f32).collect(),
+        lon.iter().map(|value| *value as f32).collect(),
+    )
+    .map_err(|err| err.to_string())?;
+    Ok((grid, wrf_projection(file)))
+}
+
+/// `Some` when the frame is a Cartesian model plane: WRF's `MAP_PROJ = 0`
+/// with coordinates that place nothing on the earth.  That is every
+/// idealized case: `gpuwm les-batch` writes no XLAT/XLONG at all, and WRF's
+/// own em_les / em_quarter_ss write `MAP_PROJ = 0` and never set them, so
+/// their XLAT and XLONG are zero everywhere (WRF 4.6.1
+/// `dyn_em/module_initialize_ideal.F`, `ideal_landmap`; a few cases set one
+/// constant value instead).  The plane is `DX` by `DY` metres.
+///
+/// A `MAP_PROJ = 0` file whose XLAT/XLONG DO span the grid (ArWen's global
+/// ideal history labels its lat-lon grid this way) keeps its coordinates
+/// and its earlier behaviour: `None`.  The inner `Err` names a plane that
+/// cannot be drawn (no usable `DX`/`DY`).
+///
+/// THE BREAKAGE THIS PREVENTS (gpuwm 3.0.11 user runs, 4 Dec 2026): `gpuwm
+/// render` refused every `gpuwm les-batch` history with "variable not
+/// found in WRF file: XLAT", and a WRF em_les history would have been
+/// framed on a grid collapsed to the point (0, 0).
+pub(crate) fn wrf_cartesian_plane(
+    file: &WrfFile,
+    timeidx: usize,
+) -> Option<Result<GridProjection, String>> {
+    if file.global_attr_i32("MAP_PROJ").ok()? != 0 {
+        return None;
+    }
+    let spans_the_grid = |values: &[f64]| {
+        let (lo, hi) = values
+            .iter()
+            .filter(|value| value.is_finite())
+            .fold((f64::INFINITY, f64::NEG_INFINITY), |(lo, hi), &value| {
+                (lo.min(value), hi.max(value))
+            });
+        lo.is_finite() && hi > lo
+    };
+    if file.has_var("XLAT") && file.has_var("XLONG") {
+        if let (Ok(lat), Ok(lon)) = (file.xlat(timeidx), file.xlong(timeidx)) {
+            if spans_the_grid(&lat) && spans_the_grid(&lon) {
+                return None;
+            }
+        }
+    }
+    let spacing = |name: &str| {
+        file.global_attr_f64(name)
+            .ok()
+            .filter(|value| value.is_finite() && *value > 0.0)
+            .ok_or_else(|| {
+                format!(
+                    "MAP_PROJ = 0 marks a Cartesian model plane with no latitude/longitude, \
+                     and its grid spacing global attribute {name} is missing or not positive, \
+                     so the plane's x/y axes cannot be drawn"
+                )
+            })
+    };
+    Some(spacing("DX").and_then(|dx_m| {
+        spacing("DY").map(|dy_m| GridProjection::Cartesian { dx_m, dy_m })
+    }))
+}
+
+/// A Cartesian plane's mass points as the grid's coordinates: kilometres
+/// north (`lat_deg`) and east (`lon_deg`) of the domain's south-west
+/// staggered corner, so mass point `(i, j)` sits at
+/// `((i + 1/2) DX, (j + 1/2) DY)` as in WRF's C grid.
+pub(crate) fn cartesian_plane_grid(
+    shape: GridShape,
+    plane: &GridProjection,
+) -> Result<LatLonGrid, String> {
+    let GridProjection::Cartesian { dx_m, dy_m } = *plane else {
+        return Err("internal: a plane grid needs a Cartesian projection".to_string());
+    };
+    let (nx, ny) = (shape.nx, shape.ny);
+    let mut north_km = Vec::with_capacity(shape.len());
+    let mut east_km = Vec::with_capacity(shape.len());
+    for j in 0..ny {
+        let y = (j as f64 + 0.5) * dy_m / 1000.0;
+        for i in 0..nx {
+            north_km.push(y as f32);
+            east_km.push(((i as f64 + 0.5) * dx_m / 1000.0) as f32);
+        }
+    }
+    LatLonGrid::new(shape, north_km, east_km).map_err(|err| err.to_string())
 }
 
 pub(crate) fn netcdf_projection(file: &netcrust::File) -> Option<GridProjection> {
@@ -7303,5 +7420,215 @@ mod globe_open_products_tests {
             windows,
             ["snowfall_window", "snow_10to1_window", "snow_kuchera_window", "snowfall_liquid_equivalent", "snow_depth_change"]
         );
+    }
+}
+
+/// Idealized histories on a written file: `gpuwm les-batch`'s (MAP_PROJ 0,
+/// no XLAT/XLONG), WRF em_les's (MAP_PROJ 0, XLAT/XLONG zero), and ArWen's
+/// global ideal grid (MAP_PROJ 0 with real coordinates, which stays a map).
+///
+/// THE BREAKAGE THIS HOLDS (gpuwm 3.0.11 user runs, 4 Dec 2026): `gpuwm
+/// render` refused every les-batch history with "Read XLAT ... variable
+/// not found in WRF file: XLAT".
+#[cfg(test)]
+mod cartesian_plane_tests {
+    use super::*;
+    use netcdf_writer::{AttrValue, NcFormat, NcType, NcWriter, Schema, VarData};
+
+    const NX: usize = 3;
+    const NY: usize = 2;
+
+    enum Coordinates {
+        Absent,
+        Zero,
+        LatLon,
+    }
+
+    fn write_history(tag: &str, coordinates: Coordinates, dx: Option<f32>) -> (PathBuf, PathBuf) {
+        static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+        let folder = std::env::temp_dir().join(format!(
+            "rw-cartesian-plane-{tag}-{}-{}",
+            std::process::id(),
+            NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed),
+        ));
+        std::fs::create_dir_all(&folder).unwrap();
+        let path = folder.join("wrfout_d01_2012-06-02_18_10_00");
+        let mut schema = Schema::new(NcFormat::Offset64);
+        let time = schema.def_dim("Time", 0, true).unwrap();
+        let strlen = schema.def_dim("DateStrLen", 19, false).unwrap();
+        let bottom_top = schema.def_dim("bottom_top", 1, false).unwrap();
+        let south_north = schema.def_dim("south_north", NY, false).unwrap();
+        let west_east = schema.def_dim("west_east", NX, false).unwrap();
+        for (name, value) in [
+            ("TITLE", " OUTPUT FROM gpuwm les-batch"),
+            ("START_DATE", "2012-06-02_18:00:00"),
+            ("SIMULATION_START_DATE", "2012-06-02_18:00:00"),
+            ("MAP_PROJ_CHAR", "Cartesian"),
+        ] {
+            schema
+                .put_global_attr(name, AttrValue::Text(value.into()))
+                .unwrap();
+        }
+        for (name, value) in [("MAP_PROJ", 0i32), ("GRID_ID", 1)] {
+            schema
+                .put_global_attr(name, AttrValue::Ints(vec![value]))
+                .unwrap();
+        }
+        let mut floats = vec![("DY", 120.0f32), ("CEN_LAT", 37.7), ("CEN_LON", -84.1)];
+        if let Some(dx) = dx {
+            floats.push(("DX", dx));
+        }
+        for (name, value) in floats {
+            schema
+                .put_global_attr(name, AttrValue::Floats(vec![value]))
+                .unwrap();
+        }
+        let times = schema
+            .def_var("Times", NcType::Char, &[time, strlen])
+            .unwrap();
+        let plane = |schema: &mut Schema, name: &str| {
+            schema
+                .def_var(name, NcType::Float, &[time, south_north, west_east])
+                .unwrap()
+        };
+        let coordinate_vars = match coordinates {
+            Coordinates::Absent => None,
+            Coordinates::Zero | Coordinates::LatLon => {
+                Some((plane(&mut schema, "XLAT"), plane(&mut schema, "XLONG")))
+            }
+        };
+        let t2 = plane(&mut schema, "T2");
+        let theta = schema
+            .def_var("T", NcType::Float, &[time, bottom_top, south_north, west_east])
+            .unwrap();
+        let mut writer = NcWriter::create(&path, schema).unwrap();
+        writer
+            .write_record(0, times, VarData::Char(b"2012-06-02_18:10:00"))
+            .unwrap();
+        if let Some((xlat, xlong)) = coordinate_vars {
+            let (lat, lon): (Vec<f32>, Vec<f32>) = match coordinates {
+                Coordinates::LatLon => (
+                    vec![-30.0, -30.0, -30.0, 30.0, 30.0, 30.0],
+                    vec![0.0, 120.0, 240.0, 0.0, 120.0, 240.0],
+                ),
+                _ => (vec![0.0; NX * NY], vec![0.0; NX * NY]),
+            };
+            writer.write_record(0, xlat, VarData::F32(&lat)).unwrap();
+            writer.write_record(0, xlong, VarData::F32(&lon)).unwrap();
+        }
+        let warm = [300.0f32, 300.5, 301.0, 300.2, 300.7, 301.2];
+        writer.write_record(0, t2, VarData::F32(&warm)).unwrap();
+        writer.write_record(0, theta, VarData::F32(&[0.0; NX * NY])).unwrap();
+        writer.finish().unwrap();
+        (folder, path)
+    }
+
+    fn horizontal_grid(
+        coordinates: Coordinates,
+        dx: Option<f32>,
+        tag: &str,
+    ) -> Result<(LatLonGrid, Option<GridProjection>), String> {
+        let (folder, path) = write_history(tag, coordinates, dx);
+        let file = WrfFile::open(&path).expect("wrf-core opens the idealized history");
+        let shape = GridShape::new(file.nx, file.ny).unwrap();
+        let answer = wrf_horizontal_grid(&file, &path, 0, shape);
+        let _ = std::fs::remove_dir_all(&folder);
+        answer
+    }
+
+    fn assert_plane(grid: &LatLonGrid, projection: Option<GridProjection>) {
+        assert_eq!(
+            projection,
+            Some(GridProjection::Cartesian {
+                dx_m: 120.0,
+                dy_m: 120.0
+            })
+        );
+        assert_eq!((grid.shape.nx, grid.shape.ny), (NX, NY));
+        // Mass points half a cell in from the south-west corner, in km:
+        // north in the latitude slot, east in the longitude slot.
+        let close = |got: &[f32], want: &[f32]| {
+            got.len() == want.len() && got.iter().zip(want).all(|(a, b)| (a - b).abs() < 1e-6)
+        };
+        let east: Vec<f32> = grid.lon_deg[..NX].to_vec();
+        let north: Vec<f32> = grid.lat_deg.iter().step_by(NX).copied().collect();
+        assert!(close(&east, &[0.06, 0.18, 0.3]), "east km {east:?}");
+        assert!(close(&north, &[0.06, 0.18]), "north km {north:?}");
+    }
+
+    #[test]
+    fn a_les_batch_history_without_coordinates_is_a_plane_dx_by_dy() {
+        let (grid, projection) = horizontal_grid(Coordinates::Absent, Some(120.0), "absent")
+            .expect("a les-batch history imports");
+        assert_plane(&grid, projection);
+    }
+
+    #[test]
+    fn a_wrf_em_les_history_with_zero_coordinates_is_a_plane_not_a_point() {
+        let (grid, projection) = horizontal_grid(Coordinates::Zero, Some(120.0), "zero")
+            .expect("an em_les history imports");
+        assert_plane(&grid, projection);
+    }
+
+    #[test]
+    fn a_map_proj_zero_grid_with_real_coordinates_stays_on_the_earth() {
+        let (grid, projection) = horizontal_grid(Coordinates::LatLon, Some(120.0), "latlon")
+            .expect("a global ideal history imports");
+        assert!(
+            !rustwx_core::is_cartesian_projection(projection.as_ref()),
+            "{projection:?}"
+        );
+        assert_eq!(grid.lat_deg[0], -30.0);
+        assert_eq!(grid.lon_deg[1], 120.0);
+    }
+
+    #[test]
+    fn a_plane_without_its_spacing_is_refused_by_name() {
+        let error = horizontal_grid(Coordinates::Absent, None, "nodx")
+            .expect_err("a plane with no DX cannot be drawn");
+        assert!(error.contains("MAP_PROJ = 0"), "{error}");
+        assert!(error.contains("DX"), "{error}");
+        let error = horizontal_grid(Coordinates::Absent, Some(0.0), "zerodx")
+            .expect_err("a plane with DX = 0 cannot be drawn");
+        assert!(error.contains("DX"), "{error}");
+    }
+
+    #[test]
+    fn plane_sea_level_pressure_smooths_on_the_planes_spacing_not_degrees() {
+        // An idealized hill on a 1.2 km plane: a pressure bump over ground
+        // above the smoothing floor.  On the plane the smoother's passes
+        // come from DX; read as degrees, the plane's km coordinates are a
+        // lat-lon grid ~13 km per cell and get far fewer passes.
+        let (nx, ny) = (24usize, 24usize);
+        let shape = GridShape::new(nx, ny).unwrap();
+        let plane = GridProjection::Cartesian {
+            dx_m: 1200.0,
+            dy_m: 1200.0,
+        };
+        let grid = cartesian_plane_grid(shape, &plane).unwrap();
+        let terrain = vec![2000.0f32; nx * ny];
+        let bump: Vec<f32> = (0..nx * ny)
+            .map(|k| {
+                let (i, j) = ((k % nx) as f32 - 11.5, (k / nx) as f32 - 11.5);
+                1000.0 + 10.0 * (-(i * i + j * j) / 4.0).exp()
+            })
+            .collect();
+
+        let mut on_plane = bump.clone();
+        display_mslp_on_grid(&mut on_plane, &terrain, &grid, Some(&plane));
+        let mut expected = bump.clone();
+        let passes = crate::mslp_smoothing::passes_for(
+            crate::mslp_smoothing::effective_length_m(
+                crate::mslp_smoothing::smoothing_length_m(),
+                1200.0,
+            ),
+            1200.0,
+        );
+        crate::mslp_smoothing::smooth_over_high_terrain(&mut expected, &terrain, nx, ny, passes);
+        assert_eq!(on_plane, expected, "smoothed with {passes} passes on DX");
+
+        let mut as_degrees = bump.clone();
+        display_mslp_on_grid(&mut as_degrees, &terrain, &grid, None);
+        assert_ne!(on_plane, as_degrees, "the plane's km must not be read as degrees");
     }
 }

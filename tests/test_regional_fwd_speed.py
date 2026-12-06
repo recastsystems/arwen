@@ -356,9 +356,8 @@ def test_ysu_reused_output_slots_are_rebuilt_in_a_checkpoint():
 
 
 # ---------------------------------------------------------------------------
-# 3.0.10: Track 6 audit items left open in 3.0.9 (R3 P1-1, P1-2, P1-4, P1-5,
-# P1-6, P1-10, P2-1) and Gemini's final Noah-MP provenance and slab-mode parts.
-# Each test below fails on the 3.0.9 source (7e598eb6da) and passes after.
+# 3.0.10: speed-path defects left open in 3.0.9, and the Noah-MP frame provenance
+# and slab-mode checks. Each test below fails on the 3.0.9 source and passes after.
 # ---------------------------------------------------------------------------
 
 
@@ -488,7 +487,7 @@ def test_integer_tier_compile_notice_names_the_manifest_key(monkeypatch):
 
 
 def test_noahmp_slab_libm_kernel_passes_resolved_fast_libm_to_module(monkeypatch):
-    """Gemini's R3 Finding B: _kernel() binds fast_libm once and passes it to _module()."""
+    """_kernel() binds fast_libm once and passes it to _module(), so one kernel never mixes two libm modes."""
     import sys
     import types
     from gpuwm import numerics
@@ -520,7 +519,7 @@ def test_noahmp_slab_libm_kernel_passes_resolved_fast_libm_to_module(monkeypatch
 
 
 def test_noahmp_frame_provenance_tracks_active_fast_libm_and_does_not_freeze_off(monkeypatch):
-    """Gemini's R3 Finding D: frame pricing reflects the identities of the source that is compiled.
+    """Frame pricing reflects the identities of the source that is compiled.
 
     3.0.9 read the ordinary identities under GPUWM_REGIONAL_FAST_LIBM=1 and called the
     fast-compiled units measured."""
@@ -640,7 +639,7 @@ def test_graph_replay_does_not_write_into_a_later_allocation():
 
 
 def test_mode_split_cache_isolates_modes_in_both_orders_and_mid_call(monkeypatch):
-    """Gemini's cache-isolation test, written against the shipped _mode_split_cache.
+    """The mode-split cache keeps the two modes apart, tested against the shipped _mode_split_cache.
 
     A guard on shipped behaviour (it passes on 3.0.9 too): 0->1->0 and 1->0->1 return the
     entry of the mode asked for, a flip inside the factory does not change the mode it

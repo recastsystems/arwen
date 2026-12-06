@@ -648,10 +648,11 @@ def _apply_thompson(state: DomainState, cfg: RunConfig, dt: float, *,
     """Keep the qualified default adapter; use the scalar port in strict mode."""
     from gpuwm.wrf_exact import ENABLED
     adapter = _apply_thompson_strict if ENABLED else _apply_thompson_default
-    from gpuwm.core import thompson_f32
-    if thompson_f32.enabled():
-        # GPUWM_THOMPSON_F32=1 (experimental, opt-in): the default adapter's
-        # launches take the binary32 unit; thompson.py itself is unchanged.
+    from gpuwm.core import thompson_f32, thompson_fast_pow
+    if thompson_f32.enabled() or thompson_fast_pow.enabled():
+        # GPUWM_THOMPSON_F32=1 / GPUWM_THOMPSON_FAST_POW=1 (experimental,
+        # opt-in): the default adapter's launches take the binary32 and/or
+        # algebraic-power unit; thompson.py itself is unchanged.
         thompson_f32.install_launch_router()
     return adapter(state, cfg, dt, refl_10cm_due=refl_10cm_due)
 

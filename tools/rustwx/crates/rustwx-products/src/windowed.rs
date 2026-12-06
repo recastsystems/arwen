@@ -2032,6 +2032,7 @@ fn build_windowed_render_request(
     });
     render_request.projected_lines = projected.lines.clone();
     render_request.projected_polygons = projected.polygons.clone();
+    render_request.projected_place_labels.extend(projected.labels.iter().cloned());
     // gpuwm divergence (VENDOR.md): a regular lat/lon grid draws through
     // the map's inverse raster, as the direct lane's panel beside it does.
     // Without it a global field's contour bands closed across the whole

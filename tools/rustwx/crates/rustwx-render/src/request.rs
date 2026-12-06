@@ -1524,6 +1524,7 @@ mod tests {
                 role: PolygonRole::Generic,
             }],
             inverse_raster_projection: None,
+            labels: Vec::new(),
         };
 
         let request =

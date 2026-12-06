@@ -3,7 +3,7 @@ import hashlib
 import json
 from pathlib import Path
 
-SOURCE_EXTENSION_SHA = 'b21ae62a5ec341babe16cbcc2f560884e1b2c643e996312acedc6993bf923274'
+SOURCE_EXTENSION_SHA = '0737f4dd0a456943085b53c465be0b55987e0e359d85ec8e48f2cb4041619818'
 DIFFUSION_CACHE_EXTENSION_SHA = "7c25859ca56cc0bece13349224df0e20d4633ba01829bf8fafda2c4cbece6400"
 
 PROOF_SHAS = {
@@ -57,7 +57,10 @@ def _module_source_extension(module, before, after):
     measured = _sealed_extension(Path(__file__).resolve().parents[1])
     transition = measured.get("module_sources", {}).get(module)
     assert transition is not None, f"module {module} source moved without a measured replay"
-    assert (transition["before"], transition["after"]) == (before, after), module
+    # A module that moved twice carries its intermediate digests in "via": a receipt recorded between the two
+    # moves (the diffusion cache receipt holds smag2d at its 3.0.11 bytes) is on the same measured chain.
+    assert transition["after"] == after, module
+    assert before in (transition["before"], *transition.get("via", ())), module
     for family, arrays, words in (("coordinate", 272, 178128),
                                   ("drivers", 2618, 31686592),
                                   ("acoustic", 132, 305632)):
@@ -226,7 +229,16 @@ def _source_extension(root, name, before, after, schema=None):
         # Re-measured for 3.0.11 (4 Dec 2026; the folds moved the loader and dycore.py): base 3.0.9
         # (7e598eb6da) against 8d60782023, zero differing words in all three families on an RTX 5070 Ti
         # (sm_120), NVRTC 13.4, GPUWM_NUMERICS=strict (a5caa6216b). Previously f599e9f388.
-        assert replay["base"] == "7e598eb6da098e1d3b519e4fff953c7437bb8af6"
+        # Re-measured for 3.0.12 (5 Dec 2026; the dycore speed fold moved the diff_opt1 and acoustic
+        # sources, dycore.py and acoustic.py): base f55240432e against b3422e3269, zero differing words in
+        # all three families on an RTX 5070 Ti (sm_120), CuPy 14.2.0, NVRTC 13.4, GPUWM_NUMERICS=strict.
+        # Previously 7e598eb6da.
+        # Re-measured for 3.0.12 after the speed fold's merges (5 Dec 2026; dycore.py gained the opt-in
+        # deformation route and the stage-boundary hook): base b3422e3269 (the previous measured tip) against
+        # 750c3e08c1, zero differing words in all three families on an RTX 5070 Ti (sm_120), CuPy 14.2.0, NVRTC
+        # 13.4, GPUWM_NUMERICS=strict; the base replay reproduced every artifact recorded at b3422e3269 byte for
+        # byte; no pin changes. Previously f55240432e.
+        assert replay["base"] == "b3422e32696359efdd1262a905e84371222e756f"
         assert replay["measurements"] == measured["measurements"]
         assert replay["numerics"] == "strict"
         assert replay["generator"] == "tools/assembled_legacy_replay.py"

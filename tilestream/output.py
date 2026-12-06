@@ -907,6 +907,9 @@ class StoreFrame:
                 "bit-identical, since every one of these rows is REBUILT "
                 "and nothing reads it back.")
         self._statics = setup.output_statics(self.nz, self.ny, self.nx)
+        # Host copies of a DEVICE store's members, one per member, allocated
+        # on first use and refreshed every frame (see _host_members).
+        self._host_copies: dict[str, np.ndarray] = {}
         self._thb = np.asarray(setup.thb)
         self._pb = np.asarray(setup.pb)
         self._phb = np.asarray(setup.phb)
@@ -966,8 +969,56 @@ class StoreFrame:
                    if self.plan.source[n] != SOURCE_DRIVER_DIAGNOSTIC
                    and n in self.plan.shape)
 
-    def _carrier(self, name):
-        array = self._store[self.plan.origin[name]]
+    def _host_members(self, keys):
+        """The store members ``keys`` as host arrays: the frame's own inputs.
+
+        A ``[tiles] store = "host"`` store is returned as it is, so its frame
+        stays zero-copy views of the pinned pages.  A ``store = "device"``
+        store is the resident state's own device arrays
+        (``gpuwm.core.streaming.attach``), while the base state and the
+        output statics this class combines with them come from the host
+        ``DomainSetup``.  Mixing the two in one host ufunc stopped every such
+        run at its first history frame (``np.add(thb, thp)``:
+        ``TypeError: Unsupported type <class 'numpy.ndarray'>``), and the
+        same mix sits in ``P`` (``pb``), ``PSFC`` (``phb``), the dry ``T``
+        (``qv``), the ocean rows and the firebrand control row.  So each
+        device member is copied into a host buffer allocated once, after
+        the card has finished every stream, and the frame is assembled from
+        those copies by the very host arithmetic the pinned store takes:
+        the same input bytes, so the same frame bytes.
+        """
+        store = self._store
+        present = [key for key in keys if key in store]
+        if all(isinstance(store[key], np.ndarray) for key in present):
+            return store
+        from tilestream.gather import is_device_array, pinned_empty
+
+        members = {}
+        finished = set()
+        for key in present:
+            source = store[key]
+            if not is_device_array(source):
+                members[key] = np.asarray(source)
+                continue
+            host = self._host_copies.get(key)
+            if (host is None or host.shape != tuple(source.shape)
+                    or host.dtype != source.dtype):
+                host = self._host_copies[key] = pinned_empty(source.shape, source.dtype)
+            with source.device:
+                if source.device.id not in finished:
+                    source.device.synchronize()
+                    finished.add(source.device.id)
+                source.get(out=host)
+            members[key] = host
+        return members
+
+    def host_member(self, key) -> np.ndarray:
+        """One store member as a host array (a host store's own, no copy)."""
+        return self._host_members((key,))[key]
+
+    def _carrier(self, name, store=None):
+        store = self._store if store is None else store
+        array = store[self.plan.origin[name]]
         if name in self.plan.row:
             array = array[self.plan.row[name]]
         from gpuwm.io.sfire_schema import SFIRE_FINE_FIELDS, SFIRE_SPOTTING_COARSE_FIELDS
@@ -991,14 +1042,15 @@ class StoreFrame:
         caller owns the discipline.
         """
         plan = self.plan
-        store = self._store
+        store = self._host_members(
+            self.store_keys(temperature_snapshot=temperature_snapshot))
         out: dict[str, np.ndarray] = {}
         for name in plan.order:
             kind = plan.source[name]
             if name == "T" and temperature_snapshot:
                 out[name] = store["scratch/wrf_history_t"]
             elif kind == SOURCE_CARRIER:
-                out[name] = self._carrier(name)
+                out[name] = self._carrier(name, store)
             elif kind == SOURCE_SETUP:
                 out[name] = self._statics[name]
             elif kind == SOURCE_ZERO:

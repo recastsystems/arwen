@@ -343,10 +343,12 @@ RESOLVED: dict[str, tuple[str, str]] = {
     # :1579 and :1677.  Anchors unchanged.)
     # (3.0.9 opt-in speed fold: five lines added above both launchers; the
     # registry now cites :1585 and :1683 after the 3.0.11 refusal fold.  Anchors unchanged.)
-    "gpuwm/core/dycore.py:1585": (
+    # (3.0.12 fold: the merged dycore changes moved both launchers eight lines down;
+    # the registry now cites :1593 and :1691.  Anchors unchanged.)
+    "gpuwm/core/dycore.py:1593": (
         "gpuwm/core/dycore.py",
         "WRF v4.6.1 km_opt=2:"),
-    "gpuwm/core/dycore.py:1683": (
+    "gpuwm/core/dycore.py:1691": (
         "gpuwm/core/dycore.py",
         "WRF v4.6.1 km_opt=3:"),
 }

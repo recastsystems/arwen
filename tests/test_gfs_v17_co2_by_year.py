@@ -80,3 +80,33 @@ def test_the_engines_own_door_stages_the_older_years_table_too(tmp_path, monkeyp
     monkeypatch.setattr(grf, "load_radiation_fix_manifest", lambda path=None: m)
     folder = grf.ensure_radiation_data_dir(year=2011)
     assert grf.co2_history_file(folder, 2011).endswith("co2historicaldata_2011.txt")
+
+
+def test_staging_an_older_years_table_names_it_once(tmp_path, monkeypatch, capsys):
+    """The 3.0.11 fresh-install walk: a 2018 run staged co2historicaldata_2018.txt with no line;
+    the table was named only in the physics provenance JSON."""
+    for k in ENV:
+        monkeypatch.delenv(k, raising=False)
+    monkeypatch.setenv("GPUWM_CACHE_DIR", str(tmp_path / "cache"))
+    mirror, m = _mirror_manifest(tmp_path, (2011, 2018))
+    monkeypatch.setattr(grf, "load_radiation_fix_manifest", lambda path=None: m)
+    grf.stage_gfs_v17_fix_files(year=2018, url_base=str(mirror), include_photochem=False)
+    cache = tmp_path / "cache" / "gfs_v17"
+    line = (f"note: gfs_v17 radiation: staged the CO2 history table co2historicaldata_2018.txt "
+            f"for a 2018 start into {cache}")
+    assert capsys.readouterr().err.splitlines() == [line]
+    # Already in the cache: nothing staged, nothing said; a year the release carries: nothing.
+    grf.stage_gfs_v17_fix_files(year=2018, url_base=str(mirror), include_photochem=False)
+    grf.stage_gfs_v17_fix_files(year=2026, url_base=str(mirror), include_photochem=False)
+    assert capsys.readouterr().err == ""
+
+
+def test_the_engines_own_door_names_the_table_it_stages(tmp_path, monkeypatch, capsys):
+    for k in ENV:
+        monkeypatch.delenv(k, raising=False)
+    monkeypatch.setenv("GPUWM_CACHE_DIR", str(tmp_path / "cache"))
+    monkeypatch.setenv("GPUWM_GFS_RADIATION_URL_BASE", str(tmp_path / "mirror"))
+    _mirror, m = _mirror_manifest(tmp_path, (2011,))
+    monkeypatch.setattr(grf, "load_radiation_fix_manifest", lambda path=None: m)
+    grf.ensure_radiation_data_dir(year=2011)
+    assert "staged the CO2 history table co2historicaldata_2011.txt for a 2011 start" in capsys.readouterr().err

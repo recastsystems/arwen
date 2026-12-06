@@ -48,10 +48,14 @@ Classification argument (audit2 restart findings, adjudicated here):
   ``_init_small_steps`` each stage; ``ww_pp`` is checkpoint-only instead),
   and the per-call scratch work buffers (Morrison/Kessler prep, refl,
   advection, diffusion, LBC helpers).  The driver's one-frame
-  ``refl_10cm`` handoff is also rebuilt: normal output consumes it before
-  any same-step restart write, and a resume never rewrites the boundary
-  frame.  The bit-identity gate is the proof of this list: a missed
-  cross-step dependence diverges the trajectory.
+  ``refl_10cm`` handoff POINTER is also rebuilt: normal output consumes it
+  before any same-step restart write, and a resume never rewrites the
+  boundary frame.  The held ``refl_10cm`` VOLUME it points at is not
+  rebuilt: the native NWP REFD_MAX window reads it on every step until the
+  next frame, so every checkpoint carries it
+  (:data:`HELD_OUTPUT_SCRATCH_SLOTS`, which also names its other readers).  The
+  bit-identity gate is the proof of this list: a missed cross-step
+  dependence diverges the trajectory.
   The driver ``microphysics`` dataclass is rebuilt as aliases of the
   serialized ``scratch/mp_*`` arrays; v2 files carrying both historical
   copies are accepted only when those copies compare byte-for-byte equal.
@@ -591,6 +595,12 @@ STATE_INFRA_ATTRS = frozenset({
     # prognostic. Stage entry rebuilds it; a fresh standalone caller seeds
     # the buffer when the marker is absent. Checkpoints are step-boundary.
     "_wrf_acoustic_muts_initialized",
+    # Strict numerics on a streamed (split) domain: whether this domain has
+    # children, set from the tree before every history frame
+    # (gpuwm/core/model.py) and read by that frame alone.  Unclassified, every
+    # strict split forecast ended in RestartManifestError at its final
+    # full-state health check, after its history was written.
+    "_wrf_history_has_children",
     # Cold strict tile allocation does not establish carried acoustic mass.
     # Streamed scalar clocks carry this first-step distinction; every
     # completed-step restart already carries valid acoustic mass arrays.
@@ -973,12 +983,55 @@ CHECKPOINTED_CARRIED_SCRATCH_SLOTS = frozenset({
 #: the model, and the two answering differently is what made this partial.
 CARRIED_SCRATCH_PREFIXES = (_UH_FOLLOW_WINDOW_PREFIX, "trajectory_")
 
-#: Output scratch whose last actual producer value is also lifecycle state.
-#: Ordinary restart and transport inventories retain their existing classes:
-#: streaming may prime a zero transport buffer before any diagnostic exists.
-#: A lifecycle checkpoint explicitly opts in the produced held volume, once,
-#: while the consumed PhysicsDriver handoff pointer remains rebuilt.
-LIFECYCLE_HELD_SCRATCH_SLOTS = frozenset({"refl_10cm"})
+#: Output scratch whose last producer value a later STEP reads, so every
+#: checkpoint carries it whenever the slot exists.
+#:
+#: ``refl_10cm`` is the whole membership.  Microphysics writes it only on
+#: history-due steps, and between two frames the native NWP REFD_MAX window
+#: (kernel ``nwp_window_resident``, which reads its lowest level; it runs
+#: when :func:`gpuwm.core.nwp_diagnostics.active`) reads the volume held from
+#: the last frame on every step.  The GSD fork's REFD_MAX does not: its
+#: ``gsd_columns`` kernel computes the reflectivity from qr/qs/qg on every
+#: step, and ``gsd_diagnostics.update`` reads ``refl_10cm`` only on the
+#: history-due step that has just written it.
+#: Breakage this prevents: a run resumed from a checkpoint written AT a
+#: history frame started with no held volume, so its first step after the
+#: frame -- the step whose window reset makes that frame's reflectivity the
+#: only thing the window holds -- folded zero instead, and the next frame's
+#: REFD_MAX differed from the uninterrupted run's (plain 3 km HRRR-route case,
+#: 3.0.11, checkpoints every 20 minutes, resumed at 14 UTC: 5,055 of 32,000
+#: words at 15 UTC, up to 33.23 dBZ).  A checkpoint written in the middle of
+#: an interval was already exact, because the window had folded the held
+#: volume before it was written.
+#:
+#: The slot keeps its ``rebuild`` class for every other consumer of
+#: :func:`classify_scratch_slot` (the streaming carrier set already carries
+#: it through :func:`gpuwm.core.streaming.refl_inventory`), and the
+#: PhysicsDriver's one-frame handoff pointer stays rebuilt.  A resident state
+#: holds the volume from the moment a producer or a door allocates it (the
+#: prepared forecast doors prime a zero slot at the start, a bare state gets
+#: it at its first history-due microphysics call); before that there is none
+#: to carry and none is made up.  A streamed store primes it at attach.
+#:
+#: The member is written whenever the slot exists, whatever the diagnostic
+#: switches, also in runs no REFD_MAX window reads it in (GSD on, or
+#: ``nwp_diagnostics = 0``).  It is not narrowed to the native window's runs
+#: because the held volume has other readers there: the canonical state
+#: digest hashes it whenever the slot exists (:mod:`gpuwm.state_digest`,
+#: lazy class "REFL_10CM frame stash"), a storm tracker following
+#: reflectivity reads it at each evaluation
+#: (``storm_tracking._plane_from_state``), and
+#: nest feedback averages a child's volume into its parent's
+#: (``nest_physics_feedback``).  Without the member, a run resumed at a
+#: frame would differ from its uninterrupted run in each of them until the
+#: next history-due microphysics call.
+HELD_OUTPUT_SCRATCH_SLOTS = frozenset({"refl_10cm"})
+
+#: The same volume, as the nest-lifecycle writer and reader name it: a
+#: lifecycle checkpoint lists it among its opted-in members, and a lifecycle
+#: resume refuses a file past the parent's first frame that lacks it
+#: (:func:`_require_held_lifecycle_reflectivity`).
+LIFECYCLE_HELD_SCRATCH_SLOTS = HELD_OUTPUT_SCRATCH_SLOTS
 
 #: Driver-manifest members a CHECKPOINT carries and a SWEEP must not.
 #:
@@ -4479,6 +4532,55 @@ def _scratch_manifest(state) -> dict[str, object]:
     return manifest
 
 
+def held_output_scratch_manifest(state) -> dict[str, object]:
+    """``{scratch/<slot>: array}`` for the allocated held output volumes.
+
+    :data:`HELD_OUTPUT_SCRATCH_SLOTS` that exist in the live pool, and only
+    those: a volume no producer has written yet is absent, and the reader
+    keeps it absent, exactly as the uninterrupted run has it.  Added by the
+    checkpoint writer beside :func:`_scratch_manifest`, which also feeds the
+    streaming carrier set and the canonical digest and is left unchanged.
+    """
+    pool = getattr(state, "_scratch", {})
+    return {f"scratch/{slot}": pool[slot]
+            for slot in sorted(HELD_OUTPUT_SCRATCH_SLOTS)
+            if pool.get(slot) is not None}
+
+
+def held_reflectivity_absence_note(name, stored_keys, cfg, elapsed,
+                                   start=0.0) -> str | None:
+    """The one line a resume prints when its checkpoint lacks the held volume
+    and that changes the next frame's REFD_MAX; ``None`` otherwise.
+
+    Such a file was written before checkpoints carried ``refl_10cm``.  It
+    still resumes, as it always did: the window reads zero for the volume
+    until the next history-due microphysics call.  That loses something only
+    when the file was written at a history frame and the native NWP REFD_MAX
+    window runs (:func:`gpuwm.core.nwp_diagnostics.active`): in the middle of
+    an interval the window has already folded the frame's reflectivity, and
+    the GSD fork's REFD_MAX never reads the held volume.
+    """
+    from gpuwm.core.streaming import REFL_STORE_KEY
+
+    if REFL_STORE_KEY in stored_keys:
+        return None
+    from gpuwm.core import nwp_diagnostics
+
+    if not nwp_diagnostics.active(cfg):
+        return None
+    interval = float(getattr(cfg, "output_interval_s", 0.0) or 0.0)
+    since = float(elapsed) - float(start or 0.0)
+    if interval <= 0.0 or since <= 0.0:
+        return None
+    if abs(math.remainder(since, interval)) > 1e-6 * max(1.0, interval):
+        return None
+    return (f"note: checkpoint {name} carries no scratch/refl_10cm (written "
+            "before checkpoints held the reflectivity of the last frame) and "
+            "was written at a history frame; REFD_MAX in the first history "
+            "frame after this resume covers only the steps after the resume, "
+            "without that frame's reflectivity")
+
+
 def _opted_in_scratch_manifest(state, slots) -> dict[str, object]:
     """``{scratch/<slot>: array}`` for slots the WRITER asked to serialize.
 
@@ -5111,6 +5213,7 @@ def _restart_payload(path, state, cfg, *, run_trackers=None,
         manifest['trajectory/output_prefix'] = trajectory_payload[1]
     manifest.update(state_manifest(state))
     manifest.update(_scratch_manifest(state))
+    manifest.update(held_output_scratch_manifest(state))
     stochastic_header = None
     stochastic_binding = getattr(state, "_ensemble_stochastic", None)
     if stochastic_binding is not None and stochastic_binding.enabled:
@@ -9489,6 +9592,11 @@ def _apply_validated_restart(validated: _ValidatedRestart,
                       "dropped")
                 continue
             state.scratch(host.shape, slot, dtype=host.dtype)[...] = asarray(host)
+    note = held_reflectivity_absence_note(
+        validated.path.name, stored, cfg, elapsed,
+        getattr(state, "domain_start_offset", 0.0))
+    if note is not None:
+        print(note)
     # Old-checkpoint tolerance for accumulators that postdate the file: a
     # live serialized slot with no stored counterpart stays at its
     # zero-initialized allocation.  That is the correct diagnostic restore

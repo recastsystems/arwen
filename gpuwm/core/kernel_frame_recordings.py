@@ -1071,8 +1071,13 @@ PHYSICS_PARAMS_MEASURED_SOURCE_SHA256 = (
 # module_source/load_module path in fast and strict: 0 B on every kernel
 # (pd_fluxes, pd_renorm_apply, pd_vertical_sl, upper_wind_limiter).
 # Previously 929291a5 and d5ae17c0.
+# pd_vertical_sl was re-read 2026-12-05 after the 3.0.12 fold added the opt-in
+# positive-definite stage's kernels to pd_advection.cu: a 16 GB card of compute
+# capability 12.0, NVRTC 13.4, the driver's CU_FUNC_ATTRIBUTE_LOCAL_SIZE_BYTES of
+# every kernel of module_source("pd_vertical_sl") compiled with its module_options:
+# 0 B on all five.  Previously dad6c8c0.
 DYCORE_FRAME_MEASURED_SOURCE_SHA256 = MappingProxyType({
-    "pd_vertical_sl": "dad6c8c0d6c5bf32a602d324c88685dd788faedfe2a44368df32623782cd9733",
+    "pd_vertical_sl": "f7c1a44337ad05564da212505d32e701273a70c74e1caf8c7aaee50cc84b20a2",
     "upper_wind_limiter": "8b3208d53826688a69566b1bbe71a5ffa6a492b918d0bf77d9e59c9077f40286",
 })
 

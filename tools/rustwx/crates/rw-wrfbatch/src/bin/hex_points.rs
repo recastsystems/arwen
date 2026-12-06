@@ -1430,7 +1430,7 @@ fn run() -> Result<(), String> {
     // side-effects), one bounded chunk of jobs at a time, then write that chunk's
     // files and replay stdout/errors in exact original order, so colliding paths
     // never race, a failure never writes later PNGs, and at most one chunk of
-    // encoded PNGs is held (THE COST THIS REMOVES, Astra R4: every PNG of the
+    // encoded PNGs is held (THE COST THIS REMOVES: every PNG of the
     // run was held before the first write, so peak memory grew with points x hours).
     let chunk = point_png_chunk();
     let render_sounding = |job_id: usize| -> Result<(Vec<u8>, String, String), String> {

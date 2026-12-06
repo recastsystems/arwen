@@ -2571,6 +2571,55 @@ fn mesh_cells_with_values_suppress_the_empty_note() {
     assert_eq!(empty_map_note(&placeholder, &opts).as_deref(), Some(EMPTY_MAP_NOTE));
 }
 
+/// An overlay with nothing to draw does not hide the note: a 500 mb chart
+/// above a shallow model top (a les-batch plane near 620 hPa) holds no
+/// value in its fill, contours or barbs and says so; one finite contour
+/// value, barb or streamline means something is drawn.
+#[test]
+fn overlays_with_no_values_leave_the_empty_note_in_place() {
+    let mut opts = sample_projected_opts();
+    opts.cmap = sample_masked_cmap();
+    opts.colorbar = true;
+    let contour = |data: Vec<f64>| ContourOverlay {
+        data,
+        ny: 2,
+        nx: 2,
+        levels: vec![5_640.0],
+        color: Rgba::BLACK,
+        width: 1,
+        labels: false,
+        show_extrema: false,
+        pattern: crate::request::ContourLinePattern::Solid,
+        major_every: None,
+        major_width: None,
+    };
+    let barbs = |u: Vec<f32>| BarbOverlay {
+        direction_projection: None,
+        direction_arrows: false,
+        v: vec![0.0; u.len()],
+        u,
+        ny: 2,
+        nx: 2,
+        stride_x: 1,
+        stride_y: 1,
+        spacing_px: 24.0,
+        color: Rgba::BLACK,
+        halo_color: Rgba::WHITE,
+        halo_width: 2,
+        width: 1,
+        length_px: 18.0,
+    };
+    let empty = [f64::NAN; 4];
+    opts.contours = vec![contour(vec![f64::NAN; 4])];
+    opts.barbs = vec![barbs(vec![f32::NAN; 4])];
+    assert_eq!(empty_map_note(&empty, &opts).as_deref(), Some(EMPTY_MAP_NOTE));
+    opts.contours = vec![contour(vec![f64::NAN, 5_640.0, f64::NAN, f64::NAN])];
+    assert_eq!(empty_map_note(&empty, &opts), None);
+    opts.contours = vec![contour(vec![f64::NAN; 4])];
+    opts.barbs = vec![barbs(vec![f32::NAN, 12.0, f32::NAN, f32::NAN])];
+    assert_eq!(empty_map_note(&empty, &opts), None);
+}
+
 /// Dimensionless units label nothing; real units are kept as given.
 #[test]
 fn dimensionless_units_carry_no_colorbar_label() {

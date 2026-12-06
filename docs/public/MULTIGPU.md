@@ -6,8 +6,10 @@ Multi-card execution in ArWen 3.0.10 is experimental. Select it with
 `[devices]` splits a forecast into permanently resident slabs, for a single
 domain or selected grids of a nested tree. Each slab is built at its own
 compute-window size. A split domain stays in one pinned host store and is never
-restored onto a card whole. The slabs of a domain share one adaptive clock and
-exchange a wide halo after each model step.
+restored onto a card whole. The slabs of a domain share one adaptive clock.
+They exchange their stage-advanced fields between Runge-Kutta stages and every
+carrier the next step reads after each model step, so each slab's halo covers
+one stage rather than the whole step (see "Halo and seam" below).
 
 ```toml
 [devices]
@@ -89,8 +91,8 @@ resident on the lead card.
 ### Uneven cut (experimental)
 
 `shares` lists the relative width of each slab along the one split axis, in
-rank order. It is opt-in, and without it the axis is cut as evenly as the
-division allows, byte for byte as before. When the resident parents of a
+rank order. It is opt-in, and without it the axis is cut so that every slab
+computes the same width (see "Halo and seam"). When the resident parents of a
 tree live on the first card, a smaller first share moves nest columns off
 that card:
 
@@ -187,6 +189,54 @@ time-triggered nest during preparation, because the ERA5-direct
 prepared-cache route does not implement spawn-triggered nests. Use
 `gpuwm run` for such a file.
 
+## Halo and seam
+
+A slab recomputes a band of its neighbours' cells, its halo, so that the cells
+it owns see the same neighbours they would on one card. Three things set how
+wide that band is and what crosses it. None of them changes a forecast value:
+a split run's history and checkpoints are the same bytes with or without them.
+
+- **One stage, not one step.** Slabs that step on their own threads (every
+  front door) exchange the fields each Runge-Kutta stage advances after the
+  first and second stages: the winds, theta, the geopotential and column-mass
+  perturbations, every transported scalar the stage's own update loops over
+  (microphysics masses and numbers, QKE and the PBL scalars, passive tracers,
+  the lightning scalars, prognostic ozone), prognostic TKE, the emdiv mass
+  tendency one stage leaves for the next and, in strict numerics, WRF's carried
+  stage mass. The halo then pays the widest single stage, `3 + ns` cells plus
+  the specified zone (and the updraft-helicity stencil when that diagnostic is
+  on), instead of the whole step's `10 + 3 * ns / 2`. On the 3 km 200 x 160 x 49
+  HRRR-route run that is 12 cells instead of 22; where the adaptive step's acoustic
+  ceiling reaches `ns = 10` it is 14 cells instead of 26 (the ceiling depends on
+  the largest step and the domain's largest map factor). The radius has no
+  margin: on the 3 km mp 8 suite at `ns = 8` one cell less changed values next
+  to the seams. Configurations no home run has shown with the stage exchange:
+  cumulus, a ranked nest, a sea-ice or ocean model, `rk_ord = 2`, IEVA,
+  `GPUWM_ACOUSTIC_GRAPH` and open or periodic boundaries on ranks. The
+  exchange after the step is unchanged. Chemistry
+  (`chem_sets`) and the fire grid (`ifire = 2`) advance fields the stage
+  exchange does not list, so those runs keep the whole-step halo; so does the
+  one-thread `sequential` step mode the gates use, which cannot meet between
+  stages. The receipt's `stage_seam` names the fields and bytes per exchange.
+- **The seam carries only what is read there.** The exchange after the step
+  leaves out carriers no slab reads in its halo before rewriting them:
+  accumulators and history-only diagnostics (every column builds its own, and
+  history, checkpoints and the digest read owned cells only), geography that
+  only a column-local update changes, the radiation tendency components kept
+  as one shared zero array, the cumulus tendencies with no cumulus scheme, the
+  PBL tendencies when the PBL runs every step (`bldt = 0`), and, in default
+  numerics, the pressure, inverse density and hydrostatic pressure each step
+  rebuilds before reading. Strict numerics keeps p and al on the seam (its
+  first stage reads them as the previous step left them), and a run with an
+  ocean or sea-ice model keeps SST and sea ice on it. The receipt's
+  `seam_carriers` counts what the seam moves.
+- **Every slab computes the same width.** On a split axis that is not
+  periodic, the two end slabs have one halo and every inner slab two. With
+  three or more slabs on such an axis the end slabs take the wider interiors,
+  so every slab's window, halo included, is the same width to within one
+  column, and no step waits on a wider inner slab. One or two slabs, a
+  periodic axis and `shares` keep their cut.
+
 ## What a card needs and what it is given
 
 Each card's admission line prices state, seams and the loader template at the
@@ -233,10 +283,17 @@ back. The report is `devices.output_road` for a single grid and
 
 `auto` chooses peer copies when both directions can reach the other card and
 CUDA staging otherwise. When the run's cards sit on more than one NUMA node
-(two sockets), `auto` stages every cross-card pair: on a two-socket box the
-2x2 exchange's concurrent peer copies, mixing in-socket and cross-socket pairs,
-took 245 ms per step against 15 ms staged. The receipt names that reason on
-each staged pair. `peer` requires direct access and refuses an unreachable
+(two sockets), `auto` stages every cross-card pair that no NVLink joins: on a
+two-socket PCIe box the 2x2 exchange's concurrent peer copies, mixing
+in-socket and cross-socket pairs, took 245 ms per step against 15 ms staged.
+A pair joined by NVLink, directly or through NVSwitch (NVML's NVLink peer
+status, the query behind `nvidia-smi topo -p2p n`), stays peer: its copies do
+not cross PCIe or the socket link. NVLink must be read in both directions of
+a pair; a link state NVML cannot read counts as no NVLink, and the pair's
+receipt says the state was unreadable. On AMD cards an xgmi link plays the
+same part. The receipt's `auto_reason` says on each cross-card pair why its
+path was chosen, and `nvml_link` carries the NVLink answer when one was read.
+`peer` requires direct access and refuses an unreachable
 pair. `staged` leaves peer access off for CUDA staging. `host` explicitly copies
 through pinned host buffers. Slabs on the same card use device copies. Read the
 actual per-pair path in the receipt rather than treating the requested transport
@@ -486,6 +543,23 @@ with a 200 m nest born at 16Z.
 
 At the nest's birth each card's free memory is checked against its estimate,
 and the birth is refused if another process holds the difference.
+
+## Radiation
+
+`[devices]` is experimental and opt-in. On its threads step mode (the
+default), a slab computes legacy RRTMG (`ra_lw_physics = ra_sw_physics = 4`,
+or `ra_physics = 4`, with `ra_rrtmg_variant = "rrtmg_legacy"`) on the columns
+it owns, not on its halo, in default and in strict numerics. The slabs meet
+once per radiation call: first to agree that every slab's radiation can take
+its owned columns (if one cannot, all of them compute their whole window for
+that call), then to copy the halo columns of every radiation output from the
+slabs that own them, over the same seam bands and transport as the step's
+halo exchange. Radiation is per column, so the forecast is the same word for
+word as when each slab computed its halo too. Other radiation schemes, the
+sequential step mode and one card compute the whole window as before. A slab
+that fails releases the others from the meeting at once and its own error is
+reported; a slab that has not reached the meeting after 900 s stops the run
+with a refusal instead of holding the others.
 
 ## Gates
 

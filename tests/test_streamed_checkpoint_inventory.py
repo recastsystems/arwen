@@ -22,8 +22,14 @@ def test_streamed_checkpoint_classifies_extra_output_without_dropping_state(monk
         arrays["scratch/unclassified_future_carrier"] = value.copy()
     monkeypatch.setattr(physics_inventory, "carrier_manifest", lambda state: {"state/thp": value})
 
+    # The held reflectivity is checkpointed beside the state: the REFD_MAX
+    # windows read it on the first step after a frame
+    # (restart.HELD_OUTPUT_SCRATCH_SLOTS).  An unknown slot still refuses.
+    members = ({"state/thp", "scratch/refl_10cm"} if mode == "output_scratch"
+               else {"state/thp"})
+
     def inspect_header(setup, template, stored, elapsed):
-        assert set(stored) == {"state/thp"}
+        assert set(stored) == members
         raise ReachedValidatedHeader
 
     monkeypatch.setattr(restart_stream, "domain_header_view", inspect_header)

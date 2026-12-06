@@ -6,11 +6,28 @@ import os
 import time
 from queue import Queue
 import sys
-from threading import Thread
+from threading import BrokenBarrierError, Thread
 from time import perf_counter
 
-from tilestream import driver, gather, harness, multigpu, spec
+from tilestream import driver, gather, harness, multigpu, radiation_halo, spec
 from tilestream import physics_inventory as physics
+
+
+def _clock_only_change(current, incoming) -> bool:
+    """Whether a live config differs from the current one only in the clock.
+
+    The clock's fields are the adaptive clock's own list
+    (gpuwm.core.adaptive_clock.ADAPTIVE_DERIVED_RUN_FIELDS: dt and
+    time_step_sound).  An adaptive-step run hands every sweep a new dt, and
+    draining every card before swapping the host config cost one device-wide
+    wait per step, although the swap only rebinds host configs (replaced, not
+    mutated, so a queued launch or a recorded health verdict keeps the config
+    it was given) and no queued kernel reads them.  Any other change still
+    drains first.
+    """
+    from gpuwm.core.adaptive_clock import ADAPTIVE_DERIVED_RUN_FIELDS
+    return all(getattr(current, f.name) == getattr(incoming, f.name)
+               or f.name in ADAPTIVE_DERIVED_RUN_FIELDS for f in fields(current))
 
 
 class RankedRunError(driver.TiledRunError):
@@ -23,23 +40,53 @@ def spans_numa_nodes(nodes):
                 if n is not None and int(n) >= 0}) > 1
 
 
-def choose_transports(devices, requested, peers, nodes=None, links=None):
+#: The link type, per backend, that joins two cards without crossing PCIe or
+#: the socket link: AMD xgmi (gpuwm.hip_runtime.peer_links) and NVIDIA NVLink,
+#: directly or through NVSwitch (tilestream.node_probe.nvlink_links).
+DIRECT_LINK = {True: "xgmi", False: "nvlink"}
+
+
+def choose_transports(devices, requested, peers, nodes=None, links=None, hip=False):
     """Resolve ordered card pairs without allocating or importing CUDA.
 
     ``auto`` takes peer copies when both directions can reach the other card,
     EXCEPT when the run's cards sit on more than one NUMA node: then every
-    cross-card pair is staged.  THE BREAKAGE THIS PREVENTS, measured
-    2026-10-03 on a two-socket 4 x RTX PRO 6000 box (cards 0-2 on node 0,
-    card 3 on node 2): the HRRR 2x2 exchange's eight concurrent 140 MiB peer
-    copies took 245 ms, against 14.8 ms staged; peer copies inside one node
-    or only across the link were each fast alone (17 and 8 ms), and it is
-    the mix that collapses.  The halo exchange sits between every two model
-    steps, so four cards ran slower than two.  ``nodes`` maps card to its
-    sysfs NUMA node (None or -1 when unknown, which never counts as a node).
+    cross-card pair that no direct card-to-card link joins is staged.  THE
+    BREAKAGE THIS PREVENTS, measured 2026-10-03 on a two-socket 4 x RTX PRO
+    6000 box on PCIe with no NVLink (cards 0-2 on node 0, card 3 on node 2):
+    the HRRR 2x2 exchange's eight concurrent 140 MiB peer copies took 245 ms,
+    against 14.8 ms staged; peer copies inside one node or only across the
+    link were each fast alone (17 and 8 ms), and it is the mix of in-socket
+    and cross-socket PCIe peer copies that collapses.  The halo exchange sits
+    between every two model steps, so four cards ran slower than two.
+
+    A pair joined by a direct link (``links[pair]["type"]`` is
+    ``DIRECT_LINK[hip]``: xgmi on HIP, NVLink or NVSwitch on CUDA) stays peer:
+    its copies go card to link (to switch) to card and never touch a PCIe
+    root complex or the socket link, so the measured collapse has no path to
+    it, while staging it would route every one of its halo copies through
+    host memory on every exchange.  Whether an NVSwitch machine's cards sit
+    on more than one NUMA node depends on the machine and its settings (its
+    socket count, and firmware settings that split a socket into several
+    NUMA nodes); where they do, the per-step cost of staging is not yet
+    measured.  Only the pairs with no direct link are staged, so no PCIe
+    peer copy is ever mixed across sockets.  On CUDA the link must be named in
+    both directions.  A pair whose link is unknown, and every pair when
+    ``links`` is None, counts as having no direct link: the 2026-10-03
+    behaviour.
+
+    ``nodes`` maps card to its sysfs NUMA node (None or -1 when unknown,
+    which never counts as a node).  ``hip`` is the backend fact: on HIP
+    every pair that would be staged takes the explicit pinned two-leg host
+    route instead, because HIP need not stage memcpyPeerAsync when peer
+    access is unavailable.  It is keyed on the backend, not on ``links``
+    being given, so CUDA NVLink facts never send a CUDA pair to the host
+    route.
     """
     if requested not in ("auto", "peer", "staged", "host"):
         raise RankedRunError(f"unknown ranked transport {requested!r}")
     cross_node = requested == "auto" and spans_numa_nodes(nodes)
+    direct = DIRECT_LINK[bool(hip)]
     paths = {}
     for src in devices:
         for dst in devices:
@@ -53,14 +100,85 @@ def choose_transports(devices, requested, peers, nodes=None, links=None):
                     "directions must support peer access to prevent a staged "
                     "copy being reported as direct peer transport")
             else:
-                direct_link = links is not None and links.get(pair, {}).get("type") == "xgmi"
+                direct_link = _direct_link(links, pair, direct, hip)
                 paths[pair] = ("peer" if both and (not cross_node or direct_link) else "staged") \
                     if requested == "auto" else requested
-                if links is not None and paths[pair] == "staged":
+                if hip and paths[pair] == "staged":
                     # HIP need not stage memcpyPeerAsync when peer access is
                     # unavailable. The explicit pinned two-leg route does.
                     paths[pair] = "host"
     return paths
+
+
+def _direct_link(links, pair, direct, hip):
+    """True when ``links`` names this backend's direct link for ``pair``.
+
+    On CUDA both directions must say NVLink.  NVML answers each ordered
+    pair on its own, so an NVML error in one direction alone would
+    otherwise leave (a, b) staged and (b, a) peer: paths 3.0.11 never made
+    on CUDA, and an untested pair of routes for one link.  HIP keeps its
+    3.0.11 test, the one direction asked about.
+    """
+    rows = links or {}
+    forward = rows.get(pair, {}).get("type") == direct
+    return forward if hip else forward and rows.get(pair[::-1], {}).get("type") == direct
+
+
+def link_facts(devices, requested, nodes, hip):
+    """The ``links`` rows choose_transports reads, or None for no link facts.
+
+    HIP always reads its link types (its host route needs them).  CUDA reads
+    NVLink only where it can change a choice: ``auto`` on cards that span
+    NUMA nodes.  Everywhere else, one card included, nothing is probed and
+    the paths are those of 3.0.11.
+    """
+    if hip:
+        from gpuwm.hip_runtime import peer_links
+        return peer_links(devices)
+    if requested == "auto" and spans_numa_nodes(nodes):
+        from tilestream.node_probe import nvlink_links
+        return nvlink_links(devices)
+    return None
+
+
+def auto_reason(pair, path, peers, nodes, links, hip):
+    """Why ``auto`` chose this cross-card pair's path, for the receipt."""
+    src, dst = pair
+    both = peers.get((src, dst), False) and peers.get((dst, src), False)
+    known = sorted({int(n) for n in (nodes or {}).values()
+                    if n is not None and int(n) >= 0})
+    kind = (links or {}).get((src, dst), {}).get("type")
+    name = {"xgmi": "an xgmi link", "nvlink": "NVLink (direct or through NVSwitch)"}
+    host = "; HIP takes the pinned host route" if path == "host" else ""
+    if not both:
+        return f"peer access is missing in at least one direction{host}"
+    if not spans_numa_nodes(nodes):
+        return "peer access in both directions"
+    if path == "peer":
+        return (f"{name.get(kind, kind)} joins this pair, so it stays peer although "
+                f"the cards span NUMA nodes {known}")
+    return f"cards span NUMA nodes {known}{_no_link_reason(pair, links, hip)}{host}"
+
+
+def _no_link_reason(pair, links, hip):
+    """Why no direct link kept a staged pair peer: absent, unreadable, or one way.
+
+    An NVML error comes back as type "unknown"; saying "no NVLink joins this
+    pair" for it would state as a fact what was never read.
+    """
+    if links is None:
+        return ""
+    direct = DIRECT_LINK[bool(hip)]
+    label = {"xgmi": "xgmi link", "nvlink": "NVLink"}[direct]
+    kinds = [links.get(pair, {}).get("type")]
+    if not hip:
+        kinds.append(links.get(pair[::-1], {}).get("type"))
+    if "unknown" in kinds:
+        return f"; {label} state unreadable for this pair"
+    if direct in kinds:
+        return f"; {label} is read in one direction only"
+    name = {"xgmi": "xgmi link", "nvlink": "NVLink (direct or through NVSwitch)"}[direct]
+    return f"; no {name} joins this pair"
 
 
 def _gil_enabled_now():
@@ -229,8 +347,18 @@ class RankedRun(multigpu.MultiGPUDomain):
         self.grid = options.resolved_grid(self.nx, self.ny)
         self.periodic_x, self.periodic_y = streaming._periodic_axes(cfg)
         self.periodic = self.periodic_x and self.periodic_y
+        # The ranks refresh the halo between RK stages when they step on
+        # their own threads (tilestream.stage_exchange), so the halo covers one
+        # stage instead of the whole step; one thread stepping the ranks in
+        # turn cannot meet between stages and keeps the whole-step halo.
+        from tilestream import stage_exchange as _stage_exchange
+        self._stage_exchange_on = (step_mode == "threads"
+                                   and _stage_exchange.refusal(cfg) is None)
+        self._stage = None
+        self._stage_report = None
         need = streaming.ranked_halo(
-            cfg, max_map_factor=maximum_map_factor(geography=geography))
+            cfg, max_map_factor=maximum_map_factor(geography=geography),
+            stage_exchange=self._stage_exchange_on)
         self.halo = need if halo is None else int(halo)
         if self.halo < need and not _unsafe_short_halo:
             raise RankedRunError(
@@ -243,7 +371,8 @@ class RankedRun(multigpu.MultiGPUDomain):
         spec.validate_plan(self.specs, self.ny, self.nx)
         multigpu.validate_forced_plan(cfg, self.specs, self.halo, boundaries,
                                       enforce_halo=not _unsafe_short_halo,
-                                      nest_forcing=nest_hook is not None)
+                                      nest_forcing=nest_hook is not None,
+                                      stage_exchange=self._stage_exchange_on)
         self.seams = multigpu.seam_plan(self.specs, self.halo)
         self.boundaries = boundaries
         self._boundary_clock = clock
@@ -257,12 +386,11 @@ class RankedRun(multigpu.MultiGPUDomain):
         peers = multigpu.peer_access_matrix(self.devices)
         self._peers = peers
         self._card_nodes = {row["card"]: row["numa_node"] for row in self.placements}
-        links = None
-        if cp.cuda.runtime.is_hip:
-            from gpuwm.hip_runtime import peer_links
-            links = peer_links(self.devices)
+        self._hip = bool(cp.cuda.runtime.is_hip)
+        links = link_facts(self.devices, self.transport, self._card_nodes, self._hip)
         self._paths = choose_transports(self.devices, self.transport, peers,
-                                        nodes=self._card_nodes, links=links)
+                                        nodes=self._card_nodes, links=links,
+                                        hip=self._hip)
         self._links = links
         original_inventory = streaming.streamed_store_inventory()
         self.global_keys = tuple(global_keys)
@@ -416,7 +544,15 @@ class RankedRun(multigpu.MultiGPUDomain):
         # window and reads interior-only), so no seam carries them.
         self.exchange_names = [name for name in self.names if name not in self.fire_names
                                and not name.startswith("diag/chem/")]
+        # Carriers no rank reads in its halo before rewriting them there stay
+        # off the seam (tilestream.seam_carriers says which, and why).
+        from tilestream.seam_carriers import seam_carriers
+        kept = seam_carriers(cfg, self.exchange_names)
+        self._seam_left_out = len(self.exchange_names) - len(kept)
+        self.exchange_names = kept
         self._build_channels()
+        if self._stage_exchange_on:
+            self._stage = _stage_exchange.StageExchange(self)
         self._streams = self.compute_streams
         self.observer = None
         self.post_step_hook = streaming.refl_handoff_hook(dry_history_temperature=True)
@@ -456,8 +592,15 @@ class RankedRun(multigpu.MultiGPUDomain):
                                   frame_snapshot_bytes=0, fallback_downloads=0)
         self._caller_events = {}
         self._gather_timing = []
+        # Each rank's radiation call computes its owned columns and takes
+        # the halo from its neighbours (tilestream.radiation_halo); None
+        # where that does not apply (sequential steps, other adapters).
+        self._radiation_halo = radiation_halo.for_run(self)
         self._jobs = [Queue() for _ in self.tiles]
         self._done = Queue()
+        # id(caller's step ledger) -> (that ledger, one ledger per rank);
+        # see _rank_health_ledgers.
+        self._health = {}
         self._workers = [Thread(target=self._worker, args=(rank,),
                                 name=f"rank-{rank}-card-{dev}", daemon=True)
                          for rank, dev in enumerate(self.devices)]
@@ -496,13 +639,19 @@ class RankedRun(multigpu.MultiGPUDomain):
         across = self.transport == "auto" and spans_numa_nodes(self._card_nodes)
         nodes = sorted({int(n) for n in self._card_nodes.values()
                         if n is not None and int(n) >= 0})
+        link_key = "hip_link" if self._hip else "nvml_link"
+        # auto_staged_reason keeps its 3.0.11 text and key; auto_reason says
+        # for every cross-card auto pair why its path was chosen.
         return [dict(src_dev=src, dst_dev=dst, requested=self.transport,
                      can_access_peer=bool(self._peers.get((src, dst), False)),
                      actual=path, transfer_legs=2 if path == "host" else 1,
                      host_legs=(2 if path == "host" else 1 if path == "staged" else 0),
-                     **({"hip_link": self._links.get((src, dst))} if self._links is not None else {}),
+                     **({link_key: self._links.get((src, dst))} if self._links is not None else {}),
                      **({"auto_staged_reason": f"cards span NUMA nodes {nodes}"}
-                        if across and src != dst and path in ("staged", "host") else {}))
+                        if across and src != dst and path in ("staged", "host") else {}),
+                     **({"auto_reason": auto_reason((src, dst), path, self._peers,
+                                                    self._card_nodes, self._links, self._hip)}
+                        if self.transport == "auto" and src != dst else {}))
                 for (src, dst), path in sorted(self._paths.items())]
 
     def devices_report(self):
@@ -515,6 +664,10 @@ class RankedRun(multigpu.MultiGPUDomain):
                     rank_placements=[dict(row) for row in self.placements],
                     seam_bytes_per_exchange=self._seam_bytes,
                     transfers_per_exchange=self._transfers_per_exchange,
+                    seam_carriers=len(self.exchange_names),
+                    seam_carriers_left_out=self._seam_left_out,
+                    stage_seam=(self._stage_report if self._stage is None
+                                else self._stage.report()),
                     transport=self.transport_report())
 
     def ranked_timing_report(self):
@@ -533,16 +686,94 @@ class RankedRun(multigpu.MultiGPUDomain):
                 placement["applied"] = True
             except OSError as exc:
                 placement["reason"] = f"binding refused by the kernel: {exc}"
+        from gpuwm.core import health_ledger
+        from gpuwm.core.radiation_columns import rank_halo
+        halos = getattr(self, "_radiation_halo", None)
         while True:
             job = self._jobs[rank].get()
             if job is None:
                 return
+            ledger, job = job
             try:
-                self._step_rank(rank, *job)
+                # The executor's ledger is a ContextVar set on ITS thread for
+                # the step; this persistent thread never sees it, so the
+                # rank's own ledger travels with each job.
+                halo = None if halos is None else halos.ranks[rank]
+                with health_ledger.deferring(ledger), rank_halo(halo):
+                    self._step_rank(rank, *job)
             except BaseException as exc:
+                if self._stage is not None:
+                    # The other ranks may be waiting at a stage seam for this
+                    # one; they raise instead of waiting forever.
+                    self._stage.abort()
+                if halos is not None:
+                    # Ranks waiting at the radiation exchange would wait
+                    # for this one forever.
+                    halos.abort()
                 self._done.put((rank, exc))
             else:
                 self._done.put((rank, None))
+
+    def _rank_health_ledgers(self):
+        """The ledger each rank's scheme health sites record into this sweep.
+
+        BREAKAGE PREVENTED: the forecast executor wraps the domain step in
+        ``health_ledger.deferring(step_ledger)``, a ContextVar on the caller's
+        thread.  The rank workers are persistent threads started in the
+        constructor, so every scheme site on a rank found no ledger and took
+        its immediate read: a blocking device-to-host copy that drains the
+        rank's compute stream.  Measured on two ranks of a 3 km HRRR-route
+        forecast, 8 of them per rank on an ordinary step and 35 on a
+        radiation step, while the executor's drain found nothing recorded,
+        and a rank's refusal reached the caller as a RankedRunError the
+        nested health recovery does not answer.
+
+        One ledger per rank, built on the rank's card and pinned to its
+        compute stream, attached to the caller's ledger, which drains them
+        with its own at the step drain and at every output, checkpoint and
+        final boundary.  Kept on this run, not shared, so concurrent ensemble
+        members (each with its own run and step ledger) stay apart.  No
+        caller ledger (health debug mode, a harness outside the executor)
+        keeps the immediate reads, as on one card.
+        """
+        from gpuwm.core import health_ledger
+        parent = health_ledger.active()
+        if parent is None:
+            return [None] * len(self.tiles)
+        held = self._health.get(id(parent))
+        if held is not None and held[0] is parent:
+            return held[1]
+        # A new caller ledger: a retried leg, or a later run stepping this
+        # domain.  The forecast executor drains the previous one in its
+        # final ``finally`` (gpuwm/core/model.py), so the previous rank
+        # ledgers hold no flag it was not offered.  Kept, they would hold
+        # that ledger and, after a refusal, the refusing sites' describing
+        # closures until close().
+        self._forget_rank_health()
+        import cupy as cp
+        ledgers = []
+        for rank, dev in enumerate(self.devices):
+            stream = self.compute_streams[rank]
+            # Zeroed on the compute stream the records will follow.
+            with cp.cuda.Device(dev), stream:
+                ledger = health_ledger.HealthLedger(
+                    label=f"rank {rank} card {dev}", stream=stream)
+            parent.attach(ledger)
+            ledgers.append(ledger)
+        self._health[id(parent)] = (parent, ledgers)
+        return ledgers
+
+    def _forget_rank_health(self):
+        """Detach every rank ledger from its caller ledger and release it.
+
+        Only this run's entries: an ensemble member's rank ledgers live on
+        its own run, so another member's are never touched.
+        """
+        for parent, ledgers in self._health.values():
+            for ledger in ledgers:
+                parent.detach(ledger)
+                ledger.discard()
+        self._health = {}
 
     def _require_boundary_interval(self, elapsed):
         """Seal the current forcing interval before dispatching any rank.
@@ -579,7 +810,12 @@ class RankedRun(multigpu.MultiGPUDomain):
                                        stream=self.compute_streams[rank])
             dycore.set_wrf_cfl_tile_window(self.cfg.grid_id, self.specs[rank])
             function = dycore.step if step_function is None else step_function
-            function(tile, self.sub_cfgs[rank], **kwargs)
+            if self._stage is None:
+                function(tile, self.sub_cfgs[rank], **kwargs)
+            else:
+                stage = self._stage
+                with dycore.stage_boundaries(lambda state, istage: stage.exchange(rank)):
+                    function(tile, self.sub_cfgs[rank], **kwargs)
             dycore.finish_wrf_cfl_tile(self.cfg.grid_id)
             if self.observer is not None:
                 self.observer(tile, self.specs[rank], rank, self.compute_streams[rank])
@@ -602,6 +838,96 @@ class RankedRun(multigpu.MultiGPUDomain):
         self._require_open()
         self.drain()
         return self._home
+
+    def restart_only_members(self):
+        """The domain's restart-only driver members, assembled from the slabs.
+
+        One card writes ``radiation/o33d_grid`` (legacy RRTMG's retained
+        ozone field, ``restart.RESTART_ONLY_DRIVER_SLOTS``) into every
+        checkpoint.  No sweep carries it, because every radiation call
+        rebuilds it, and each slab's adapter holds only its own window, so a
+        split checkpoint had no such member and was not the one-card file.
+        Each slab's owned window is copied here, on its compute stream after
+        its last radiation call, into a page-locked domain array of its own
+        (the checkpoint may publish after later steps).  A tree whose ozone
+        owner is a swept device carrier already has the member in the store.
+        """
+        import cupy as cp
+        import numpy as np
+        from gpuwm.io import restart
+        key = "radiation/o33d_grid"
+        if key in self._home:
+            return {}
+        held = [None if getattr(tile, "physics", None) is None
+                else restart.radiation_o33d_carrier(tile.physics) for tile in self.tiles]
+        if all(field is None for field in held):
+            return {}
+        if any(field is None for field in held):
+            raise RankedRunError(
+                "only some slabs retain a legacy RRTMG ozone grid; a checkpoint "
+                "would write part of the domain's radiation/o33d_grid from nothing")
+        out = gather.pinned_empty((self.nz, self.ny, self.nx), np.float32)
+        for rank, dev in enumerate(self.devices):
+            stream = self.compute_streams[rank]
+            with cp.cuda.Device(dev), stream:
+                src = {key: cp.asarray(held[rank], dtype=cp.float32)}
+                dst = {key: out}
+                gather.make_plan(src, dst, self.specs[rank], "scatter",
+                                 nz=self.nz).execute(src, dst, stream)
+        self.sync_compute()
+        return {key: out}
+
+    def restart_only_slots(self):
+        """``{key: (shape, dtype)}`` of the restart-only members this run
+        restores: legacy RRTMG's ozone grid when every slab's radiation keeps
+        one and the store does not carry it.  Validation refuses a file member
+        that is not named here, or not of this shape, before the store is
+        written."""
+        import numpy as np
+        from gpuwm.core.radiation_composition import legacy_radiation_adapter
+        key = "radiation/o33d_grid"
+        if key in self._home:
+            return {}
+        drivers = [getattr(tile, "physics", None) for tile in self.tiles]
+        if not drivers or any(
+                driver is None or getattr(driver, "o3rad", None) is not None
+                or legacy_radiation_adapter(getattr(driver, "radiation_callable", None)) is None
+                for driver in drivers):
+            return {}
+        return {key: ((self.nz, self.ny, self.nx), np.dtype(np.float32))}
+
+    def install_restart_only_members(self, stored):
+        """Give every slab its window of a checkpoint's restart-only members.
+
+        The resident reader reattaches ``radiation/o33d_grid`` to the legacy
+        RRTMG adapter as a host array; each slab's adapter takes its compute
+        window of it the same way.  Without this a split run refused every
+        one-card checkpoint of a legacy RRTMG run ("carries 1 members this
+        store has no slot for"), and a checkpoint written after a resume and
+        before the next radiation call would not carry the field it resumed.
+        ``stored`` passed validation against :meth:`restart_only_slots`, so
+        every slab keeps a legacy RRTMG adapter and the field has the
+        domain's shape.
+        """
+        import cupy as cp
+        import numpy as np
+        key = "radiation/o33d_grid"
+        if key not in stored:
+            return
+        source = gather.pinned_empty(np.shape(stored[key]), np.float32)
+        np.copyto(source, np.asarray(stored[key], dtype=np.float32))
+        for rank, (tile, dev) in enumerate(zip(self.tiles, self.devices)):
+            adapter = tile.physics.radiation_callable
+            sub = self.sub_cfgs[rank]
+            stream = self.compute_streams[rank]
+            with cp.cuda.Device(dev), stream:
+                window = cp.empty((self.nz, sub.ny, sub.nx), dtype=cp.float32)
+                src, dst = {key: source}, {key: window}
+                gather.make_plan(src, dst, self.specs[rank], "gather",
+                                 nz=self.nz).execute(src, dst, stream)
+                host = cp.asnumpy(window, stream=stream)
+                stream.synchronize()
+            adapter._o33d_grid = np.ascontiguousarray(host)
 
     def checkpoint_store(self):
         """This generation's store, for a checkpoint that only READS it.
@@ -1151,6 +1477,18 @@ class RankedRun(multigpu.MultiGPUDomain):
         """Integer ticks are the domain authority between model operations."""
         self._clock["elapsed_seconds"] = float(seconds)
 
+    def impose_nwp_itimestep(self, step):
+        """The domain's NWP step counter (WRF ITIMESTEP) for the next sweep.
+
+        The forecast controller writes it into the domain scalars before each
+        step; the ranks step from their own copy of those scalars, so it is
+        copied here.  Without it every rank derived the step from
+        ``elapsed / dt``, which under an adaptive clock is not the step
+        count, and divided the W_MEAN accumulation on other steps than one
+        card does: on the 3 km HRRR-route case every W_MEAN word differed.
+        """
+        self._clock["_nwp_itimestep"] = int(step)
+
     def _drain_after_error(self):
         import cupy as cp
         for dev in dict.fromkeys(self.devices):
@@ -1170,9 +1508,10 @@ class RankedRun(multigpu.MultiGPUDomain):
             raise RankedRunError(f"a ranked domain cannot change {sorted(structural)} "
                                  "between steps; rebuild its ranks to prevent stale setup")
         # The same seam fiction the constructor paid (streaming.ranked_halo):
-        # a specified or nested slab's seam still writes the specified zone.
-        forced = bool(incoming.specified) or bool(getattr(incoming, "nested", False))
-        required = multigpu.forced_halo(incoming) if forced else harness.halo_radius(incoming)
+        # a specified or nested slab's seam still writes the specified zone;
+        # one stage's reach when the ranks exchange between stages.
+        from tilestream.stage_exchange import required_halo
+        required = required_halo(incoming, stage_exchange=self._stage is not None)
         if required > self.halo:
             raise RankedRunError(f"live time_step_sound={incoming.time_step_sound} needs "
                 f"halo {required}, but ranks allocated halo {self.halo}; construct with "
@@ -1184,7 +1523,7 @@ class RankedRun(multigpu.MultiGPUDomain):
 
     def sweep(self, nsteps=1, *, step_kwargs=None, report=None, progress=None,
               live_config=None, physics_control=None, step_function=None):
-        from gpuwm.core import dycore
+        from gpuwm.core import dycore, health_ledger
         self._require_open()
         kwargs = dict(step_kwargs or {})
         for name in ("mass_flux_observer", "mass_flux_accumulator"):
@@ -1192,7 +1531,18 @@ class RankedRun(multigpu.MultiGPUDomain):
                 raise RankedRunError(f"{name} is DOMAIN-scope; rank compute-window "
                                      "faces are not domain faces and would double-count seam flux")
         if live_config is not None and live_config != self.cfg:
-            self.sync_all()
+            # No device sync before a clock-only change.  An adaptive clock
+            # changes dt almost every step, and a sync here stopped every
+            # card, its exchange included, before each such step was issued.
+            # What a dt change touches does not need it: _set_live_config
+            # replaces host config objects only; every rank thread has
+            # returned (the last sweep waited for each); work already queued
+            # carries its dt as launch arguments; and the new dt's Davies
+            # weights go through pinned buffers that wait for their previous
+            # copy (lateral_bc._upload_weights_pinned).  Any other change
+            # drains first, and _set_live_config refuses it.
+            if not _clock_only_change(self.cfg, live_config):
+                self.sync_all()
             self._set_live_config(live_config)
         self._gather_exposed()
         self._order_after_caller()
@@ -1202,6 +1552,9 @@ class RankedRun(multigpu.MultiGPUDomain):
         stochastic = getattr(self, "_ensemble_stochastic_lease", None)
         for index in range(int(nsteps)):
             self._require_boundary_interval(self._clock.get("elapsed_seconds", 0.0))
+            # After the interval is sealed: a source failure still reaches
+            # the controller before anything is built for the ranks.
+            ledgers = self._rank_health_ledgers()
             if stochastic is not None:
                 stochastic.begin(self.cfg, windows=len(self.tiles))
             dycore.begin_wrf_cfl_domain_step(self.cfg, devices=self.devices)
@@ -1211,7 +1564,11 @@ class RankedRun(multigpu.MultiGPUDomain):
                     start = perf_counter()
                 schedule = None
                 sample = None
+                if self._stage is not None:
+                    self._stage.reset()
                 if self.step_mode == "threads":
+                    if self._radiation_halo is not None:
+                        self._radiation_halo.reset()
                     # A timed sweep keeps the whole exchange after the step
                     # so the two durations stay separable.  So does a run
                     # whose exchange_events was replaced on the instance: the
@@ -1224,11 +1581,12 @@ class RankedRun(multigpu.MultiGPUDomain):
                         sample = _RankStepTiming(self._generation + 1, self.ngpu)
                         dispatch_started = perf_counter()
                     if sample is None:
-                        for jobs in self._jobs:
-                            jobs.put((kwargs, physics_control, step_function))
+                        for jobs, ledger in zip(self._jobs, ledgers):
+                            jobs.put((ledger, (kwargs, physics_control, step_function)))
                     else:
-                        for jobs, rank_timing in zip(self._jobs, sample.ranks):
-                            jobs.put((kwargs, physics_control, step_function, rank_timing))
+                        for jobs, ledger, rank_timing in zip(self._jobs, ledgers, sample.ranks):
+                            jobs.put((ledger, (kwargs, physics_control, step_function,
+                                               rank_timing)))
                     schedule = None if timing or replaced else self.exchange_schedule()
                     if sample is not None:
                         schedule.timing = sample
@@ -1251,7 +1609,14 @@ class RankedRun(multigpu.MultiGPUDomain):
                             sample.issue_seconds += perf_counter() - issue_started
                         if exc is not None:
                             errors.append((rank, exc))
-                    errors.sort(key=lambda row: row[0])
+                    # A rank released from a stage seam or the radiation
+                    # exchange by another rank's failure reports a broken
+                    # barrier; the failure is the other rank's, so that one
+                    # is raised.
+                    errors.sort(key=lambda row: (
+                        isinstance(row[1], (BrokenBarrierError,
+                                            radiation_halo.RadiationHaloAborted)),
+                        row[0]))
                     if errors:
                         rank, exc = errors[0]
                         # DRAIN BEFORE ABORTING: queued work may retain arrays.
@@ -1260,7 +1625,10 @@ class RankedRun(multigpu.MultiGPUDomain):
                 else:
                     for rank in range(len(self.tiles)):
                         try:
-                            self._step_rank(rank, kwargs, physics_control, step_function)
+                            # Each rank into its own card's ledger, as in
+                            # threads mode, never the caller's one card.
+                            with health_ledger.deferring(ledgers[rank]):
+                                self._step_rank(rank, kwargs, physics_control, step_function)
                         except BaseException as exc:
                             self._drain_after_error()
                             raise RankedRunError(f"rank {rank} card {self.devices[rank]} failed: {exc}") from exc
@@ -1316,6 +1684,10 @@ class RankedRun(multigpu.MultiGPUDomain):
                               wall_seconds=step_seconds + exchange_seconds)
 
     def _release_owners(self):
+        if self._stage is not None:
+            # The receipt keeps what the stage seam moved after its buffers go.
+            self._stage_report = self._stage.report()
+        self._stage = None
         self.tiles = self.states = []
         self.arrays = []
         self.channels = []
@@ -1336,6 +1708,7 @@ class RankedRun(multigpu.MultiGPUDomain):
         self._window_batches = {}
         self._home = None
         self.observer = self.post_step_hook = None
+        self._radiation_halo = None
         import gc
         gc.collect()
 
@@ -1351,3 +1724,31 @@ class RankedRun(multigpu.MultiGPUDomain):
             worker.join()
         self._closed = True
         self._release_owners()
+        # The caller's ledgers stop holding this run's rank ledgers (a
+        # rebuilt domain attaches its own), and a flag recorded since the
+        # caller's last drain -- a step that failed before the caller drained
+        # -- is raised here, after the ranks are released, not lost with them.
+        failure = None
+        for parent, ledgers in self._health.values():
+            for ledger in ledgers:
+                parent.detach(ledger)
+                try:
+                    ledger.drain()
+                except BaseException as error:  # noqa: BLE001 - re-raised
+                    failure = failure or error
+        self._health = {}
+        if failure is None:
+            return
+        unwinding = sys.exc_info()[1]
+        if unwinding is None or unwinding is failure:
+            raise failure
+        # close() runs while another exception propagates (the devices
+        # runtime's ExitStack callback, a caller's ``except``/``finally``).
+        # Raising here would replace that exception -- the one that stopped
+        # the run -- with this flag and leave it only as __context__.  The
+        # flag is reported and kept on the propagating exception instead.
+        note = (f"[devices] an undrained rank health flag was found while "
+                f"closing the run: {type(failure).__name__}: {failure}")
+        print(note, file=sys.stderr, flush=True)
+        if hasattr(unwinding, "add_note"):
+            unwinding.add_note(note)

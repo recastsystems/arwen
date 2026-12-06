@@ -1404,12 +1404,18 @@ def test_restore_normalizes_spec_zone_ring_microphysics(monkeypatch,
                 assert (got[ring] == 0.0).all(), slot
             else:
                 np.testing.assert_array_equal(got, src, err_msg=slot)
-        # refl_10cm is rebuild-classified (REBUILT_SCRATCH_PREFIXES
-        # "refl_"): checkpoints never serialize the stash, so it cannot
-        # carry pre-fix ring bytes across a restart -- the restored state
-        # has no refl_10cm slot at all.  h_diabatic IS serialized and is
-        # the dangerous carrier (it feeds every RK stage).
-        assert "refl_10cm" not in fresh._scratch
+        # Every checkpoint carries the held refl_10cm volume (the REFD_MAX
+        # windows read it on the first step after a frame;
+        # restart.HELD_OUTPUT_SCRATCH_SLOTS), so it is a ring carrier too
+        # and the restore normalizes its ring like the accumulators.
+        # h_diabatic is the dangerous carrier (it feeds every RK stage).
+        got, src = fresh._scratch["refl_10cm"], state._scratch["refl_10cm"]
+        np.testing.assert_array_equal(got[:, ~ring], src[:, ~ring],
+                                      err_msg="refl_10cm")
+        if boundary_forced:
+            assert (got[:, ring] == 0.0).all(), "refl_10cm"
+        else:
+            np.testing.assert_array_equal(got, src, err_msg="refl_10cm")
         got, src = fresh.h_diabatic, hd
         np.testing.assert_array_equal(got[:, ~ring], src[:, ~ring],
                                       err_msg="h_diabatic")

@@ -143,7 +143,8 @@ def integrate(cfg, grid=(1, 2), mode="sequential", nsteps=12, devices=None,
                DeviceOptions(count=count, grid=grid, ids=ids, transport=transport))
     decision = streaming.ranked_decision(cfg, options,
         max_map_factor=streaming.StreamedDomain.maximum_map_factor(
-            SimpleNamespace(_state=None, _geography=bundle.geography)))
+            SimpleNamespace(_state=None, _geography=bundle.geography)),
+        stage_exchange=(mode == "threads"))
     streamed = make_ranked(bundle, cfg, decision, options, ranked_clock, mode,
                            short=control == "short")
     run = streamed.tiled_run

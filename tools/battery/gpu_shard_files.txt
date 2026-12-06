@@ -595,12 +595,53 @@ tests/test_card_reading_reclaims_garbage_gpu.py
 # pitched copies and re-read rebound carrier pointers each launch. Prevents a
 # batched halo exchange changing one seam byte and splitting the forecast.
 tests/test_seam_band_copy_gpu.py
+# A seam band table must be reused only while its carrier pointers, staging
+# buffer and stream are unchanged, and move the bytes of a table built fresh.
+# Prevents an exchange that uploads and waits on the host with nothing moved,
+# and a reused table copying a halo out of an array its carrier has left.
+tests/test_seam_band_table_reuse_gpu.py
 # Delayed boundary publication must preserve every ranked carrier bit.
 # Prevents one rank crossing an absent interval or starting only after seal.
 tests/test_ranked_boundary_stream_gpu.py
 # Both grids and nest-only ranked trees must match every resident carrier
 # and cadence. Stale forcing and omitted restriction controls must diverge.
 tests/test_ranked_nesting_gpu.py
+# Each rank's scheme health words must record into its own rank ledger,
+# drained by the step ledger on the rank's compute stream. Prevents every
+# rank site reading at once (a blocking copy each) and a sick rank's
+# refusal reaching the health recovery as a type it does not answer.
+tests/test_ranked_health_ledger_gpu.py
+# Ranks exchanging between RK stages must equal the one-card run byte for byte on
+# both gate rungs, two and four ranks on one card. Prevents a field missing from the
+# stage seam, a stage seam out of order, a pruned carrier read in the halo, a failed
+# rank leaving the others at a stage barrier, and the sequential road given the narrow
+# halo.
+tests/test_stage_exchange_gpu.py
+# 3.0.12: dycore speed (writing diff_opt=1 rows, the experimental dycore kernels and the
+# two-pass positive-definite apply, the radiation guards' flag kernel).
+tests/test_diff_opt1_rows_set_gpu.py
+tests/test_pd_two_pass_apply_gpu.py
+tests/test_dycore_fast_kernels_gpu.py
+tests/test_radiation_guard_any_set.py
+# Two ranks on the located per-step refresh must match the one-card run over
+# an adaptive dt change, and stop walking the inventory after its checks.
+# Prevents a seam following a stale carrier pointer, and a split run that
+# walks the restart classification on every rank every step.
+tests/test_ranked_located_refresh_gpu.py
+# Davies weights rebuilt on a dt change by one pinned asynchronous copy must
+# equal the stock rows, and a queued copy must never be handed a later dt.
+# Prevents an adaptive step reading the next step's boundary weights.
+tests/test_lbc_weights_pinned_upload_gpu.py
+# A split run's step after an adaptive dt change must be issued without a
+# device sync and still match the one-card run.  Prevents every card being
+# stopped before each adaptive step, and a dt change reading stale state.
+tests/test_ranked_live_dt_no_sync_gpu.py
+# A split run's rank computes legacy RRTMG on its owned columns and takes the
+# halo from the owning ranks. Prevents a halo column that differs from the
+# resident domain's (1x2, 2x1, 2x2 against the one-card run, every carrier),
+# a rank left waiting at the exchange after another rank failed, and the
+# sequential step mode meeting at a barrier it cannot reach.
+tests/test_ranked_radiation_halo_gpu.py
 # A writer thread starts on card 0 even when its stream belongs to card 1.
 # Resident and store-direct histories must stage and drain on their own
 # cards, including two ranks on card 1 and noncontiguous physical card sets.
@@ -648,6 +689,11 @@ tests/test_sfclayrev_wrf480_tofd_parity.py
 tests/test_smallstep_wrf_exact.py
 tests/test_surface_certified_identity.py
 tests/test_surface_moisture_diagnostic.py
+# Noah-MP's compacted device layout (static surface identity): the land
+# columns alone, built once. Prevents a word that differs from the full-grid
+# layout's, a stale land list after an in-place identity edit, and a [tiles]
+# buffer handed between footprints stepping one footprint's list.
+tests/test_noahmp_compact_layout_gpu.py
 
 # ---------------------------------------------------------------------------
 # The cumulus reference family occupies shard 2 at the explicit marker.
@@ -685,6 +731,29 @@ tests/test_acoustic_carrier_lifetime.py
 tests/test_attached_store_health_gpu.py
 tests/test_streamed_lifecycle_restart.py
 tests/test_rrtmg_legacy_selection.py
+
+# [tiles] store = "device" through a history frame, an output-due step and a
+# checkpoint and its resume (3.0.12).  Breakage: 3.0.11 stopped such a run at
+# its first history frame (host base state added to the device store), and
+# at its first reflectivity frame and first checkpoint (np.asarray of a
+# device member).  Every row needs a card.
+tests/test_tiled_device_store_gpu.py
+
+# A split run (two ranks on one card) and a one-card [tiles] run against the
+# resident run: W_MEAN, the history-frame window reset, the checkpoint's
+# legacy RRTMG ozone grid and its resumes, the final digest's Davies weights
+# (3.0.12).  Breakage: 3.0.11's split run wrote another W_MEAN than one card
+# in every frame after the first, its checkpoints and a [tiles] run's held
+# zeros for UP_HELI_MAX and HAIL_MAX2D and no ozone grid, and both refused a
+# resident checkpoint.  A refused restore must leave the store unchanged.
+tests/test_ranked_split_identity_gpu.py
+tests/test_tiled_checkpoint_identity_gpu.py
+tests/test_streamed_restart_only_refusal_gpu.py
+
+# A run resumed at a history frame and mid-interval keeps the REFD_MAX window
+# (3.0.12).  Breakage: checkpoints did not carry the reflectivity held from
+# the last frame, so the first frame after a resume at a frame lost it.
+tests/test_resume_window_fields_gpu.py
 
 # Actual driver attributes for every boundary-time entry point.
 tests/test_lbc_time_frame.py
@@ -781,6 +850,17 @@ tests/test_ccn_start_fill.py
 tests/test_rrtmg_legacy_device_glue.py
 tests/test_rrtmg_legacy_prep_device.py
 tests/test_rrtmg_mcica.py
+# The default McICA route skips clear columns: it must give the stock fused
+# kernels bit for bit (clear, NaN, sub-floor and at-floor columns; both kinds
+# of precomputed states) and leave the stock route to an edited walk.
+tests/test_rrtmg_mcica_cloudy_gpu.py
+# GPUWM_RRTMG_FAST (opt-in): the fast shortwave stays within its measured bound of the
+# ordinary engine on WRF's oracle deck, on both routes, and a later default call is the
+# ordinary result again.
+tests/test_rrtmg_fast_gpu.py
+# GPUWM_THOMPSON_FAST_POW (opt-in): each product power within 8 ulp of the call it
+# replaces; WRF's active-collision columns still inside the stock tolerances.
+tests/test_thompson_fast_pow_gpu.py
 tests/test_rrtmg_lw_batched_layout.py
 # Prevent duplicate band 4/7 corrections racing on one optical-depth value:
 # count executed writers and compare poisoned chunks and tails with WRF.
@@ -895,6 +975,11 @@ tests/test_ntiedtke_device_llo3.py
 tests/test_ntiedtke_argument_cache.py
 tests/test_noah_forcing_fused.py
 tests/test_noahmp_writeback_arithmetic.py
+# The Noah-MP CUDA graph (GPUWM_NOAHMP_CUDA_GRAPH) against the eager slab while the step
+# changes on every call. Prevents a replay at the dt baked in at capture, an entry and
+# private pool rebuilt on every adaptive step, two ranks on one card (or a parent and its
+# nest) evicting each other's graph, and a refused capture stopping the forecast.
+tests/test_noahmp_cuda_graph.py
 tests/test_noah_sfcdiags_fused.py
 tests/test_ntiedtke_fused.py
 

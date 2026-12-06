@@ -87,19 +87,25 @@ def test_namelist_import_full_mp40_pair(tmp_path):
     assert all(item.key!="mp_physics" for item in report.substitutions)
 
 
+#: The qualified MP10 sources, by SHA-256 of their bytes. The merged settings
+#: source adds the conditional theta_m preparation; MP40 must preserve that exact
+#: qualified source and both old kernels. morrison.py is pinned at the 3.0.8
+#: reflectivity rule (REFL_10CM leaves out the melting-snow term outside exact
+#: mode; no prognostic change), which is its only change since 35232daceb. The
+#: hashes are those of the files at 4123f1916e (morrison.cu, refl.cu) and
+#: 502e26f2c4 (morrison.py); 3.0.12 pinned them as hashes because a public
+#: checkout does not carry those commits, and the git read failed there.
+MP10_SOURCE_SHA256 = {
+    "gpuwm/core/kernels/morrison.cu": "3fd84d25ccae3b3616be2f99e5f4ddc594256c2ecbb457aa0381f724db481054",
+    "gpuwm/core/morrison.py": "eae0afa75f2a153fc31ebf6f215c7e3a44c753ddc0221fa797cee85fce8dfa19",
+    "gpuwm/core/kernels/refl.cu": "1e2c45699a721b4b042769f9f868d85d8a6eb4960fc547ce9affb59b69f43f66",
+}
+
+
 def test_mp10_sources_remain_unchanged():
-    import subprocess
-    for path in ("gpuwm/core/kernels/morrison.cu", "gpuwm/core/morrison.py", "gpuwm/core/kernels/refl.cu"):
-        # The merged settings source adds the conditional theta_m preparation.
-        # MP40 must preserve that exact qualified source and both old kernels.
-        # morrison.py is pinned at the 3.0.8 reflectivity rule (REFL_10CM leaves
-        # out the melting-snow term outside exact mode; no prognostic change),
-        # which is its only change since 35232daceb.
-        ref = ("502e26f2c4e3309d8c682469bc9fd53b55e4bf64"
-               if path == "gpuwm/core/morrison.py" else
-               "4123f1916e3c95984862cd9b21f2fc1e8dd5f850")
-        base=subprocess.check_output(["git","show",ref+":"+path],cwd=ROOT)
-        assert (ROOT/path).read_bytes()==base
+    import hashlib
+    for path, digest in MP10_SOURCE_SHA256.items():
+        assert hashlib.sha256((ROOT/path).read_bytes()).hexdigest() == digest, path
 
 
 def test_extended_columns_have_distinct_default_inputs():

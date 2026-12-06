@@ -630,7 +630,6 @@ def plan_from_config(config: Path, *, outdir: Path | None = None,
     # GB, then refuse" shape, and it is the shape the route table this
     # precondition replaced was written against.
     from gpuwm.config import experiment_preparation_refusals
-    from gpuwm.preparation_assets import wif_fetch_domains
 
     # ... EXCEPT what this chain's own fetch stage acquires.  The monthly
     # WIF aerosol dataset is a pinned table asset (size + SHA-256), and
@@ -643,10 +642,12 @@ def plan_from_config(config: Path, *, outdir: Path | None = None,
     # chains already deferred it to their fetch.  A named file or
     # directory, `[fetch] wif = false`, and a local-bytes source are not
     # deferred (wif_fetch_domains), so those keep the refusal.
-    from gpuwm.source_drivability import local_input_requested
+    # Since 3.0.12 the launch stages it in this process first, with its
+    # own line, before the run folder is claimed (_stage_wif_before_the_run);
+    # the fetch's --wif then finds it in place.
+    from gpuwm.preparation_assets import run_acquired_wif_domains
 
-    pending_wif = (() if local_input_requested(fetch_table)
-                   else wif_fetch_domains(experiment, fetch_table))
+    pending_wif = run_acquired_wif_domains(experiment, fetch_table)
     unmet = experiment_preparation_refusals(
         experiment, pending_wif_domains=pending_wif)
     if unmet:
@@ -2833,6 +2834,37 @@ def _elapsed_words(seconds: float) -> str:
 
     whole = int(seconds)
     return f"{whole // 60}m {whole % 60:02d}s"
+
+
+def registered_closing_lines(completed: dict, *, first_plot_unix_ms: int | None,
+                             done_unix_ms: int | None,
+                             events_path) -> tuple[list[str], list[str]]:
+    """The closing lines of a registered-route `gpuwm go` (NAM 218, HRRR, staged).
+
+    ``(before, after)`` the route's own ``complete. Output`` line: the
+    forecast's validity verdict (the runner's report, as the ``completed``
+    event carries it), then time to first plot and launch to done, both
+    from this process's launch instant.  Breakage it closes: the GFS
+    composer has said these three since 2.x, and a NAM 218 run said none
+    of them, so its first-plot and total times were in events.jsonl only.
+    """
+
+    from gpuwm import LAUNCH_UNIX_MS
+
+    before: list[str] = []
+    status = (completed.get("summary") or {}).get("status")
+    if status:
+        before.append(f"go: forecast validity {status}")
+    after: list[str] = []
+    if first_plot_unix_ms is not None:
+        after.append("go: time to first plot "
+                     f"{_elapsed_words((first_plot_unix_ms - LAUNCH_UNIX_MS) / 1000.0)} "
+                     "(first-products event)")
+    if done_unix_ms is not None:
+        after.append("go: launch to done "
+                     f"{_elapsed_words((done_unix_ms - LAUNCH_UNIX_MS) / 1000.0)}; "
+                     f"per-stage timings in {events_path}")
+    return before, after
 
 
 def _progress_payload(progress: Path | None) -> dict | None:
@@ -5293,6 +5325,14 @@ def _registered_launch(args, *, config: Path, payload: dict,
                 "The Rust renderer is unavailable. Next: gpuwm setup, then "
                 "repeat this command. Use --products none to run only the forecast.",
                 missing))
+    if bundle is None:
+        # The monthly aerosol dataset this route's fetch was going to
+        # acquire (the plan's own pending row), staged here with its line,
+        # before the run folder is claimed; the composer route does the same.
+        pending = next((row for row in resolution.get("automatic_resolutions", ())
+                        if row.get("key") == "wif_climatology"), None)
+        if pending is not None:
+            _stage_wif_before_the_run(pending.get("domains", ()))
     output = run_stamp_module.resolve(case_root, init=cycle, enabled=stamp,
                                      create=True)
     from gpuwm.tc_accumulator import bind_output as bind_cyclone_output
@@ -5345,6 +5385,8 @@ def _registered_launch(args, *, config: Path, payload: dict,
                 stage_tail.update(stdout="", stderr="")
                 print(f"go: {label}", file=terminal, flush=True)
             elif event == "first_products_ready":
+                if first_plot.get("unix_ms") is None:
+                    first_plot["unix_ms"] = record.get("emitted_unix_ms")
                 print(f"go: first pictures ready in {output}", file=terminal, flush=True)
             elif event == "failed":
                 message = failed_line(fields, explain=explain)
@@ -5370,9 +5412,18 @@ def _registered_launch(args, *, config: Path, payload: dict,
                 if _first_showing(said):
                     print(said, file=errors, flush=True)
             elif event == "completed":
+                before, after = registered_closing_lines(
+                    fields, first_plot_unix_ms=first_plot.get("unix_ms"),
+                    done_unix_ms=record.get("emitted_unix_ms"),
+                    events_path=self.path)
+                for line in before:
+                    print(line, file=terminal, flush=True)
                 print(f"go: complete. Output: {output}", file=terminal, flush=True)
+                for line in after:
+                    print(line, file=terminal, flush=True)
             return record
 
+    first_plot: dict = {}
     output_lock = threading.RLock()
 
     class LaunchOutput(io.TextIOBase):
@@ -7310,6 +7361,10 @@ def _prepare_only_launch(args, *, config, payload, observer=None):
         hydro_config=config, hydro_args=args)
     if refusal is not None:
         raise GoRefusal(refusal)
+    # The monthly aerosol dataset the preparation reads, staged before the
+    # folder claim as the other go routes do (_stage_wif_before_the_run).
+    from gpuwm.preparation_assets import run_acquired_wif_domains
+    _stage_wif_before_the_run(run_acquired_wif_domains(launch_exp, fetch))
     rebind_launch(args, admitted=True)
     # Claim the folder now, create-exclusive (run_stamp.allocate, which also
     # moves latest-run.txt): the name above was only predicted for the
@@ -7429,6 +7484,24 @@ def _scratch_caution(message: str, detail: str, folder: str | None) -> None:
     """Say, before the download, that the preparation's frame stream may not fit its disk."""
 
     print(f"go: WARNING -- {message}" + (f"  {detail}" if detail else ""))
+
+
+def _stage_wif_before_the_run(domains) -> None:
+    """Stage the monthly aerosol dataset ``domains`` read, or refuse by name.
+
+    Both of go's launch routes call this after their gates and before they
+    claim a run folder or fetch a byte; a dry run never does.  The refusal
+    names the breakage (aerosol drained by zero-inflow boundaries), the
+    command and the offline ways in; `[shared] mp28_aerosol_source =
+    'synthetic'` is the deliberate way to run without the dataset.
+    """
+    from gpuwm.preparation_assets import stage_wif_for_run
+
+    refusal = stage_wif_for_run(
+        tuple(domains or ()),
+        say=lambda line: print(f"go: {line}", flush=True))
+    if refusal is not None:
+        raise GoRefusal(refusal)
 
 
 def _go_prepared_main(args, *, observer=None) -> int:
@@ -7763,6 +7836,10 @@ def _go_prepared_main(args, *, observer=None) -> int:
                     flush=True))
         except (GeogFetchError, StaticSourceError) as error:
             raise GoRefusal(str(error)) from None
+        # The monthly aerosol dataset the selected suite reads, on the same
+        # side of the download and of the folder claim, said on this
+        # terminal (gpuwm.preparation_assets.stage_wif_for_run).
+        _stage_wif_before_the_run(plan.get("wif_domains", ()))
         # And the disk, on the same side of the download and of the claim
         # below.  A hosting `gpuwm run-plan` (a caller that brought its
         # own observer) asked this before it started the chain.

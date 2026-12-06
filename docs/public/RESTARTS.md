@@ -28,6 +28,16 @@ These rules are in the engine: `CONFIG_RUN_LENGTH_FIELDS` in
 `RESTART_TOLERATED_DOMAIN_FIELDS` and the dropped `output` table in
 `gpuwm/core/model.py`. `tests/test_restart_time_step_rule.py` holds them.
 
+## REFD_MAX after a restart at a history frame
+
+A checkpoint carries the reflectivity of the last history frame
+(`scratch/refl_10cm`), which REFD_MAX reads on every step until the next
+frame, so a run resumed at a history frame writes the same REFD_MAX as its
+uninterrupted run. Native WRF 4.7.1 does not keep this field in its restart
+file (its Registry entry for `refl_10cm` has no restart flag), so in the
+first REFD_MAX after a restart at a history frame a resumed run equals its
+own uninterrupted run, not a natively restarted `wrf.exe` run.
+
 ## May not change: everything else, the time step included
 
 Geometry, physics, nesting, the prepared inputs and the time step (`dt`)

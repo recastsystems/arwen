@@ -1175,6 +1175,25 @@ def _wif_climatology_download_kept_off_the_network(monkeypatch):
 
 
 @pytest.fixture(autouse=True)
+def _run_door_aerosol_staging_kept_off_the_network(monkeypatch):
+    """Keep `gpuwm go`'s pre-start aerosol staging out of the chain tests.
+
+    Since 3.0.12 both of go's launch routes stage the monthly aerosol
+    dataset an mp=28 suite reads before they claim a run folder
+    (gpuwm.preparation_assets.stage_wif_for_run).  The chain tests here
+    drive mp=28 configurations with every stage stubbed, and whether this
+    machine's home holds the dataset must not decide them.  The pin stages
+    nothing; tests/test_aerosol_climatology_run_staging.py imports the real
+    function at module load and puts it back where it drives a door.
+    """
+
+    from gpuwm import preparation_assets
+
+    monkeypatch.setattr(preparation_assets, "stage_wif_for_run",
+                        lambda domains, **kwargs: None)
+
+
+@pytest.fixture(autouse=True)
 def _lake_ice_analysis_kept_off_the_network(monkeypatch, tmp_path_factory):
     """Keep the GFS route's observed lake ice from downloading in this suite.
 

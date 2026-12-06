@@ -13,6 +13,9 @@ What it covers (the static, terrain, geography and table doors):
 * geography: the WPS_GEOG datasets and published static files the
   configuration reads (the same plan as ``gpuwm fetch-geog --config``);
 * lookup tables (``gpuwm fetch-tables``);
+* WRF's monthly aerosol climatology (``gpuwm fetch-tables --wif``) when a
+  domain runs aerosol-aware Thompson with external boundaries, the default
+  suite finer than 4 km;
 * for each domain the ``[static.highres]`` overlay reaches: its terrain
   tiles, its land-cover file and its SoilGrids windows, into the same
   cache the run reads them from.
@@ -75,13 +78,30 @@ def _command_job(label: str, argv: list[str]) -> Job:
 
 def _highres_jobs(config_path: Path) -> list[Job]:
     """One job per high-resolution file set a domain's overlay will read."""
+    import tomllib
+
     from gpuwm.case_data import load_experiment_case
+    from gpuwm.experiment import load_experiment
     from gpuwm.static import highres_fetch as hf
     from gpuwm.static import highres_production as hp
     from gpuwm.static.projection import grids_from_projection_config
 
-    exp, data = load_experiment_case(config_path, require_inputs=False)
-    config = getattr(data, "static_highres", None)
+    try:
+        tables = tomllib.loads(config_path.read_text(encoding="utf-8-sig"))
+    except (OSError, ValueError):
+        tables = {}   # the case-data loader below names what is wrong
+    if "case_data" in tables or "fetch" not in tables:
+        exp, data = load_experiment_case(config_path, require_inputs=False)
+        config = getattr(data, "static_highres", None)
+    else:
+        # A prepared-route configuration (a [fetch] table, as `gpuwm domain`
+        # writes): its preparation reads the overlay through
+        # load_static_highres, and the case-data loader refuses it for
+        # having no [case_data].  Breakage it closes: `gpuwm fetch
+        # --prefetch` stopped with that refusal on every config `gpuwm
+        # domain` writes, the plain 3 km one included.
+        exp = load_experiment(config_path)
+        config = hp.load_static_highres(config_path)
     if config is None or not getattr(config, "enabled", False):
         return []
     jobs: list[Job] = []
@@ -139,6 +159,32 @@ def _highres_jobs(config_path: Path) -> list[Job]:
     return jobs
 
 
+def _wif_jobs(config_path: Path, exe: list[str]) -> list[Job]:
+    """The aerosol climatology job, when the configuration's run stages it.
+
+    Breakage it closes: since 3.0.11 a plain run finer than 4 km takes the
+    aerosol-aware Thompson suite, which reads the 225 MB monthly aerosol
+    climatology, and `gpuwm fetch --prefetch` did not list it, so a machine
+    prefetched "everything" and still downloaded it at the run.  Asked with
+    the run door's own function, so the two cannot disagree; a config that
+    does not load is left to the geography job, which names why.
+    """
+    import tomllib
+
+    from gpuwm.experiment import load_experiment
+    from gpuwm.preparation_assets import wif_cache_domains
+
+    try:
+        experiment = load_experiment(config_path)
+        fetch = tomllib.loads(config_path.read_text(encoding="utf-8")).get("fetch") or {}
+    except Exception:  # noqa: BLE001 - see above
+        return []
+    if fetch.get("wif") is False or not wif_cache_domains(experiment):
+        return []
+    return [_command_job("aerosol climatology (fetch-tables --wif --wif-only)",
+                         [*exe, "fetch-tables", "--wif", "--wif-only"])]
+
+
 def plan(config_path: Path, *, gpuwm_argv0: list[str] | None = None) -> list[Job]:
     exe = gpuwm_argv0 or [sys.executable, "-m", "gpuwm"]
     jobs = [
@@ -146,7 +192,7 @@ def plan(config_path: Path, *, gpuwm_argv0: list[str] | None = None) -> list[Job
                      [*exe, "fetch-geog", "--config", str(config_path)]),
         _command_job("lookup tables (fetch-tables)", [*exe, "fetch-tables"]),
     ]
-    return jobs + _highres_jobs(config_path)
+    return jobs + _wif_jobs(config_path, exe) + _highres_jobs(config_path)
 
 
 def run_jobs(jobs: list[Job], *, workers: int | None = None,

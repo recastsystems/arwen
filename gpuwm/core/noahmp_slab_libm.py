@@ -548,7 +548,13 @@ _WRITE_ARITHMETIC_KERNELS = {}
 
 
 def write_slab_arithmetic(fields, j, i, values, *, nsoil, dt, active=None):
-    """Preserve the separate CuPy roundings while reducing arithmetic launches."""
+    """Preserve the separate CuPy roundings while reducing arithmetic launches.
+
+    ``dt`` is a host scalar, or a float32 device array whose first element is
+    the step: the Noah-MP CUDA graph passes its staged step buffer so a
+    replay reads the current step instead of the one baked in at capture.
+    Either way the kernel multiplies by the same binary32 value.
+    """
     import cupy as cp
 
     outputs = ("qfx", "lh", "smstav", "smstot", "sfcrunoff", "udrunoff",
@@ -570,7 +576,10 @@ def write_slab_arithmetic(fields, j, i, values, *, nsoil, dt, active=None):
     i = cp.ascontiguousarray(i, dtype=cp.int64)
     isnow = cp.ascontiguousarray(values["isnow"], dtype=cp.int32)
     nx = fields["qfx"].shape[1]
-    key = (cp.cuda.runtime.getDevice(), nsoil, active is not None)
+    dt_on_device = isinstance(dt, cp.ndarray)
+    if dt_on_device and (dt.dtype != cp.float32 or dt.size < 1):
+        raise TypeError("a device Noah-MP step must be a non-empty float32 array")
+    key = (cp.cuda.runtime.getDevice(), nsoil, active is not None, dt_on_device)
     kernel = _WRITE_ARITHMETIC_KERNELS.get(key)
     if kernel is None:
         args = (", ".join(f"float* o_{name}" for name in outputs) + ", "
@@ -616,13 +625,20 @@ o_soilenergy[p]=soil;o_snowenergy[p]=snow;
 }'''
         source = (source.replace("ARGS", args).replace("NSOIL", str(nsoil))
                   .replace("NLAY", str(nsoil + 3)))
+        if dt_on_device:
+            # The step is read from the device at run time, so a captured
+            # graph replays with whatever the staged buffer holds now.
+            source = source.replace("float dt,int n,", "const float* dt_step,int n,", 1)
+            source = source.replace("long long p=j[c]*nx+i[c];",
+                                    "const float dt=dt_step[0];long long p=j[c]*nx+i[c];", 1)
         if active is not None:
             source = source.replace("int n,long long nx,", "int n,long long nx,const bool* active,")
             source = source.replace("if(c>=n)return;", "if(c>=n || !active[c])return;", 1)
         kernel = compile_generated_slab_kernel(source, "noahmp_write_arithmetic")
         _WRITE_ARITHMETIC_KERNELS[key] = kernel
     kernel((_blocks(n),), (THREADS,),
-           (j, i, isnow, fields["rainbl"], np.float32(dt), np.int32(n), np.int64(nx),
+           (j, i, isnow, fields["rainbl"], dt if dt_on_device else np.float32(dt),
+            np.int32(n), np.int64(nx),
             *((active,) if active is not None else ()),
             *(fields[name] for name in outputs), *arrays))
     return True

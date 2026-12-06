@@ -5933,14 +5933,26 @@ pub const EMPTY_MAP_NOTE: &str = "No values to plot";
 /// values on the cells and hands the raster a 2x2 NaN placeholder, so a
 /// check of `data` alone stamped "No values to plot" over every mesh panel
 /// whose cells were plainly coloured (autodiff U9 sheets, 2026-11-03).
+///
+/// An overlay counts only when it has a value to draw. A 500 mb chart of a
+/// les-batch plane whose model top is near 620 hPa holds no value in its
+/// fill, its height contours or its barbs, and with the overlays counted by
+/// presence alone it came out as a bare frame with no note (fx3012, every
+/// 200-500 mb chart of the plain render).
 pub fn empty_map_note(data: &[f64], opts: &RenderOpts) -> Option<String> {
-    if !opts.colorbar
-        || opts.rgba_grid.is_some()
-        || !opts.contours.is_empty()
-        || !opts.barbs.is_empty()
-        || !opts.streamlines.is_empty()
-        || data.is_empty()
-    {
+    let finite_pair = |u: f64, v: f64| u.is_finite() && v.is_finite();
+    let overlay_draws = opts
+        .contours
+        .iter()
+        .any(|layer| layer.data.iter().any(|value| value.is_finite()))
+        || opts.barbs.iter().any(|layer| {
+            layer.u.iter().zip(&layer.v).any(|(u, v)| finite_pair(f64::from(*u), f64::from(*v)))
+        })
+        || opts
+            .streamlines
+            .iter()
+            .any(|layer| layer.u.iter().zip(&layer.v).any(|(u, v)| finite_pair(*u, *v)));
+    if !opts.colorbar || opts.rgba_grid.is_some() || overlay_draws || data.is_empty() {
         return None;
     }
     if data.iter().any(|value| opts.cmap.map(*value).a > 0) {

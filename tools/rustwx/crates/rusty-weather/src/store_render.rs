@@ -483,6 +483,7 @@ pub fn render_generic_store_variable(
     });
     request.projected_lines = projected.lines;
     request.projected_polygons = projected.polygons;
+    request.projected_place_labels.extend(projected.labels);
     request.inverse_raster_projection = projected.inverse_raster_projection;
     // gpuwm addition (VENDOR.md): publish the panel's own transform with
     // EXACTLY the arguments the `build_projected_map_with_projection`

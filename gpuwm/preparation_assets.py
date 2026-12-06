@@ -54,6 +54,19 @@ def wif_fetch_domains(experiment, fetch_hints) -> tuple[int, ...]:
     """
     if not fetch_hints or not fetch_hints.get("source") or fetch_hints.get("wif") is False:
         return ()
+    return wif_cache_domains(experiment)
+
+
+def wif_cache_domains(experiment) -> tuple[int, ...]:
+    """Domains that read the monthly aerosol dataset from the shared cache.
+
+    mp_physics=28 (or its family) on a domain with external boundaries, or
+    with the monthly surface emission, whose dataset is neither named
+    (``wif_climatology_path``, ``$GPUWM_WIF_CLIMATOLOGY``,
+    ``$GPUWM_WIF_CLIMATOLOGY_ROOT``) nor found elsewhere, and whose aerosol
+    source is not the synthetic profile.  Whether anything acquires it is
+    the caller's question (:func:`wif_fetch_domains`).
+    """
     from gpuwm.ingest.wif_climatology import (
         WIF_CLIMATOLOGY_PATH_ENV, WIF_CLIMATOLOGY_ROOT_ENV,
         resolve_wif_climatology)
@@ -94,5 +107,105 @@ def wif_fetch_resolution(domains: tuple[int, ...]) -> dict:
                 "transfer and preparation, reusing its verified cache. Offline: "
                 "gpuwm fetch-tables --wif --from DIR.",
     }
+
+
+def run_acquired_wif_domains(experiment, fetch_table) -> tuple[int, ...]:
+    """The domains whose monthly aerosol dataset a forecast door stages itself.
+
+    The answer `gpuwm go` composes its fetch from: a configured download
+    source (``[fetch] source``, not local bytes) and no ``[fetch] wif =
+    false``.  `gpuwm check` asks the same function, so what it says about a
+    missing dataset matches what the run will do.
+    """
+    from gpuwm.source_drivability import local_input_requested
+
+    fetch_table = dict(fetch_table or {})
+    if local_input_requested(fetch_table):
+        return ()
+    return wif_fetch_domains(experiment, fetch_table)
+
+
+def _domain_labels(domains) -> str:
+    return ", ".join(f"d{int(d):02d}" for d in domains)
+
+
+def wif_staging_refusal(domains, root) -> str:
+    """Why a run that needed the monthly aerosol dataset stops before its start.
+
+    THE BREAKAGE IT PREVENTS: an mp_physics=28 forecast with external
+    boundaries and no climatology takes zero-inflow boundaries for the
+    water- and ice-friendly aerosol, and aerosol-free air drains the
+    domain's aerosol to zero in clear air, with nothing in the output
+    saying so.  The sentence of that breakage is gpuwm.config's one
+    spelling; this adds what failed and the offline ways in.
+    """
+    from gpuwm.config import MP28_AEROSOL_LATERAL_FORCING_PRECONDITION
+    from gpuwm.ingest.wif_dataset import WIF_DATASET_FILE, WIF_DATASET_ROOT_ENV
+    from gpuwm.table_assets import ASSET_URL_BASE_ENV
+
+    return (f"{_domain_labels(domains)}: {WIF_DATASET_FILE} could not be staged "
+            f"into {root} (the reason is printed above), so the run stops "
+            "before the forecast starts. "
+            + MP28_AEROSOL_LATERAL_FORCING_PRECONDITION
+            + f" Offline: `gpuwm fetch-tables --wif --wif-only --from DIR` "
+            "copies it from a WRF run/ directory or another machine's "
+            f"~/.gpuwm/wif, a copy placed in {root} is used as it is "
+            f"(${WIF_DATASET_ROOT_ENV} names another folder), and "
+            f"${ASSET_URL_BASE_ENV} names a mirror that holds the raw file.")
+
+
+def stage_wif_for_run(domains, *, say=print) -> str | None:
+    """Stage the monthly aerosol dataset a forecast is about to need.
+
+    Called by the doors that build a forecast, before anything of the run
+    is fetched or claimed, for ``domains`` (:func:`run_acquired_wif_domains`).
+    A copy already in the cache costs nothing here: the fetch stage and the
+    ingest verify it.  Otherwise it says so in one line through ``say`` and
+    runs `gpuwm fetch-tables --wif`'s own pinned download (exact size and
+    SHA-256 before the atomic install, the same progress lines, the same
+    cache).  Returns None when the dataset is in place, else the refusal
+    (:func:`wif_staging_refusal`).
+
+    Breakage it closes: since 3.0.11 every plain run finer than 4 km takes
+    the aerosol-aware Thompson suite, and the dataset was fetched inside the
+    fetch stage with its lines kept in the stage log, after the run folder
+    was claimed, while `gpuwm domain` and `gpuwm check` warned that the
+    aerosol would drain unless the user staged it by hand.
+    """
+    if not domains:
+        return None
+    from gpuwm.ingest import wif_climatology
+    from gpuwm.ingest.wif_dataset import (
+        WIF_DATASET_ASSET, WIF_DATASET_FILE, resolve_wif_data_root)
+
+    root = resolve_wif_data_root()
+    if (root / WIF_DATASET_FILE).is_file():
+        return None
+    say(f"aerosol: {_domain_labels(domains)} runs aerosol-aware Thompson "
+        f"(mp_physics=28), which reads WRF's monthly water- and ice-friendly "
+        f"aerosol climatology; staging {WIF_DATASET_FILE} "
+        f"({WIF_DATASET_ASSET.bytes / 1e6:.0f} MB, once) into {root} before "
+        "the forecast")
+    if wif_climatology._download_wif_dataset(root) == 0:
+        return None
+    return wif_staging_refusal(domains, root)
+
+
+def wif_pending_note(domains) -> str | None:
+    """`gpuwm check`'s line for a dataset the run will stage itself, or None."""
+    if not domains:
+        return None
+    from gpuwm.ingest.wif_dataset import (
+        WIF_DATASET_ASSET, WIF_DATASET_FILE, resolve_wif_data_root)
+
+    root = resolve_wif_data_root()
+    if (root / WIF_DATASET_FILE).is_file():
+        return None
+    return (f"{_domain_labels(domains)}: mp_physics=28 reads WRF's monthly "
+            f"aerosol climatology ({WIF_DATASET_FILE}, "
+            f"{WIF_DATASET_ASSET.bytes / 1e6:.0f} MB), not on this machine yet; "
+            f"the run stages it into {root} before the forecast starts "
+            "(`gpuwm fetch-tables --wif` stages it now; offline: "
+            "`gpuwm fetch-tables --wif --wif-only --from DIR`)")
 
 from gpuwm.config import THOMPSON_AEROSOL_FAMILY

@@ -641,7 +641,7 @@ def test_the_assistant_marks_the_suite_the_ladder_runs_unnamed():
     for ladder in ("12", "auto"):
         assert ladder_default_profile(gfs, ladder) == gfs["default_profile"]
     # A ladder whose finest grid is under 4 km takes the convection-permitting
-    # row, as `gpuwm domain` does (REFLECTIVITY-BIAS-2026-11-25).
+    # row, as `gpuwm domain` does (Morrison's 3 km reflectivity bias, 25 Nov 2026).
     from gpuwm.hrrr_route_inputs import ROUTE_DEFAULT_PHYSICS_PROFILE
     for ladder in ("12-3", "12-3-1"):
         assert ladder_default_profile(gfs, ladder) == ROUTE_DEFAULT_PHYSICS_PROFILE

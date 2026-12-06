@@ -1429,8 +1429,16 @@ def launch_wrf_smag2d_km(state: DomainState, cfg: RunConfig,
             np.int32(state.phb.ndim == 3),
             np.int32(_boundary_x(cfg)), np.int32(_boundary_y(cfg))]
     grid = ((nx + _TPB - 1) // _TPB, ny, nz)
-    get_kernel("smag2d", "wrf_smag_deform")(
-        grid, (_TPB, 1, 1), tuple(common + [d11, d22, d12] + dims))
+    from gpuwm.core import dycore_fast
+    if dycore_fast.deformation_enabled():
+        # GPUWM_DYCORE_FAST_DEFORMATION=1 (experimental, opt-in): the same
+        # tensors in reassociated, contracted arithmetic (1e-6 relative).
+        dycore_fast.get_kernel("smag_deform_fast", "wrf_smag_deform_fast")(
+            ((nx + 31) // 32, (ny + 7) // 8, nz), (32, 8, 1),
+            tuple(common + [d11, d22, d12] + dims))
+    else:
+        get_kernel("smag2d", "wrf_smag_deform")(
+            grid, (_TPB, 1, 1), tuple(common + [d11, d22, d12] + dims))
     tail = [DTYPE(cfg.c_s), DTYPE(_PRANDTL), d11, d22, d12, xkmh, xkhh,
             np.int32(nz), np.int32(ny), np.int32(nx),
             np.int32(state.phb.ndim == 3),
@@ -2288,6 +2296,64 @@ def _coordinate_theta_field(state, thp):
     return theta
 
 
+#: Rows one wrf_diff_opt1_scalars_set launch carries (its pointer pairs).
+_DIFF1_SCALAR_ROWS = 8
+
+
+def _coordinate_rows_set(state, cfg, km, kh, specs, mut, theta, initial) -> None:
+    """Every coordinate-mixing row of ``specs`` written whole, default numerics.
+
+    The same words as zeroing each carrying buffer and adding
+    ``wrf_diff_opt1_horizontal`` into it (kernels/diff_opt1.cu:
+    ``wrf_diff_opt1_value`` is that kernel's arithmetic): the momentum and
+    theta rows go through ``wrf_diff_opt1_horizontal_set``, and the plain
+    scalar rows, which share Kh and the coupled mass, eight to a launch
+    through ``wrf_diff_opt1_scalars_set``.  No memset precedes either.
+    """
+    nz, ny, nx = kh.shape
+    bx, by = np.int32(_boundary_x(cfg)), np.int32(_boundary_y(cfg))
+    rdx, rdy = DTYPE(1.0 / cfg.dx), DTYPE(1.0 / cfg.dy)
+    dims = (np.int32(nz), np.int32(ny), np.int32(nx))
+    block = (32, 8, 1)
+    scalars = []
+    for f, _tend, _xk, c1, c2, slot, stagger in specs:
+        buf = state.scratch(f.shape, slot)
+        is_theta = slot == "smag_rth"
+        if (stagger == "" and not is_theta and c1 is state.c1h
+                and c2 is state.c2h):
+            scalars.append((f, buf))
+            continue
+        stag = {"": 0, "x": 1, "y": 2, "z": 3}[stagger]
+        nlev, nys, nxs = f.shape
+        get_kernel("diff_opt1", "wrf_diff_opt1_horizontal_set")(
+            ((nxs + 31) // 32, (nys + 7) // 8, nlev), block,
+            (theta if is_theta else f, km if stag else kh, mut, c1, c2,
+             initial if is_theta else f,
+             state.msft, state.msfu, state.msfv, rdx, rdy, buf, *dims,
+             np.int32(stag), bx, by, np.int32(is_theta)))
+    rows = _DIFF1_SCALAR_ROWS
+    for start in range(0, len(scalars), rows):
+        chunk = scalars[start:start + rows]
+        pairs = [a for row in chunk for a in row]
+        pairs += list(chunk[0]) * (rows - len(chunk))
+        get_kernel("diff_opt1", "wrf_diff_opt1_scalars_set")(
+            ((nx + 31) // 32, (ny + 7) // 8, nz), block,
+            (*pairs, np.int32(len(chunk)), kh, mut, state.c1h, state.c2h,
+             state.msft, state.msfu, state.msfv, rdx, rdy, *dims, bx, by))
+
+
+def coordinate_rows_overwrite(cfg) -> bool:
+    """Whether this step's coordinate mixing writes every carrying row whole.
+
+    True on the default-numerics diff_opt=1 route (not km_opt=5, which has
+    its own package): :func:`_coordinate_rows_set` stores every cell of every
+    row of ``_smag2d_specs``, so a memset of those rows before it is a dead
+    full-field write per row.  Strict numerics keeps its seeded, adding route.
+    """
+    return (cfg.diff_opt == 1 and cfg.km_opt != 5 and not WRF_EXACT
+            and wrf_mixing_package_active(cfg))
+
+
 def _compute_coordinate_tendencies(state, cfg, km, kh, specs, *, time_t,
                                     physics_tendencies=None):
     """WRF diff_opt=1's forward horizontal mixing, module_em.F:801-840.
@@ -2309,13 +2375,15 @@ def _compute_coordinate_tendencies(state, cfg, km, kh, specs, *, time_t,
     theta = _coordinate_theta_field(state, thp)
     initialize_coordinate_reference(state, cfg)
     initial = state._scratch["diff1_theta_initial"]
+    if not WRF_EXACT:
+        _coordinate_rows_set(state, cfg, km, kh, specs, mut, theta, initial)
     seeded = WRF_EXACT and (cfg.use_theta_m or cfg.km_opt == 5)
-    if seeded:
+    if WRF_EXACT and seeded:
         for f, _tend, _xk, c1, c2, slot, stag in specs:
             state.scratch(f.shape, slot)[...] = 0
         if physics_tendencies is not None:
             _fold_physics_wrf(state, specs, physics_tendencies)
-    for f, _tend, _xk, c1, c2, slot, stag in specs:
+    for f, _tend, _xk, c1, c2, slot, stag in (specs if WRF_EXACT else ()):
         buf = state.scratch(f.shape, slot)
         if not seeded:
             buf[...] = 0
@@ -2777,8 +2845,9 @@ def prepare_fixed_tendencies(state: DomainState, cfg: RunConfig,
         km = kh = None
     specs = _smag2d_specs(state, km, kh, time_t=True,
                           kmv=_horizontal_w_km(state, cfg))
-    for f0, _tend, _xk, _c1, _c2, slot, _stag in specs:
-        state.scratch(f0.shape, slot)[...] = 0
+    if not (include_smag and coordinate_rows_overwrite(cfg)):
+        for f0, _tend, _xk, _c1, _c2, slot, _stag in specs:
+            state.scratch(f0.shape, slot)[...] = 0
     if cfg.km_opt in (2, 5):
         # The prognostic-TKE forward tendency (tke_rhs + self-diffusion),
         # consumed by advance_tke_stage on every RK pass.
@@ -4331,6 +4400,37 @@ def _wrf_cfl_buffer(cfg):
 from threading import local as _thread_local
 _WRF_CFL_THREAD = _thread_local()
 
+#: The split run's per-RK-stage seam (tilestream.stage_exchange), per rank
+#: thread: :func:`step` calls it after every RK stage but the last, once the
+#: stage's prognostic and scalar updates are queued, so a narrower halo is
+#: refreshed before the next stage reads it.  Unset (every one-card road), the
+#: step queues exactly the kernels it always did.
+_STAGE_BOUNDARY = _thread_local()
+
+
+class stage_boundaries:
+    """``with stage_boundaries(hook):`` -- :func:`step` on this thread calls
+    ``hook(state, istage)`` between RK stages."""
+
+    def __init__(self, hook):
+        self.hook = hook
+        self._previous = None
+
+    def __enter__(self):
+        self._previous = getattr(_STAGE_BOUNDARY, "hook", None)
+        _STAGE_BOUNDARY.hook = self.hook
+        return self
+
+    def __exit__(self, *exc):
+        _STAGE_BOUNDARY.hook = self._previous
+        return False
+
+
+def _stage_boundary(state, istage) -> None:
+    hook = getattr(_STAGE_BOUNDARY, "hook", None)
+    if hook is not None:
+        hook(state, istage)
+
 
 def _wrf_cfl_window(grid_id):
     key = int(grid_id)
@@ -5073,6 +5173,8 @@ def step(state: DomainState, cfg: RunConfig, *, acoustic: bool = True,
                                  and cfg.momentum_adv_opt == 3))
             apply_state_lateral_boundaries(state, cfg, rk_stage=istage)
             _advance_stage(state, dt_eff)
+            if istage < len(stage_lengths) - 1:
+                _stage_boundary(state, istage)
         set_w_surface(state, cfg)
         apply_state_boundary_values(state, cfg,
                                     state.elapsed_seconds + cfg.dt)
@@ -5365,6 +5467,8 @@ def step(state: DomainState, cfg: RunConfig, *, acoustic: bool = True,
                     fixed_tendencies=chem_fixed_tendencies(state, cfg),
                     **scalar_implicit)
         apply_open_zero_gradient(state, cfg)          # radiative-open BCs
+        if istage < len(stages) - 1:
+            _stage_boundary(state, istage)            # split run's stage seam
     # km_opt=2 budget: one device reduction over the completed step, taken
     # here because state.mup is still the mass the final RK scalar update
     # divided by.  Report-only (gpuwm/core/tke_budget.py); a no-op unless

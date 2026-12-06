@@ -1517,6 +1517,53 @@ def _history_series_record(path: Path) -> tuple[tuple, tuple[datetime.datetime, 
     return key, stamps
 
 
+def _model_plane_coordinates(dataset) -> dict[str, np.ndarray] | None:
+    """The x/y kilometres of a Cartesian model plane's mass points, else None.
+
+    The renderer's own rule (rw_wrfbatch ``wrf_cartesian_plane``): a WRF
+    history with ``MAP_PROJ = 0`` whose XLAT/XLONG are absent (``gpuwm
+    les-batch``) or do not span the grid (WRF em_les leaves them zero) is
+    an idealized plane ``DX`` by ``DY`` metres with no place on the earth.
+    Its mass point ``(i, j)`` sits ``(i + 1/2) DX`` east and ``(j + 1/2) DY``
+    north of the south-west corner.  A ``MAP_PROJ = 0`` grid whose
+    coordinates do span it (ArWen's global lat-lon history) is not a plane.
+
+    Without this every ``--series`` / ``--diff`` render of an LES run
+    failed with "Cannot group history series ...: 'XLAT'".
+    """
+
+    try:
+        if int(np.asarray(dataset.getncattr("MAP_PROJ")).ravel()[0]) != 0:
+            return None
+    except (AttributeError, KeyError, IndexError, TypeError, ValueError):
+        return None
+
+    def spans(name: str) -> bool:
+        values = np.asarray(dataset.variables[name][:], dtype=np.float64)
+        values = values[np.isfinite(values)]
+        return values.size > 0 and float(values.max()) > float(values.min())
+
+    if {"XLAT", "XLONG"} <= set(dataset.variables) and spans("XLAT") and spans("XLONG"):
+        return None
+    spacing = {}
+    for name in ("DX", "DY"):
+        try:
+            value = float(np.asarray(dataset.getncattr(name)).ravel()[0])
+        except (AttributeError, KeyError, IndexError, TypeError, ValueError):
+            value = float("nan")
+        if not (np.isfinite(value) and value > 0.0):
+            raise ValueError(f"MAP_PROJ = 0 marks a Cartesian model plane and its {name} "
+                             f"is missing or not positive")
+        spacing[name] = value
+    nx = len(dataset.dimensions["west_east"])
+    ny = len(dataset.dimensions["south_north"])
+    east = (np.arange(nx, dtype=np.float64) + 0.5) * spacing["DX"] / 1000.0
+    north = (np.arange(ny, dtype=np.float64) + 0.5) * spacing["DY"] / 1000.0
+    north_km, east_km = np.meshgrid(north, east, indexing="ij")
+    return {"PLANE_NORTH_KM": north_km.astype(np.float32),
+            "PLANE_EAST_KM": east_km.astype(np.float32)}
+
+
 def _history_series_identity(path: Path
                              ) -> tuple[tuple, tuple, tuple[datetime.datetime, ...]]:
     """``(series key, nest key, valid times)`` of one history file.
@@ -1560,22 +1607,31 @@ def _history_series_identity(path: Path
             digest.update(repr(sorted(dimensions)).encode("utf-8"))
             ground = hashlib.sha256()
             coordinates = {}
-            for name in ("XLAT", "XLONG"):
-                variable = dataset.variables[name]
-                values = np.asarray(variable[:])
-                if variable.dimensions[0] == "Time":
-                    first = values[0]
-                    if not all(np.array_equal(frame, first) for frame in values):
-                        raise ValueError(f"{name} changes within this file")
+            plane = _model_plane_coordinates(dataset)
+            for name, coordinate in (("XLAT", "PLANE_NORTH_KM"), ("XLONG", "PLANE_EAST_KM")):
+                if plane is not None:
+                    # A Cartesian model plane: its x/y kilometres stand
+                    # where the latitude/longitude would (rw_wrfbatch
+                    # ``cartesian_plane_grid``), named apart so a plane
+                    # never shares a series key with an earth grid.
+                    name, first = coordinate, plane[coordinate]
                 else:
-                    first = values
+                    variable = dataset.variables[name]
+                    values = np.asarray(variable[:])
+                    if variable.dimensions[0] == "Time":
+                        first = values[0]
+                        if not all(np.array_equal(frame, first) for frame in values):
+                            raise ValueError(f"{name} changes within this file")
+                    else:
+                        first = values
                 if not np.isfinite(first).all():
                     raise ValueError(f"{name} contains nonfinite coordinates")
                 for hashed in (digest, ground):
                     hashed.update(name.encode("ascii"))
                     hashed.update(str(first.dtype).encode("ascii"))
                     hashed.update(np.ascontiguousarray(first).tobytes())
-                coordinates[name] = np.asarray(first, dtype=np.float64)
+                coordinates["XLAT" if name in ("XLAT", "PLANE_NORTH_KM") else "XLONG"] = (
+                    np.asarray(first, dtype=np.float64))
             stamps =tuple(datetime.datetime.strptime(str(stamp), "%Y-%m-%d_%H:%M:%S")
                            for stamp in netCDF4.chartostring(dataset.variables["Times"][:]))
             if not stamps or any(left >= right for left, right in zip(stamps, stamps[1:])):

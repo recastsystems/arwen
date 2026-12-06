@@ -52,6 +52,26 @@ def _card_terms(gib):
 
 
 @pytest.fixture
+def staged_wif(monkeypatch, tmp_path):
+    """WRF's monthly aerosol climatology where the WIF search sees it, as the test's decision.
+
+    The New forecast plans are HRRR-suite mp_physics=28 domains with specified boundaries, so resolving one
+    asks whether QNWFA_QNIFA_SIGMA_MONTHLY.dat is on this machine; conftest keeps its download offline. A
+    machine that had staged it passed these tests and a clean checkout (the public CI's cpu job) refused
+    every ERA5 plan below with the WIF precondition. The stub is the smallest structurally valid WPS
+    intermediate file, as test_companion_physics.stage_wif stages it; memory pricing never reads it.
+    """
+    from gpuwm.ingest import wif_climatology
+    from wif_intermediate_stub import write_minimal_wif_intermediate
+
+    dataset = tmp_path / "staged-wif" / wif_climatology.WIF_CLIMATOLOGY_FILE
+    dataset.parent.mkdir()
+    write_minimal_wif_intermediate(dataset)
+    monkeypatch.setenv(wif_climatology.WIF_CLIMATOLOGY_PATH_ENV, str(dataset))
+    return dataset
+
+
+@pytest.fixture
 def isolated_mynn(monkeypatch):
     """Keep runtime choices and their published widths private to each fit regression."""
     import sys
@@ -251,7 +271,7 @@ def _gib(value: int) -> float:
     return round(value / GIB, 2)
 
 
-def test_an_era5_draft_is_priced_as_a_record_though_its_check_waits_for_the_download(tmp_path, capsys):
+def test_an_era5_draft_is_priced_as_a_record_though_its_check_waits_for_the_download(tmp_path, capsys, staged_wif):
     resolution, _exp, data = resolve_plan(
         load_plan(_gui_plan(tmp_path, source="era5", route="experiment", cycle="1999-05-03T18")),
         require_inputs=False)
@@ -453,7 +473,7 @@ def test_named_card_polygon_fit_acceptance_matches_the_runtime_budget(
         assert document["kind"] == "memory" and "EXCEEDS" in document["error"]
 
 
-def test_resolve_prints_the_record_on_its_machine_channel(tmp_path, capsys):
+def test_resolve_prints_the_record_on_its_machine_channel(tmp_path, capsys, staged_wif):
     from gpuwm.cli import build_parser
     from gpuwm.runplan import run_plan_main
 
@@ -464,7 +484,7 @@ def test_resolve_prints_the_record_on_its_machine_channel(tmp_path, capsys):
     assert memory_fit(document)["fits"] is True
 
 
-def test_a_plan_naming_its_own_config_has_no_fitted_memory(tmp_path):
+def test_a_plan_naming_its_own_config_has_no_fitted_memory(tmp_path, staged_wif):
     era5 = load_plan(_gui_plan(tmp_path, source="era5", route="experiment", cycle="1999-05-03T18"))
     config, _ = generate_intent_config(era5, destination=tmp_path / "written")
     path = tmp_path / "own-config.json"

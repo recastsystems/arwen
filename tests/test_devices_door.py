@@ -28,7 +28,9 @@ def rank_api(monkeypatch):
     from tilestream.harness import halo_radius
     from tilestream.multigpu import plan_split
     from gpuwm.core.adaptive_clock import acoustic_step_ceiling
-    def halo(cfg, *, max_map_factor=1.0):
+    def halo(cfg, *, max_map_factor=1.0, stage_exchange=True):
+        # The whole-step radius either way: this stand-in prices the door's arithmetic, not
+        # the stage seam (tests/test_stage_halo.py holds ranked_halo's stage radius).
         return halo_radius(replace(cfg, time_step_sound=acoustic_step_ceiling(cfg, max_map_factor))) + (
             max(cfg.spec_zone, cfg.relax_zone) if cfg.specified else 0)
     def specs(cfg, options, *, halo):

@@ -183,6 +183,41 @@ def _literal_value(node: ast.AST, bindings: dict) -> object:
     raise ValueError("source is assembled at run time")
 
 
+#: The field Python 3.12 added to nodes 3.11 already parses: PEP 695's type parameters on function and class
+#: definitions.  A 3.11 parse has no such field, so its ``ast.dump`` left out the ``type_params=[]`` the 3.12
+#: form shows.
+_FIELD_ADDED_IN_3_12 = {"FunctionDef": "type_params", "AsyncFunctionDef": "type_params",
+                        "ClassDef": "type_params"}
+
+
+def _dump_as_3_12(node) -> str:
+    """``ast.dump(node, include_attributes=False)`` as Python 3.12 writes it, on Python 3.11.
+
+    The same walk as 3.12's ``ast.dump`` with no indent: every field by name, a field the node lacks left
+    out, an optional field holding None left out, empty lists shown, and the PEP 695 ``type_params`` of a
+    function or class definition shown as ``[]`` (no 3.11 source can have type parameters).
+    """
+    if isinstance(node, ast.AST):
+        cls = type(node)
+        added = _FIELD_ADDED_IN_3_12.get(cls.__name__)
+        fields = cls._fields + ((added,) if added and added not in cls._fields else ())
+        args = []
+        for name in fields:
+            try:
+                value = getattr(node, name)
+            except AttributeError:
+                if name != added:
+                    continue
+                value = []
+            if value is None and getattr(cls, name, ...) is None:
+                continue
+            args.append(f"{name}={_dump_as_3_12(value)}")
+        return f"{cls.__name__}({', '.join(args)})"
+    if isinstance(node, list):
+        return "[" + ", ".join(_dump_as_3_12(item) for item in node) + "]"
+    return repr(node)
+
+
 def _ast_sha256(node: ast.AST) -> str:
     """sha256 of a node's AST dump, the same on every Python this repository runs.
 
@@ -191,8 +226,14 @@ def _ast_sha256(node: ast.AST) -> str:
     3.14: a baseline written under one interpreter failed the audit binding
     under the other for 232 unchanged compile sites, and the ten-character
     unit keys taken from these hashes no longer matched their sites.  The
-    3.12 form (every field shown) is the recorded one.
+    3.12 form (every field shown) is the recorded one.  Python 3.11, the
+    public CI's interpreter and the floor of ``requires-python``, has no
+    ``type_params`` field, so its dump of every function differed too: the
+    public cpu job failed the audit binding on all 268 compile sites of
+    3.0.11 with no source changed.  There the 3.12 form is written by hand.
     """
+    if sys.version_info < (3, 12):
+        return hashlib.sha256(_dump_as_3_12(node).encode()).hexdigest()
     extra = {"show_empty": True} if sys.version_info >= (3, 13) else {}
     return hashlib.sha256(ast.dump(node, include_attributes=False, **extra).encode()).hexdigest()
 
@@ -340,6 +381,15 @@ def source_units(root: Path, *, captures: Path | None = None) -> tuple[list[Unit
                  "rrtmg_lw_chain", "rrtmg_lw_chain_coalesced", "rrtmg_lw_zbatched",
                  "rrtmg_lw_taugb02_10_11_12", "rrtmg_lw_taugb03_05",
                  "rrtmg_lw_taugb06_09", "rrtmg_lw_taugb13_16",
+                 # Appended to a whole module and compiled with it, never alone: the
+                 # GPUWM_RRTMG_FAST shortwave and longwave kernels (rrtmg_fast.sw_fast_source /
+                 # lw_fast_source) and the default cloudy-columns McICA walk, compiled after
+                 # rrtmg_mcica_wrf.cu (rrtmg_mcica._mcica_cloudy_module).  composed_units
+                 # compiles each as it runs.
+                 "rrtmg_fast_lw", "rrtmg_fast_sw", "rrtmg_mcica_cloudy",
+                 # The dycore switches' fragments (gpuwm.core.dycore_fast.unit_source appends
+                 # each to its ordinary unit); composed_units compiles them as they run.
+                 "smag_deform_fast", "pd_advection_fast",
                  # GFS v17 (experimental, opt-in): gpuwm.core.gfs_radiation_inputs._module and
                  # gpuwm.gfs_v17_start._module compile these without the shared preamble, with their own
                  # REAL defines (and, strict, the glibc_flt64.cuh header); composed_units takes both from
@@ -439,6 +489,29 @@ def composed_units(root: Path) -> list[Unit]:
         units.append(Unit("direct:" + name,
                           (kdir / f"{name}.cu").read_text(encoding="utf-8"),
                           ("-std=c++17", "--ftz=false")))
+    # The default cloudy-columns McICA module and GPUWM_RRTMG_FAST's two modules (opt-in), each
+    # assembled the way its compile site assembles it.
+    fast = module("rrtmg_fast")
+    units += [
+        Unit("direct:rrtmg_mcica_cloudy",
+             (kdir / "rrtmg_mcica_wrf.cu").read_text(encoding="utf-8") + "\n"
+             + (kdir / "rrtmg_mcica_cloudy.cu").read_text(encoding="utf-8"),
+             ("-std=c++17", "--ftz=false")),
+        Unit("composed:rrtmg_lw_fast", fast.lw_fast_source(lw._gpu_source()),
+             ("-std=c++17", "--ftz=false")),
+        Unit("composed:rrtmg_sw_fast",
+             fast.sw_fast_source(sw_defines + (kdir / "rrtmg_sw.cu").read_text(encoding="utf-8")),
+             ("-std=c++17", "--ftz=false")),
+    ]
+    # The opt-in dycore and Thompson units, composed and compiled outside the shared loader with
+    # the ordinary units' RawModule-route options (gpuwm.core.dycore_fast, thompson_fast_pow).
+    dyfast, fastpow = module("dycore_fast"), module("thompson_fast_pow")
+    units += [Unit(f"composed:{name}", dyfast.unit_source(name),
+                   tuple(dyfast.FAST_UNIT_OPTIONS) + RAW_MODULE_ROUTE_OPTIONS[1:])
+              for name in ("pd_advection_fast", "smag_deform_fast")]
+    units += [Unit(f"composed:{name}", fastpow.unit_source(name),
+                   tuple(fastpow.OPTIONS) + RAW_MODULE_ROUTE_OPTIONS[1:])
+              for name in (fastpow.UNIT, fastpow.F32_UNIT)]
     ruc = module("ruc_spp")
     units.append(Unit("direct:ruc_spp", (kdir / "ruc_spp.cu").read_text(encoding="utf-8"),
                       tuple(ruc.MODULE_OPTIONS)))

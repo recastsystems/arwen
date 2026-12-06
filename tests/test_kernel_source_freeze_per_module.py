@@ -354,7 +354,11 @@ BASELINE_PINNED: dict[str, str] = {
     # the coordinate translation unit is unchanged. Both exports' driver
     # attributes are recorded through the production loader on sm_120.
     "diff_opt1":
-        "bbe1360f8ea5249270a89a11f5f2cd77f3fdc573d66d57755a37852ddacaa161",
+        # 3.0.12: wrf_diff_opt1_horizontal_set and wrf_diff_opt1_scalars_set write a carrying row
+        # whole (zero plus wrf_diff_opt1_horizontal's arithmetic), eight scalar rows to a launch; the
+        # adding kernel is unchanged.  Reading: every word equal to a zeroed row plus the adding kernel
+        # on an RTX 4090 (tests/test_diff_opt1_rows_set_gpu.py).  Previously bbe1360f.
+        "496d0265ad3f56c960f5a50c67709a994f1e19f90105a313fdf83c38145e739b",
     # 6c974973d: native cold-start soil liquid water reuses frozen Noah FRH2O.
     # test_wrfinput_cold_start.py drives real kernels against WRF-order
     # startup mirrors; test_kernel_loader_inert.py preserves forecast Noah.

@@ -48,7 +48,7 @@ def test_a_hex_global_child_finer_than_4km_defaults_to_the_same_suite():
 
 
 def test_a_plain_3km_regional_run_defaults_to_the_storm_suite_on_every_source_that_admits_it():
-    """REFLECTIVITY-BIAS-2026-11-25: RRFS 25 Nov 18Z over MO/IL at 3 km took Morrison, whose wet-snow
+    """The breakage this prevents (25 Nov 2026): RRFS 25 Nov 18Z over MO/IL at 3 km took Morrison, whose wet-snow
     REFL_10CM drew 84,000-121,000 km2 at or above 40 dBZ where MRMS had 0-585, with Thompson's rain."""
     from gpuwm.physics_menu import admissible_profiles
     for source in ("rrfs", "gfs", "ecmwf-open-data", "era5", "aifs"):

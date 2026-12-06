@@ -193,22 +193,22 @@ bytes are outside the numerical oracle.
   `cupy.cuda.compiler` line 585 (`options += ('-ftz=true',)`), after the
   caller's options, and NVRTC honours the last occurrence.
   The inventory records 16 distinct caller-supplied option tuples, and 156
-  sites whose options are computed at run time, across the 264 compile sites
+  sites whose options are computed at run time, across the 269 compile sites
   in the shipped package, each listed here with a site that supplies it:
   - options computed at run time, not a literal tuple --
     `gpuwm/ad/gfs_v17/analytical/rrtmgp_ad_fast.py:744` (self.cp.RawModule),
     and 155 other site(s)
   - no caller options -- `gpuwm/core/attribute_tracking.py:99`
-    (xp.ElementwiseKernel), and 41 other site(s)
+    (xp.ElementwiseKernel), and 43 other site(s)
   - `-std=c++17` -- `gpuwm/core/acoustic_fusion.py:405` (cp.RawModule), and
     15 other site(s)
   - `--std=c++17` -- `gpuwm/ensemble/batch_perturbation.py:51`
     (xp.RawModule), and 13 other site(s)
+  - `-std=c++17` `--ftz=false` -- `gpuwm/core/chem_plumerise_cache.py:37`
+    (compiler.compile_using_nvrtc), and 8 other site(s)
   - `-std=c++17` `--fmad=false` `-DGPUWM_AD_NO_CONTRACTION=1` --
     `gpuwm/ad/regional/families/acoustic_adv/acoustic_simple_ad.py:617`
     (cp.RawModule), and 6 other site(s)
-  - `-std=c++17` `--ftz=false` -- `gpuwm/core/chem_plumerise_cache.py:37`
-    (compiler.compile_using_nvrtc), and 5 other site(s)
   - `--std=c++11` -- `gpuwm/hydro/module_history.py:72` (cp.RawModule), and
     4 other site(s)
   - `-fmad=false` -- `gpuwm/core/dycore.py:309` (cp.ElementwiseKernel), and
