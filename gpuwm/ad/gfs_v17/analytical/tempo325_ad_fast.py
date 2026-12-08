@@ -3041,6 +3041,66 @@ def _ctx_to_f32(ctx: np.ndarray) -> np.ndarray:
     return c32
 
 
+#: THE BREAKAGE THIS PREVENTS (8 Dec 2026, RTX 5090, compute capability 12.0, NVRTC 12.9.86 from cupy-cuda12x):
+#: NVRTC 12.9 builds this twin's reverse wrong for compute capability 12.x.  Its stage-A pointwise reverse
+#: (tempo_f32_stage_a_ad_p0_df3) parts from the same kernel built by NVRTC 13.5 by 4.6e-4 in one call, on the same
+#: inputs, and the reverse misses the twin's own tangent (dot test on the 30,120 columns of a 3 km start) by up to
+#: 4.0e-3 on theta and 2.9e-3 on qv; the forward and the tangent are right.  The same NVRTC 12.9 build for compute
+#: capability 8.9 (RTX 4090) passes, and so does NVRTC 13.5 on the 12.0 card.  So under an NVRTC older than 13 on a
+#: compute capability 12.x card the twin is compiled for the virtual architecture compute_89 (PTX, which the driver
+#: builds for the card); every other compiler and card builds a cubin for the card as before.
+TWIN_PTX_ARCH = "compute_89"
+
+
+def twin_compile_target(nvrtc_version, compute_capability) -> str | None:
+    """The virtual architecture the TEMPO twin is compiled for, or None for CuPy's own build (a cubin for the card)."""
+    major = int(tuple(nvrtc_version)[0])
+    cc = int(str(compute_capability))
+    if major < 13 and 120 <= cc < 130:
+        return TWIN_PTX_ARCH
+    return None
+
+
+def load_twin_module(source: str, options: tuple, target: str | None):
+    """The twin's module: CuPy's build when ``target`` is None, else NVRTC PTX for ``target`` loaded through the
+    driver (kept beside CuPy's kernel cache, named by the digest of the source, options, target and NVRTC)."""
+    import cupy as cp
+    if target is None:
+        return cp.RawModule(code=source, options=options)
+    import hashlib
+    from cupy.cuda import nvrtc
+    ver = nvrtc.getVersion()
+    key = hashlib.sha256(repr((target, tuple(options), tuple(ver))).encode() + source.encode()).hexdigest()[:24]
+    cache = Path(os.environ.get("CUPY_CACHE_DIR") or Path.home() / ".cupy" / "kernel_cache")
+    cache.mkdir(parents=True, exist_ok=True)
+    path = cache / f"gpuwm-tempo-twin-{key}.ptx"
+    if not path.is_file():
+        prog = nvrtc.createProgram(source, "tempo325_twin.cu", [], [])
+        try:
+            nvrtc.compileProgram(prog, list(options) + [f"-arch={target}"])
+            ptx = nvrtc.getPTX(prog)
+        finally:
+            nvrtc.destroyProgram(prog)
+        ptx = (ptx.decode() if isinstance(ptx, bytes) else ptx).rstrip(chr(0))
+        tmp = path.with_name(path.name + f".{os.getpid()}.part")
+        tmp.write_text(ptx)
+        tmp.replace(path)
+    module = cp.RawModule(path=str(path))
+    try:
+        module.get_function("tempo_f32_stage_a_fwd")   # the driver builds the PTX here
+    except cp.cuda.driver.CUDADriverError as error:
+        if "UNSUPPORTED_PTX_VERSION" not in str(error):
+            raise
+        # THE BREAKAGE: a driver older than the NVRTC cannot read its PTX, and the card build of this NVRTC is the
+        # wrong reverse named above
+        raise RuntimeError(
+            f"the binary32 TEMPO twin on a compute capability 12.x card under NVRTC {ver[0]}.{ver[1]} is built as "
+            f"{target} PTX (NVRTC 12 builds its reverse wrong for that card), and this driver cannot read PTX of "
+            f"NVRTC {ver[0]}.{ver[1]}: update the driver, or use CuPy for CUDA 13 (the gpuwm [gpu-cu13] extra)"
+        ) from error
+    return module
+
+
 class Tempo325AnalyticalF32Twin:
     """Drop-in pure-FP32 stage-checkpointed generated twin for REAL UNREGULARIZED TEMPO v3.2.5."""
 
@@ -3069,7 +3129,8 @@ class Tempo325AnalyticalF32Twin:
             "-DTEMPO_GEN=325",
             "-DSEDI_BLOCK=64",
         )
-        self.module = cp.RawModule(code=self.source, options=opts)
+        self.compile_target = twin_compile_target(cp.cuda.nvrtc.getVersion(), cp.cuda.Device().compute_capability)
+        self.module = load_twin_module(self.source, opts, self.compile_target)
         self._k_check     = self.module.get_function("tempo_f32_check_micro")
         self._k_a_fwd     = self.module.get_function("tempo_f32_stage_a_fwd")
         self._k_a_tl      = self.module.get_function("tempo_f32_stage_a_tl")

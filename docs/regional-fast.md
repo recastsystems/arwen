@@ -19,10 +19,10 @@ inherit it; a value already set is kept. A program that imports the engine's phy
 runs 3.0.12's arithmetic unless it sets a switch by name or `GPUWM_FAST_DEFAULTS=1`.
 
 - Turn one off by name: `GPUWM_DYCORE_FAST_ADVECTION=0 gpuwm go case.toml`.
-- Restore the whole 3.0.12 default path: `GPUWM_FAST_DEFAULTS=0 gpuwm go case.toml`. That run is byte-identical to
-  3.0.12's default run.
-- Strict numerics, `GPUWM_WRF_EXACT=1` and the regional adjoint keep the ordinary kernels without a word; their runs
-  are byte-identical to 3.0.12's. (Set by name, a switch is still refused there.)
+- Restore the whole 3.0.12 default path: `GPUWM_FAST_DEFAULTS=0 gpuwm go case.toml`. Every history variable of that
+  run is word-identical to 3.0.12's default run (the files differ in the `GPUWM_VERSION` attribute).
+- Strict numerics, `GPUWM_WRF_EXACT=1` and the regional adjoint keep the ordinary kernels without a word; their
+  history variables are word-identical to 3.0.12's. (Set by name, a switch is still refused there.)
 - `GPUWM_RRTMG_FAST`'s RRTMGP reach is not part of the default: RRTMGP takes its fast form only with
   `GPUWM_RRTMG_FAST=1` set.
 - A run records the fast defaults it has on: `report.json` key `fast_numerics_defaults` (`on`, `taken`, and

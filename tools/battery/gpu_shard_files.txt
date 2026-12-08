@@ -1634,6 +1634,18 @@ tests/test_ad_gfs_v17_check_gates.py
 tests/test_ad_gfs_v17_higher_precision.py
 tests/test_ad_gfsv17_drag_host_probe.py
 tests/test_ad_gfsv17_noahmp_slot_columns.py
+# After 3.0.13: card files 3.0.13 added on no list (run once beside the 3.0.13 gate at its final commit).
+# NMEP and localized PMM as device reductions (experimental, opt-in) against the host form; the storm-scale
+# long-step switches (opt-in), each separable, composed under the fast profile and refused by name under strict
+# numerics; the adaptive-dt RK3 CUDA graph (opt-in): off by default, its refusals, its composition with the
+# fast dycore; the strict WRF 4.6.1 seeds of 21 May 2024 (mp_zero_out writes WRF's MAX(x, 0.) words; its
+# WRF-exact row runs when GPUWM_WRF_EXACT=1); two-rank asynchronous health and CFL polling (on one card both
+# ranks share it; tools/battery/card_kit_files.txt carries it to the two-card run).
+tests/test_ensemble_neighbourhood_products_gpu.py
+tests/test_longstep_stormscale_gpu.py
+tests/test_rk3_graph_gpu.py
+tests/test_strict_wrf461_seeds_20240521.py
+tests/test_multicard_async_health_cfl_gpu.py
 
 # SHARD-2-BEGIN
 tests/test_gf_deep_cuda.py
@@ -1676,3 +1688,10 @@ tests/test_ntiedtke_post_run_parity.py
 tests/test_ntiedtke_prep_parity.py
 tests/test_ntiedtke_uscale_parity.py
 tests/test_ntiedtke_workspace.py
+# 3.0.14 fixes: a whole gfs_v17 start through build_start beside a glacier on both remap paths, and the binary64
+# TEMPO twin recording and reversing one warp of divergent real 60 km columns in its own process.
+tests/test_gfs_v17_start_glacier.py
+tests/test_ad_tempo_twin_build_arch.py
+# The binary32 TEMPO twin's build target under NVRTC 12 on compute capability 12.x (prevents a wrong reverse); the
+# conftest marks the whole file gpu (it reaches cupy), so a CPU leg collects none of it.
+tests/test_ad_tempo325_twin_compile_target.py

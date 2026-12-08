@@ -3564,3 +3564,31 @@ tests/test_experimental_switch_record.py
 # 3.0.13: doctor blocks on an unfetched geography tree; the tables a run stages itself are notes; the
 # sounding store's absence reaches gpuwm go and the run folder; the README's gpuwm-hex line.
 tests/test_first_run_gaps.py
+# After 3.0.13: test files 3.0.13 added on no list (run once beside the 3.0.13 gate at its final commit).
+# Their CPU rows run here; their card rows are on tools/battery/gpu_shard_files.txt.
+# Ensemble contract v3: manifest-driven family products, postage titles, sub-hourly frames, the launcher ABI
+# guard (prevents a family product the manifest names and the renderer does not draw).
+tests/test_ensemble_contract_gaps.py
+# NMEP and localized PMM (experimental, opt-in): the host half of the contract, its slugs and refusals.
+tests/test_ensemble_neighbourhood_products.py
+# A met_em without SOILHGT starts as real.exe starts it (prevents a refusal of a start WRF takes).
+tests/test_metem_optional_soilhgt.py
+# REFS members on Alaska, Hawaii and Puerto Rico (GDT 3.10 Mercator, the rrfs-ens-ak/-hi/-pr routes), and a REFS
+# member composed on its own through source-intermediate; the real-data row runs when GPUWM_REFS_FETCH_DIR names
+# a seven-lead member fetch.
+tests/test_rrfs_ens_domains.py
+tests/test_rrfs_ens_member_compose.py
+# Strict radiation holds the driver's RTHRATEN on dry theta (prevents a strict W that leaves WRF's word).
+tests/test_strict_radiation_driver_total.py
+# 3.0.14 fixes. The gfs_v17 start's land remap keeps glacier and non-glacier land apart and holds soil moisture at
+# porosity (prevents a land cell beside the ice starting at soil moisture 1.0); its card row is on the GPU list.
+tests/test_gfs_v17_start_glacier.py
+# The TEMPO derivative twin follows the stabilisation policy with the analytical switch set (prevents an
+# unregularized rain adjoint under GPUWM_AD_STABILIZE=1).
+tests/test_ad_tempo_twin_policy_cpu.py
+# The binary64 TEMPO twin's build target on compute capability 8.6 to 8.9 (prevents an illegal address at its
+# first record); its card row is on the GPU list.
+tests/test_ad_tempo_twin_build_arch.py
+# TempoPhase2 ad_mode: "full" (the default) unchanged, "damped" and "passthrough" opt-in through the constructor
+# keyword, each with its exact transpose (prevents a mode that changes the default derivative).
+tests/test_tempo_phase2_ad_mode.py

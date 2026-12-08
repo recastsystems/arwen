@@ -13,3 +13,4 @@ tests/test_ranked_located_refresh_gpu.py
 tests/test_ranked_live_dt_no_sync_gpu.py
 tests/test_seam_band_table_reuse_gpu.py
 tests/test_free_threading.py
+tests/test_multicard_async_health_cfl_gpu.py
