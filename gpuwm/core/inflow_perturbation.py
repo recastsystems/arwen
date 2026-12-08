@@ -229,6 +229,44 @@ def _edge_window(shape, face, width):
     return slice(ny - width, ny), slice(0, nx)
 
 
+#: ``inflow_add_coupled_theta``'s face numbering (kernels/lbc_nest.cu).
+FACE_INDEX = {"west": 0, "east": 1, "south": 2, "north": 3}
+
+
+def _cupy_itself():
+    """CuPy itself, or ``None`` where ``cupy`` is a host stand-in (the CPU tests)."""
+    import cupy as cp
+    return cp if getattr(cp, "__name__", "") == "cupy" else None
+
+
+def _real_cupy():
+    """CuPy for the device path, or ``None`` for the host form.
+
+    ``None`` where ``cupy`` is a host stand-in, and under strict numerics and
+    WRF-exact: the proof modes keep the host draw, the four separate reads
+    and the elementwise increment.
+    """
+    cp = _cupy_itself()
+    if cp is None:
+        return None
+    from gpuwm.wrf_exact import ENABLED
+    from gpuwm import numerics
+    if ENABLED or numerics.is_strict():
+        return None
+    return cp
+
+
+def _one_launch_operands(device, *arrays) -> bool:
+    """Whether the one-launch theta increment can index these arrays flat.
+
+    Every operand a C-contiguous float32 CuPy array; anything else (a
+    broadcast base mass, a host stand-in) takes the elementwise form.
+    """
+    return device is not None and all(
+        isinstance(a, device.ndarray) and a.dtype == device.float32
+        and a.flags.c_contiguous for a in arrays)
+
+
 def add_coupled_theta(fields, face: str, delta_theta, state, *,
                       spec_zone: int, relax_zone: int, source=None) -> None:
     """Add one face's Kelvin increment to the coupled theta value table.
@@ -246,7 +284,31 @@ def add_coupled_theta(fields, face: str, delta_theta, state, *,
     c1h = state.c1h if source is None else source.device("c1h")
     c2h = state.c2h if source is None else source.device("c2h")
     rows = slice(int(spec_zone), int(relax_zone))
-    delta = cp.asarray(np.ascontiguousarray(delta_theta, dtype=np.float32))
+    itself = _cupy_itself()
+    if itself is not None and isinstance(delta_theta, itself.ndarray):
+        delta = itself.ascontiguousarray(delta_theta, dtype=itself.float32)
+    else:
+        delta = cp.asarray(np.ascontiguousarray(delta_theta, dtype=np.float32))
+    device = _real_cupy()
+    if source is None and _one_launch_operands(
+            device, theta_value, mu_value, state.mub2d, c1h, c2h, delta):
+        # The same rounded operations in one launch: mass = mub + mu,
+        # ch = c1h*mass + c2h, theta += ch*delta, each rounded once.
+        from gpuwm.core import lbc_nest_units
+        ny, nx = (int(n) for n in state.mub2d.shape)
+        width = int(theta_value.shape[-1] if face in ("west", "east")
+                    else theta_value.shape[1])
+        nz = int(theta_value.shape[0])
+        along = ny if face in ("west", "east") else nx
+        count = nz * along * max(0, int(relax_zone) - int(spec_zone))
+        if count:
+            kernel = lbc_nest_units.get_kernel("inflow_add_coupled_theta")
+            kernel(((count + 255) // 256,), (256,), (
+                theta_value, mu_value, state.mub2d, c1h, c2h, delta,
+                np.int32(nz), np.int32(ny), np.int32(nx), np.int32(width),
+                np.int32(spec_zone), np.int32(relax_zone),
+                np.int32(FACE_INDEX[face])))
+        return
     if face in ("west", "east"):
         width = int(theta_value.shape[-1])
         if source is None:
@@ -306,6 +368,34 @@ class InflowPerturbation:
         #: run totals.  Read through :meth:`injection_receipt`.
         self.last_injection: dict[str, dict] = {}
         self.injection_totals: dict[str, dict] = {}
+        #: The refresh index and each face's expanded unit draw on the card
+        #: (float64, as drawn): a draw is held for a whole refresh bucket,
+        #: so it is drawn and uploaded once per bucket, not once per force.
+        self._unit_draws: tuple[int, dict] | None = None
+
+    def _scaled_delta(self, face: str, refresh: int, theta_max: float,
+                      n_levels: int):
+        """``(theta_max * unit).astype(float32)``, zero above ``n_levels``, on the card.
+
+        The host form's words: the float64 product of the same draw, rounded
+        to float32 once.
+        """
+        import cupy as cp
+
+        held = getattr(self, "_unit_draws", None)
+        if held is None or held[0] != refresh:
+            held = self._unit_draws = (refresh, {})
+        unit = held[1].get(face)
+        if unit is None:
+            pattern = draw_unit_pattern(
+                self.seed, self.grid_id, face, refresh,
+                self.nz, self._n_blocks[face])
+            unit = held[1][face] = cp.asarray(np.ascontiguousarray(
+                expand_blocks(pattern, self._face_length[face]),
+                dtype=np.float64))
+        delta = (cp.float64(theta_max) * unit).astype(cp.float32)
+        delta[n_levels:, :] = cp.float32(0.0)
+        return delta
 
     # -- deterministic per-force ingredients --------------------------------
 
@@ -359,11 +449,23 @@ class InflowPerturbation:
                 means[face] = sign * float(edge[levels].mean(dtype=cp.float64))
             return means
         u, v = state.u, state.v
+        if _real_cupy() is None or not isinstance(u, cp.ndarray):
+            return {
+                "west": float(u[levels, :, 0].mean(dtype=cp.float64)),
+                "east": -float(u[levels, :, -1].mean(dtype=cp.float64)),
+                "south": float(v[levels, 0, :].mean(dtype=cp.float64)),
+                "north": -float(v[levels, -1, :].mean(dtype=cp.float64)),
+            }
+        # The same four float64 reductions, read back in one transfer.
+        means = cp.stack((u[levels, :, 0].mean(dtype=cp.float64),
+                          u[levels, :, -1].mean(dtype=cp.float64),
+                          v[levels, 0, :].mean(dtype=cp.float64),
+                          v[levels, -1, :].mean(dtype=cp.float64))).get()
         return {
-            "west": float(u[levels, :, 0].mean(dtype=cp.float64)),
-            "east": -float(u[levels, :, -1].mean(dtype=cp.float64)),
-            "south": float(v[levels, 0, :].mean(dtype=cp.float64)),
-            "north": -float(v[levels, -1, :].mean(dtype=cp.float64)),
+            "west": float(means[0]),
+            "east": -float(means[1]),
+            "south": float(means[2]),
+            "north": -float(means[3]),
         }
 
     def _refresh_for(self, parent) -> int:
@@ -518,12 +620,15 @@ class InflowPerturbation:
                 n_levels=n_levels, refresh=refresh)
             if theta_max == 0.0:
                 continue
-            pattern = draw_unit_pattern(
-                self.seed, self.grid_id, face, refresh,
-                self.nz, self._n_blocks[face])
-            delta = expand_blocks(pattern, self._face_length[face])
-            delta = (theta_max * delta).astype(np.float32)
-            delta[n_levels:, :] = np.float32(0.0)
+            if child_source is None and _real_cupy() is not None:
+                delta = self._scaled_delta(face, refresh, theta_max, n_levels)
+            else:
+                pattern = draw_unit_pattern(
+                    self.seed, self.grid_id, face, refresh,
+                    self.nz, self._n_blocks[face])
+                delta = expand_blocks(pattern, self._face_length[face])
+                delta = (theta_max * delta).astype(np.float32)
+                delta[n_levels:, :] = np.float32(0.0)
             add_coupled_theta(
                 fields, face, delta, node.state,
                 spec_zone=int(run.spec_zone),
@@ -556,7 +661,7 @@ def build_inflow_perturbation(child_node):
 
 
 __all__ = [
-    "BLOCK_CELLS", "ECKERT", "FACE_CODES", "PARENT_PBL_REFUSAL_MARKER",
+    "BLOCK_CELLS", "ECKERT", "FACE_CODES", "FACE_INDEX", "PARENT_PBL_REFUSAL_MARKER",
     "REFRESH_SECONDS", "VERTICAL_FRACTION", "InflowPerturbation",
     "add_coupled_theta", "build_inflow_perturbation", "draw_unit_pattern",
     "expand_blocks", "face_amplitude", "parent_pbl_refusal",

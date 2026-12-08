@@ -243,6 +243,14 @@ def work_folder(workdir=None) -> pathlib.Path:
     return work
 
 
+def reference_environment(environ=None) -> dict:
+    """The environment of the reference process: this one, with the fast numerics defaults off (``_reference``)."""
+    from gpuwm.core import regional_speed
+    env = dict(os.environ if environ is None else environ)
+    env[regional_speed.FAST_DEFAULTS_ENV] = "0"
+    return env
+
+
 def _reference(python, args, log):
     """Run reference.py under ``python`` in a fresh process.
 
@@ -250,6 +258,16 @@ def _reference(python, args, log):
     with gpuwm.ad never imported there).  With another interpreter (a released
     wheel's environment), PYTHONPATH is dropped so that environment's own gpuwm
     is the one that runs.
+
+    The reference process runs the arithmetic the adjoint differentiates: the
+    fast numerics defaults of 3.0.13 (``regional_speed.FAST_DEFAULT_ENVS``) are
+    turned off in it with ``GPUWM_FAST_DEFAULTS=0``.  The recording process
+    keeps the ordinary kernels without a word while the adjoint is attached
+    (``regional_speed.fast_default_holds``); a reference that took the fast
+    forms would differ from it in G1 by the fast forms' rounding (about 335,000
+    bytes on storm32-radstep) and its finite differences in G3 would be of
+    another forward than the gradient's.  A released wheel without the
+    defaults (3.0.12 and before) reads nothing of the variable.
     """
     try:   # the reference process needs the card memory this process's pool holds
         import gc
@@ -260,7 +278,7 @@ def _reference(python, args, log):
     except ImportError:  # pragma: no cover
         pass
     script = pathlib.Path(__file__).with_name("reference.py")
-    env = dict(os.environ)
+    env = reference_environment()
     if os.path.abspath(python) != os.path.abspath(sys.executable):
         env.pop("PYTHONPATH", None)
     cmd = [python, str(script), *args]

@@ -328,8 +328,10 @@ def test_one_card_ledger_drains_as_before(monkeypatch):
 
     monkeypatch.setattr(health_ledger.HealthLedger, "_drain_own", drain_own)
     exp, model = _model(False)
+    current = []
 
     def step(state, cfg, **kwargs):
+        current.append(cp.cuda.get_current_stream())
         dycore.step(state, cfg, **kwargs)
         assert health_ledger.read_status(
             cp.zeros(1, dtype=cp.uint32), site="test-scheme",
@@ -338,8 +340,13 @@ def test_one_card_ledger_drains_as_before(monkeypatch):
     execute_experiment(model, steppers={1: step}, experiment=exp,
                        pool_trim_per_period=False)
     assert drains and all(no_children for no_children, _s in drains)
-    # The first drain picks the stream current at the time, as before.
-    assert drains[0][1] is None
+    # The one-card ledger is never pinned to a stream of its own: it reads on
+    # the stream current in the executor's thread.  Since steady steps poll
+    # asynchronously (b99f38ce7b), the first poll takes that stream before the
+    # first drain, so the first drain sees either no stream yet or exactly the
+    # executor's current stream, never a rank's non-blocking compute stream.
+    first = drains[0][1]
+    assert first is None or first.ptr == current[0].ptr, (first, current[0])
 
 
 def test_close_raises_an_undrained_rank_flag_after_releasing_the_ranks(monkeypatch):

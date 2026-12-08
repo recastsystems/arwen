@@ -1019,6 +1019,11 @@ def build_parser(*, render_only: bool = False, preset_only: bool = False,
     return parser
 
 
+#: The commands that run a forecast, whose door checks the experimental switches
+#: (:func:`gpuwm.core.regional_speed.door`).
+FORECAST_COMMANDS = frozenset(("go", "ensemble", "run", "sim", "resume", "branch"))
+
+
 def main(argv: list[str] | None = None) -> int:
     """The `gpuwm` front door: parse one command line, dispatch, exit.
 
@@ -1073,6 +1078,11 @@ def main(argv: list[str] | None = None) -> int:
 
 
 def _dispatch_argv(argv: list[str] | None = None) -> int:
+    # Every `gpuwm` command is one of ArWen's own doors: the fast defaults apply in this process
+    # (gpuwm.core.regional_speed.arwen_door_scope; a program importing the engine's physics directly
+    # keeps 3.0.12's arithmetic unless it asks).
+    from gpuwm.core import regional_speed as _regional_speed
+    _regional_speed.arwen_door_scope()
     from gpuwm.table_assets import MissingTableAssets, TableAssetError
     tokens = _rewrite_version_alias(
         list(sys.argv[1:] if argv is None else argv))
@@ -1303,6 +1313,13 @@ def _dispatch_argv(argv: list[str] | None = None) -> int:
         from gpuwm.ensemble.calibration_admission import refuse_public_arguments
         refuse_public_arguments(args)
         announce(f"gpuwm {args.command}")
+        # The experimental switches, at the door of every command that runs a forecast and before
+        # anything is fetched, prepared or written: under strict numerics a switch that is on is
+        # refused in one sentence (it used to reach the forecast stage of `gpuwm go` and end there
+        # as a traceback, leaving a partial run folder); otherwise the switches on are said once.
+        if args.command in FORECAST_COMMANDS:
+            from gpuwm.core import regional_speed
+            regional_speed.door()
         # THE front-door capability preflight, for every subcommand, in
         # one place.  After argparse (so `--help` is never refused) and
         # before dispatch (so nothing has fetched, spawned or allocated

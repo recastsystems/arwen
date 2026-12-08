@@ -4310,6 +4310,11 @@ fn install_rayon_worker_stack() {
 }
 
 fn main() -> ExitCode {
+    let mut probe_args = std::env::args().skip(1);
+    if probe_args.next().as_deref() == Some("--abi-version") && probe_args.next().is_none() {
+        println!("{}", cli_contracts::LAUNCHER_ABI_VERSION);
+        return ExitCode::SUCCESS;
+    }
     install_rayon_worker_stack();
     if std::env::args().any(|arg| arg == "--cf") {
         return rw_wrfbatch::cf_render::main();

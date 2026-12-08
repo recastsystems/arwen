@@ -61,7 +61,8 @@ def _run_all(monkeypatch, fast):
     if fast:
         monkeypatch.setenv(rrtmg_fast.ENV, "1")
     else:
-        monkeypatch.delenv(rrtmg_fast.ENV, raising=False)
+        # The ordinary module: since 3.0.13 the fast form is the fast-numerics default, so it is turned off by name.
+        monkeypatch.setenv(rrtmg_fast.ENV, "0")
     res = {}
     for key, cs in _deck_groups().items():
         res[key] = _host(_run_batched(cs, _group_inputs(cs, rep=37)))
@@ -122,3 +123,36 @@ def test_fast_shortwave_stays_close_to_the_ordinary_engine(monkeypatch, route):
         for k in OUT_KEYS:
             assert np.array_equal(back[key][k].view(np.uint8), ordinary[key][k].view(np.uint8)), (
                 f"{k}: the default call after a fast one is not the ordinary result")
+
+
+def test_a_subclass_serving_its_own_module_writes_the_ordinary_words_under_the_default(monkeypatch):
+    """THE BREAKAGE THIS PREVENTS (3.0.13 cut, 8 Dec 2026): published gpuwm-hex 0.7.5's MPAS shortwave subclasses
+    CudaSW and serves its own module through its own ``_k``.  With GPUWM_RRTMG_FAST the fast-numerics default, the
+    fused branch asked that module for ``rsw_spcvmc_fused_b``, which it does not carry: CUDA_ERROR_NOT_FOUND at the
+    first sunlit shortwave call.  Inside ArWen's doors with the default on, such a subclass now keeps the ordinary
+    solver pair and writes, word for word, what the engine writes with GPUWM_RRTMG_FAST=0."""
+    import test_rrtmg_sw_cuda as base
+    from test_rrtmg_sw_oracle import tables
+    from gpuwm import numerics
+    from gpuwm.core import rrtmg_sw
+
+    class OwnModule(rrtmg_sw.CudaSW):
+        def _k(self, name):
+            cp.cuda.get_current_stream().wait_event(self._tables_ready)
+            return self.module.get_function(name)
+
+    ordinary = _run_all(monkeypatch, fast=False)
+    monkeypatch.setattr(base, "_cuda", OwnModule(tables()))
+    monkeypatch.setattr(numerics, "_mode", None)
+    monkeypatch.setenv("GPUWM_NUMERICS", "fast")
+    for name in (rrtmg_fast.ENV, "GPUWM_FWD_SPEED", "GPUWM_FWD_SPEED_ALL", "GPUWM_WRF_EXACT"):
+        monkeypatch.delenv(name, raising=False)
+    monkeypatch.setenv("GPUWM_FAST_DEFAULTS", "1")  # inside one of ArWen's doors: the default is on
+    assert rrtmg_fast.enabled()
+    # The deck reaches the fused branch (the one that stopped the subclass) on this card.
+    assert any(rrtmg_fast.sw_fused_fits(base._flag_key(cs[0])[5]) for cs in _deck_groups().values())
+    for key, cs in _deck_groups().items():
+        got = _host(_run_batched(cs, _group_inputs(cs, rep=37)))
+        for k in OUT_KEYS:
+            assert np.array_equal(got[k].view(np.uint8), ordinary[key][k].view(np.uint8)), (
+                f"{key}/{k}: the subclass with its own module did not write the ordinary words")

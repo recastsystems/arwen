@@ -2671,6 +2671,16 @@ def test_the_compose_registry_covers_every_registered_composition_source():
         "rrfs-ens": "no staged member+companion bytes; the row recipe "
                     "hands one supplement role and this composition binds "
                     "two",
+        # 3.0.13: the same member+companion contract on the Alaska (polar stereographic),
+        # Hawaii and Puerto Rico (Mercator) grids. Their check compared the Rust compose with
+        # an independent ecCodes+pyproj decode at points (check-engine-refs-domains); the
+        # Python engine does not decode either grid family, so there is no two-engine golden.
+        "rrfs-ens-ak": "no staged member+companion bytes; polar stereographic, "
+                       "read by the Rust engine only",
+        "rrfs-ens-hi": "no staged member+companion bytes; Mercator, read by the "
+                       "Rust engine only",
+        "rrfs-ens-pr": "no staged member+companion bytes; Mercator, read by the "
+                       "Rust engine only",
         # Registered for 3.0.0 (27daec6b33 and the hurricane line's
         # ba5f12d375) with no compose golden: the staging tree holds no
         # bytes of theirs (no gem-*, gfs or hafs directory beside the ones

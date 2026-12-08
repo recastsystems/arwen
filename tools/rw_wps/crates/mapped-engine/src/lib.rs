@@ -28,6 +28,7 @@ pub mod grib;
 pub mod grib1;
 pub mod join;
 pub mod lambert;
+pub mod mercator;
 pub mod polar;
 pub mod model;
 pub mod ncdf;

@@ -24,7 +24,9 @@ from gpuwm.source_authorities import (packaged_authority_sha256,
                                       packaged_member_grammar_sha256,
                                       packaged_profile_ids)
 from gpuwm.source_coverage import (COVERAGE_WINDOW_TYPES, CoverageWindow,
-                                   LambertGridWindow, RegularLatLonWindow)
+                                   LambertGridWindow, MercatorWindow,
+                                   PolarStereographicWindow,
+                                   RegularLatLonWindow)
 from gpuwm.source_cycles import CycleGrid
 from gpuwm.source_availability import ArchiveWindow
 from gpuwm import fetch_endpoints
@@ -593,6 +595,20 @@ _CONUS_3KM_LAMBERT = LambertGridWindow(
     nx=1799, ny=1059,
     lat1=21.138123, lon1=-122.719528,
     dx_m=3000.0, truelat1=38.5, truelat2=38.5, stand_lon=-97.5)
+
+#: RRFS v1's three further domains, each read from Section 3 of the real
+#: 2026-12-07 00Z prslev f000 file (deterministic and member alike):
+#: Alaska GDT 3.20 1649 x 1105 at 2976 m, true at 60N, LoV 210E, first point
+#: 40.53N 181.429E; Hawaii GDT 3.10 321 x 225 at 2500 m true at 20N, first
+#: point 18.072699N 198.474999E; Puerto Rico GDT 3.10 544 x 310 at 2500 m
+#: true at 20N, first point 15.0N 284.5E.
+_RRFS_AK_3KM_POLAR = PolarStereographicWindow(
+    nx=1649, ny=1105, lat1=40.53, lon1=181.429, dx_m=2976.0, lad=60.0,
+    lov=210.0)
+_RRFS_HI_2P5KM_MERCATOR = MercatorWindow(
+    nx=321, ny=225, lat1=18.072699, lon1=198.474999, dx_m=2500.0, lad=20.0)
+_RRFS_PR_2P5KM_MERCATOR = MercatorWindow(
+    nx=544, ny=310, lat1=15.0, lon1=284.5, dx_m=2500.0, lad=20.0)
 
 #: AWIPS grid 221, RAP's awip32 product: 32 km Lambert over North America.
 #: Measured from the real f00 bytes (gauntlet staging, rap/facts.md:
@@ -2520,6 +2536,150 @@ _ADAPTERS = (
             "fields came from the member and which from the companion. "
             "Ensemble statistics remain the separate REFS source and cannot "
             "substitute for a member."
+        ),
+    ),
+    _adapter(
+        "rrfs-ens-ak",
+        ensemble_source="rrfs-ens-ak",
+        archives=(_RRFS_ENS_ARCHIVE,),
+        name="RRFS ensemble, Alaska (public member subset)",
+        aliases=("rrfsens-ak", "refs-ak"),
+        kind=SourceKind.ENSEMBLE_MEMBERS,
+        file_family="GRIB2",
+        decoder=(
+            "packaged RRFS member-with-companion profile + "
+            "vendored rusty-weather GRIB2 bridges"
+        ),
+        default_product="prslevnomads+2dfldnomads/member",
+        required_products=("prslevnomads", "2dfldnomads", "prslev", "2dfld"),
+        max_hour=60,
+        upstream_ingest="declarative_mapping_v1_over_packaged_profile",
+        status=AdapterStatus.RUNNABLE_NOT_CERTIFIED,
+        field_mapping="packaged-rw-wps-rrfs-ens-member-companion-ak-grib2-v1",
+        level_mapping="28-pressure-level-to-explicit-wrf-eta-v2",
+        cadence_mapping="uniform-hourly-forecast-series-v1",
+        stock_wrf_gate="live-unchanged-stock-wrf-gate-pending",
+        runnable=True,
+        runner="mapped_composition_v1",
+        packaged_profile="rrfs-ens-ak-member-companion-grib2-v1",
+        member_set="rrfs-ops-subset-ak-grib2-members-v1",
+        forcing_interval_seconds=3600.0,
+        coverage=_RRFS_AK_3KM_POLAR,
+        composition=(
+            "Initialize from one verified member's prslevnomads+2dfldnomads "
+            "pair together with its declared companion, the RRFS "
+            "deterministic prslev+2dfld pair of the same cycle and valid "
+            "time. The member column stops at 250 hPa and publishes no "
+            "soil temperature, soil moisture, skin temperature or land "
+            "mask, so without the companion there is no soil state and "
+            "the model top sits above the data; such a member is refused. "
+            "No automatic top lowering."
+        ),
+        notes=(
+            "The same five public member trajectories, m001 through m005, on "
+            "RRFS v1's 3 km polar-stereographic Alaska grid (1649 x 1105, true at 60N, LoV 210E): the files NOAA posts beside the "
+            "CONUS ones in rrfsens.YYYYMMDD/CC/mNNN (prslevnomads and "
+            "2dfldnomads .3km.fFFF.ak), with the record lists of "
+            "the CONUS files (measured on the 2026-12-07 00Z indexes). The "
+            "declared companion is the deterministic RRFS prslev and 2dfld "
+            "pair of the same domain, cycle and lead. Archive from the "
+            "2026-09-09 12Z cycle, as CONUS."
+        ),
+    ),
+    _adapter(
+        "rrfs-ens-hi",
+        ensemble_source="rrfs-ens-hi",
+        archives=(_RRFS_ENS_ARCHIVE,),
+        name="RRFS ensemble, Hawaii (public member subset)",
+        aliases=("rrfsens-hi", "refs-hi"),
+        kind=SourceKind.ENSEMBLE_MEMBERS,
+        file_family="GRIB2",
+        decoder=(
+            "packaged RRFS member-with-companion profile + "
+            "vendored rusty-weather GRIB2 bridges"
+        ),
+        default_product="prslevnomads+2dfldnomads/member",
+        required_products=("prslevnomads", "2dfldnomads", "prslev", "2dfld"),
+        max_hour=60,
+        upstream_ingest="declarative_mapping_v1_over_packaged_profile",
+        status=AdapterStatus.RUNNABLE_NOT_CERTIFIED,
+        field_mapping="packaged-rw-wps-rrfs-ens-member-companion-hi-grib2-v1",
+        level_mapping="28-pressure-level-to-explicit-wrf-eta-v2",
+        cadence_mapping="uniform-hourly-forecast-series-v1",
+        stock_wrf_gate="live-unchanged-stock-wrf-gate-pending",
+        runnable=True,
+        runner="mapped_composition_v1",
+        packaged_profile="rrfs-ens-hi-member-companion-grib2-v1",
+        member_set="rrfs-ops-subset-hi-grib2-members-v1",
+        forcing_interval_seconds=3600.0,
+        coverage=_RRFS_HI_2P5KM_MERCATOR,
+        composition=(
+            "Initialize from one verified member's prslevnomads+2dfldnomads "
+            "pair together with its declared companion, the RRFS "
+            "deterministic prslev+2dfld pair of the same cycle and valid "
+            "time. The member column stops at 250 hPa and publishes no "
+            "soil temperature, soil moisture, skin temperature or land "
+            "mask, so without the companion there is no soil state and "
+            "the model top sits above the data; such a member is refused. "
+            "No automatic top lowering."
+        ),
+        notes=(
+            "The same five public member trajectories, m001 through m005, on "
+            "RRFS v1's 2.5 km Mercator Hawaii grid (321 x 225, true at 20N): the files NOAA posts beside the "
+            "CONUS ones in rrfsens.YYYYMMDD/CC/mNNN (prslevnomads and "
+            "2dfldnomads .2p5km.fFFF.hi), with the record lists of "
+            "the CONUS files (measured on the 2026-12-07 00Z indexes). The "
+            "declared companion is the deterministic RRFS prslev and 2dfld "
+            "pair of the same domain, cycle and lead. Archive from the "
+            "2026-09-09 12Z cycle, as CONUS."
+        ),
+    ),
+    _adapter(
+        "rrfs-ens-pr",
+        ensemble_source="rrfs-ens-pr",
+        archives=(_RRFS_ENS_ARCHIVE,),
+        name="RRFS ensemble, Puerto Rico (public member subset)",
+        aliases=("rrfsens-pr", "refs-pr"),
+        kind=SourceKind.ENSEMBLE_MEMBERS,
+        file_family="GRIB2",
+        decoder=(
+            "packaged RRFS member-with-companion profile + "
+            "vendored rusty-weather GRIB2 bridges"
+        ),
+        default_product="prslevnomads+2dfldnomads/member",
+        required_products=("prslevnomads", "2dfldnomads", "prslev", "2dfld"),
+        max_hour=60,
+        upstream_ingest="declarative_mapping_v1_over_packaged_profile",
+        status=AdapterStatus.RUNNABLE_NOT_CERTIFIED,
+        field_mapping="packaged-rw-wps-rrfs-ens-member-companion-pr-grib2-v1",
+        level_mapping="28-pressure-level-to-explicit-wrf-eta-v2",
+        cadence_mapping="uniform-hourly-forecast-series-v1",
+        stock_wrf_gate="live-unchanged-stock-wrf-gate-pending",
+        runnable=True,
+        runner="mapped_composition_v1",
+        packaged_profile="rrfs-ens-pr-member-companion-grib2-v1",
+        member_set="rrfs-ops-subset-pr-grib2-members-v1",
+        forcing_interval_seconds=3600.0,
+        coverage=_RRFS_PR_2P5KM_MERCATOR,
+        composition=(
+            "Initialize from one verified member's prslevnomads+2dfldnomads "
+            "pair together with its declared companion, the RRFS "
+            "deterministic prslev+2dfld pair of the same cycle and valid "
+            "time. The member column stops at 250 hPa and publishes no "
+            "soil temperature, soil moisture, skin temperature or land "
+            "mask, so without the companion there is no soil state and "
+            "the model top sits above the data; such a member is refused. "
+            "No automatic top lowering."
+        ),
+        notes=(
+            "The same five public member trajectories, m001 through m005, on "
+            "RRFS v1's 2.5 km Mercator Puerto Rico grid (544 x 310, true at 20N): the files NOAA posts beside the "
+            "CONUS ones in rrfsens.YYYYMMDD/CC/mNNN (prslevnomads and "
+            "2dfldnomads .2p5km.fFFF.pr), with the record lists of "
+            "the CONUS files (measured on the 2026-12-07 00Z indexes). The "
+            "declared companion is the deterministic RRFS prslev and 2dfld "
+            "pair of the same domain, cycle and lead. Archive from the "
+            "2026-09-09 12Z cycle, as CONUS."
         ),
     ),
     _adapter(

@@ -41,8 +41,9 @@ the forecast; the job lets the child's own children break away, so anything
 the forecast starts on purpose keeps its own lifetime.  Ctrl+C reaches both
 processes on one console; the child owns the interruption and this process
 only waits.  ``PYTHON_GIL`` is never set for the user's whole environment:
-every Python built with the lock refuses to start when it sees
-``PYTHON_GIL=0`` ("Disabling the GIL is not supported by this build").
+every Python 3.13 or later built with the lock refuses to start when it sees
+``PYTHON_GIL=0`` ("Disabling the GIL is not supported by this build"); 3.11
+and 3.12 ignore it.
 
 Nothing here changes arithmetic: the same kernels run in the same order on
 each card's streams, and cards still order against each other only through

@@ -102,6 +102,12 @@ def test_final_nvrtc_option_retains_subnormals(name, monkeypatch, tmp_path):
     # that has already compiled these urban units.
     from gpuwm import kernel_plan
     monkeypatch.setattr(kernel_plan, "_flight", {})
+    # A warmed kernel plan earlier in the process also installs the
+    # first-run pack's loader (gpuwm.kernel_aot) over CuPy's compile entry
+    # points; it hands the pack's prebuilt image back without calling NVRTC,
+    # so the capture below saw nothing in the shared R6 process although
+    # the file passed alone.  The loader reads GPUWM_AOT on every request.
+    monkeypatch.setenv("GPUWM_AOT", "off")
     seen = []
     original = cp.cuda.nvrtc.compileProgram
 

@@ -6185,6 +6185,8 @@ def _run_experiment(exp: ExperimentConfig, data: CaseDataConfig, outdir, *,
     runs the extracted prepare/integrate pipeline with every input and
     policy drawn from the config pair.
     """
+    from gpuwm.core.storm_scale_fast import validate_experiment_door
+    validate_experiment_door(exp)
     from gpuwm.experiment import _bind_physics_params
     exp = _bind_physics_params(exp, "gpuwm.runtime.run_experiment")
     if restart is not None:

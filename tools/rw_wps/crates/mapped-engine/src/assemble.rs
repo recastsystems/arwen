@@ -1236,6 +1236,12 @@ pub fn rotate_grid_relative_winds(
                 .as_ref()
                 .expect("a polar declaration carries parameters");
             crate::polar::declared_grid_rotation_within(parameters, rows, columns)
+        } else if declaration.is_mercator() {
+            let parameters = declaration
+                .parameters
+                .as_ref()
+                .expect("a mercator declaration carries parameters");
+            crate::mercator::declared_grid_rotation_within(parameters, rows, columns)
         } else if let Some(parameters) = &declaration.parameters {
             crate::lambert::declared_grid_rotation_within(parameters, rows, columns)
         } else {

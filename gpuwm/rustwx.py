@@ -2119,6 +2119,17 @@ def find_ensemble_product_renderer(renderer: Path | None = None) -> Path | None:
     return renderer
 
 
+def _sibling_refusal(result) -> None:
+    """Raise the launcher's own one-line refusal when rw_ensbatch stopped on its sibling rw_wrfbatch.
+
+    Breakage it prevents: a mismatched pair was refused as "lacks the Rust CPU ensemble reduction
+    contract; build rw_ensbatch", which names neither binary that differs."""
+    if result.returncode:
+        line = next((text.strip() for text in (result.stderr or "").splitlines() if text.strip()), "")
+        if "sibling rw_wrfbatch" in line:
+            raise RuntimeError(line)
+
+
 def require_ensemble_diagnostic_reducer(renderer: Path | None = None) -> Path:
     """Refuse an older native artifact before any member forecasts begin."""
     renderer = find_ensemble_product_renderer(renderer)
@@ -2128,6 +2139,7 @@ def require_ensemble_diagnostic_reducer(renderer: Path | None = None) -> Path:
     environment["CUDA_VISIBLE_DEVICES"] = ""
     result = subprocess.run([str(renderer), "--ensemble-diagnostic-reduce-abi"],
         capture_output=True, text=True, timeout=_PROBE_TIMEOUT_S, env=environment)
+    _sibling_refusal(result)
     if result.returncode or result.stdout.strip() != CPU_ENSEMBLE_REDUCTION_ABI:
         raise RuntimeError("the native artifact lacks the Rust CPU ensemble reduction contract; "
             "build rw_ensbatch from this source tree before starting the forecast")
@@ -2185,6 +2197,7 @@ def run_ensemble_product_renderer(renderer: Path, product_frame: Path, *,
     probe = subprocess.run([str(renderer), "--ensemble-products-abi"],
                            capture_output=True, text=True, timeout=_PROBE_TIMEOUT_S,
                            env=renderer_env())
+    _sibling_refusal(probe)
     advertised = probe.stdout.strip().split("\t")
     required = RESIDENT_ENSEMBLE_ABI.split("\t")
     # S2S renderers add window/projection capabilities to this same contract.
@@ -2192,6 +2205,9 @@ def run_ensemble_product_renderer(renderer: Path, product_frame: Path, *,
     if (probe.returncode or advertised[0] != required[0]
             or not set(required[1:]).issubset(advertised[1:])):
         raise RuntimeError("the Rust renderer lacks the resident ensemble product contract; build rw_ensbatch from this source tree")
+    lacking = [kind for kind in ("nmep", "lpmm") if kind in products and kind not in advertised[1:]]
+    if lacking:
+        raise RuntimeError(f"the Rust renderer has no {'/'.join(lacking)} ensemble maps; build rw_ensbatch from this source tree")
     command = [str(renderer), "--ensemble-products", str(product_frame),
                "--out-dir", str(out_dir), "--domain", str(domain),
                "--width", str(width), "--height", str(height),

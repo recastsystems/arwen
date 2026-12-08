@@ -648,3 +648,10 @@ cpu  tools/rw_wps  wrf-surface  3
 # The generator of gpuwm.ad's tangent-linear and adjoint kernels (a developer
 # and CI tool, never shipped): refusals, provenance banner, golden files.
 cpu  tools/ad/cuda-ad-gen  cuda-ad-gen  15
+
+# ------------------------------------------------------ tools/rw_icechunk
+# The Icechunk native history writer (--output-format icechunk).  A NetCDF-4
+# history stores NC_CHAR as a one-byte HDF5 string; refusing that type stopped
+# every gpuwm-hex frame (NETCDF4_CLASSIC, xtime).  Floor is its first green
+# run, 3.0.12: 2 unit tests on a NETCDF4_CLASSIC fixture.
+cpu  tools/rw_icechunk  rw-icechunk  2

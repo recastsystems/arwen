@@ -415,6 +415,7 @@ enum SourceGeometry {
     },
     Lambert(crate::lambert::LambertGrid),
     Polar(crate::polar::PolarGrid),
+    Mercator(crate::mercator::MercatorGrid),
 }
 
 impl SourceGeometry {
@@ -465,8 +466,10 @@ impl SourceGeometry {
                     dlon: declared.dlon_deg,
                 })
             }
-            Some(family @ (crate::model::GRID_FAMILY_LAMBERT | crate::model::GRID_FAMILY_POLAR)) => {
+            Some(family @ (crate::model::GRID_FAMILY_LAMBERT | crate::model::GRID_FAMILY_POLAR
+                | crate::model::GRID_FAMILY_MERCATOR)) => {
                 let polar = family == crate::model::GRID_FAMILY_POLAR;
+                let mercator = family == crate::model::GRID_FAMILY_MERCATOR;
                 let declared = crate::model::LambertParameters {
                     latin1: number("latin1")?,
                     latin2: number("latin2")?,
@@ -482,6 +485,8 @@ impl SourceGeometry {
                 };
                 Ok(if polar {
                     Self::Polar(crate::polar::PolarGrid::from_declaration(&declared))
+                } else if mercator {
+                    Self::Mercator(crate::mercator::MercatorGrid::from_declaration(&declared))
                 } else {
                     Self::Lambert(crate::lambert::LambertGrid::from_declaration(&declared))
                 })
@@ -528,6 +533,10 @@ impl SourceGeometry {
                 (y - 1.0, x - 1.0)
             }
             Self::Polar(grid) => {
+                let (x, y) = grid.latlon_to_ij(latitude, longitude);
+                (y - 1.0, x - 1.0)
+            }
+            Self::Mercator(grid) => {
                 let (x, y) = grid.latlon_to_ij(latitude, longitude);
                 (y - 1.0, x - 1.0)
             }

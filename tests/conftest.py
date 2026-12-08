@@ -32,6 +32,10 @@ import re
 # column oracles grade units word for word against WRF, so the battery names strict before gpuwm loads;
 # tests of the fast default select it themselves (tests/test_numerics_default.py).
 os.environ["GPUWM_NUMERICS"] = "strict"
+# The battery runs the engine as ArWen's own doors run it: a test that selects fast numerics gets the fast
+# defaults (gpuwm.core.regional_speed.arwen_door_scope), as every test did before the defaults were scoped to
+# those doors.  tests/test_fast_defaults_scope.py holds the other side: a process outside them runs none.
+os.environ.setdefault("GPUWM_FAST_DEFAULTS", "1")
 
 import pytest
 

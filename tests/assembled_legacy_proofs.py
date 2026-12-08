@@ -3,7 +3,7 @@ import hashlib
 import json
 from pathlib import Path
 
-SOURCE_EXTENSION_SHA = '0737f4dd0a456943085b53c465be0b55987e0e359d85ec8e48f2cb4041619818'
+SOURCE_EXTENSION_SHA = 'fca5ea042f7df46a1982ad8666de9226098f4956b949086aab83bc35ced229bb'
 DIFFUSION_CACHE_EXTENSION_SHA = "7c25859ca56cc0bece13349224df0e20d4633ba01829bf8fafda2c4cbece6400"
 
 PROOF_SHAS = {
@@ -238,7 +238,29 @@ def _source_extension(root, name, before, after, schema=None):
         # 750c3e08c1, zero differing words in all three families on an RTX 5070 Ti (sm_120), CuPy 14.2.0, NVRTC
         # 13.4, GPUWM_NUMERICS=strict; the base replay reproduced every artifact recorded at b3422e3269 byte for
         # byte; no pin changes. Previously f55240432e.
-        assert replay["base"] == "b3422e32696359efdd1262a905e84371222e756f"
+        # Re-measured for 3.0.13 (6 Dec 2026; the three folds moved dycore.py: the lateral relaxation in one
+        # pass, the GPUWM_DYCORE_FAST_SLOW route): base 8eddce5dfd (the frozen 3.0.12 commit, whose dycore.py is
+        # the previous seal's after-pin) against 2e89766984, zero differing words in all three families on an
+        # RTX 5070 Ti (sm_120), CuPy 14.2.0, NVRTC 13.4, GPUWM_NUMERICS=strict; the driver artifacts are the
+        # previous seal's bytes; no pin changes. Previously b3422e3269.
+        # Re-measured after rebuilding opt-in GPUWM_RK3_GRAPH in dycore.py: base 37efef6d67 (whose dycore.py
+        # is the previous seal's after-pin) against 1c35277f4a, zero differing words in all three families on
+        # an RTX 5090 (sm_120), CuPy 14.2.0, NVRTC 13.4, GPUWM_NUMERICS=strict; no pin changes.
+        # Re-measured for 3.0.13 after the multi-card CFL reads and the RK3 graph merged into dycore.py
+        # (7 Dec 2026): base 2c146f5f3d (whose dycore.py is the previous seal's after-pin) against d99bcb728c,
+        # zero differing words in all three families on an RTX 5090 (sm_120), CuPy 14.2.0, NVRTC 13.4,
+        # GPUWM_NUMERICS=strict; no pin changes. Previously 37efef6d67.
+        # Re-measured for 3.0.13 after the storm-scale long-step switches merged into dycore.py (7 Dec 2026): base
+        # 26dc69ddbd (whose dycore.py is the previous seal's after-pin) against 143cc666e0, zero differing words in all
+        # three families on an RTX 5090 (sm_120), CuPy 14.2.0, NVRTC 13.4, GPUWM_NUMERICS=strict; no pin changes.
+        # Previously 2c146f5f3d.
+        # Re-measured for 3.0.13 after the strict classic Thompson FMA powf header joined the loader's extra-header
+        # table (b64262be94; thompson_classic only, so the smag2d, diff_opt1 and acoustic sources are unchanged)
+        # (8 Dec 2026): base 143cc666e0 (whose loader is the previous seal's after-pin) against ea8cd257a6, zero
+        # differing words in all three families on an RTX 5070 Ti (sm_120), CuPy 14.2.0, NVRTC 13.4,
+        # GPUWM_NUMERICS=strict; the tip's coordinate capture equals native WRF 4.7.1 in all 178,128 words; no pin
+        # changes. Previously 26dc69ddbd.
+        assert replay["base"] == "143cc666e0a84d8db50fff0a667c2e5ce8466c5e"
         assert replay["measurements"] == measured["measurements"]
         assert replay["numerics"] == "strict"
         assert replay["generator"] == "tools/assembled_legacy_replay.py"

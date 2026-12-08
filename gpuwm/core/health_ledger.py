@@ -128,6 +128,9 @@ class HealthLedger:
         # record and miss its flag.  ``None`` (every one-card ledger) keeps
         # the historical choice: the stream current at the first poll/drain.
         self._poll_stream = stream
+        self._pinned_mem = None
+        self._pinned_host = None
+        self._poll_event = None
         self.polls = 0
         # Ledgers drained with this one (see attach()).
         self._children: list[HealthLedger] = []
@@ -160,8 +163,16 @@ class HealthLedger:
         generations; the ledger itself can outlive its owner inside a kept
         exception's traceback, so they are released here, not left to it.
         """
+        if self._pending is not None:
+            try:
+                self._pending[0].synchronize()
+            except Exception:
+                pass
         self._pending = None
         self._describe.clear()
+        self._pinned_host = None
+        self._pinned_mem = None
+        self._poll_event = None
 
     def poll(self) -> None:
         """Queue one pinned status copy and inspect completed copies only.
@@ -169,27 +180,54 @@ class HealthLedger:
         The event is queried, never waited on. While a copy is pending,
         subsequent records accumulate in the device slots. At most one
         snapshot and its diagnostic closures are retained per ledger.
-        Output/checkpoint/final boundaries still call drain().
+        Attached child ledgers (multi-card rank ledgers) are polled on their
+        own device and pinned compute stream, preserving non-blocking stream
+        ordering. Output/checkpoint/final boundaries still call drain().
         """
+        if not self._children:
+            self._poll_own()
+            return
+        failure = None
+        for ledger in (self, *self._children):
+            try:
+                ledger._poll_own()
+            except BaseException as error:  # noqa: BLE001 - re-raised below
+                if failure is None:
+                    failure = error
+        if failure is not None:
+            raise failure
+
+    def _poll_own(self) -> None:
         import cupy as cp
         import numpy as np
 
+        stream = self._poll_stream
         with cp.cuda.Device(self._device):
-            self._poll_stream = cp.cuda.get_current_stream()
-            self.polls += 1
-            self._finish_pending(wait=False)
-            if self._pending is not None or not self._describe:
-                return
-            memory = cp.cuda.alloc_pinned_memory(self._slots.nbytes)
-            host = np.frombuffer(memory, dtype=np.uint32,
-                                 count=self._slots.size)
-            self._slots.get(out=host, blocking=False)
-            event = cp.cuda.Event(disable_timing=True)
-            event.record()
-            # Copy, clear and the next record use the same ordered stream.
-            self._slots.fill(cp.uint32(0))
-            self._pending = (event, host, self._describe.copy())
-            self._describe.clear()
+            if stream is None:
+                stream = cp.cuda.get_current_stream()
+                self._poll_stream = stream
+            with stream:
+                self.polls += 1
+                self._finish_pending(wait=False)
+                if self._pending is not None or not self._describe:
+                    return
+                if (self._pinned_host is None
+                        or self._pinned_host.size != self._slots.size):
+                    self._pinned_mem = cp.cuda.alloc_pinned_memory(
+                        self._slots.nbytes)
+                    self._pinned_host = np.frombuffer(
+                        self._pinned_mem, dtype=np.uint32,
+                        count=self._slots.size)
+                if self._poll_event is None:
+                    self._poll_event = cp.cuda.Event(disable_timing=True)
+                host = self._pinned_host
+                event = self._poll_event
+                self._slots.get(stream=stream, out=host, blocking=False)
+                event.record(stream)
+                # Copy, clear and the next record use the same ordered stream.
+                self._slots.fill(cp.uint32(0))
+                self._pending = (event, host, self._describe.copy())
+                self._describe.clear()
 
     def _finish_pending(self, *, wait: bool) -> None:
         if self._pending is None:

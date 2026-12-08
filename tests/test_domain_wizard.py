@@ -2914,6 +2914,11 @@ def test_no_fit_advice_names_only_profiles_the_same_source_accepts(
         if rc != 0 and "does not fit" in text:
             message, vram = text, candidate
             break
+        if rc != 0 and "cannot be forced by" in text and "even at the minimum layout" in text:
+            # The source grid is smaller than the minimum 12 km ladder root (the 2.5 km Hawaii
+            # REFS member grid, 321 x 225 cells, about 800 x 560 km, against 720 x 576 km): the
+            # coverage refusal comes first on every card, so no fit ranking exists to check.
+            pytest.skip(f"{source}: its grid cannot hold the minimum 12 km ladder root")
     # Watched firing: the no-fit refusal this test is about, not some
     # other gate reached first.
     assert message is not None, f"{source}: no-fit refusal never forced"

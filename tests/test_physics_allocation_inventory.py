@@ -630,8 +630,11 @@ _PHYSICS_ALLOCATION_INVENTORY = {
     # bl_mynn_mixscalars=1 lane only.  Recorded here in the sweep that
     # found the lane had not entered its own row; the bounds are the
     # shapes above, all ncol-scaled, none nest-persistent.
+    # GPUWM_REGIONAL_MYNN_SCRATCH (3.0.12) holds the same four buffers per
+    # (card, stream, ncol, nz, nup) in _DMP_AUX_SCRATCH instead: four more
+    # sites, the same shapes, made once per key rather than per call.
     'gpuwm/core/mynn_pbl_gpu.py': {
-        'mynn_dmp_mf_cuda': 4,
+        'mynn_dmp_mf_cuda': 8,
     },
     'gpuwm/core/mynn_pbl_runtime.py': {
         # One growable int32 status block per (device, stream), not per step.
@@ -953,7 +956,8 @@ _PHYSICS_ALLOCATION_INVENTORY = {
     # counts. _binary32_table keeps one binary32 copy of each float64 Thompson
     # table it is handed, once per card and address, so the bound is half the
     # bytes of those tables; release_tables() drops them.
-    'gpuwm/core/thompson_f32.py': {},
+    # GPUWM_THOMPSON_F32's graph step word: one float per card, held (3.0.12).
+    'gpuwm/core/thompson_f32.py': {'sync_graph_dt': 1},
     # THE SIX mp_physics=28 MODULES.  Entered here by the commit that merged
     # the port onto this line, which is the commit that first made them
     # visible to this scanner; the port itself predates the inventory.
@@ -1046,7 +1050,10 @@ _PHYSICS_ALLOCATION_INVENTORY = {
     # launch_wsm6: the column workspace that replaced the per-thread local frame (development branch
     # 052440f32b4), one per call, wsm6_workspace_rows(nz) float32 rows for the columns in flight (one tile,
     # at most the card's resident capacity), returned to the pool when the call ends.
-    'gpuwm/core/wsm6.py': {'launch_wsm6': 1},
+    # The fast-libm WSM6 call (3.0.12): its column workspace, held per card and
+    # size (the ordinary call's own tile-bounded size), and one step word per
+    # card and stream.
+    'gpuwm/core/wsm6.py': {'launch_wsm6': 1, '_launch_wsm6_fast_graph': 2},
     # WSM3 init words are one 25-word constant table per device,
     # uploaded with cp.asarray, which this raw allocator scanner excludes.
     # All timestep fields use DomainState scratch.
@@ -1544,6 +1551,12 @@ _PHYSICS_ALLOCATION_INVENTORY['gpuwm/core/rrtmgp.py']['__call__'] += 1
 # domain shape, built once and cached on the adapter; the ring columns the
 # microphysics never runs on size their cloud from their own moments.
 _PHYSICS_ALLOCATION_INVENTORY['gpuwm/core/rrtmgp.py']['_microphysics_columns'] = 1
+# GPUWM_RRTMG_FAST's fused RRTMGP (3.0.12): the chunk's flux rows the stock
+# solve returns (longwave all-sky and clear up and down; shortwave the same
+# and the direct beam, each (chunk, nlay + 1)) and the McICA bit masks,
+# (chunk, nlay, ngpt / 32) words: smaller than the boolean masks they replace.
+_PHYSICS_ALLOCATION_INVENTORY['gpuwm/core/rrtmgp.py'].update(
+    _fused_lw_gas_rte=4, _fused_sw_gas_rte=5, _mcica_cloud_masks_bits=1)
 # WRF's top/bottom boundary fluxes on RTE+RRTMGP (2.9.2, rrtmgp-rows): one
 # (rows, ncol) float32 stack per call, 8 rows per spectrum run, released with
 # the call (columns/boundary_fluxes); and the clear-sky SW solve's zero band
@@ -1622,9 +1635,10 @@ def test_the_ast_gate_catches_a_raw_allocation():
     assert sites, "the scanner did not see an injected cp.empty"
     assert all(site[2] == "empty" for site in sites)
     # And the same scanner over the real file sees exactly the recorded
-    # DMP-sibling buffers (4a0bb3f69), nothing more.
+    # DMP-sibling buffers (4a0bb3f69) and their held twins under
+    # GPUWM_REGIONAL_MYNN_SCRATCH (3.0.12), nothing more.
     real_sites = _allocation_sites(source, "gpuwm/core/mynn_pbl_gpu.py")
-    assert len(real_sites) == 4
+    assert len(real_sites) == 8
     assert {site[1] for site in real_sites} == {"mynn_dmp_mf_cuda"}
 
     unconverted = ROOT / "gpuwm/core/ysu.py"
@@ -1769,7 +1783,7 @@ def test_no_physics_gpu_module_allocates_outside_its_workspace():
     for rel in _CONVERTED:
         assert rel in live, rel
     assert live["gpuwm/core/mynn_pbl_gpu.py"] == {
-        "mynn_dmp_mf_cuda": 4}
+        "mynn_dmp_mf_cuda": 8}
 
 
 def test_the_allocation_allowlist_has_not_rotted():

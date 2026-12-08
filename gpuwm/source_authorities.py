@@ -42,8 +42,13 @@ def _profile(
     contributing_provenances: Mapping[str, Mapping[str, str]] | None = None,
     input_normalizer: str | None = None,
     normalization: str | None = None,
+    mapping_stem: str | None = None,
 ) -> Mapping[str, object]:
     """One packaged profile: file names, byte pins, and its two roles.
+
+    ``mapping_stem`` names a mapping another profile already ships, when two
+    compositions read the same source through one mapping (an RRFS member
+    with and without its companion's condensate).
 
     ``data_role``/``provenance_role`` repeat what the composition document
     declares in ``supplements.terrain_height`` (or, for a cross-source
@@ -133,7 +138,7 @@ def _profile(
     return MappingProxyType({
         "source_format": source_format,
         "files": MappingProxyType({
-            "mapping": f"{stem}.mapping.json",
+            "mapping": f"{mapping_stem or stem}.mapping.json",
             "composition": f"{stem}.composition.json",
             "provenance": f"{stem}.provenance.json",
             **({"normalization": f"{stem}.normalization.json"}
@@ -976,7 +981,7 @@ _PACKAGED_PROFILES = MappingProxyType({
     "rrfs-ens-member-companion-grib2-v1": _profile(
         "rw-wps-rrfs-ens-member-companion-grib2",
         source_format="grib2",
-        mapping="d7386655a10547a8e95a4a44e1edae7d9258e668258a5a19b70657be58ce6644",
+        mapping="f58e747dd82dc80cd6d58f3c60eaa19f3bb4ec133bd4d4b769cdd9966b428e01",
         composition="242d529a511e21bbb2a62195a49320b1547fb4f606cd03e58d0af5d4a776b7b6",
         provenance="e1c3997fb2b0e24cfcc671347d3cd6aea68af7f39523e5bc86040a87102649e9",
         data_role="rrfs_ens_member_in_band_surface",
@@ -991,6 +996,102 @@ _PACKAGED_PROFILES = MappingProxyType({
             "rrfs_ens_companion_mapping": {
                 "file": "rw-wps-rrfs-prslev-2dfld-grib2.mapping.json",
                 "sha256": "6b89a9d1eed5ad8868505e5560301599736837340ca2fb8d87dd4fdf872d68cb",
+            },
+        },
+    ),
+    # The same member-with-companion contract on the three further domains
+    # NOAA publishes members on (Alaska 3 km polar-stereographic, Hawaii and
+    # Puerto Rico 2.5 km Mercator), each with the deterministic RRFS pair of
+    # its own domain as companion.  Derived from the CONUS documents by
+    # specs/rrfs-ens-domains.profile-spec.json: the grid and names differ,
+    # the record contract does not.
+    "rrfs-ens-ak-member-companion-grib2-v1": _profile(
+        "rw-wps-rrfs-ens-member-companion-ak-grib2",
+        source_format="grib2",
+        mapping="129893c091bd3d9ded2627a342c2afa485da909c3bf58253fe987fef69712449",
+        composition="376b9e15f27f264d34a1f8c5c1bf79a524d2a77e084670116f14997699bb4045",
+        provenance="5f5a63f6866f91b0950bd22b7d2d9414400049b6f4b36870cce50aa6628a1c0e",
+        data_role="rrfs_ens_member_in_band_surface",
+        provenance_role="rrfs_ens_member_in_band_surface_provenance",
+        contributing_provenances={
+            "rrfs_ens_companion_provenance": {
+                "file": "rw-wps-rrfs-prslev-2dfld-ak-grib2.provenance.json",
+                "sha256": "ba273649f1b8efa2b21754aa5fd41159ab4bc06d5e25c9d6a94452ad5df2e2f2",
+            },
+        },
+        contributing_mappings={
+            "rrfs_ens_companion_mapping": {
+                "file": "rw-wps-rrfs-prslev-2dfld-ak-grib2.mapping.json",
+                "sha256": "351d25a3a76a9b336249ea7054081e301b7fa32b18580897a4380b2f04742210",
+            },
+        },
+    ),
+    "rrfs-ens-hi-member-companion-grib2-v1": _profile(
+        "rw-wps-rrfs-ens-member-companion-hi-grib2",
+        source_format="grib2",
+        mapping="4a02a7c77d225cea72e5262723e11ff32be5706834221369e8ae564ab23469fc",
+        composition="867ad2b9c9252b347fa57cfe405e14aff929a95b48a13cb28ed94f40e44c4127",
+        provenance="eb449444d7512c439ec09fc43ee7394619c0a373aec428875ce0abb8edf85e20",
+        data_role="rrfs_ens_member_in_band_surface",
+        provenance_role="rrfs_ens_member_in_band_surface_provenance",
+        contributing_provenances={
+            "rrfs_ens_companion_provenance": {
+                "file": "rw-wps-rrfs-prslev-2dfld-hi-grib2.provenance.json",
+                "sha256": "6b9eb5f845d408eb68f731a144f40d675c077731d1c94722cd368a64b679d655",
+            },
+        },
+        contributing_mappings={
+            "rrfs_ens_companion_mapping": {
+                "file": "rw-wps-rrfs-prslev-2dfld-hi-grib2.mapping.json",
+                "sha256": "6396ce9ee7875cb00f37e679f94e7ed0ee807ec9d8b7f4957e1795d17eac130c",
+            },
+        },
+    ),
+    "rrfs-ens-pr-member-companion-grib2-v1": _profile(
+        "rw-wps-rrfs-ens-member-companion-pr-grib2",
+        source_format="grib2",
+        mapping="85d7d803eea01c31808b779a14a1e04c82aa072f630d97e0497f9762849c9213",
+        composition="80156e099472350e501799f2cc43da02813f516dd2c1314f3df65edceb0a787e",
+        provenance="f308a47edb3a29ed13ccf290ea73acc469c3d9936e92e680cd9ec82243f946cd",
+        data_role="rrfs_ens_member_in_band_surface",
+        provenance_role="rrfs_ens_member_in_band_surface_provenance",
+        contributing_provenances={
+            "rrfs_ens_companion_provenance": {
+                "file": "rw-wps-rrfs-prslev-2dfld-pr-grib2.provenance.json",
+                "sha256": "cef8a35648fdd4c08483e8022ed4e64de004a96d3849a696590728c7367ee9c0",
+            },
+        },
+        contributing_mappings={
+            "rrfs_ens_companion_mapping": {
+                "file": "rw-wps-rrfs-prslev-2dfld-pr-grib2.mapping.json",
+                "sha256": "f37a3289846f6039e5e516bee361eb6930527d27b38cd1ed520a71ac6c353e5d",
+            },
+        },
+    ),
+    # The same member and companion, with the companion's condensate lent:
+    # the deterministic run's cloud water, ice, rain, snow and graupel are
+    # taken level for level at every level of the composed column (the
+    # member publishes none), read through the deterministic hex-state
+    # mapping.  Opt-in: the member's own start stays dry as published.
+    "rrfs-ens-member-companion-condensate-grib2-v1": _profile(
+        "rw-wps-rrfs-ens-member-companion-condensate-grib2",
+        source_format="grib2",
+        mapping_stem="rw-wps-rrfs-ens-member-companion-grib2",
+        mapping="f58e747dd82dc80cd6d58f3c60eaa19f3bb4ec133bd4d4b769cdd9966b428e01",
+        composition="bdda8ad0caa7cff71f65a2acea84bd2206824e51dfd6abd9c4c3d984ea12150f",
+        provenance="f4af7da7771441cae1d16401a253ccb718831c596a7080228e89c6f0f7826855",
+        data_role="rrfs_ens_member_in_band_surface",
+        provenance_role="rrfs_ens_member_in_band_surface_provenance",
+        contributing_provenances={
+            "rrfs_ens_companion_provenance": {
+                "file": "rw-wps-rrfs-prslev-2dfld-state-grib2.provenance.json",
+                "sha256": "e364f22ec917bfd991ec3bb756aa49b697d03c7cd425d40a35501dd769f279de",
+            },
+        },
+        contributing_mappings={
+            "rrfs_ens_companion_mapping": {
+                "file": "rw-wps-rrfs-prslev-2dfld-state-grib2.mapping.json",
+                "sha256": "339ec07260c3c4202f72b3de2f9c3112cce59189252835af69fbb52e9511b698",
             },
         },
     ),
@@ -1057,6 +1158,18 @@ _PACKAGED_MEMBER_GRAMMARS = MappingProxyType({
     "rrfs-ops-subset-grib2-members-v1": MappingProxyType({
         "file": "rw-wps-rrfs-ops-subset-grib2.members.json",
         "sha256": "2924d472498e298b01cf3a34fe876a950803b1007be8a22e7b639c13a82ad217",
+    }),
+    "rrfs-ops-subset-ak-grib2-members-v1": MappingProxyType({
+        "file": "rw-wps-rrfs-ops-subset-ak-grib2.members.json",
+        "sha256": "288d6ba7a6bc895a6b38e8a13ae8322884f091a6928667d4fe595b517946501e",
+    }),
+    "rrfs-ops-subset-hi-grib2-members-v1": MappingProxyType({
+        "file": "rw-wps-rrfs-ops-subset-hi-grib2.members.json",
+        "sha256": "24d58b5234d5cd8befaa41f05de7b2de74342f44c09e70f01722d94f35805fc2",
+    }),
+    "rrfs-ops-subset-pr-grib2-members-v1": MappingProxyType({
+        "file": "rw-wps-rrfs-ops-subset-pr-grib2.members.json",
+        "sha256": "a52c9dbbcbb943308eb115122027c70ca81b4f2c5df7b6e4b3b709b93ca6d3d7",
     }),
     "ecmwf-ens-open-grib2-members-v1": MappingProxyType({
         "file": "rw-wps-ecmwf-ens-open-grib2.members.json",

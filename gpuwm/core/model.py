@@ -2435,10 +2435,6 @@ def execute_experiment(
                         and clock.history_rings_within_step()),
                     **({"fire_history_due": clock.history_rings_within_step()}
                        if node.cfg.run.ifire == 2 else {}))
-            if step_ledger is not None:
-                # One read for every scheme site of this step; raises the
-                # first site's own refusal.  Before anything downstream.
-                step_ledger.drain()
             if node.cfg.run.p_lev_diags or node.cfg.run.z_lev_diags:
                 committed_ticks = clock.ticks + clock.step_ticks
                 if io_manager is not None:

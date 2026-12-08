@@ -600,6 +600,11 @@ tests/test_seam_band_copy_gpu.py
 # Prevents an exchange that uploads and waits on the host with nothing moved,
 # and a reused table copying a halo out of an array its carrier has left.
 tests/test_seam_band_table_reuse_gpu.py
+# Two ranks on one card through an uneven share cut, and through a radiation
+# adapter whose latitude lives on the card, must write the resident words.
+# Prevents a split that drops [devices] shares, or that sends a device-latitude
+# adapter down the owned-column radiation road.
+tests/test_ranked_split_reconcile_gpu.py
 # Delayed boundary publication must preserve every ranked carrier bit.
 # Prevents one rank crossing an absent interval or starting only after seal.
 tests/test_ranked_boundary_stream_gpu.py
@@ -622,6 +627,10 @@ tests/test_stage_exchange_gpu.py
 tests/test_diff_opt1_rows_set_gpu.py
 tests/test_pd_two_pass_apply_gpu.py
 tests/test_dycore_fast_kernels_gpu.py
+# GPUWM_DYCORE_FAST_SLOW: the fused equation of state, large-step forcing and acoustic
+# seed against the ordinary launches. Prevents a fused kernel that solves another
+# equation (a map factor divided, a ring arm added, a species dropped) passing as rounding.
+tests/test_dycore_fast_slow_gpu.py
 tests/test_radiation_guard_any_set.py
 # Two ranks on the located per-step refresh must match the one-card run over
 # an adaptive dt change, and stop walking the inventory after its checks.
@@ -682,6 +691,10 @@ tests/test_noahmp_option_lifecycle.py
 tests/test_noahmp_sflx_pre_batch_cuda.py
 tests/test_noahmp_slab_libm.py
 tests/test_noahmp_vegeflux_cuda.py
+# 3.0.13: the Noah-MP runner seam (option identity at the door and the runner, knobs without a consumer, the
+# snow stack, the parameter-handle cache, glacier dispatch) was on no list; three of its tests had drifted from
+# the code unseen (the widened option table, the conduction-profile snow start).
+tests/test_noahmp_runtime.py
 tests/test_p3_2cat_gpu.py
 tests/test_p3_wrf461_3mom_oracle_gpu.py
 tests/test_sbu_ylin_port.py
@@ -861,6 +874,21 @@ tests/test_rrtmg_fast_gpu.py
 # GPUWM_THOMPSON_FAST_POW (opt-in): each product power within 8 ulp of the call it
 # replaces; WRF's active-collision columns still inside the stock tolerances.
 tests/test_thompson_fast_pow_gpu.py
+# 3.0.12: the resident nest FORCE (ring coupling, the parent step from device memory, one CUDA
+# graph) writes the eager loop's words on every FORCE under a changing parent step; the one-pass
+# lateral relaxation writes the two-call words, signed zeros included; the inflow seeding's device
+# path writes the host form's words.  GPUWM_NEST_FAST_INTERP (opt-in) moves only the tendency.
+tests/test_nest_force_graph_gpu.py
+tests/test_lbc_fused_relaxation_gpu.py
+tests/test_inflow_perturbation_device_gpu.py
+# The fast-libm units compile to no binary64 arithmetic (NVRTC, compute capability 12.0).
+tests/test_fast_libm_les_nest_units.py
+# 3.0.12 regional fast physics on a card: every fast unit compiles; fast WSM6 near the
+# ordinary call on real 3 km columns; graph replays equal eager calls (a stale step, the
+# graph's own pool, a replayed health site, a refused capture); Dudhia in place equals the
+# column launch word for word.
+tests/test_regional_fast_physics_gpu.py
+tests/test_dudhia_in_place_gpu.py
 tests/test_rrtmg_lw_batched_layout.py
 # Prevent duplicate band 4/7 corrections racing on one optical-depth value:
 # count executed writers and compare poisoned chunks and tails with WRF.

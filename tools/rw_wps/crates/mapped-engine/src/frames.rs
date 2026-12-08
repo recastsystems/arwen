@@ -17,7 +17,7 @@ use crate::derive::{
     complete_geopotential_height, completed_fields, derivation_dependencies, derivation_shape_operand,
     evaluate_derivation, CanonicalField, CanonicalFields, HYPSOMETRIC_OPERANDS,
 };
-use crate::model::{FieldSpec, Mapping, GRID_FAMILY_LAMBERT, GRID_FAMILY_POLAR, GRID_FAMILY_ROTATED, PROJECTED_AXIS_UNIT_M};
+use crate::model::{FieldSpec, Mapping, GRID_FAMILY_LAMBERT, GRID_FAMILY_MERCATOR, GRID_FAMILY_POLAR, GRID_FAMILY_ROTATED, PROJECTED_AXIS_UNIT_M};
 use crate::refusal::{frame_invalid, mapping_invalid, Result};
 
 /// One completed field as a canonical field; `None` while an operand of
@@ -747,13 +747,15 @@ pub fn source_grid(
     latitude: &[f64],
     longitude: &[f64],
 ) -> Value {
-    if declaration.family == GRID_FAMILY_LAMBERT || declaration.family == GRID_FAMILY_POLAR {
+    if declaration.family == GRID_FAMILY_LAMBERT || declaration.family == GRID_FAMILY_POLAR
+        || declaration.family == GRID_FAMILY_MERCATOR {
         let parameters = declaration
             .parameters
             .as_ref()
-            .expect("lambert and polar declarations carry parameters");
-        // A polar grid states the same numbers under its own family name:
-        // latin1 = latin2 is its true latitude.
+            .expect("lambert, polar and mercator declarations carry parameters");
+        // A polar or Mercator grid states the same numbers under its own
+        // family name: latin1 = latin2 is its true latitude (and a Mercator
+        // grid's lov its orientation, 0).
         let mut grid = json!({
             "projection": declaration.family,
             "nx": longitude.len(),

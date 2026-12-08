@@ -109,7 +109,9 @@ def test_a_refusal_holds_every_caller_off_the_host(tmp_path):
     with Server(lambda n, path: (200, {}, 0)) as server:
         began = time.time()  # before the cooldown starts, so a loaded host cannot shorten what is measured
         cf.mark_cooldown("127.0.0.1", 2.0, 429)
-        assert cf.cooldown_left("127.0.0.1") > 1.5
+        # The recorded hold ends at least 2 s after `began`, read against that instant: on a loaded Stage 1 host
+        # the state file's atomic write alone took 1.84 s, so a wall-clock reading here measured the host.
+        assert cf.cooldown_left("127.0.0.1", clock=lambda: began) >= 2.0
         cf._download(server.url("/f.nc"), tmp_path / "f.nc", policy())
         assert server.requests[0][0] - began >= 1.8  # nothing was sent during another caller's cooldown
 

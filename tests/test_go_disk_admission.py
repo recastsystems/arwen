@@ -95,6 +95,21 @@ def test_a_disk_with_room_goes_on_to_the_first_stage(
     assert stages == ["authority"]
 
 
+def test_a_chain_left_by_an_error_no_arm_names_ends_its_posting_relay(
+        tmp_path, monkeypatch, gfs_config, staged_geog):
+    """The breakage: go's chain stream starts a posting relay thread that reads the run's wait log every few
+    seconds.  An exception none of go's arms names (here the stage stub's) left that thread running for the
+    life of the process; in Stage 1 it was still reading another test's waits.jsonl when
+    test_literal_division_scan_root recorded every file opened (3.0.13 R5)."""
+    import threading
+
+    stages, refused = _go(tmp_path, monkeypatch, gfs_config, staged_geog, free=10 ** 15)
+    assert refused is None and stages == ["authority"]
+    left = [thread.name for thread in threading.enumerate()
+            if thread.name == "gpuwm-go-posting-relay" and thread.is_alive()]
+    assert not left, f"go's posting relay outlived the chain: {left}"
+
+
 @pytest.mark.parametrize("flags", [(), ("--prepare-only",)])
 @pytest.mark.parametrize("same_disk", [True, False])
 def test_hydro_is_priced_and_never_built_on_disk_refusal(

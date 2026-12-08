@@ -763,6 +763,21 @@ class RankedRun(multigpu.MultiGPUDomain):
         self._health[id(parent)] = (parent, ledgers)
         return ledgers
 
+    def _drain_rank_health(self):
+        """Drain every attached rank health ledger before exposing host state."""
+        if not self._health:
+            return
+        failure = None
+        for _parent, ledgers in self._health.values():
+            for ledger in ledgers:
+                try:
+                    ledger.drain()
+                except BaseException as error:  # noqa: BLE001 - re-raised below
+                    if failure is None:
+                        failure = error
+        if failure is not None:
+            raise failure
+
     def _forget_rank_health(self):
         """Detach every rank ledger from its caller ledger and release it.
 
@@ -961,6 +976,7 @@ class RankedRun(multigpu.MultiGPUDomain):
             return self.store
         self._await_download()
         self.sync_all()
+        self._drain_rank_health()
         self.refresh_arrays()
         stale = [k for k in self._home if k in self._downloaded
                  and k not in self._fresh]
@@ -1409,7 +1425,7 @@ class RankedRun(multigpu.MultiGPUDomain):
         self.output_report['window_read_seconds'] += perf_counter() - started
         return result
 
-    def drain(self, *, read_only=False):
+    def drain(self, *, read_only=False, _drain_health=True):
         if self._closed:
             return
         self._await_download()
@@ -1417,6 +1433,8 @@ class RankedRun(multigpu.MultiGPUDomain):
         # frame the writer still holds views of keeps its bytes.
         self._guard_store()
         self.sync_all()
+        if _drain_health:
+            self._drain_rank_health()
         self._finish_gather_timing()
         if self._ahead:
             start = perf_counter()
@@ -1717,7 +1735,8 @@ class RankedRun(multigpu.MultiGPUDomain):
             return
         # A failed drain leaves the owner intact, as TiledRun.close does.
         # Never free a caller's pinned source while DMA can still reach it.
-        self.drain()
+        # Health ledgers are drained below with unwinding-exception protection.
+        self.drain(_drain_health=False)
         for jobs in self._jobs:
             jobs.put(None)
         for worker in self._workers:

@@ -3042,6 +3042,17 @@ class CudaSW:
         #: moment (see batch_column_chunk).
         self._chunk_by_nlayers = {}
 
+    def _fused_sw_ok(self) -> bool:
+        """Whether the fused shortwave kernel ``rsw_spcvmc_fused_b`` may be asked of this instance: only when its
+        kernels come from this class's own :meth:`_k`, which serves the fast module that carries it.
+
+        THE BREAKAGE THIS PREVENTS (3.0.13 cut, 8 Dec 2026; 26dc69ddbd made ``GPUWM_RRTMG_FAST`` a fast-numerics
+        default): published gpuwm-hex 0.7.5 subclasses this engine and serves its own MPAS RRTMG module through its
+        own ``_k``; the fused branch asked that module for ``rsw_spcvmc_fused_b``, which it does not carry, and every
+        hrrrv5 forecast stopped at its first shortwave call with CUDA_ERROR_NOT_FOUND. A subclass that serves its own
+        kernels keeps the ordinary solver pair, which its module carries (its 3.0.12 behaviour)."""
+        return type(self)._k is CudaSW._k
+
     def _k(self, name):
         current = self.cp.cuda.get_current_stream()
         ptr = int(current.ptr)
@@ -3830,7 +3841,7 @@ class CudaSW:
             # every (column, g-point[, level]) before rsw_spc_accum_b
             # reads them.
             from gpuwm.core import rrtmg_fast
-            if rrtmg_fast.enabled() and rrtmg_fast.sw_fused_fits(nlayers):
+            if rrtmg_fast.enabled() and self._fused_sw_ok() and rrtmg_fast.sw_fused_fits(nlayers):
                 # GPUWM_RRTMG_FAST=1 (experimental, opt-in): solver and band sums
                 # in one kernel, one block per column (kernels/rrtmg_fast_sw.cu).
                 acc = {k: scratch.take(k, (nc, nl1), f32)

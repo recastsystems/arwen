@@ -643,7 +643,8 @@ def test_fast_longwave_stays_close_to_the_ordinary_route(env, shallow_env, monke
     monkeypatch.setattr(numerics, "_mode", None)
     monkeypatch.setenv("GPUWM_NUMERICS", "fast")
     monkeypatch.delenv("GPUWM_WRF_EXACT", raising=False)
-    monkeypatch.delenv(rrtmg_fast.ENV, raising=False)
+    # The ordinary route: since 3.0.13 the fast form is the fast-numerics default, so it is turned off by name.
+    monkeypatch.setenv(rrtmg_fast.ENV, "0")
     env = shallow_env if route == "fused" else env
     nlayers, _ = leg.legacy_radiation_layer_counts(env.nz, env.p_top)
     assert (nlayers <= rrtmg_fast.LW_FUSED_MAXLAY) == (route == "fused"), nlayers
@@ -658,8 +659,10 @@ def test_fast_longwave_stays_close_to_the_ordinary_route(env, shallow_env, monke
     monkeypatch.setenv(rrtmg_fast.ENV, "1")
     fast = _fast_lw_host(_call(fresh, env))
     again = _fast_lw_host(_call(fresh, env))
-    monkeypatch.delenv(rrtmg_fast.ENV)
+    monkeypatch.setenv(rrtmg_fast.ENV, "0")
     back = _fast_lw_host(_call(fresh, env))
+    monkeypatch.delenv(rrtmg_fast.ENV)
+    by_default = _fast_lw_host(_call(fresh, env))
     fused = "rlw_rtrn_march_accum_fused" in fetched
     assert fused == (route == "fused"), sorted(fetched)
     assert "rlw_rtrn_march_accum_ordered" in fetched or fused
@@ -668,7 +671,8 @@ def test_fast_longwave_stays_close_to_the_ordinary_route(env, shallow_env, monke
         a = fast[name].astype(np.float64)
         assert np.isfinite(a).all(), f"{route}/{name}: non-finite fast output"
         bits_equal(f"{route}/fast-twice/{name}", fast[name], again[name])
-        bits_equal(f"{route}/default-after-fast/{name}", back[name], ordinary[name])
+        bits_equal(f"{route}/off-after-fast/{name}", back[name], ordinary[name])
+        bits_equal(f"{route}/fast-numerics-default/{name}", by_default[name], fast[name])
         worst[name] = float(np.max(np.abs(a - ordinary[name].astype(np.float64))))
     print(f"{route}: largest |fast - ordinary|:", {k: f"{v:.4g}" for k, v in worst.items()})
     assert any(v > 0.0 for v in worst.values()), "the fast route ran the ordinary arithmetic"

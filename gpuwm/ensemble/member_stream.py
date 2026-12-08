@@ -21,6 +21,7 @@ _STREAM_LOCAL_RELEASERS = (
     ("gpuwm.core.ruc_gpu", "release_ruc_stream_scratch"),
     ("gpuwm.core.rrtmgp", "release_rrtmgp_stream_scratch"),
     ("gpuwm.core.mynn_pbl_runtime", "release_mynn_stream_scratch"),
+    ("gpuwm.core.gfl_873b414", "release_gfl_stream_scratch"),
 )
 
 

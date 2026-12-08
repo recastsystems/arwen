@@ -9898,6 +9898,10 @@ def run_prepared_forecast(
     which step it is on cannot be driven from a script, and "the user
     did not pass a flag" is not a reason to withhold that.
     """
+    # A library entry point of ArWen's own forecast: the fast defaults apply in this process
+    # (gpuwm.core.regional_speed.arwen_door_scope).
+    from gpuwm.core import regional_speed as _regional_speed
+    _regional_speed.arwen_door_scope()
     if restart is not None:
         # A resume continues its checkpoint's TEMPO generation.
         from dataclasses import replace as _replace_inputs
@@ -9984,6 +9988,10 @@ def run_prepared_forecast(
         inputs.experiment_config, expected_sha256=inputs.file_sha256["experiment_config"])
 
     cfg = exp.root.run
+    # GPUWM_THOMPSON_FAST_POW asked for by name on a suite that does not read it: said once, or refused
+    # under strict numerics, before the first step.
+    from gpuwm.core.thompson_fast_pow import check_suite as _fast_pow_check_suite
+    _fast_pow_check_suite(cfg)
     experimental_dry = (
         inputs.source == "era5"
         and inputs.cache_identity.get("source_identity", {}).get("experimental_dry") is True)
@@ -11297,6 +11305,7 @@ def run_prepared_forecast(
     from gpuwm.correct_mode import run_receipt as _correct_mode_run_receipt
     from gpuwm.hydro.runtime import current_settings as _hydro_settings, activation_receipt
     from gpuwm import numerics as _numerics
+    from gpuwm.core.regional_speed import report_fields as _regional_speed_record
     from gpuwm.free_threading import host_threads_report as _host_threads_report
     from gpuwm.smoke_receipts import receipt as smoke_execution_receipt
     report = {
@@ -11308,6 +11317,9 @@ def run_prepared_forecast(
         # asked for, and the interpreter lock off in the forecast process
         # itself (an extension can turn it back on after start-up).
         "numerics": _numerics.receipt(),
+        # The experimental switches on, and any asked for by name that this run's suite does
+        # not read (absent for a default run).
+        **_regional_speed_record(),
         "host_threads": _host_threads_report(),
         "pool_trim": getattr(model, "_pool_trim_policy", None),
         "source": inputs.source,
@@ -12150,6 +12162,10 @@ def _rerun_on_seal(args, inputs: PreparedForecastInputs, reason: str, *,
     return sealed, first_products, rerun_args.restart
 
 
+#: The file in ``<outdir>/columns`` that says why a run wrote no column store.
+UNAVAILABLE_RECORD = "UNAVAILABLE.txt"
+
+
 def _route_owned_columns(*, outdir: Path, observer, experiment=None):
     """The any-point column store (rw-store v2) of a run nobody hosts, or ``None``.
 
@@ -12180,7 +12196,10 @@ def _route_owned_columns(*, outdir: Path, observer, experiment=None):
         return None
 
     def warn(code: str, message: str, **fields) -> None:
-        print(f"prepared forecast: {code}: {message}", file=sys.stderr)
+        # `warning:` first: `gpuwm go` shows a passing stage's warning and
+        # note lines only, and without it a run on a site that could not
+        # fetch the sounding renderer ended with no store and no word why.
+        print(f"warning: prepared forecast: {code}: {message}", file=sys.stderr)
 
     frames = None
     if experiment is not None:
@@ -12243,6 +12262,20 @@ def _finish_owned_columns(columns, *, halt: bool = False):
               file=sys.stderr)
         return None
     failed = len(summary.get("failed") or ())
+    unavailable = summary.get("unavailable")
+    if unavailable:
+        # The run folder says why it has no store (the line above is gone
+        # with the terminal).
+        record = Path(summary["out"]) / UNAVAILABLE_RECORD
+        try:
+            record.parent.mkdir(parents=True, exist_ok=True)
+            record.write_text(f"no column store for this run: {unavailable}\n", encoding="utf-8")
+        except OSError as error:
+            print(f"warning: prepared forecast: columns_unavailable: could not write {record}: {error}",
+                  file=sys.stderr)
+        print(f"warning: prepared forecast: no column store for this run (no sounding renderer); "
+              f"the reason is in {record}", file=sys.stderr, flush=True)
+        return summary
     print(f"prepared forecast: column store {'halted' if halt else 'written'}: "
           f"{summary['files']} file(s), {summary['bytes']} bytes in "
           f"{summary['seconds']:.1f} s -> {summary['out']}"
@@ -12400,6 +12433,15 @@ def main(argv=None, *, observer=None, prestaged_boundaries=None,
     if refusal is not None:
         print(f"prepared_single_domain_forecast: {refusal}",
               file=sys.stderr)
+        return 2
+    # The experimental switches: refused here under strict numerics, before any work; said once
+    # otherwise (gpuwm.core.regional_speed.door).  Not on the authority leg, which runs no forecast.
+    from gpuwm.core import regional_speed
+    try:
+        if argv[:1] != ["--materialize-authorities"]:
+            regional_speed.door()
+    except ValueError as error:
+        print(f"prepared_single_domain_forecast: {error}", file=sys.stderr)
         return 2
     if argv[:1] == ["--materialize-authorities"]:
         args = _parse_materialize_args(argv[1:])

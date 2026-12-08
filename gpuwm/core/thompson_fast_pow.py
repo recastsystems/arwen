@@ -1,9 +1,11 @@
-"""Opt-in algebraic powers in classic Thompson (mp_physics=8, WRF 4.6.1 generation):
-``GPUWM_THOMPSON_FAST_POW=1``.
+"""Algebraic powers in classic Thompson (mp_physics=8, WRF 4.6.1 generation):
+``GPUWM_THOMPSON_FAST_POW``.
 
-EXPERIMENTAL, off by default.  It changes forecast values.  Strict numerics and
-``GPUWM_WRF_EXACT=1`` refuse it by name; ``GPUWM_FWD_SPEED=1`` does not turn it on (that
-switch's regional fast libm leaves Thompson out, docs/regional-fast.md).
+On by default in fast numerics since 3.0.13 (gpuwm.core.regional_speed.FAST_DEFAULT_ENVS);
+``GPUWM_THOMPSON_FAST_POW=0`` or ``GPUWM_FAST_DEFAULTS=0`` turns it off.  It changes forecast
+values at the rounding level.  Strict numerics, ``GPUWM_WRF_EXACT=1`` and the regional adjoint keep
+the ordinary unit; asked for by name it is refused there.  ``GPUWM_FWD_SPEED=1`` does not turn it
+on (that switch's regional fast libm leaves Thompson out, docs/regional-fast.md).
 
 The classic unit (kernels/thompson.cu) forms its size-distribution slopes and fall speeds with
 software ``pow``/``powf`` calls whose exponents are small constants.  With the switch on the unit
@@ -36,14 +38,12 @@ aerosol-aware scheme (mp_physics=28) and the moist-theta adapter tiers
 """
 from __future__ import annotations
 
-import os
 import threading
 
 ENV = "GPUWM_THOMPSON_FAST_POW"
 UNIT = "thompson_fast_pow"
 F32_UNIT = "thompson_f32_fast_pow"
 
-_TRUTHY = frozenset(("1", "true", "yes", "on"))
 
 #: The helpers the rewritten calls use, prepended to the unit (binary64 here; the binary32
 #: unit's rewrite turns them into binary32 with the rest of the unit).
@@ -73,20 +73,61 @@ REWRITES = (
 
 def enabled() -> bool:
     """True when ``GPUWM_THOMPSON_FAST_POW=1``; refused under strict numerics or WRF-exact."""
-    raw = os.environ.get(ENV, "").strip().lower()
-    if raw not in _TRUTHY:
-        return False
     from gpuwm.core import regional_speed
-    regional_speed.refuse_under_wrf_exact(f"{ENV}=1")
+    by = regional_speed.requested_by(ENV)
+    if by is None:
+        return False
+    if by == regional_speed.BY_DEFAULT:
+        return regional_speed.fast_default_holds(ENV)
+    regional_speed.refuse_under_wrf_exact(f"{by}=1")
     from gpuwm import numerics
     if numerics.mode() == "strict":
-        raise ValueError(f"{ENV}=1 is refused under strict numerics (--numerics strict / GPUWM_WRF_EXACT=1)")
+        raise ValueError(f"{by}=1 is refused under strict numerics (--numerics strict / GPUWM_WRF_EXACT=1)")
     from gpuwm.core import launch_observer
     if launch_observer.OBSERVER is not None:
         # A launch observer is the regional adjoint's tape (and its checks): its Thompson rules
         # are the ordinary unit's, and the rewritten unit has none.
-        raise ValueError(f"{ENV}=1 has no adjoint and is refused while a launch observer is attached; unset it")
+        raise ValueError(f"{by}=1 has no adjoint and is refused while a launch observer is attached; unset it")
     return True
+
+
+def reads(cfg) -> bool:
+    """Whether a run configured by ``cfg`` takes the rewritten unit: classic Thompson
+    (``mp_physics = 8``) on its WRF 4.6.1 adapter route.  The WRF 4.4 column route,
+    ``mp_physics = 28`` and every other scheme keep their own units."""
+    if int(getattr(cfg, "mp_physics", 0) or 0) != 8:
+        return False
+    from gpuwm.thompson_generations import CLASSIC_GENERATIONS
+    generation = CLASSIC_GENERATIONS[getattr(cfg, "thompson_version", "wrf_461")]
+    return generation.backend != "column"
+
+
+def check_suite(cfg) -> None:
+    """The switch asked for by name on a suite that does not read it (each forecast runner asks once per
+    domain, before the first step).
+
+    Refused under strict numerics (and with the regional adjoint attached) by name, as
+    docs/regional-fast.md says of every switch on it; otherwise said once and recorded in the
+    run's report.  It used to be ignored without a word: a user who set it on the default 3 km
+    suite (``mp_physics = 28``) believed it acted.  Under ``GPUWM_FWD_SPEED_ALL`` alone nothing is
+    said: the umbrella turns each switch on where its scheme runs.
+    """
+    from gpuwm.core import regional_speed
+    by = regional_speed.requested_by(ENV)
+    if by == regional_speed.BY_DEFAULT and not reads(cfg):
+        # On only by default: recorded in the report's fast_numerics_defaults, not said.
+        mp = int(getattr(cfg, "mp_physics", 0) or 0)
+        regional_speed.note_default_not_read(
+            ENV, "mp_physics = 8 on the WRF 4.4 column route keeps its own kernels" if mp == 8 else
+            f"mp_physics = {mp} does not run the classic Thompson unit it rewrites")
+        return
+    if by != ENV or reads(cfg):
+        return
+    enabled()  # the strict and adjoint refusals, by name
+    mp = int(getattr(cfg, "mp_physics", 0) or 0)
+    why = ("mp_physics = 8 on the WRF 4.4 column route keeps its own kernels" if mp == 8 else
+           f"mp_physics = {mp} does not run the classic Thompson unit it rewrites")
+    regional_speed.note_not_read(ENV, why)
 
 
 def rewrite_source(source: str) -> str:

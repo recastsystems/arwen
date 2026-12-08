@@ -100,6 +100,22 @@ def test_the_real_inventories_leave_out_exactly_the_reviewed_set(suite):
             assert name not in left_out, name
 
 
+def test_without_cumulus_the_five_pruned_tendencies_are_every_cumulus_carrier():
+    """With ``cu_physics = 0`` the driver holds only the five required cumulus components; the
+    optional ones (rqr, rqi, rqs, rw) stay None and restart's manifest, which the carrier list is
+    built from, skips a None component.  So no ``driver/cumulus_tendencies/rqi`` exists to prune.
+    The breakage this prevents: an optional cumulus component materialized without a cumulus
+    scheme would ride the seam every step (traffic, not a value change) with nothing saying so."""
+    from gpuwm.core.physics import _cumulus_optional_tendency_components
+    from gpuwm.io.restart import TENDENCY_REQUIRED_COMPONENTS
+    assert sc.CUMULUS_TENDENCIES == {f"driver/cumulus_tendencies/{c}" for c in TENDENCY_REQUIRED_COMPONENTS}
+    for mp in range(0, 100):
+        assert _cumulus_optional_tendency_components(SimpleNamespace(cu_physics=0, mp_physics=mp)) == (), mp
+    for suite, record in _inventories().items():
+        held = {n for n in record["names"] if n.startswith("driver/cumulus_tendencies/")}
+        assert held <= sc.CUMULUS_TENDENCIES, (suite, sorted(held - sc.CUMULUS_TENDENCIES))
+
+
 def test_halo_read_members_are_named_for_why_they_may_leave_the_seam():
     """T_INIT, the PBL height and RUC's moisture availability are read in the halo: they are
     not output-only, and each sits in the category that says why the seam may skip it."""

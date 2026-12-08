@@ -58,7 +58,9 @@ pub struct GridDefinition {
     pub south_pole_lat: f64,
     /// Rotated grid: longitude of the southern pole of rotation (degrees).
     pub south_pole_lon: f64,
-    /// Rotated grid: angle of rotation (degrees).
+    /// Rotated grid: angle of rotation (degrees).  Mercator (template
+    /// 3.10): the orientation of the grid, the angle between the i
+    /// direction and the equator (degrees).
     pub rotation_angle: f64,
     /// Space view: sub-satellite point latitude (degrees).
     pub satellite_lat: f64,
@@ -887,11 +889,18 @@ fn parse_grid_template_10(sec: &[u8], grid: &mut GridDefinition) -> Result<(), S
     grid.ny = read_u32(sec, 34)?;
     grid.lat1 = read_signed_u32(sec, 38)? as f64 / 1_000_000.0;
     grid.lon1 = read_signed_u32(sec, 42)? as f64 / 1_000_000.0;
+    // Resolution and component flags (octet 47): bit 0x08 says the vector
+    // components are grid-relative (RRFS Hawaii's and Puerto Rico's are).
+    grid.resolution_flags = read_u8(sec, 46)?;
     // LaD - latitude where Dx/Dy are specified
     grid.lad = read_signed_u32(sec, 47)? as f64 / 1_000_000.0;
     grid.lat2 = read_signed_u32(sec, 51)? as f64 / 1_000_000.0;
     grid.lon2 = read_signed_u32(sec, 55)? as f64 / 1_000_000.0;
     grid.scan_mode = read_u8(sec, 59)?;
+    // Orientation of the grid (octets 61-64): the angle between the i
+    // direction and the equator, in millionths of a degree.  Kept in
+    // `rotation_angle`, the field a rotated lattice's own angle uses.
+    grid.rotation_angle = read_u32(sec, 60)? as f64 / 1_000_000.0;
     // Di, Dj in millimetres
     grid.dx = read_u32(sec, 64)? as f64 / 1000.0;
     grid.dy = read_u32(sec, 68)? as f64 / 1000.0;

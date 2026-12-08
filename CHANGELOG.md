@@ -1,5 +1,251 @@
 # Changelog
 
+## 3.0.13 (2026-12-08)
+
+New:
+- RRFS ensemble (REFS) members start forecasts through `gpuwm source-intermediate --source rrfs-ens --member N`:
+  each of NOAA's five public members (m001 to m005, 3 km) is composed with the same cycle's deterministic RRFS run,
+  which lends the levels above the member's 250 hPa top and the land, soil and skin state the member does not
+  publish; the composition writes the deterministic start's map source, so the WPS intermediates go to ArWen and to
+  gpuwm-hex alike. One valid time is composed per engine process, each printing its memory price first;
+  `--companion-cache DIR` fetches the shared deterministic files once for all members;
+  `gpuwm source-intermediate` refuses a member fetch without `--member` in one line, while `gpuwm fetch --source
+  rrfs-ens` takes `--member m001` (it refuses `--member 1`) and fetches m001 when no member is named. The opt-in profile `rrfs-ens-member-companion-condensate-grib2-v1` also lends
+  the deterministic run's cloud water, ice, rain, snow and graupel, which the members do not publish.
+- REFS members on Alaska (3 km, polar stereographic), Hawaii and Puerto Rico (2.5 km, Mercator):
+  `--source rrfs-ens-ak`, `rrfs-ens-hi` and `rrfs-ens-pr`, each with its own domain's deterministic companion. The
+  mapped engine reads GRIB2 Mercator grids (template 3.10).
+- Experimental, opt-in: ensemble neighbourhood maximum ensemble probability (NMEP) and localized probability-matched
+  mean (LPMM) products, as GPU reductions in the ensemble product path and maps from the Rust renderer, for the
+  fields whose manifest declares NMEP radii or an LPMM radius (`gpuwm ensemble-products --neighbourhood`); no shipped
+  product table declares them yet; plain ensemble product requests write what they wrote before.
+- Experimental, opt-in: `gpuwm ensemble-products` reads the products and thresholds a spool manifest declares
+  (reflectivity keeps its 30 and 40 dBZ comparison thresholds beside them), reduces declared NMEP and localized PMM
+  radii only with `--neighbourhood`, draws every frame with `--all-frames` and takes `--render-fields`.
+  docs/ensemble-family-products.md.
+- The ensemble output manifest may carry an optional per-member perturbation block (`gpuwm-ensemble-output.v3`);
+  readers take v2 and v3 manifests, and `products[].postage` alongside the older `postage_stamp` key.
+- Experimental, opt-in: the ensemble diagnostic collector can mask rain counters off a limited-area mesh
+  (`masked_rain_counters=True`), so probability products are not drawn outside the forecast domain, and takes a
+  `source_label` for the maps' source line.
+- Experimental, opt-in: `GPUWM_FWD_SPEED_ALL=1` turns on every switch of docs/regional-fast.md at once: the
+  `GPUWM_FWD_SPEED` group, `GPUWM_REGIONAL_LES_FAST_LIBM`, `GPUWM_THOMPSON_F32`, `GPUWM_THOMPSON_FAST_POW`,
+  `GPUWM_RRTMG_FAST`, the four `GPUWM_DYCORE_FAST_*` switches and `GPUWM_NEST_FAST_INTERP`. Any of them set to `0`
+  stays off. It changes forecast values. Strict numerics and `GPUWM_WRF_EXACT=1` refuse it by name. It covers the
+  switches of that page only. docs/regional-fast.md.
+- Experimental, opt-in: `GPUWM_REGIONAL_FAST_LIBM=1` (and so `GPUWM_FWD_SPEED=1`) also compiles fast forms of MYNN,
+  WSM6, P3, Grell-Freitas and Tiedtke (binary32 words, MYNN plumes marched in registers, a 96-register WSM6 column
+  kernel with contracted multiply-adds), makes the binary64 intermediates of MYNN, Noah and the wrf_461 YSU unit
+  binary32, gives the fast libm words to 1980s Kain-Fritsch, both Tiedtke schemes, Dudhia shortwave, the legacy RRTMG
+  solar geometry and nest microphysics, and replays the WSM6 call as a CUDA graph. It also takes the Rayleigh damping
+  `sinf` of the map-factor column kernel and of `GPUWM_DYCORE_FAST_ACOUSTIC`'s fused kernel as `__sinf`, the
+  upper-level wind limiter's power as binary32 `powf`, and a mixed-scheme nest edge's Thompson-to-NSSL number
+  diagnosis in binary32. The ordinary kernel files and the shared kernel loader are unchanged; the fast forms are laid
+  over them as they are composed, from `gpuwm/core/kernels/fast/`. It changes forecast values: at 6 h on the 3 km
+  200 x 160 x 49 HRRR-route case (GFS 2026-12-03T12), 2 m temperature by RMS 0.035 K (largest 0.50 K) and surface pressure by RMS 0.61 Pa;
+  on the same domain with WSM6 and Grell-Freitas, by 0.052 K (largest 1.16 K) and 0.78 Pa; with Morrison and Tiedtke,
+  by 0.031 K (largest 0.67 K) and 0.38 Pa. Each fast unit is held by a test against the ordinary unit on real 3 km
+  columns. Morrison has no fast form (its sources are frozen for `mp_physics = 10`). P3 has not been run in a forecast.
+  Strict numerics and `GPUWM_WRF_EXACT=1` refuse it by name. docs/regional-fast.md.
+- Experimental, opt-in: `GPUWM_REGIONAL_LES_FAST_LIBM=1` takes the closure units' fixed 0.5 and 1.5 powers as a square
+  root and `x * sqrt(x)`. It changes forecast values only in the domains that run the closure (a four-domain large-eddy tree,
+  GFS 2026-12-04T18, 30 min).
+- Experimental, opt-in: `GPUWM_THOMPSON_F32=1` also covers the aerosol-aware scheme (`mp_physics = 28`) with binary32
+  units, and replays the aerosol-aware call as a CUDA graph on steps without a reflectivity diagnostic, on fixed and
+  adaptive steps, with or without a named physics profile; the replays write the eager calls' words. With
+  `thompson_cloud_surface_booking` the booked cloud water is summed in binary32. It changes forecast values: at 6 h on
+  the 3 km 200 x 160 x 49 HRRR-route case (GFS 2026-12-03T12), 2 m temperature by RMS 0.035 K (largest 0.51 K) and surface pressure by RMS 0.62 Pa.
+  Strict numerics, `GPUWM_WRF_EXACT=1` and the regional adjoint refuse it by name. docs/regional-fast.md.
+- Experimental, opt-in: `GPUWM_RRTMG_FAST=1` also covers RRTMGP: binary32 solver arithmetic, McICA masks one bit per
+  g-point, and one fused gas-optics and solver kernel per column for each of longwave and shortwave on 50,000-column
+  chunks, on the single-domain and the domain-tree runners alike, with gas-optics range validation kept. It changes forecast values.
+  Strict numerics and `GPUWM_WRF_EXACT=1` refuse it by name. docs/regional-fast.md.
+- Experimental, opt-in: `GPUWM_NEST_FAST_INTERP=1` builds each nest's boundary tables (WRF's `bdy_interp1`) from a
+  second build of the nest unit that allows multiply-add contraction and takes the reciprocal of the parent step in
+  binary32. The boundary values do not change; the tendencies move at binary32 rounding. On a 12 km 176 x 140 root with
+  a 3 km 352 x 280 nest (49 levels, GFS 2026-12-03T12) at 3 h it moved the nest's 2 m temperature by RMS 0.023 K (largest 0.43 K) and
+  surface pressure by RMS 0.21 Pa (largest 6.2 Pa), every field finite; the root does not change. On a large-eddy tree
+  (3 km, 1 km, 333 m and 111 m, 312 x 252 x 49 at 111 m, GFS 2026-12-04T18) at 30 min it moved 2 m temperature by RMS
+  0.0014 K (largest 0.017 K) at 111 m, 0.0019 K (0.075 K) at 333 m and 0.019 K (0.25 K) at 1 km, and the 111 m surface
+  pressure by RMS 0.052 Pa (largest 0.41 Pa). Strict numerics and `GPUWM_WRF_EXACT=1` refuse it by name.
+  docs/regional-fast.md.
+- Experimental, opt-in: `GPUWM_DYCORE_FAST_SLOW=1` forms each Runge-Kutta stage's large-step forcing in fused kernels
+  (the equation of state one thread per cell with a hardware power, the pressure gradient sharing each cell's terms
+  with its neighbours, the w buoyancy with the Coriolis and curvature terms in one pass, the geopotential forcing on a
+  3-D grid) and writes the first stage's acoustic seed as zeros. On a 3 km 382 x 306 x 49 case on the HRRR physics
+  route (GFS 2026-12-03T12), on a 16 GB card of compute capability 12.0 with nothing else running, the median step took 177.2 ms against
+  178.9 ms, and 174.3 ms against 175.9 ms with the three other dycore switches on. It changes forecast values: at 3 h,
+  2 m temperature by RMS 0.025 K (largest 0.47 K) and surface pressure by RMS 0.21 Pa. Strict numerics,
+  `GPUWM_WRF_EXACT=1` and the regional adjoint refuse it by name. docs/regional-fast.md.
+- `GPUWM_PHYSICS_CUDA_GRAPH=0` turns off the physics call graphs of the switches above; the calls then run eagerly
+  with the same arithmetic.
+- Experimental, opt-in: `GPUWM_RK3_GRAPH=1` captures one dynamical-core Runge-Kutta step as a CUDA graph and replays
+  it, with the step's changing scalars read from device memory and its operand pointers checked before each replay. A
+  step it cannot hold (the one that crosses a lateral-boundary interval, a configuration outside its reach) runs
+  eagerly. Forecast values are word for word those of the eager step: 3 h of the 3 km 200 x 160 x 49 HRRR-route and
+  classic Thompson cases, a mid-run restart and the adaptive step included. Strict numerics, `GPUWM_WRF_EXACT=1` and
+  the regional adjoint refuse it by name. It helps only where kernel launches dominate: on a 16 GB card of compute
+  capability 12.0, a dynamical-core step of a 32 x 32 x 24 domain took 1.18 ms against 3.52 ms, and of 64 x 64 x 32
+  1.83 ms against 3.31 ms. At working size it buys nothing (-1.2 % at 100 x 80 x 49 to
+  +2.0 %, slower, at 800 x 640 x 49), and the 6 h 3 km 200 x 160 x 49 HRRR-route forecast (GFS 2026-12-03T12) stepped at
+  the same 54 to 57 ms either way.
+- Experimental, opt-in: three storm-scale long-step switches and their profile `GPUWM_STORM_SCALE_FAST=1`.
+  `GPUWM_IEVA_LONG_STEP=1` puts implicit-explicit vertical advection on the last Runge-Kutta stage and lets the
+  adaptive step grow to 36 s; `GPUWM_MULTIRATE_PHYSICS=1` calls surface layer, land and boundary layer every second
+  step with the exact accumulated interval; `GPUWM_SPARSE_RADIATION=1` recomputes radiation only in columns whose
+  clouds, skin, albedo or sun changed. The profile turns on all three; any of them set to `0` stays off. They are not
+  part of `GPUWM_FWD_SPEED_ALL`. A restart written between physics calls carries the cadence state and resumes word
+  for word. With all of them off, forecasts and restarts are unchanged. On the 3 km 200 x 160 x 49 HRRR-route case
+  (GFS 2026-12-03T12) over 6 h, on a 16 GB card of compute capability 12.0 with nothing else running (three runs each, word-identical):
+  the default took 914 steps (mean step 23.6 s) and stepped for 58 to 59 s at a median 52 to 55 ms a step; the long
+  step alone took 604 steps (35.8 s) in 43 to 45 s at 60 to 61 ms; long step with multi-rate physics 38 to 39 s at
+  53 to 54 ms; the profile 38 to 39 s at 53 to 55 ms, 1.5 times the default's pace. Sparse radiation bought nothing on
+  this case nor on a steep 3 km 300 x 240 x 49 case (GFS 2024-01-09T12) over 12 h, where it recomputed 55 to 96
+  percent of columns per call. It changes
+  forecast values: at 6 h the profile against the default differs in 2 m temperature by RMS 0.14 K (largest
+  1.0 K, mean -0.06 K), 10 m wind by RMS 0.15 m/s (largest 1.4 m/s), surface pressure by RMS 4.6 Pa (largest
+  37 Pa, mean +1.3 Pa), composite reflectivity by RMS 5.7 dBZ, and 1 h precipitation by RMS 0.08 mm (largest
+  1.0 mm, domain mean 0.25 against 0.25 mm). Storms stay in place and the pressure and reflectivity maps show no
+  ripple or grid-scale noise; skill against observations is not measured. Strict numerics, `GPUWM_WRF_EXACT=1`,
+  the regional adjoint, nested domains and `[devices]` or `[tiles]` runs refuse them by name; on the prepared
+  single-domain route the strict and exact refusals end in a traceback that names the switch.
+  docs/storm-scale-fast.md.
+
+Changed:
+- Fast numerics (the default) now runs five parts in their fast forms: `GPUWM_RRTMG_FAST` (the legacy RRTMG lane),
+  `GPUWM_THOMPSON_FAST_POW`, `GPUWM_DYCORE_FAST_ACOUSTIC`, `GPUWM_DYCORE_FAST_ADVECTION` and
+  `GPUWM_DYCORE_FAST_DEFORMATION` are on unless set to `0`, each only where its scheme runs. They apply in ArWen's
+  own doors (every `gpuwm` command, the two prepared forecast runners, and `run_prepared_forecast` and
+  `run_prepared_tree`); a program that imports the engine's physics directly runs 3.0.12's arithmetic unless it sets
+  a switch by name or `GPUWM_FAST_DEFAULTS=1`. Forecast values move by
+  round-off-sized amounts. At 3 h on the 3 km 200 x 160 x 49 HRRR-route case (GFS 2026-12-03T12), 2 m temperature moved by RMS
+  0.019 K (largest 0.23 K), 10 m wind by RMS 0.026 m/s, surface pressure by RMS 0.28 Pa and composite reflectivity by
+  RMS 0.78 dBZ, with no mean shift. A +0.001 Pa nudge to one cell's dry-air mass moved them by the same amounts
+  (0.019 K, 0.025 m/s, 0.21 Pa, 0.69 dBZ). On a 16 GB
+  card of compute capability 12.0, the 6 h forecast of that case stepped in a median 52 ms against 53 to 54 ms (2.9 %
+  less). `GPUWM_FAST_DEFAULTS=0` restores the 3.0.12 default path: every history variable is word-identical to
+  3.0.12's (the files differ in the `GPUWM_VERSION` attribute). Strict numerics, `GPUWM_WRF_EXACT=1` and the
+  regional adjoint keep the earlier arithmetic. `GPUWM_RRTMG_FAST`'s RRTMGP reach stays opt-in. A run records the parts it has on in
+  `report.json` (`fast_numerics_defaults`) and in each history file (`GPUWM_FAST_NUMERICS_DEFAULTS`).
+  docs/regional-fast.md.
+- Dudhia shortwave (`ra_sw_physics = 1`) reads the model's fields in place, column by column through strides, instead
+  of copying them into column order and back; legacy RRTMG's preparation no longer waits for the card to learn whether
+  any column needs a second pass; and aerosol-aware Thompson (`mp_physics = 28`) runs snow and graupel fallout in its
+  one-thread-per-column kernels. Forecast values are unchanged, in default and strict numerics.
+- A nest's lateral relaxation forms the held increment and applies it in one launch per field instead of a held
+  launch into a zeroed domain-sized buffer and an apply launch: one Runge-Kutta stage's five rows on a 588 x 474 x 49
+  nest took 0.84 ms instead of 1.42 ms on a 24 GB card of compute capability 8.9 (CUDA events). A specified domain's
+  held rows are formed the same way. Forecast values are unchanged; strict numerics and the regional adjoint keep the
+  two launches.
+- A resident nest FORCE runs as one CUDA graph per edge, with the parent step read from device memory: enqueuing the
+  FORCE of a 14-field edge (492 x 396 parent, 588 x 474 child, 49 levels) took the host 0.027 ms instead of 0.75 ms on
+  the same card, and the card's time for it is unchanged (0.74 to 0.77 ms). A parent footprint wider than about 340
+  cells is coupled only in the rings the boundary interpolation reads; no domain run so far has had one. Forecast
+  values are unchanged.
+- The large-eddy inflow seeding draws each face's pattern once per refresh, keeps it on the card, reads the four
+  inward winds back in one transfer and adds the increment in one launch per face: 0.21 ms instead of 0.38 ms per
+  FORCE on a 492 x 396 x 49 nest on the same card. Forecast values are unchanged.
+- `rw_ensbatch` refuses a mismatched `rw_wrfbatch` beside it in one line that says to rebuild or reinstall the two
+  together.
+
+Fixed:
+- Published gpuwm-hex 0.7.5 runs on 3.0.13 as on 3.0.12. Before release, with the fast numerics defaults decided for
+  the whole process, its RRTMG shortwave, a subclass serving its own kernels, was asked for the fused fast kernel its
+  module does not carry (CUDA_ERROR_NOT_FOUND at the first sunlit shortwave call of its regional and global MPAS
+  routes), and its ArWen physics arm took the fast radiation. The defaults now apply only in ArWen's own doors, and a
+  shortwave subclass serving its own kernels keeps the ordinary solver pair.
+- `gpuwm run --met-em` starts from met_em files made without the driving model's terrain (SOILHGT), as WRF's
+  real.exe does. ERA5 met_em made without the invariant surface geopotential stopped at preparation with "SOILHGT
+  requires the mass-grid surface inventory". Such a start now takes the surface pressure from sea-level pressure
+  with real.exe's `sfcprs` and leaves the skin and soil temperatures unadjusted for the terrain difference, as
+  real.exe 4.6.1 and 4.8.0 do, and says so in one line of the run log. A met_em with SOILHGT starts as before. PSFC
+  stays required, and a file with neither SOILHGT nor PMSL is refused naming both, as real.exe refuses it; the
+  refusals name the missing field and the ERA5 field that supplies it. docs/public/WRF-INPUTS.md.
+- A REFS member start carries its own 2 m relative humidity (from the member's 2 m dewpoint and temperature) as
+  `RH@200100`; the member compositions wrote 2 m specific humidity only, so a gpuwm-hex start taken from a member
+  had q2 = 0 and rh2 = 0 over the whole mesh.
+- REFS ensemble postage-stamp pages fill unused panels with the page colour (they were black), write no empty stamp
+  folders and title each stamp without units.
+- A multi-card run (`[devices]`) now polls every card's step health ledger each step, on that card's own stream with
+  one reused pinned buffer and event per ledger; before, the poll read only the first card's ledger, so a non-finite
+  value or a stopped step on another card was not seen until a drain, and the forecast executor drained the whole
+  ledger after every step, which made each card wait in turn. History, checkpoint and final boundaries drain every
+  card's ledger, and a multi-card checkpoint or drain drains its ranks first. The multi-card CFL reads use a reused
+  non-blocking stream per grid and card and reused pinned rows instead of a blocking pageable copy per card. Forecast
+  values are unchanged, in default and strict numerics. It costs time: on two 96 GB cards of compute capability 12.0
+  sharing a 200 x 160 x 49 domain, the steady step took 22.794 ms against 22.155 ms before (median of three
+  interleaved pairs; +2.9 %, +3.2 % and +3.5 % in the three).
+- Strict mode (`GPUWM_WRF_EXACT=1`) on the 21 May 2024 500 x 400 x 49, 3 km case (classic Thompson, YSU, MM5,
+  Noah, legacy RRTMG) now gives the same 32-bit words as unmodified CPU WRF 4.6.1 in all 202 shared history
+  variables at every hourly output through 12 h (2,880 steps), and the same prognostic state in the 12 h
+  restart. Three strict-only causes were found by bisection and fixed in WRF's order of operations: the
+  microphysics zero floors keep `MAX(x, 0.)`'s +0.0 for a -0.0 input; classic Thompson calls glibc's powf as an
+  FMA CPU runs it (`glibc_flt32_fma.cuh`); and on dry theta the radiation driver holds its own RTHRATEN total
+  instead of LW plus the rounded SW residual. The default path is unchanged, byte for byte.
+- Strict mode (`GPUWM_WRF_EXACT=1`) Grell-Freitas (`cu_physics = 3`) normalises its mass-flux shape with WRF's
+  own gamma again: glibc `tgammaf` for Gamma(alpha + beta) and Gamma(alpha), as gfortran runs
+  `module_cu_gf_deep.F`. Since 1 Nov strict had used the correctly rounded gamma, and the 40 x 40 x 50 A071 hour
+  (Kessler, YSU, Grell-Freitas, legacy RRTMG every minute) left stock WRF 4.6.1 at its first step: RAINC
+  6.06679e-05 against 5.3209358e-05 at one column, 271,667,341 of 654,871,971 words over the hour. It now gives
+  0 of 654,871,971 over all 241 frames. The default path keeps the correctly rounded gamma, byte for byte.
+- A `km_opt = 2` run (the large-eddy TKE closure) writes its prognostic TKE to the history as `TKE`; only `km_opt = 5`
+  did.
+- The Icechunk native history (`--output-format icechunk`) stores gpuwm-hex histories: their NetCDF-4 `xtime`
+  (NC_CHAR) was refused as an unsupported String type, so every hex frame stopped the writer.
+- docs/public/MULTIGPU.md said a multi-card run needs the interpreter lock off. It runs with the lock on, slower,
+  with the same history bytes, and every multi-card door says so in one line; the page now says that, and that
+  `PYTHON_GIL=0` goes to the free-threaded command only (a Python 3.13 or later built with the lock refuses to start
+  under it; 3.11 and 3.12 ignore it).
+- A run with experimental switches on now says so: the console prints `note: experimental switches on (they change
+  forecast values): ...`, `report.json` carries `experimental_switches` with each one as set, and every history file
+  carries the global attribute `GPUWM_EXPERIMENTAL_SWITCHES`. A run with none on writes what it wrote before.
+- Under strict numerics (`GPUWM_WRF_EXACT=1` or `GPUWM_NUMERICS=strict`), `gpuwm go`, `gpuwm run`, `gpuwm sim`,
+  `gpuwm ensemble` and the forecast runners refuse every switch of docs/regional-fast.md that is on at their door, in
+  one line, before anything is fetched or written. `gpuwm go` used to fetch and prepare first, then stop in the
+  forecast stage with a traceback and leave a partial run folder.
+- `GPUWM_THOMPSON_FAST_POW=1` on a suite that does not read it (any but classic Thompson, `mp_physics = 8`, on its
+  WRF 4.6.1 route; the default 3 km suite is `mp_physics = 28`) is said once and listed under `not_read` in
+  `report.json`, and strict numerics refuses it by name there too. It was ignored without a word.
+- `gpuwm doctor` counts a geography tree that was never fetched as blocking (exit 1): a default forecast is refused
+  at its start without it. `gpuwm setup` without `--with-geog` still exits 0 over the tree it skipped.
+- `gpuwm domain`, `gpuwm check` and `gpuwm doctor` no longer warn about the aerosol-aware Thompson tables the first
+  run stages itself: `domain` and `check` say it as a `note:`, and doctor as information, not a `MISSING` gap.
+- When the sounding renderer cannot be fetched (a site with no network), `gpuwm go` now shows the forecast's
+  `warning:` line saying the run has no column store and why, and the run folder holds `columns/UNAVAILABLE.txt`
+  with the reason.
+- The README names the gpuwm-hex requirement as 0.7.5 or newer with the extra for each CUDA environment
+  (`gpuwm-hex[gpu-cu13]` beside `all-cu13`); it pinned 0.7.2, and the plain extra replaces CUDA 13 with CUDA 12.
+- Grell-Freitas-Li (`cu_physics = 3`, WRF 4.8.0 route) launched in two streams on one card at once (concurrent
+  slabs, concurrent ensemble members) shared one column counter and one column scratch, so one launch could reset
+  the other and leave its cumulus heating (`rthcuten`) non-finite; each stream now has its own. A forecast with one
+  stream per card is unchanged.
+
+Known issues:
+- A first run from empty kernel caches still compiles the kernels specialised to a card's column chunk sizes or to a
+  domain's exact dimensions, once for each new size. On a 2 h forecast of the 3 km 500 x 400 x 49 HRRR-route case
+  (GFS 2026-10-31T12) on a 16 GB card of compute capability 12.0, 8 of 219 kernel requests compiled (two MYNN boundary-layer kernels, about
+  28 s in the second hour); first progress record to first step took 22.0 s against 57.1 s with the 3.0.12 packs, and
+  launch to done 199.1 s against 211.7 s. A 300 km domain on a 24 GB card of compute capability 8.9 compiled 24 of
+  300 requests. The packs were recorded on a 96 GB card of compute capability 12.0 and hold its chunk sizes; a first
+  run on that card with them was not measured.
+- The first-run kernels inside the wheels hold the `gpuwm go` default door except the kernels specialised to a card's
+  chunk sizes or a domain's dimensions: the 3 km 200 x 160 default from empty caches compiled 6 kernels in about
+  18 s on cards of compute capability 8.9 and 12.0. `gpuwm run --wrfinput` is complete only with the whole
+  first-run pack, which a fresh install downloads from this release's assets on first use.
+- A first `gpuwm go` from `--source rrfs-ens` on a fresh install stops before the forecast with `active Thompson
+  table identity is invalid`; run `gpuwm fetch-tables` once, then run it again.
+- Inside `gpuwm go` the REFS member composition is not memory-priced and uses every core: a 200 x 160 3 km domain
+  peaked at 47.5 GB of host memory, and on a 30 GB host the system stops it (exit -9) with no remedy;
+  `gpuwm source-intermediate --workers 4` composes the same member at an 11.4 GB peak, within its printed price.
+- Postage stamps of a `gpuwm ensemble` run are titled with the member's whole provenance record as JSON instead of
+  a readable label.
+- Through `gpuwm ensemble-products`, a mismatched `rw_ensbatch` and `rw_wrfbatch` pair ends a Python traceback
+  (rc 1) whose last line is the refusal.
+- `gpuwm les-batch` writes T2, Q2, TH2 and OLR as zeros in each member's first history frame, as in 3.0.12.
+- The memory admission of the fast libm forms (`GPUWM_REGIONAL_FAST_LIBM`, and so `GPUWM_FWD_SPEED` and
+  `GPUWM_FWD_SPEED_ALL`) asks for much more card memory than such a run uses, so on a small or shared card these
+  opt-in switches can be refused for a run that would fit.
+
 ## 3.0.12 (2026-12-06)
 
 New:

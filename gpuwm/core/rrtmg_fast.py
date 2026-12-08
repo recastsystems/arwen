@@ -1,9 +1,12 @@
-"""Opt-in fast legacy RRTMG (``ra_physics = 4``, the WRF RRTMG legacy lane): ``GPUWM_RRTMG_FAST=1``.
+"""Fast legacy RRTMG (``ra_physics = 4``, the WRF RRTMG legacy lane): ``GPUWM_RRTMG_FAST``.
 
-EXPERIMENTAL, off by default.  It changes forecast values.  Strict numerics (``--numerics
-strict``) and ``GPUWM_WRF_EXACT=1`` refuse it by name.  ``GPUWM_FWD_SPEED=1`` does not turn it
-on: that switch gathers the six regional switches docs/regional-fast.md lists, and legacy RRTMG
-is not one of them.
+On by default in fast numerics since 3.0.13 for the legacy lane (gpuwm.core.regional_speed.
+FAST_DEFAULT_ENVS); ``GPUWM_RRTMG_FAST=0`` or ``GPUWM_FAST_DEFAULTS=0`` turns it off.  It changes
+forecast values at the rounding level.  Strict numerics (``--numerics strict``),
+``GPUWM_WRF_EXACT=1`` and the regional adjoint keep the ordinary modules; asked for by name it is
+refused there.  Its RRTMGP reach is experimental and opt-in: RRTMGP takes its fast form only with
+``GPUWM_RRTMG_FAST=1`` set.  ``GPUWM_FWD_SPEED=1`` does not turn it on: that switch gathers the six
+regional switches docs/regional-fast.md lists, and legacy RRTMG is not one of them.
 
 With the switch on, the legacy shortwave and longwave engines compile a second module each,
 built at source-assembly time from the ordinary one; no ``.cu`` file on disk changes and the
@@ -33,12 +36,10 @@ contracted products, hardware exponentials), so every forecast field moves.
 """
 from __future__ import annotations
 
-import os
 from pathlib import Path
 
 ENV = "GPUWM_RRTMG_FAST"
 
-_TRUTHY = frozenset(("1", "true", "yes", "on"))
 
 _KDIR = Path(__file__).resolve().parent / "kernels"
 
@@ -60,20 +61,25 @@ _SW_LIMITS = {}
 LW_FUSED_MAXLAY = 64
 
 
-def enabled() -> bool:
-    """True when ``GPUWM_RRTMG_FAST=1``; refused under strict numerics and WRF-exact.
+def enabled(*, rrtmgp: bool = False) -> bool:
+    """True when ``GPUWM_RRTMG_FAST=1``, or (legacy lane only) by the fast numerics default.
 
-    With the variable unset it returns False without consulting the numerics mode, so the
-    default process's numerics selection is never frozen by asking.
+    Asked for by name it is refused under strict numerics and WRF-exact.  On by default
+    (regional_speed.FAST_DEFAULT_ENVS) it covers the legacy RRTMG lane only: ``rrtmgp=True``
+    callers (the RRTMGP walk) take their fast form only when the switch is set by name, and
+    strict numerics, WRF-exact and the adjoint keep the ordinary modules without a word.  Asking
+    never freezes the process's numerics selection unless the switch is set by name.
     """
-    raw = os.environ.get(ENV, "").strip().lower()
-    if raw not in _TRUTHY:
-        return False
     from gpuwm.core import regional_speed
-    regional_speed.refuse_under_wrf_exact(f"{ENV}=1")
+    by = regional_speed.requested_by(ENV)
+    if by is None:
+        return False
+    if by == regional_speed.BY_DEFAULT:
+        return not rrtmgp and regional_speed.fast_default_holds(ENV)
+    regional_speed.refuse_under_wrf_exact(f"{by}=1")
     from gpuwm import numerics
     if numerics.mode() == "strict":
-        raise ValueError(f"{ENV}=1 is refused under strict numerics (--numerics strict / GPUWM_WRF_EXACT=1)")
+        raise ValueError(f"{by}=1 is refused under strict numerics (--numerics strict / GPUWM_WRF_EXACT=1)")
     return True
 
 

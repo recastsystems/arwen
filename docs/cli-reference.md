@@ -266,6 +266,9 @@ test refuses any drift between the two.
 | `nbm` | `blend` |
 | `rrfs` | `rrfs-ops` |
 | `rrfs-ens` | `rrfsens` |
+| `rrfs-ens-ak` | `rrfsens-ak`, `refs-ak` |
+| `rrfs-ens-hi` | `rrfsens-hi`, `refs-hi` |
+| `rrfs-ens-pr` | `rrfsens-pr`, `refs-pr` |
 | `rrfs-a` | `rrfsa` |
 | `rrfs-public` | `rrfs-retro`, `rrfs-retrospective` |
 | `refs` | `rrfs-ensemble` |

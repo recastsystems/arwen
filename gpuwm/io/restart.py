@@ -1125,6 +1125,9 @@ REBUILT_SCRATCH_SLOTS = frozenset({
     # mp=8 and mp=28 alike: taken from the entry state at the top of every
     # call and read by that call's terminal apply.  Nothing survives a call.
     "mp_thompson_micro_columns",
+    # GPUWM_THOMPSON_F32's binary32 cloud booking (3.0.12): the column water
+    # before the fallout, taken at the top of the booking in every call.
+    "mp_cloud_before_fast",
     # Classic Thompson's per-call working set (gpuwm/core/thompson_classic.py
     # SCRATCH_* lists): the pre-microphysics theta, the plane-stacked
     # tendencies, working fields and column buffers, and the cell and column
@@ -1285,6 +1288,8 @@ REBUILT_SCRATCH_PREFIXES = (
     # tempo_profile gfs_v17 radiation radii (gpuwm.core.tempo, the GFS_rrtmg_pre sequence): work planes
     # rewritten on every radiation step before they are read.
     "gfs_rad_",
+    # GPUWM_RK3_GRAPH (gpuwm.core.rk3_graph): stabilized physics-tendency scratch overwritten before every RK3 replay.
+    "rk3g_",
     # BouLac rewrites every work plane each call; its prognostic TKE
     # is explicitly serialized outside this workspace prefix.
     "boulac_",
@@ -5252,6 +5257,11 @@ def _restart_payload(path, state, cfg, *, run_trackers=None,
         if ocean is not None:
             from gpuwm.ocean.checkpoint import snapshot as ocean_snapshot
             driver_header["ocean"] = ocean_snapshot(ocean)["metadata"]
+        from gpuwm.core.longstep_checkpoint import checkpoint_payload as _longstep_cp
+        _ls_meta, _ls_arrays = _longstep_cp(state, driver)
+        if _ls_meta is not None:
+            driver_header["longstep"] = _ls_meta
+            manifest.update(_ls_arrays)
     physics_setup = physics_setup_identity(state, cfg)
     physics_setup_sha256 = _json_sha256(physics_setup)
 
@@ -6500,7 +6510,7 @@ RESTART_MEMBER_NAMESPACES = (
     "diag/", "held/", "pbl/", "radiation/",
     # The dedicated stochastic validator checks the exact spectrum inventory,
     # member, recipe and process metadata before this namespace closure.
-    "stochastic/", "fire/", "hydro/", "ocean/", "trajectory/", "feedback_base/", "feedback_geography/",
+    "stochastic/", "fire/", "hydro/", "ocean/", "trajectory/", "feedback_base/", "feedback_geography/", "longstep/",
 )
 
 
@@ -9690,6 +9700,15 @@ def _restore_driver(stored, header, state, driver, elapsed, asarray,
             target[...] = asarray(stored[f"hydro/{key}"])
         hydro.restore_metadata(header["driver"]["hydro"])
 
+    _ls_meta = (header.get("driver") or {}).get("longstep")
+    if _ls_meta is not None:
+        from gpuwm.core.longstep_checkpoint import restore_payload as _longstep_restore
+        _longstep_restore(
+            state, driver, _ls_meta,
+            {key[len("longstep/"):]: value for key, value in stored.items() if key.startswith("longstep/")},
+            asarray,
+        )
+
     # Surface/Noah fields: in place only (never rebind â€” sfclay_result and
     # the Noah launch read these exact device arrays).
     stored_fields = {key[len("fields/"):]: value
@@ -9782,8 +9801,10 @@ def _restore_driver(stored, header, state, driver, elapsed, asarray,
     if extra:
         driver.pbl_tendencies.extra_scalars = extra
     config = header["config"]
+    from gpuwm.core.multirate import pbl_steps as _mr_pbl_steps
     reuse_pbl = bool(config.get("bl_pbl_physics")
                      and config.get("bldt") == 0.0
+                     and _mr_pbl_steps() <= 1
                      and (driver.radiation_active or driver.cu_physics))
     if (getattr(driver, "fire_tendencies", None) is None
             and (not (driver.radiation_active or driver.cu_physics) or reuse_pbl)):

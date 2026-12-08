@@ -331,9 +331,16 @@ and both prepared runners (single domain and domain tree) re-run once with
 process is already serialized by its own lock). On Windows, where `exec`
 cannot keep the process, the re-run is a child bound to the first process by
 a job object, so stopping either one stops both. An explicit `PYTHON_GIL` in
-the environment is respected. Multi-card admission and forecasts require
-the lock to be disabled. If you set `PYTHON_GIL=1`, unset it before running a
-split. `gpuwm doctor` reports the interpreter build and lock status.
+the environment is respected. On an interpreter whose lock is on (a standard
+build, or `PYTHON_GIL=1`) a multi-card admission or forecast still runs and
+writes the same history bytes, slower: every multi-card door prints one line
+saying so and naming the remedy (install with `install.sh`, or run under
+`python3.14t` with `PYTHON_GIL=0`). Give `PYTHON_GIL=0` to the 3.14t command
+only, never to a whole shell: every Python 3.13 or later built with the lock
+refuses to start when it sees it ("Disabling the GIL is not supported by this
+build"), and so does the system `python3` of any tool the run calls when it is
+3.13 or later. Python 3.11 and 3.12 ignore the variable. `gpuwm doctor`
+reports the interpreter build and lock status.
 
 On a host with more than one NUMA node, each slab thread is bound to the CPUs
 sysfs lists as local to its card. Nothing is bound on a one-node host or when

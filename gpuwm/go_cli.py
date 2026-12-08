@@ -4744,10 +4744,7 @@ def geography_refusal(geog_root: Path, *, config=None) -> str | None:
         "  # gpuwm go CONFIG --geog-root DIR uses a tree staged elsewhere",
         "Refusing here, before the fetch stage downloads the forcing "
         "data, rather than in preprocessing after it.\n\n"
-        "`gpuwm doctor` reports this same gap and still exits 0.  That "
-        "is not a disagreement: the download is an explicit opt-in, so "
-        "an install that did everything its documentation asked is not "
-        "a broken install, and doctor is describing the install.  This "
+        "`gpuwm doctor` reports this same gap as blocking.  This "
         "message describes a RUN, which cannot proceed without the "
         "tree.\n\n"
         + "\n".join(f"  {gap.name}: {gap.detail}" for gap in gaps))
@@ -8170,6 +8167,15 @@ def _go_prepared_main(args, *, observer=None) -> int:
             chain.finish(status="INTERRUPTED",
                          exit_code=INTERRUPT_EXIT_CODE)
         return INTERRUPT_EXIT_CODE
+    except BaseException:
+        # Any other way out of the chain (an error no arm above names)
+        # still ends go's posting relay and closes its stream.  Without
+        # this the relay thread kept reading the run's wait log every few
+        # seconds for the life of the process: a library caller, the GUI,
+        # or a test process that runs go more than once.
+        if chain is not None:
+            chain.close()
+        raise
 
     # The forecast writes its own validity verdict (health, stability,
     # input-identity gates) into report.json; say it here so the chain

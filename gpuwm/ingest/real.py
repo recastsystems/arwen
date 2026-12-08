@@ -3339,6 +3339,111 @@ def _surface_relative_humidity(dewpoint, temperature):
         xlv_over_rv * (1.0 / temperature - 1.0 / dewpoint))
 
 
+def _sfcprs_levels(first_column_pressure):
+    """sfcprs's 850/700/500 hPa level search on the domain's first column.
+
+    module_initialize_real.F:8187-8205 (WRF 4.6.1 and 4.8.0 alike): every
+    column takes the indices ``NINT(p) == 85000/70000/50000`` found at
+    (its, jts); ``None`` when any of the three is missing, which selects
+    real.exe's single-lapse-rate fallback.  Indices are into the given
+    level stack (the surface pseudo-level is not part of it).
+    """
+    found = {}
+    for k, value in enumerate(np.asarray(first_column_pressure, dtype=np.float32)):
+        rounded = int(np.rint(np.float64(value)))
+        for target in (85000, 70000, 50000):
+            if rounded == target:
+                found[target] = k
+    if len(found) != 3:
+        return None
+    return found[85000], found[70000], found[50000]
+
+
+def surface_pressure_from_sea_level_profile(temperature, qv, height, pressure,
+                                            slp, terrain, surface_temperature, *,
+                                            levels, mean_surface_temperature=None):
+    """WRF ``sfcprs``: surface pressure on the WRF terrain from sea-level pressure.
+
+    real.exe takes this route when the met_em carries no SOILHGT (the
+    driving model's terrain) and does carry PMSL
+    (module_initialize_real.F:1413-1420; the routine is :8120-8426, the same
+    in WRF 4.6.1 and 4.8.0).  Transcribed in WRF REAL (float32) arithmetic:
+    each value is read as float32, every operation rounds to float32, and
+    ``ALOG``/``EXP``/``**`` are glibc 2.39's logf/expf/powf bit for bit
+    (:mod:`gpuwm.core.noahmp_libm`), which is what gfortran calls.
+
+    ``temperature``, ``qv`` (mixing ratio), ``height`` and ``pressure`` are
+    the source levels above the surface pseudo-level, level-major;
+    ``levels`` is :func:`_sfcprs_levels` of the domain's first column.
+    ``surface_temperature`` is the pseudo-level temperature (WRF's
+    ``t(i,1,j)``), used only by the fallback.  ``mean_surface_temperature``
+    is TAVGSFC when metgrid supplied one (real.exe's ``ez_method``).
+    """
+    from gpuwm.core.noahmp_libm import expf_array, logf_array, powf_array
+
+    f = np.float32
+
+    def host(value):
+        return np.asarray(_host(value), dtype=np.float32)
+
+    def call(fn, *args):
+        fn = {np.power: powf_array, np.log: logf_array, np.exp: expf_array}[fn]
+        return np.asarray(fn(*(np.asarray(a, dtype=np.float32) for a in args)),
+                          dtype=np.float32)
+
+    g, rd, gamma = f(c.G), f(c.RD), f(6.5e-3)
+    tc = f(f(c.SVPT0) + f(17.5))
+    gammarg = f(f(gamma * rd) / g)
+    rov2 = f(rd / f(2.0))
+    exponent = f(-f(g / f(rd * gamma)))
+    slp = host(slp)
+    ter = host(terrain)
+    if ter.shape != slp.shape:
+        raise ValueError("sfcprs terrain and PMSL must share the mass grid")
+    if mean_surface_temperature is not None or levels is None:
+        # ez_method, or the levels were not found: one lapse rate from the
+        # mean (or the pseudo-level) temperature (:8174-8181, :8207-8216).
+        base = host(mean_surface_temperature if mean_surface_temperature is not None
+                    else surface_temperature)
+        ratio = f(1.0) + f(gamma * ter) / base
+        result = slp * call(np.power, ratio, exponent)
+    else:
+        k850, k700, k500 = levels
+        t, q, z, p = (host(value) for value in (temperature, qv, height, pressure))
+        p850, p700, p500 = p[k850], p[k700], p[k500]
+        ht = -(ter / z[k850])
+        psfc = slp * call(np.power, slp / p850, ht)
+        p1 = np.where(psfc - f(95000.0) >= f(0.0), f(85000.0),
+                      np.where(psfc - f(70000.0) >= f(0.0), psfc - f(10000.0),
+                               f(50000.0))).astype(np.float32)
+
+        def virtual(k):
+            return t[k] * (f(1.0) + f(0.608) * q[k])
+
+        t850, t700, t500 = virtual(k850), virtual(k700), virtual(k500)
+        gamma78 = call(np.log, t850 / t700) / call(np.log, p850 / p700)
+        gamma57 = call(np.log, t700 / t500) / call(np.log, p700 / p500)
+        t1 = np.where(
+            psfc - f(95000.0) >= f(0.0), t850,
+            np.where(psfc - f(85000.0) >= f(0.0),
+                     t700 * call(np.power, p1 / p700, gamma78),
+                     np.where(psfc - f(70000.0) >= f(0.0),
+                              t500 * call(np.power, p1 / p500, gamma57),
+                              t500))).astype(np.float32)
+        tslv = t1 * call(np.power, slp / p1, gammarg)
+        tsfc = tslv - gamma * ter
+        tfixed = tc - f(0.005) * ((tsfc - tc) * (tsfc - tc))
+        warm = ~(tslv < tc)
+        tslv = np.where(warm & (tsfc <= tc), tc,
+                        np.where(warm & ~(tsfc <= tc), tfixed, tslv)).astype(np.float32)
+        p1 = -(f(ter * g) / (rov2 * (tsfc + tslv)))
+        result = slp * call(np.exp, p1)
+    result = np.asarray(result, dtype=np.float32)
+    if not np.isfinite(result).all() or np.any(result <= 0.0):
+        raise ValueError("WRF sfcprs surface pressure is non-finite or not positive")
+    return result
+
+
 def surface_pressure_from_surface(psfc_in, source_orography, terrain,
                                   surface_temperature, surface_qv):
     """WRF ``sfcprs2`` surface-to-surface pressure adjustment.
@@ -4233,7 +4338,8 @@ def initialize_real(snapshot: HorizontalSnapshot, cfg: RunConfig,
                     boundary_species=(),
                     column_block_rows=None,
                     receipt_joins=None,
-                    experimental_dry=False) -> RealInitResult:
+                    experimental_dry=False,
+                    flag_soilhgt=True) -> RealInitResult:
     """Construct a discretely hydrostatic :class:`DomainState`.
 
     The experimental dry route uses a pressure-level analysis's temperature,
@@ -4338,6 +4444,25 @@ def initialize_real(snapshot: HorizontalSnapshot, cfg: RunConfig,
     host RAM the work arrays take changes.  The card and bounded routes,
     and a perturbed start, build the whole domain at once.
     """
+    # ``flag_soilhgt=False`` is real.exe's flag_soilhgt = 0: the source
+    # declares no terrain of its own (a met_em made without SOILHGT).
+    # Neither sfcprs3 nor sfcprs2 can run then, whatever sfcp_to_sfcp says;
+    # the surface pressure comes from PMSL through sfcprs, and the analysed
+    # surface sits on the WRF terrain (metgrid fills GHT's surface level
+    # from HGT_M), module_initialize_real.F:947-957 and :1392-1428.
+    if not isinstance(flag_soilhgt, (bool, globals()["np"].bool_)):
+        raise TypeError("flag_soilhgt must be a boolean")
+    if not flag_soilhgt:
+        if source_orography is not None or "SOURCE_OROGRAPHY" in snapshot.fields:
+            raise ValueError(
+                "flag_soilhgt=False declares that the source has no terrain of its own, "
+                "but a source orography was supplied")
+        if "PMSL" not in snapshot.fields:
+            raise KeyError(
+                "missing real-data field(s): ['PMSL']: without the driving model's "
+                "terrain (SOILHGT) the surface pressure comes from sea-level pressure, "
+                "as in real.exe ('not enough info for a p sfc computation' otherwise)")
+        sfcp_to_sfcp = False
     # The CPU implementation remains the reference. Device twins share only
     # this orchestration; no host helper is substituted on the CPU route.
     np = globals()["np"]
@@ -4731,8 +4856,16 @@ def initialize_real(snapshot: HorizontalSnapshot, cfg: RunConfig,
             part = fields["PRES"][:, row_start:row_stop]
             if not np.isfinite(part).all() or np.any(part <= 0.0):
                 raise ValueError("PRES must be finite and positive")
-    if source_orography is None:
+    if source_orography is None and flag_soilhgt:
         raise ValueError("source_orography is required for the analyzed surface and column moisture")
+    sfcprs_levels = None
+    if not flag_soilhgt:
+        if "TAVGSFC" in snapshot.fields:
+            fields["TAVGSFC"] = _setup(snapshot.fields["TAVGSFC"])
+        # sfcprs searches the domain's first column once (:8187-8205).
+        sfcprs_levels = _sfcprs_levels(
+            _host(fields["PRES"][:, 0, 0]) if has_specific_humidity
+            else np.asarray(snapshot.levels_hpa, dtype=np.float64) * 100.0)
 
     # Backend-selected FP32 vertical interpolation, after the float64
     # pressure/mass setup.
@@ -4963,6 +5096,11 @@ def initialize_real(snapshot: HorizontalSnapshot, cfg: RunConfig,
                 surface_pressure = _ops.surface_pressure_from_surface(
                     fields_b["PSFC"], orography_b, terrain_b, fields_b["T2"],
                     surface_qv)
+        elif not flag_soilhgt:
+            surface_pressure = _setup(surface_pressure_from_sea_level_profile(
+                fields_b["TT"], source_qv, fields_b["GHT"], pressure, fields_b["PMSL"],
+                terrain_b, fields_b["T2"], levels=sfcprs_levels,
+                mean_surface_temperature=fields_b.get("TAVGSFC")))
         else:
             from gpuwm.ingest.cpu_backend import CpuPreprocessBackend
             surface_pressure = _setup(CpuPreprocessBackend().surface_pressure_from_sea_level(

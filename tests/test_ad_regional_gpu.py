@@ -23,14 +23,14 @@ import textwrap
 from conftest import requires_gpu
 
 
-def _door(tmp_path, *args, verdict_must_pass=True):
+def _door(tmp_path, *args, verdict_must_pass=True, env=None):
     receipt = tmp_path / "receipt.json"
     cmd = [sys.executable, "-m", "gpuwm", "adjoint-test", *args, "--json", str(receipt),
            "--workdir", str(tmp_path / "work")]
     ref = os.environ.get("GPUWM_AD_REFERENCE_PYTHON")
     if ref:
         cmd += ["--reference-python", ref]
-    proc = subprocess.run(cmd, capture_output=True, text=True, timeout=7200)
+    proc = subprocess.run(cmd, capture_output=True, text=True, timeout=7200, env=env)
     print(proc.stdout[-6000:])
     out = os.environ.get("GPUWM_AD_REGIONAL_RECEIPT")
     if out and receipt.exists():
@@ -112,6 +112,27 @@ def test_regional_gates_radiation_every_step_and_filter_off(tmp_path):
     assert r["passed"]
     r = _door(tmp_path, "storm32-diff6off", "--steps", "6", "--directions", "white-dyn", "--no-kernel-g2")
     assert r["passed"]
+
+
+@requires_gpu
+def test_regional_g1_in_the_numerics_a_user_gets(tmp_path):
+    """G1 of ``gpuwm adjoint-test storm32-radstep --steps 6`` in fast numerics with its 3.0.13 defaults, as a user
+    runs it (the battery names strict numerics in tests/conftest.py, which keeps the fast defaults off).
+
+    Breakage this prevents: the reference process of the forward ('forward' mode) attached nothing and took the
+    fast defaults while the recorded forward, and the finite-difference reference ('fd' mode, which attaches a
+    launch observer), kept the ordinary kernels: G1 ended about 335,000 bytes differing and the PyTorch door's
+    verdict was FAIL on the 3.0.13 candidate.  Needs no PyTorch, so the box run of record runs it.
+    """
+    import cupy  # noqa: F401  (device-bound: conftest's detector reads this import)
+    from gpuwm.core import regional_speed
+    env = {k: v for k, v in os.environ.items()
+           if k not in (*regional_speed.FAST_DEFAULT_ENVS, regional_speed.FAST_DEFAULTS_ENV, "GPUWM_WRF_EXACT")}
+    env["GPUWM_NUMERICS"] = "fast"
+    r = _door(tmp_path, "storm32-radstep", "--steps", "6", "--directions", "white-dyn", "--no-kernel-g2",
+              verdict_must_pass=False, env=env)
+    for n, win in r["windows"].items():
+        assert all(v["bytes_differing"] == 0 for v in win["g1"].values()), (n, win["g1"])
 
 
 @requires_gpu

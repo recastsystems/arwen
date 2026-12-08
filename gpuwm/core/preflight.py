@@ -3547,6 +3547,15 @@ UNMEASURED_KERNEL_MODULES = frozenset({
     # opt-in): each compiles only appended to its ordinary unit (dycore_fast.unit_source);
     # a default forecast never builds them.
     "smag_deform_fast", "pd_advection_fast",
+    # 3.0.12: the one-pass lateral relaxation, the resident FORCE's parent ring coupling and
+    # the inflow increment compile only appended to lbc_state.cu (lbc_nest_units.unit_source),
+    # and the FORCE's device-step boundary kernel only appended to nest.cu
+    # (nest_interp.force_module_source); none compiles alone.
+    "lbc_nest", "nest_force",
+    # GPUWM_DYCORE_FAST_SLOW (3.0.12, experimental, opt-in): its two fragments compile only
+    # appended to the dycore and diagnostics units (dycore_fast.unit_source); a default
+    # forecast never builds them.
+    "dycore_slow_fast", "eos_fast",
     # BEP+BEM's column kernel needs urban_bem.cuh and the glibc headers
     # gpuwm/core/urban_bem.py composes; priced as urban_bem_composed.
     "urban_bep_bem",
@@ -4524,7 +4533,8 @@ def domain_kernel_modules(dc: DomainConfig, *,
         modules.add(f"kf_trigger{dc.run.kfeta_trigger}")
     if int(getattr(dc.run, "grav_settling", 0) or 0):
         modules.add("fogdes_composed")
-    if int(getattr(dc.run, "zadvect_implicit", 0) or 0) > 0:
+    from gpuwm.core.storm_scale_fast import ieva_long_step_requested
+    if int(getattr(dc.run, "zadvect_implicit", 0) or 0) > 0 or ieva_long_step_requested():
         modules.add("ieva")                    # A158, gpuwm/core/ieva.py
     # WRF swint_opt = 1 (gpuwm/core/swint.py) and aer_opt = 3 on the
     # legacy RRTMG shortwave (gpuwm/core/rrtmg_aerosol_optics.py).
@@ -7271,7 +7281,8 @@ def scratch_slot_registry(cfg: RunConfig, *,
         integration_health_rim=(ceiling, 3),
         integration_health_validation=(4,),
     )
-    if int(getattr(cfg, "zadvect_implicit", 0) or 0) > 0:
+    from gpuwm.core.storm_scale_fast import ieva_long_step_requested
+    if int(getattr(cfg, "zadvect_implicit", 0) or 0) > 0 or ieva_long_step_requested():
         # ieva.py: the explicit/implicit eta mass-flux split (reused by the
         # scalar split after the dynamics solves) and the column masses.
         slots.update(ieva_wwe=fl, ieva_wwi=fl, ieva_mut=s2,
@@ -7513,6 +7524,11 @@ def scratch_slot_registry(cfg: RunConfig, *,
             # Correct mode WB1 (gpuwm/core/thompson_cloud_booking.py): the
             # settled-cloud total and its per-call amount.
             slots.update(mp_cloudnc=s2, mp_cloudncv=s2)
+            from gpuwm.core.regional_speed import requested_by
+            if requested_by("GPUWM_THOMPSON_F32") is not None:
+                # GPUWM_THOMPSON_F32 (3.0.12): the binary32 booking keeps the
+                # column water before the fallout in its own slot.
+                slots.update(mp_cloud_before_fast=s2)
     elif cfg.mp_physics == 8:
         # GPUWM_WRF_EXACT=1 (microphysics._apply_thompson_strict):
         # gpuwm/core/thompson_classic.py:apply_classic, the slots it draws,
@@ -7685,6 +7701,11 @@ def scratch_slot_registry(cfg: RunConfig, *,
             # Correct mode WB1 (gpuwm/core/thompson_cloud_booking.py): the
             # settled-cloud total and its per-call amount, as for mp=8.
             slots.update(mp_cloudnc=s2, mp_cloudncv=s2)
+            from gpuwm.core.regional_speed import requested_by
+            if requested_by("GPUWM_THOMPSON_F32") is not None:
+                # GPUWM_THOMPSON_F32 (3.0.12): the binary32 booking keeps the
+                # column water before the fallout in its own slot.
+                slots.update(mp_cloud_before_fast=s2)
         if THOMPSON_AEROSOL_FAMILY[cfg.mp_physics].hail_aware:
             HAIL_SCRATCH_SLOTS = (
                 "mp_thompson_aero_qgten", "mp_thompson_aero_ngten",
@@ -8115,6 +8136,13 @@ def scratch_slot_registry(cfg: RunConfig, *,
         if ysu_reuse and int(getattr(cfg, "bl_pbl_physics", 0) or 0) == 1:
             from gpuwm.core.physics import ysu_reused_output_plan
             slots.update({f"ysu_out_{name}": shape for name, shape, _ in ysu_reused_output_plan(m)})
+        # GPUWM_RK3_GRAPH (gpuwm.core.rk3_graph._stabilize_physics_tendencies): the replayed RK3 step reads the
+        # held physics tendencies from fixed planes, present only while the switch is asked for.  The scheme's
+        # extra scalar tendencies (rk3g_phy_ex_<name>) are sized by the scheme and not listed here.
+        import os as _os
+        if _os.environ.get("GPUWM_RK3_GRAPH", "").strip().lower() in ("1", "true", "yes", "on"):
+            slots.update(rk3g_phy_ru=xs, rk3g_phy_rv=ys, rk3g_phy_rtheta=m, rk3g_phy_rqv=m, rk3g_phy_rqc=m,
+                         rk3g_phy_rqr=m, rk3g_phy_rqi=m, rk3g_phy_rqs=m, rk3g_phy_rw=fl)
         if not cfg.moist:
             slots.update(physics_dry_qv=m, physics_dry_qc=m)
         # physics.py:1541-1550 substitutes a zero-filled scratch plane only
@@ -9464,6 +9492,12 @@ SCRATCH_SLOT_LIFETIME_AUDIT += (
     ScratchSlotLifetime(("physics_prep_layer", "ysu_out_*"), "excluded_unproven",
         "gpuwm/core/physics.py _prepare_atmosphere_fused and _run_ysu",
         "Fast-mode reuse planes; sharing across domains not yet audited"),)
+# GPUWM_RK3_GRAPH's stabilized physics tendency planes (gpuwm.core.rk3_graph): present only while the switch is
+# on; a replayed graph holds their device pointers, so they stay private to their domain.
+SCRATCH_SLOT_LIFETIME_AUDIT += (
+    ScratchSlotLifetime(("rk3g_phy_*",), "excluded_unproven",
+        "gpuwm/core/rk3_graph.py _stabilize_physics_tendencies",
+        "Graph-captured pointers; never shared across domains"),)
 SCRATCH_SLOT_LIFETIME_AUDIT += (
     ScratchSlotLifetime(patterns=("native_column_*",), kind="write_before_read",
         evidence="gpuwm.core.microphysics._apply_registered_column",
@@ -14440,6 +14474,8 @@ def _warn_unstaged_physics_tables(exp) -> None:
     changes an exit code.
     """
 
+    from gpuwm.table_assets import TablesStagedByFirstRun
+
     try:
         selected = {int(domain.run.mp_physics) for domain in exp.domains}
         if not selected & {8, 28}:
@@ -14456,6 +14492,11 @@ def _warn_unstaged_physics_tables(exp) -> None:
         # stage=False: a memory preflight must not start a 315 MiB
         # download; the run doors stage the set on first use.
         require_thompson_tables(assets=assets, stage=False)
+    except TablesStagedByFirstRun as error:
+        # The run stages them itself: a note, as for the monthly aerosol
+        # data below.  Breakage it closes (3.0.12 fresh install): `gpuwm
+        # domain` said `warning:` for two tables the first run fetched.
+        print(f"note: {error}", file=sys.stderr)
     except FileNotFoundError as error:
         from gpuwm.explain import warn
 

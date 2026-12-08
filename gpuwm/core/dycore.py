@@ -1007,10 +1007,19 @@ def _add_slow_tendencies(state: DomainState, cfg: RunConfig,
                       spec=_boundary_forced(cfg), vorder=vsca, weno=weno,
                       horder=scalar_horizontal_order(cfg))
 
-    # Fused WRF horizontal_pressure_gradient.  dycore.cu retains every
-    # former eager-CuPy FP32 operator boundary explicitly.
     if cq is None:
         cq = prepare_moist_cq(state, cfg)
+    if not WRF_EXACT:
+        from gpuwm.core import dycore_fast as _dycore_fast
+        if _dycore_fast.slow_enabled() and _dycore_fast.slow_applies(state, cfg):
+            # GPUWM_DYCORE_FAST_SLOW (experimental, opt-in): the pressure gradient,
+            # buoyancy, Coriolis/curvature and geopotential forcing as fused kernels.
+            _validate_geopotential_config(cfg, state.p.shape[2], state.p.shape[1])
+            _dycore_fast.launch_slow_forcing(state, cfg, ww, ru, rv, cq)
+            return
+
+    # Fused WRF horizontal_pressure_gradient.  dycore.cu retains every
+    # former eager-CuPy FP32 operator boundary explicitly.
     _launch_slow_pgf(state, cfg, cq=cq)
 
     # Fused WRF pg_buoy_w dry/moist vertical forcing.
@@ -4223,8 +4232,9 @@ def w_damp_onset(cfg: RunConfig) -> float:
     ``w_damp_on = w_crit_cfl`` when ``zadvect_implicit > 0``, else
     ``w_beta``.  The excess is measured from ``w_crit_cfl`` in both cases.
     """
-    if int(getattr(cfg, "zadvect_implicit", 0) or 0) > 0:
-        return float(cfg.w_crit_cfl)
+    from gpuwm.core.storm_scale_fast import ieva_override_enabled, w_crit_cfl_override
+    if int(getattr(cfg, "zadvect_implicit", 0) or 0) > 0 or ieva_override_enabled(cfg):
+        return w_crit_cfl_override(cfg.w_crit_cfl, cfg)
     return W_DAMP_BETA
 
 
@@ -4245,10 +4255,12 @@ def apply_w_damping(state: DomainState, cfg: RunConfig,
     nz, ny, nx = cfg.nz, cfg.ny, cfg.nx
     kernel = get_kernel("openbc", "w_damp")
     blocks = ((nz - 1) * ny * nx + _BC_THREADS - 1) // _BC_THREADS
+    _w_onset = w_damp_onset(cfg)
+    _w_crit = _w_onset if ieva.enabled(cfg) else cfg.w_crit_cfl
     kernel((blocks,), (_BC_THREADS,),
            (state.rw_t, ww, state.w, state.mup, state.mub2d,
             state.c1f, state.c2f, state.rdnw, DTYPE(cfg.dt),
-            DTYPE(w_damp_onset(cfg)), DTYPE(cfg.w_crit_cfl),
+            DTYPE(_w_onset), DTYPE(_w_crit),
             np.int32(nz), np.int32(ny), np.int32(nx)))
 
 
@@ -4350,6 +4362,31 @@ _WRF_CFL_DOMAIN_STEP: dict[int, dict] = {}
 # the event's most recent record at the time of the wait call, so recording
 # the same event again next step changes no ordering.
 _WRF_CFL_EVENTS: dict[tuple, object] = {}
+_WRF_CFL_STREAMS: dict[tuple, object] = {}
+_WRF_CFL_PINNED: dict[tuple, tuple[object, np.ndarray]] = {}
+_WRF_CFL_PENDING: dict[int, tuple[int, int, list]] = {}
+
+
+def _wrf_cfl_stream(grid_id: int, dev: int):
+    """Reusable non-blocking stream for CFL clear and async pinned D2H on ``dev``."""
+    bank = _wrf_cfl_bank("_WRF_CFL_STREAMS")
+    key = (int(grid_id), int(dev))
+    stream = bank.get(key)
+    if stream is None:
+        stream = bank[key] = cp.cuda.Stream(non_blocking=True)
+    return stream
+
+
+def _wrf_cfl_pinned(grid_id: int, dev: int) -> np.ndarray:
+    """Reusable pinned host row of ``WRF_CFL_WORDS`` uint32s for ``(grid_id, dev)``."""
+    bank = _wrf_cfl_bank("_WRF_CFL_PINNED")
+    key = (int(grid_id), int(dev))
+    entry = bank.get(key)
+    if entry is None:
+        mem = cp.cuda.alloc_pinned_memory(_WRF_CFL_WORDS * 4)
+        arr = np.frombuffer(mem, dtype=np.uint32, count=_WRF_CFL_WORDS)
+        entry = bank[key] = (mem, arr)
+    return entry[1]
 
 
 def _wrf_cfl_event(*key):
@@ -4455,13 +4492,17 @@ def begin_wrf_cfl_domain_step(cfg, devices=None) -> None:
     if calls % 3:
         raise RuntimeError(f"d{key:02d} CFL step starts inside an RK-stage group")
     slot = (calls // 3) % _WRF_CFL_SLOTS
+    _wrf_cfl_bank("_WRF_CFL_PENDING").pop(key, None)
     ready = {}
     for buf in _wrf_cfl_buffers(key):
-        with cp.cuda.Device(buf.device.id):
-            buf[slot].fill(0)
-            event = _wrf_cfl_event("ready", key, int(buf.device.id))
-            event.record()
-            ready[int(buf.device.id)] = event
+        dev = int(buf.device.id)
+        with cp.cuda.Device(dev):
+            stream = _wrf_cfl_stream(key, dev)
+            with stream:
+                buf[slot].fill(0)
+                event = _wrf_cfl_event("ready", key, dev)
+                event.record(stream)
+            ready[dev] = event
     _wrf_cfl_bank("_WRF_CFL_DOMAIN_STEP")[key] = dict(slot=slot, ready=ready, events={})
 
 
@@ -4499,12 +4540,25 @@ def finish_wrf_cfl_domain_step(grid_id, *, commit=True) -> None:
         return
     for dev in ctx["ready"]:
         with cp.cuda.Device(dev):
-            stream = cp.cuda.get_current_stream()
+            stream = _wrf_cfl_stream(key, dev)
             for (event_dev, _), event in ctx["events"].items():
                 if event_dev == dev:
                     stream.wait_event(event)
     if commit:
-        _wrf_cfl_bank("_WRF_CFL_CALLS")[key] += 3
+        calls = _wrf_cfl_bank("_WRF_CFL_CALLS")[key] + 3
+        _wrf_cfl_bank("_WRF_CFL_CALLS")[key] = calls
+        slot = ctx["slot"]
+        pending_items = []
+        for device_buf in _wrf_cfl_buffers(key):
+            dev = int(device_buf.device.id)
+            with cp.cuda.Device(dev):
+                stream = _wrf_cfl_stream(key, dev)
+                pinned = _wrf_cfl_pinned(key, dev)
+                device_buf[slot].get(stream=stream, out=pinned, blocking=False)
+                done_ev = _wrf_cfl_event("d2h_done", key, dev)
+                done_ev.record(stream)
+                pending_items.append((dev, done_ev, pinned))
+        _wrf_cfl_bank("_WRF_CFL_PENDING")[key] = (calls, slot, pending_items)
         if _WRF_CFL_PROBE_SYNC:
             _wrf_cfl_bank("_WRF_CFL_LAST")[key] = take_wrf_cfl(key)[0]
 
@@ -4572,18 +4626,36 @@ def take_wrf_cfl(grid_id: int) -> tuple[float, float]:
     factor -- correct at t=0, where there is no CFL to respect, and
     exactly the overshoot the restart path must avoid (section 5).
     """
-    buf = _wrf_cfl_bank("_WRF_CFL_STAT").get(int(grid_id))
+    key = int(grid_id)
+    buf = _wrf_cfl_bank("_WRF_CFL_STAT").get(key)
     if buf is None:
         return 0.0, 0.0
-    calls = _wrf_cfl_bank("_WRF_CFL_CALLS").get(int(grid_id), 0)
+    calls = _wrf_cfl_bank("_WRF_CFL_CALLS").get(key, 0)
     if calls == 0:
         return 0.0, 0.0
     slot = ((calls - 1) // 3) % _WRF_CFL_SLOTS
     from gpuwm.core.cfl_inventory import fold_cfl_words
-    rows = []
-    for device_buf in _wrf_cfl_buffers(grid_id):
-        with cp.cuda.Device(device_buf.device.id):
-            rows.append(cp.asnumpy(device_buf[slot]))
+    pending = _wrf_cfl_bank("_WRF_CFL_PENDING").get(key)
+    if pending is not None and pending[0] == calls and pending[1] == slot:
+        rows = []
+        for _dev, done_ev, pinned in pending[2]:
+            done_ev.synchronize()
+            rows.append(pinned.copy())
+    else:
+        launched = []
+        for device_buf in _wrf_cfl_buffers(key):
+            dev = int(device_buf.device.id)
+            with cp.cuda.Device(dev):
+                stream = cp.cuda.get_current_stream()
+                pinned = _wrf_cfl_pinned(key, dev)
+                device_buf[slot].get(stream=stream, out=pinned, blocking=False)
+                done_ev = _wrf_cfl_event("take_done", key, dev)
+                done_ev.record(stream)
+                launched.append((done_ev, pinned))
+        rows = []
+        for done_ev, pinned in launched:
+            done_ev.synchronize()
+            rows.append(pinned.copy())
     words = rows[0] if len(rows) == 1 else fold_cfl_words(rows)
     vert = float(np.uint32(words[0]).view(np.float32))
     horiz = float(np.uint32(words[3]).view(np.float32))
@@ -4623,6 +4695,15 @@ def reset_wrf_cfl_recording() -> None:
         _WRF_CFL_PROBE = _env_flag("GPUWM_WRF_CFL_PROBE")
     else:
         owner.enabled = _env_flag("GPUWM_WRF_CFL_PROBE")
+    for _k, pending in list(_wrf_cfl_bank("_WRF_CFL_PENDING").items()):
+        for _dev, done_ev, _pinned in pending[2]:
+            try:
+                done_ev.synchronize()
+            except Exception:
+                pass
+    _wrf_cfl_bank("_WRF_CFL_PENDING").clear()
+    _wrf_cfl_bank("_WRF_CFL_STREAMS").clear()
+    _wrf_cfl_bank("_WRF_CFL_PINNED").clear()
     _wrf_cfl_bank("_WRF_CFL_DOMAIN_STEP").clear()
     _wrf_cfl_bank("_WRF_CFL_EVENTS").clear()
     _WRF_CFL_THREAD.windows = {}
@@ -4667,6 +4748,10 @@ def wrf_vertical_cfl_report() -> list[dict]:
     from gpuwm.core.cfl_inventory import fold_cfl_words
     for key in (k for k in _wrf_cfl_bank("_WRF_CFL_STAT") if not isinstance(k, tuple)):
         arrays = []
+        pending = _wrf_cfl_bank("_WRF_CFL_PENDING").get(key)
+        if pending is not None:
+            for _dev, done_ev, _pinned in pending[2]:
+                done_ev.synchronize()
         for buf in _wrf_cfl_buffers(key):
             with cp.cuda.Device(buf.device.id):
                 arrays.append(cp.asnumpy(buf))
@@ -5211,264 +5296,286 @@ def step(state: DomainState, cfg: RunConfig, *, acoustic: bool = True,
         convert_physics_theta_tendency(
             state, physics_tendencies.rtheta, vapour,
             thermal=physics_thermal_previous)
-    prepare_fixed_tendencies(state, cfg, physics_tendencies)
-    fixed_scalars = fixed_scalar_tendencies(state, cfg)
-    if WRF_EXACT:
-        # Folded into the held tendencies (_fold_physics_wrf); nothing adds
-        # them again, per stage or per scalar.
-        stage_tendencies = getattr(physics_tendencies, "strict_stage_tendencies", None)
-        physics_tendencies = stage_tendencies() if stage_tendencies is not None else None
+    from gpuwm.core import rk3_graph as _rk3_graph
+    ru_m = rv_m = ww_m = None
+    def _run_rk3_body(physics_tendencies):
+        nonlocal ru_m, rv_m, ww_m
+        prepare_fixed_tendencies(state, cfg, physics_tendencies)
+        fixed_scalars = fixed_scalar_tendencies(state, cfg)
+        if WRF_EXACT:
+            # Folded into the held tendencies (_fold_physics_wrf); nothing adds
+            # them again, per stage or per scalar.
+            stage_tendencies = getattr(physics_tendencies, "strict_stage_tendencies", None)
+            physics_tendencies = stage_tendencies() if stage_tendencies is not None else None
 
-    stages = _rk_acoustic_stages(cfg)
-    emdiv = cfg.emdiv > 0.0
-    nzs, nys, nxs = state.p.shape
-    launch_small_step_init = _prepare_small_step_init_launch(state, cfg)
-    if WRF_EXACT:
-        exact_small_step_inits = tuple(
-            _prepare_small_step_init_launch(state, cfg, rk_step)
-            for rk_step in range(1, len(stages) + 1))
-    launch_small_step_finish = _prepare_small_step_finish_launch(state, cfg)
-    if cfg.mp_physics != 0:
-        final_hdiab_dt = stages[-1][0] * stages[-1][1]
-        launch_small_step_finish_final = _prepare_small_step_finish_launch(
-            state, cfg, final_hdiab_dt)
-    else:
-        launch_small_step_finish_final = launch_small_step_finish
-    small_step_finishes = ((launch_small_step_finish,) * (len(stages) - 1)
-                          + (launch_small_step_finish_final,))
-    # Opt-in, experimental: each stage's acoustic substeps replayed as one
-    # captured CUDA graph (_replay_acoustic_graph).  Off for open lateral
-    # boundaries and for the stage a mass-flux observer reads.
-    from gpuwm.core import regional_speed as _regional_speed
-    use_acoustic_graph = _regional_speed.acoustic_graph_enabled()
-    if use_acoustic_graph and (cfg.open_x or cfg.open_y):
-        use_acoustic_graph = False
-        if not _ACOUSTIC_GRAPH_OPEN_NOTED:
-            _ACOUSTIC_GRAPH_OPEN_NOTED.append(True)
-            print("gpuwm: GPUWM_ACOUSTIC_GRAPH is set but this domain has open lateral "
-                  "boundaries, which the captured acoustic graph does not cover; the "
-                  "acoustic substeps run uncaptured", file=sys.stderr, flush=True)
-    for istage, (nsub, dtau) in enumerate(stages):
-        zero_tendencies()
-        if not (istage == 0 and _wrf_reuse_diagnostics(state)):
-            update_diagnostics(state, cfg.hypsometric_opt,
-                               muts=_wrf_muts(state))  # p, al, alt at t*
-        ru, rv, ww = stage_fluxes(state, cfg, first_stage=(istage == 0))
-        dfi_diagnostics = getattr(state, "_dfi_diagnostics", None)
-        if dfi_diagnostics is not None:
-            dfi_diagnostics.prepare_stage()
-        # WRF calc_cq is fixed at the RK-stage reference state and shared by
-        # horizontal_pressure_gradient plus every acoustic substep.
-        stage_cq = prepare_moist_cq(state, cfg)
-        # zadvect_implicit = 1: WRF CHK_IEVA is true on the last substep.
-        if ieva.active_stage(cfg, istage, len(stages)):
-            _add_slow_tendencies(state, cfg, ru, rv, ww, cq=stage_cq,
-                                 implicit=ieva.prepare_dynamics(
-                                     state, cfg, ww),
-                                 weno=(istage == len(stages) - 1 and
-                                       getattr(cfg, "momentum_adv_opt", 1) == 3))
-        else:
-            _add_slow_tendencies(state, cfg, ru, rv, ww, cq=stage_cq,
-                                 weno=(istage == len(stages) - 1 and
-                                       getattr(cfg, "momentum_adv_opt", 1) == 3))
-        apply_idealized_momentum_damping(state, cfg, ru, rv)
-        if (istage == 0 or cfg.cu_physics == 16
-                or (WRF_EXACT and cfg.cu_physics == 3)):
-            # WRF RTHFTEN for the cumulus schemes that take it.  THIS LINE
-            # is the whole contract: rth_t holds the stage reference
-            # fluxes' theta advection and nothing else until the next
-            # statement folds physics into it (see the function's
-            # docstring for the GFSCHEME double-count trap).  Stage 1
-            # matches the once-per-step capture convention h_diabatic and
-            # the qv lateral tendency already use.
-            capture_advective_theta_forcing(state, cfg=cfg)
+        stages = _rk_acoustic_stages(cfg)
+        emdiv = cfg.emdiv > 0.0
+        nzs, nys, nxs = state.p.shape
+        launch_small_step_init = None
+        if not WRF_EXACT:
+            from gpuwm.core import dycore_fast as _dycore_fast
+            if _dycore_fast.slow_enabled() and _dycore_fast.slow_applies(state, cfg):
+                # GPUWM_DYCORE_FAST_SLOW: stage 1's seed is zero, the later ones on one 3-D grid.
+                launch_small_step_init = _dycore_fast.prepare_small_step_init(state, cfg)
+        if launch_small_step_init is None:
+            launch_small_step_init = _prepare_small_step_init_launch(state, cfg)
         if WRF_EXACT:
-            # WRF solve_em order: rk_tendency (w_damp inside, see
-            # _add_slow_tendencies), relax_bdy_dry folded into the held
-            # *_tendf on rk_step 1, rk_addtend_dry's tend + tendf/msf and
-            # then its h_diabatic term in the same statement, spec_bdy_dry.
-            implicit_stage = ieva.active_stage(cfg, istage, len(stages))
-            if implicit_stage:
-                apply_w_damping(state, cfg, ww)
-            if istage == 0 and _wrf_relaxation_fold(cfg):
-                fold_lateral_relaxation(state, cfg)
-            add_fixed_dry_tendencies(state, cfg)
-            if physics_tendencies is not None:
-                physics_tendencies.add_to_slow(state)
-            if cfg.mp_physics != 0:
-                add_h_diabatic_tendency(state)
-            record_wrf_vertical_cfl(state, cfg, ww)
-            apply_state_lateral_boundaries(state, cfg, rk_stage=istage)
+            exact_small_step_inits = tuple(
+                _prepare_small_step_init_launch(state, cfg, rk_step)
+                for rk_step in range(1, len(stages) + 1))
+        launch_small_step_finish = _prepare_small_step_finish_launch(state, cfg)
+        if cfg.mp_physics != 0:
+            final_hdiab_dt = stages[-1][0] * stages[-1][1]
+            launch_small_step_finish_final = _prepare_small_step_finish_launch(
+                state, cfg, final_hdiab_dt)
         else:
-            if physics_tendencies is not None:
-                physics_tendencies.add_to_slow(state)
-            if cfg.mp_physics != 0:                   # WRF rk_addtend_dry's
-                add_h_diabatic_tendency(state)        # h_diabatic slot, every
-            add_fixed_dry_tendencies(state, cfg)       # held Smag/diff6 tendf
-            apply_w_damping(state, cfg, ww)           # w_damping=1 only
-            record_wrf_vertical_cfl(state, cfg, ww)  # probe; off by default
-            apply_state_lateral_boundaries(state, cfg, rk_stage=istage)
-        apply_open_radiative_bc(state, cfg)           # open_x/open_y only
-        if WRF_EXACT:
-            exact_small_step_inits[istage]()
-            if cfg.cu_physics in (3, 6) or cfg.do_avgflx_em:
-                # Stock leaves reference WW in the ring that advance_mu_th
-                # does not overwrite. sumflux still reads that ring.
-                state.ww_pp[...] = ww
-            _init_wrf_acoustic_muts(state, istage)
-        else:
-            launch_small_step_init()                 # additive stage seed
-            if cfg.do_avgflx_em:
-                # advance_mu_th leaves the boundary ring untouched in
-                # fast mode too; sumflux consumes it on every substep.
-                state.ww_pp[...] = ww
-        if cfg.cu_physics == 16:
-            # sumflux reads the reference WW on the unadvanced outer ring.
-            state.ww_pp[...] = ww
-        acoustic_coefficients = prepare_acoustic_coefficients(
-            state, cfg, dtau, cq=stage_cq)            # fixed for this stage
-        mudf = None
-        if emdiv:
-            mudf = state.scratch(state.mup.shape, "acoustic_mudf")
-            launch_emdiv_filter = _prepare_emdiv_filter_launch(
-                state, cfg, mudf)
-            if istage == 0:
-                # WRF small_step_prep zeros MUDF under IF(rk_step==1) ONLY
-                # (module_small_step_em.F:128-136); stages 2/3 must inherit
-                # the previous stage's final column-mass tendency so emdiv
-                # acts on 6 of 7 acoustic iterations, not 4 of 7.
-                mudf[...] = 0
-        # WRF sumflux (module_small_step_em.F:1473, called every acoustic
-        # iteration, solve_em.F:1561): accumulate the small-timestep
-        # time-averaged mass fluxes ru_m/rv_m/ww_m -- "needed for
-        # consistent mass-conserving scalar advection".  Scalars only;
-        # theta/momentum keep the stage fluxes exactly as WRF does.
-        moist = state.qv is not None
-        # Prognostic TKE (km_opt=2) advects with the same acoustic
-        # time-averaged mass fluxes as the moist scalars (WRF
-        # rk_scalar_tend for tke, solve_em.F:2362-2399), so a dry TKE run
-        # accumulates sumflux too.
-        chem = getattr(state, "chem", None)
-        # Chem species advect with the same acoustic time-averaged fluxes
-        # (WRF rk_scalar_tend for chem, solve_em.F:2476-2500), so a chem run
-        # accumulates sumflux even on a dry state.
-        scalars = (moist or getattr(state, "tke", None) is not None
-                   or chem is not None or getattr(state, "qke_adv", None) is not None
-                   or cfg.do_avgflx_em == 1
-                   or cfg.bl_pbl_physics == 17
-                   or bool(active_tracers(cfg))
-                   or bool(getattr(getattr(state, "_trajectory", None), "count", 0)))
-        if scalars:
-            ru_m = state.scratch((nzs, nys, nxs + 1), "rk_ru_m")
-            rv_m = state.scratch((nzs, nys + 1, nxs), "rk_rv_m")
-            ww_m = state.scratch((nzs + 1, nys, nxs), "rk_ww_m")
-        # The joined substep launches (gpuwm/core/acoustic_fusion.py) submit
-        # the emdiv increment and the sumflux zero/accumulation themselves
-        # where they cover this configuration; ``absorbs`` names which.
-        launch_acoustic_substep = prepare_acoustic_substep_launch(
-            state, cfg, dtau, acoustic_coefficients, mudf=mudf,
-            emdiv_args=launch_emdiv_filter.args if emdiv else None,
-            sumflux=(ru_m, rv_m, ww_m) if scalars else None)
-        absorbed = getattr(launch_acoustic_substep, "absorbs", frozenset())
-        separate_sumflux = scalars and "sumflux" not in absorbed
-        if separate_sumflux:
-            _sumflux_launch(                          # sumflux iteration==1
-                "zero_sumflux", (ru_m, rv_m, ww_m))
-            launch_sumflux_accumulation = _prepare_sumflux_launch(
-                "accumulate_sumflux", (ru_m, rv_m, ww_m),
-                (state.u_pp, state.v_pp, state.ww_pp))
-        separate_emdiv = emdiv and "emdiv" not in absorbed
-        observed = (istage == len(stages) - 1
-                    and (mass_flux_observer is not None
-                         or mass_flux_accumulator is not None))
-        replayed = (use_acoustic_graph and not observed
-                    and _replay_acoustic_graph(
-                        state, istage, nsub, launch_acoustic_substep,
-                        launch_emdiv_filter if separate_emdiv else None,
-                        launch_sumflux_accumulation if separate_sumflux else None))
-        for i in range(nsub):
-            if replayed:                              # the graph ran them
-                break
-            if separate_emdiv:
-                launch_emdiv_filter()                 # previous substep's
-                                                      # mudf (zero only on
-                                                      # step's 1st substep)
-            launch_acoustic_substep(first=(i == 0))
-            if separate_sumflux:                      # WRF sumflux: post-
-                launch_sumflux_accumulation()
-            if mass_flux_observer is not None and istage == len(stages) - 1:
-                mass_flux_observer(
-                    dtau * boundary_mass_tendency(state, cfg))
-            elif mass_flux_accumulator is not None and istage == len(stages) - 1:
-                mass_flux_accumulator.add(
-                    dtau * boundary_mass_tendency_device(state, cfg))
-            # advance_mu_th stores WRF MUDF directly before its rounded mass
-            # update; reconstructing it from two FP32 states loses sub-ULP
-            # column-mass tendencies.
-        # WRF small_step_finish: the h_diabatic removal runs on the final RK
-        # step only, over dts*number_of_small_timesteps = dt.
-        if (scalars and cfg.damp_opt == 3
-                and getattr(cfg, "upper_wind_limiter_form", "wrf_461") == "noaa_wrf39"):
-            refresh_saved_wind_fluxes(state, cfg, ru, rv)
-        if WRF_EXACT:
-            _capture_wrf_muts(state, cfg)
-        small_step_finishes[istage]()
-        if dfi_diagnostics is not None:
-            dfi_diagnostics.finish_stage(ww)
-        if istage == 0:
-            add_scalar_coordinate_wrf(state, cfg)     # strict coordinate branch
-            add_scalar_diff6_wrf(state, cfg)          # strict mode only
-        if scalars:                                   # stage length nsub*dtau
-            # WRF sumflux (iteration == number_of_small_timesteps): the
-            # substep mean plus the stage-reference coupled fluxes --
-            # ru_m = mean(u'') + C(muu)*u_t*/msfuy (F:1584-1592), ww_m =
-            # mean(ww'') + ww_1.  Scalars advect with these (solve_em.F:
-            # 2210-2212), making the q == const tendency telescope exactly
-            # against the acoustic mu update (SK2008 D11).
-            _sumflux_launch(
-                "finish_sumflux", (ru_m, rv_m, ww_m), (ru, rv, ww), nsub)
-            # rk_scalar_tend's IEVA split (module_em.F:1216-1242): ww_m
-            # with the time-n winds and the post-acoustic column mass,
-            # shared by every transported scalar of this substep.
-            # The keyword is passed only when on, so the default call is
-            # the call it always was.
-            scalar_implicit = {}
+            launch_small_step_finish_final = launch_small_step_finish
+        small_step_finishes = ((launch_small_step_finish,) * (len(stages) - 1)
+                              + (launch_small_step_finish_final,))
+        # Opt-in, experimental: each stage's acoustic substeps replayed as one
+        # captured CUDA graph (_replay_acoustic_graph).  Off for open lateral
+        # boundaries and for the stage a mass-flux observer reads.
+        from gpuwm.core import regional_speed as _regional_speed
+        use_acoustic_graph = (_regional_speed.acoustic_graph_enabled() and not _rk3_graph.is_capturing())
+        if use_acoustic_graph and (cfg.open_x or cfg.open_y):
+            use_acoustic_graph = False
+            if not _ACOUSTIC_GRAPH_OPEN_NOTED:
+                _ACOUSTIC_GRAPH_OPEN_NOTED.append(True)
+                print("gpuwm: GPUWM_ACOUSTIC_GRAPH is set but this domain has open lateral "
+                      "boundaries, which the captured acoustic graph does not cover; the "
+                      "acoustic substeps run uncaptured", file=sys.stderr, flush=True)
+        for istage, (nsub, dtau) in enumerate(stages):
+            zero_tendencies()
+            if not (istage == 0 and _wrf_reuse_diagnostics(state)):
+                update_diagnostics(state, cfg.hypsometric_opt,
+                                   muts=_wrf_muts(state))  # p, al, alt at t*
+            ru, rv, ww = stage_fluxes(state, cfg, first_stage=(istage == 0))
+            dfi_diagnostics = getattr(state, "_dfi_diagnostics", None)
+            if dfi_diagnostics is not None:
+                dfi_diagnostics.prepare_stage()
+            # WRF calc_cq is fixed at the RK-stage reference state and shared by
+            # horizontal_pressure_gradient plus every acoustic substep.
+            stage_cq = prepare_moist_cq(state, cfg)
+            # zadvect_implicit = 1: WRF CHK_IEVA is true on the last substep.
             if ieva.active_stage(cfg, istage, len(stages)):
-                scalar_implicit["implicit"] = ieva.split_scalar_omega(
-                    state, cfg, ww_m, state.mub2d + state.mup, nsub * dtau)
-            if moist or getattr(state, "qke_adv", None) is not None or cfg.bl_pbl_physics == 17 or active_tracers(cfg):
-                advance_scalars_stage(
-                    state, cfg, ru_m, rv_m, ww_m, nsub * dtau,
-                    final=(istage == len(stages) - 1),
-                    apply_relax=(istage == 0),
-                    physics_tendencies=physics_tendencies,
-                    fixed_tendencies=fixed_scalars,
-                    # WRF RQVFTEN, the qv half of the cumulus advective
-                    # forcing pair.  Stage 1, where the non-PD branch runs
-                    # and the tendency is still pure advection.
-                    export_advective_forcing=(istage == 0 or cfg.cu_physics == 16),
-                    **scalar_implicit)
-            if getattr(state, "tke", None) is not None:
-                from gpuwm.core.moist import advance_tke_stage
-                advance_tke_stage(
-                    state, cfg, ru_m, rv_m, ww_m, nsub * dtau,
-                    final=(istage == len(stages) - 1),
-                    fixed_tendency=state.scratch(
-                        state.p.shape, "smag_rtke"),
-                    **scalar_implicit)
-            if chem is not None:
-                # WRF chem_scalar_advance (solve_em.F:2466-2616), after the
-                # moist and TKE scalars exactly as WRF orders them.
-                from gpuwm.core.chem_transport import (
-                    advance_chem_stage, chem_fixed_tendencies)
-                advance_chem_stage(
-                    state, cfg, ru_m, rv_m, ww_m, nsub * dtau,
-                    final=(istage == len(stages) - 1),
-                    fixed_tendencies=chem_fixed_tendencies(state, cfg),
-                    **scalar_implicit)
-        apply_open_zero_gradient(state, cfg)          # radiative-open BCs
-        if istage < len(stages) - 1:
-            _stage_boundary(state, istage)            # split run's stage seam
+                _add_slow_tendencies(state, cfg, ru, rv, ww, cq=stage_cq,
+                                     implicit=ieva.prepare_dynamics(
+                                         state, cfg, ww),
+                                     weno=(istage == len(stages) - 1 and
+                                           getattr(cfg, "momentum_adv_opt", 1) == 3))
+            else:
+                _add_slow_tendencies(state, cfg, ru, rv, ww, cq=stage_cq,
+                                     weno=(istage == len(stages) - 1 and
+                                           getattr(cfg, "momentum_adv_opt", 1) == 3))
+            apply_idealized_momentum_damping(state, cfg, ru, rv)
+            if (istage == 0 or cfg.cu_physics == 16
+                    or (WRF_EXACT and cfg.cu_physics == 3)):
+                # WRF RTHFTEN for the cumulus schemes that take it.  THIS LINE
+                # is the whole contract: rth_t holds the stage reference
+                # fluxes' theta advection and nothing else until the next
+                # statement folds physics into it (see the function's
+                # docstring for the GFSCHEME double-count trap).  Stage 1
+                # matches the once-per-step capture convention h_diabatic and
+                # the qv lateral tendency already use.
+                capture_advective_theta_forcing(state, cfg=cfg)
+            if WRF_EXACT:
+                # WRF solve_em order: rk_tendency (w_damp inside, see
+                # _add_slow_tendencies), relax_bdy_dry folded into the held
+                # *_tendf on rk_step 1, rk_addtend_dry's tend + tendf/msf and
+                # then its h_diabatic term in the same statement, spec_bdy_dry.
+                implicit_stage = ieva.active_stage(cfg, istage, len(stages))
+                if implicit_stage:
+                    apply_w_damping(state, cfg, ww)
+                if istage == 0 and _wrf_relaxation_fold(cfg):
+                    fold_lateral_relaxation(state, cfg)
+                add_fixed_dry_tendencies(state, cfg)
+                if physics_tendencies is not None:
+                    physics_tendencies.add_to_slow(state)
+                if cfg.mp_physics != 0:
+                    add_h_diabatic_tendency(state)
+                record_wrf_vertical_cfl(state, cfg, ww)
+                apply_state_lateral_boundaries(state, cfg, rk_stage=istage)
+            else:
+                if physics_tendencies is not None:
+                    physics_tendencies.add_to_slow(state)
+                if cfg.mp_physics != 0:                   # WRF rk_addtend_dry's
+                    add_h_diabatic_tendency(state)        # h_diabatic slot, every
+                add_fixed_dry_tendencies(state, cfg)       # held Smag/diff6 tendf
+                apply_w_damping(state, cfg, ww)           # w_damping=1 only
+                record_wrf_vertical_cfl(state, cfg, ww)  # probe; off by default
+                apply_state_lateral_boundaries(state, cfg, rk_stage=istage)
+            apply_open_radiative_bc(state, cfg)           # open_x/open_y only
+            if WRF_EXACT:
+                exact_small_step_inits[istage]()
+                if cfg.cu_physics in (3, 6) or cfg.do_avgflx_em:
+                    # Stock leaves reference WW in the ring that advance_mu_th
+                    # does not overwrite. sumflux still reads that ring.
+                    state.ww_pp[...] = ww
+                _init_wrf_acoustic_muts(state, istage)
+            else:
+                launch_small_step_init()                 # additive stage seed
+                if cfg.do_avgflx_em:
+                    # advance_mu_th leaves the boundary ring untouched in
+                    # fast mode too; sumflux consumes it on every substep.
+                    state.ww_pp[...] = ww
+            if cfg.cu_physics == 16:
+                # sumflux reads the reference WW on the unadvanced outer ring.
+                state.ww_pp[...] = ww
+            acoustic_coefficients = prepare_acoustic_coefficients(
+                state, cfg, dtau, cq=stage_cq)            # fixed for this stage
+            mudf = None
+            if emdiv:
+                mudf = state.scratch(state.mup.shape, "acoustic_mudf")
+                launch_emdiv_filter = _prepare_emdiv_filter_launch(
+                    state, cfg, mudf)
+                if istage == 0:
+                    # WRF small_step_prep zeros MUDF under IF(rk_step==1) ONLY
+                    # (module_small_step_em.F:128-136); stages 2/3 must inherit
+                    # the previous stage's final column-mass tendency so emdiv
+                    # acts on 6 of 7 acoustic iterations, not 4 of 7.
+                    mudf[...] = 0
+            # WRF sumflux (module_small_step_em.F:1473, called every acoustic
+            # iteration, solve_em.F:1561): accumulate the small-timestep
+            # time-averaged mass fluxes ru_m/rv_m/ww_m -- "needed for
+            # consistent mass-conserving scalar advection".  Scalars only;
+            # theta/momentum keep the stage fluxes exactly as WRF does.
+            moist = state.qv is not None
+            # Prognostic TKE (km_opt=2) advects with the same acoustic
+            # time-averaged mass fluxes as the moist scalars (WRF
+            # rk_scalar_tend for tke, solve_em.F:2362-2399), so a dry TKE run
+            # accumulates sumflux too.
+            chem = getattr(state, "chem", None)
+            # Chem species advect with the same acoustic time-averaged fluxes
+            # (WRF rk_scalar_tend for chem, solve_em.F:2476-2500), so a chem run
+            # accumulates sumflux even on a dry state.
+            scalars = (moist or getattr(state, "tke", None) is not None
+                       or chem is not None or getattr(state, "qke_adv", None) is not None
+                       or cfg.do_avgflx_em == 1
+                       or cfg.bl_pbl_physics == 17
+                       or bool(active_tracers(cfg))
+                       or bool(getattr(getattr(state, "_trajectory", None), "count", 0)))
+            if scalars:
+                ru_m = state.scratch((nzs, nys, nxs + 1), "rk_ru_m")
+                rv_m = state.scratch((nzs, nys + 1, nxs), "rk_rv_m")
+                ww_m = state.scratch((nzs + 1, nys, nxs), "rk_ww_m")
+            # The joined substep launches (gpuwm/core/acoustic_fusion.py) submit
+            # the emdiv increment and the sumflux zero/accumulation themselves
+            # where they cover this configuration; ``absorbs`` names which.
+            launch_acoustic_substep = prepare_acoustic_substep_launch(
+                state, cfg, dtau, acoustic_coefficients, mudf=mudf,
+                emdiv_args=launch_emdiv_filter.args if emdiv else None,
+                sumflux=(ru_m, rv_m, ww_m) if scalars else None)
+            absorbed = getattr(launch_acoustic_substep, "absorbs", frozenset())
+            separate_sumflux = scalars and "sumflux" not in absorbed
+            if separate_sumflux:
+                _sumflux_launch(                          # sumflux iteration==1
+                    "zero_sumflux", (ru_m, rv_m, ww_m))
+                launch_sumflux_accumulation = _prepare_sumflux_launch(
+                    "accumulate_sumflux", (ru_m, rv_m, ww_m),
+                    (state.u_pp, state.v_pp, state.ww_pp))
+            separate_emdiv = emdiv and "emdiv" not in absorbed
+            observed = (istage == len(stages) - 1
+                        and (mass_flux_observer is not None
+                             or mass_flux_accumulator is not None))
+            replayed = (use_acoustic_graph and not observed
+                        and _replay_acoustic_graph(
+                            state, istage, nsub, launch_acoustic_substep,
+                            launch_emdiv_filter if separate_emdiv else None,
+                            launch_sumflux_accumulation if separate_sumflux else None))
+            for i in range(nsub):
+                if replayed:                              # the graph ran them
+                    break
+                if separate_emdiv:
+                    launch_emdiv_filter()                 # previous substep's
+                                                          # mudf (zero only on
+                                                          # step's 1st substep)
+                launch_acoustic_substep(first=(i == 0))
+                if separate_sumflux:                      # WRF sumflux: post-
+                    launch_sumflux_accumulation()
+                if mass_flux_observer is not None and istage == len(stages) - 1:
+                    mass_flux_observer(
+                        dtau * boundary_mass_tendency(state, cfg))
+                elif mass_flux_accumulator is not None and istage == len(stages) - 1:
+                    mass_flux_accumulator.add(
+                        dtau * boundary_mass_tendency_device(state, cfg))
+                # advance_mu_th stores WRF MUDF directly before its rounded mass
+                # update; reconstructing it from two FP32 states loses sub-ULP
+                # column-mass tendencies.
+            # WRF small_step_finish: the h_diabatic removal runs on the final RK
+            # step only, over dts*number_of_small_timesteps = dt.
+            if (scalars and cfg.damp_opt == 3
+                    and getattr(cfg, "upper_wind_limiter_form", "wrf_461") == "noaa_wrf39"):
+                refresh_saved_wind_fluxes(state, cfg, ru, rv)
+            if WRF_EXACT:
+                _capture_wrf_muts(state, cfg)
+            small_step_finishes[istage]()
+            if dfi_diagnostics is not None:
+                dfi_diagnostics.finish_stage(ww)
+            if istage == 0:
+                add_scalar_coordinate_wrf(state, cfg)     # strict coordinate branch
+                add_scalar_diff6_wrf(state, cfg)          # strict mode only
+            if scalars:                                   # stage length nsub*dtau
+                # WRF sumflux (iteration == number_of_small_timesteps): the
+                # substep mean plus the stage-reference coupled fluxes --
+                # ru_m = mean(u'') + C(muu)*u_t*/msfuy (F:1584-1592), ww_m =
+                # mean(ww'') + ww_1.  Scalars advect with these (solve_em.F:
+                # 2210-2212), making the q == const tendency telescope exactly
+                # against the acoustic mu update (SK2008 D11).
+                _sumflux_launch(
+                    "finish_sumflux", (ru_m, rv_m, ww_m), (ru, rv, ww), nsub)
+                # rk_scalar_tend's IEVA split (module_em.F:1216-1242): ww_m
+                # with the time-n winds and the post-acoustic column mass,
+                # shared by every transported scalar of this substep.
+                # The keyword is passed only when on, so the default call is
+                # the call it always was.
+                scalar_implicit = {}
+                if ieva.active_stage(cfg, istage, len(stages)):
+                    scalar_implicit["implicit"] = ieva.split_scalar_omega(
+                        state, cfg, ww_m, state.mub2d + state.mup, nsub * dtau)
+                if moist or getattr(state, "qke_adv", None) is not None or cfg.bl_pbl_physics == 17 or active_tracers(cfg):
+                    advance_scalars_stage(
+                        state, cfg, ru_m, rv_m, ww_m, nsub * dtau,
+                        final=(istage == len(stages) - 1),
+                        apply_relax=(istage == 0),
+                        physics_tendencies=physics_tendencies,
+                        fixed_tendencies=fixed_scalars,
+                        # WRF RQVFTEN, the qv half of the cumulus advective
+                        # forcing pair.  Stage 1, where the non-PD branch runs
+                        # and the tendency is still pure advection.
+                        export_advective_forcing=(istage == 0 or cfg.cu_physics == 16),
+                        **scalar_implicit)
+                if getattr(state, "tke", None) is not None:
+                    from gpuwm.core.moist import advance_tke_stage
+                    advance_tke_stage(
+                        state, cfg, ru_m, rv_m, ww_m, nsub * dtau,
+                        final=(istage == len(stages) - 1),
+                        fixed_tendency=state.scratch(
+                            state.p.shape, "smag_rtke"),
+                        **scalar_implicit)
+                if chem is not None:
+                    # WRF chem_scalar_advance (solve_em.F:2466-2616), after the
+                    # moist and TKE scalars exactly as WRF orders them.
+                    from gpuwm.core.chem_transport import (
+                        advance_chem_stage, chem_fixed_tendencies)
+                    advance_chem_stage(
+                        state, cfg, ru_m, rv_m, ww_m, nsub * dtau,
+                        final=(istage == len(stages) - 1),
+                        fixed_tendencies=chem_fixed_tendencies(state, cfg),
+                        **scalar_implicit)
+            apply_open_zero_gradient(state, cfg)          # radiative-open BCs
+            if istage < len(stages) - 1:
+                _stage_boundary(state, istage)            # split run's stage seam
+    if _rk3_graph.enabled():
+        if not _rk3_graph.run_rk3_core(
+            state, cfg, physics_tendencies,
+            acoustic=acoustic,
+            mass_flux_observer=mass_flux_observer,
+            mass_flux_accumulator=mass_flux_accumulator,
+            run_eager_rk3=_run_rk3_body,
+        ):
+            _run_rk3_body(physics_tendencies)
+    else:
+        _run_rk3_body(physics_tendencies)
     # km_opt=2 budget: one device reduction over the completed step, taken
     # here because state.mup is still the mass the final RK scalar update
     # divided by.  Report-only (gpuwm/core/tke_budget.py); a no-op unless
@@ -5577,19 +5684,53 @@ def _step_epilogue(state: DomainState, cfg: RunConfig,
         from gpuwm.core.microphysics import microphysics_zero_out
         microphysics_zero_out(state, cfg)
     if cfg.mp_physics not in (0, 96):                 # MADWRF_MP is empty
-        # h_diabatic capture cadence: once per INTERNAL step with cfg.dt.
-        # Under the real74 compatibility integrator (dt = clock_dt/8) this
-        # deviates from WRF's once-per-model-clock-step cadence — ratified
-        # and documented in PROVENANCE.md entry D1 (self-consistent: the
-        # capture dt and apply window are the same internal step; the
-        # native dt=60 path restores WRF cadence with no code change).
-        microphysics_result = apply_microphysics(     # (WRF microphysics
-            state, cfg, cfg.dt, refl_10cm_due=bool(refl_10cm_due or lightning_refl_due
-                or (cfg.nwp_diagnostics and not cfg.gsd_diagnostics and cfg.do_radar_ref == 1)))
-        if state.physics is not None:
-            state.physics.accept_microphysics(
-                microphysics_result, dt=cfg.dt)
-        update_diagnostics(state, cfg.hypsometric_opt)  # after the RK loop)
+        from gpuwm.core.multirate import (
+            mp_apply_pending as _mr_mp_apply_pending,
+            mp_capture_pre as _mr_mp_capture_pre,
+            mp_should_split_next as _mr_mp_should_split,
+            mp_split_and_store_half as _mr_mp_split_half,
+            mp_step_decision as _mr_mp_decision,
+            mp_steps as _mr_mp_steps,
+        )
+        if _mr_mp_steps() <= 1:
+            # h_diabatic capture cadence: once per INTERNAL step with cfg.dt.
+            # Under the real74 compatibility integrator (dt = clock_dt/8) this
+            # deviates from WRF's once-per-model-clock-step cadence — ratified
+            # and documented in PROVENANCE.md entry D1 (self-consistent: the
+            # capture dt and apply window are the same internal step; the
+            # native dt=60 path restores WRF cadence with no code change).
+            microphysics_result = apply_microphysics(     # (WRF microphysics
+                state, cfg, cfg.dt, refl_10cm_due=bool(refl_10cm_due or lightning_refl_due
+                    or (cfg.nwp_diagnostics and not cfg.gsd_diagnostics and cfg.do_radar_ref == 1)))
+            if state.physics is not None:
+                state.physics.accept_microphysics(
+                    microphysics_result, dt=cfg.dt)
+            update_diagnostics(state, cfg.hypsometric_opt)  # after the RK loop)
+        else:
+            _mp_force = bool(refl_10cm_due or lightning_refl_due)
+            _mp_due, _mp_dt = _mr_mp_decision(state, cfg.dt, force_due=_mp_force, cfg=cfg)
+            if _mp_due:
+                _mr_mp_apply_pending(state)
+                _mp_split = _mr_mp_should_split(state, force_due=_mp_force)
+                _mp_pre = _mr_mp_capture_pre(state) if _mp_split else None
+                microphysics_result = apply_microphysics(
+                    state, cfg, _mp_dt, refl_10cm_due=bool(refl_10cm_due or lightning_refl_due
+                        or (cfg.nwp_diagnostics and not cfg.gsd_diagnostics and cfg.do_radar_ref == 1)))
+                if _mp_pre is not None:
+                    _mr_mp_split_half(state, _mp_pre)
+                if state.physics is not None:
+                    state.physics.accept_microphysics(
+                        microphysics_result, dt=_mp_dt)
+                update_diagnostics(state, cfg.hypsometric_opt)
+            else:
+                if _mr_mp_apply_pending(state):
+                    update_diagnostics(state, cfg.hypsometric_opt)
+                _micro_obj = getattr(getattr(state, "physics", None), "microphysics", None)
+                if _micro_obj is not None:
+                    for _inc in ("rainncv", "snowncv", "graupelncv", "hailncv"):
+                        _arr = getattr(_micro_obj, _inc, None)
+                        if _arr is not None:
+                            _arr.fill(0)
     if cfg.lightning_option:
         update_lightning(state, cfg, history_reflectivity_due=refl_10cm_due)
     from gpuwm.core.gsd_diagnostics import reset_interval, update as update_gsd

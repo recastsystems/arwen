@@ -205,6 +205,10 @@ def physics_reuses_pbl_composition(cfg: RunConfig) -> bool:
     every composition, so radiation/cumulus can be accumulated into it once
     without corrupting a value needed by the next step.
     """
+    # Not gpuwm.core.multirate: its module body imports cupy, and this query sizes CPU-only wizard runs.
+    from gpuwm.core.storm_scale_fast import multirate_pbl_steps as _mr_pbl_steps
+    if _mr_pbl_steps() > 1:
+        return False
     return bool(cfg.bl_pbl_physics and cfg.bldt == 0.0
                 and (radiation_enabled(cfg) or cfg.cu_physics or getattr(cfg,"shcu_physics",0)))
 

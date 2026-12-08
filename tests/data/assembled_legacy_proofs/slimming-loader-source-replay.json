@@ -1,15 +1,15 @@
 {
   "schema": "measured-slimming-loader-source-replay-v1",
-  "base": "b3422e32696359efdd1262a905e84371222e756f",
-  "tip": "750c3e08c1170c24a8326462c24169db91ed0d3c",
+  "base": "143cc666e0a84d8db50fff0a667c2e5ce8466c5e",
+  "tip": "ea8cd257a6d3adc4618a4b8a677f702e5e41bd4e",
   "source": "gpuwm/core/kernels/__init__.py",
   "before": {
     "bytes": 107493,
     "sha256": "90a19e6e5b741cf4a2e4bdac6fc733b8d289af4d093b1de555bd7f02f7635041"
   },
   "after": {
-    "bytes": 107493,
-    "sha256": "90a19e6e5b741cf4a2e4bdac6fc733b8d289af4d093b1de555bd7f02f7635041"
+    "bytes": 107541,
+    "sha256": "4ec90c7f4b3f57770b1b1366b109d4814e0961258780db2bade89be6ca016ca2"
   },
   "generator": "tools/assembled_legacy_replay.py",
   "generator_sha256": "f53f4c541b052cdbef7ad554f8aae5b4c624e91a2b40515496b2523bea9e42fb",
@@ -40,22 +40,22 @@
     }
   },
   "artifacts": {
-    "base-coordinate/source-audit.json": "8ca982b401388846fca0430b3bab23910ee31ab734cdae17b596d4262ca9a71e",
-    "base-coordinate/direct-native-proof.json": "afd9ef052faf2606e53e2ca838cfc57e4f47cfbf1be9bf5bad7a43dc6103ff89",
-    "tip-coordinate/source-audit.json": "f568663ee76e1d41989132f5868fe80f330659df46bea2cfc1855b0052267a14",
-    "tip-coordinate/direct-native-proof.json": "06f5023c2b22d18e3a9f46d539453fef543b7736e9e1cf0be59a7cfb1a0bdce3",
-    "base-drivers/source-audit.json": "e247c20dfa1114758b1db8e6c87a68f26e381ddc519627d5c064e7e0ab3fb53c",
+    "base-coordinate/source-audit.json": "29bc654d13d533d8fc4bf405ebc8430ff87320abc10cff6731186c6f3e34025c",
+    "base-coordinate/direct-native-proof.json": "b234b8379f89a7da7db76e9064e492933db4b43395d10228b6c8b4676e088592",
+    "tip-coordinate/source-audit.json": "202f5e272846b4b3950db4a42d0528f08eff053881a8e59a8bde26c880c64520",
+    "tip-coordinate/direct-native-proof.json": "8e34a63a0384c379a46aa77fb1dfc88cdad0727dca43119b8a536b5fee7d06c1",
+    "base-drivers/source-audit.json": "f6dde6e19980fb675ce6f7a61f35b8914c5f0f4dd13eea65938c826f934047dc",
     "base-drivers/horizontal-driver.json": "a001e539de1bc38636bec3b80d57ebdb0d5211bce5d6ebf6492bde9519f755ef",
     "base-drivers/vertical-driver.json": "07c75fcaf07809815c417931b38e2706936e50c8fe35e2ccc2eaf1ff814b9b08",
     "base-drivers/km-mutations.json": "1d087b7a09b8e2765d214b64847559d135fdba9c7ec7ee11663cfe82aee30d38",
-    "tip-drivers/source-audit.json": "262984c78e89cfdc74247c8368a74d05d9db554cc36b04cea33eccd64c0ea547",
+    "tip-drivers/source-audit.json": "0a9c003790330d3901755fdb9b93a38d9d68d05c986ed67bc91a3c9e3130d49b",
     "tip-drivers/horizontal-driver.json": "a001e539de1bc38636bec3b80d57ebdb0d5211bce5d6ebf6492bde9519f755ef",
     "tip-drivers/vertical-driver.json": "07c75fcaf07809815c417931b38e2706936e50c8fe35e2ccc2eaf1ff814b9b08",
     "tip-drivers/km-mutations.json": "1d087b7a09b8e2765d214b64847559d135fdba9c7ec7ee11663cfe82aee30d38",
-    "base-acoustic/source-audit.json": "f40ead01bd30925e0d27530ddeecac4c311e0e021ccdd77b3881e7a42235cf3e",
-    "base-acoustic/acoustic-published-default-proof.json": "722a63135185f016b88f20f0d819633dd3365ffbbe38ea1a73cef784eab71c0b",
-    "tip-acoustic/source-audit.json": "1593d90a32339407cdcaebd1228ee4d3da6b94830c3be0bf287f088579ffe4c8",
-    "tip-acoustic/acoustic-published-default-proof.json": "053e7b105a981613591883f3ca3a7ffe91357dcccfed6eb19291730fdef8222c"
+    "base-acoustic/source-audit.json": "ff31e34d55de0e5954b9b7955628e6c3607efe31625283fae19ffb44f2a31e75",
+    "base-acoustic/acoustic-published-default-proof.json": "22a84ce849cb5d54ebf309bcd189af0e93ce7646fe79d08d97911495dab93b5d",
+    "tip-acoustic/source-audit.json": "f51bd983cab90ed930a0b24035881b2e5a294e17f633db8d84dddaed09ef8652",
+    "tip-acoustic/acoustic-published-default-proof.json": "4534598b3be1b7a10e3424dd4aa2b7948b4db08afab5630691ad13c6628a3b08"
   },
   "ysu_comment_transition": {
     "before": "21a4a38e2682777da75c5634f5ff94d68aa52ed9d6a416acc2dbfec03b9570ba",
@@ -117,17 +117,5 @@
     "default_acoustic_diffusion_route": false
   },
   "ysu_compiled_source_sha256": "21a4a38e2682777da75c5634f5ff94d68aa52ed9d6a416acc2dbfec03b9570ba",
-  "moved_sources": {
-    "gpuwm/core/dycore.py": {
-      "sealed": {
-        "bytes": 296814,
-        "sha256": "2e0cbc79a9dd04bab99117ef4229d8c74936dc421ab08e2292c60c4969fd6d99"
-      },
-      "after": {
-        "bytes": 298491,
-        "sha256": "eddd85e8fe6276f825cb135775f31a257432c8c4d4f0745c6553560c459709b2"
-      }
-    }
-  },
   "pin_changes": []
 }

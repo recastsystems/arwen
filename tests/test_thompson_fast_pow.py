@@ -1,10 +1,13 @@
-"""GPUWM_THOMPSON_FAST_POW (experimental, opt-in algebraic powers in classic Thompson).
+"""GPUWM_THOMPSON_FAST_POW (algebraic powers in classic Thompson; on by default in fast numerics
+since 3.0.13, off with =0 or GPUWM_FAST_DEFAULTS=0).
 
 THE BREAKAGE THIS PREVENTS
 --------------------------
-* A default forecast taking the rewritten unit: with the switch unset the classic adapter's
-  launches must come from the ordinary ``thompson`` unit, whose source must not change.
-* A strict, WRF-exact or adjoint run getting the rewritten powers: the switch must raise by name.
+* A restored forecast (GPUWM_FAST_DEFAULTS=0, or the switch =0) taking the rewritten unit: its
+  classic adapter's launches must come from the ordinary ``thompson`` unit, whose source must
+  not change.
+* A strict, WRF-exact or adjoint run getting the rewritten powers: on by default the switch reads
+  False there, and asked for by name it must raise by name.
 * ``GPUWM_FWD_SPEED=1`` users silently getting new microphysics values on upgrade.
 * A Thompson source edit leaving the rewrite partial: every rewritten call must be found exactly
   as many times as the rewrite expects, and a miss must raise.
@@ -24,23 +27,44 @@ from gpuwm.core import thompson_fast_pow as tfp
 def _clear(monkeypatch, mode="fast"):
     from gpuwm import numerics
     monkeypatch.setattr(numerics, "_mode", None)
-    for var in (tfp.ENV, "GPUWM_THOMPSON_F32", "GPUWM_FWD_SPEED", "GPUWM_WRF_EXACT", "GPUWM_NUMERICS"):
+    for var in (tfp.ENV, "GPUWM_THOMPSON_F32", "GPUWM_FWD_SPEED", "GPUWM_FWD_SPEED_ALL",
+                "GPUWM_FAST_DEFAULTS", "GPUWM_WRF_EXACT", "GPUWM_NUMERICS"):
         monkeypatch.delenv(var, raising=False)
+    # Inside one of ArWen's own doors (regional_speed.arwen_door_scope), where the defaults apply.
+    monkeypatch.setenv("GPUWM_FAST_DEFAULTS", "1")
     if mode is not None:
         monkeypatch.setenv("GPUWM_NUMERICS", mode)
 
 
-def test_off_by_default_without_freezing_the_numerics_mode(monkeypatch):
+def test_on_by_default_without_freezing_the_numerics_mode(monkeypatch):
     from gpuwm import numerics
     _clear(monkeypatch, mode=None)
+    assert tfp.enabled() is True
+    assert numerics._mode is None
+    monkeypatch.setenv(tfp.ENV, "0")
+    assert tfp.enabled() is False
+    monkeypatch.delenv(tfp.ENV)
+    monkeypatch.setenv("GPUWM_FAST_DEFAULTS", "0")
     assert tfp.enabled() is False
     assert numerics._mode is None
     ordinary = kernel_loader.module_source("thompson")
     assert "_th_pow3" not in ordinary and "cbrtf(lambda_arg)" not in ordinary
 
 
+@pytest.mark.parametrize("how", ["strict", "wrf_exact", "adjoint"])
+def test_on_by_default_is_silently_off_under_strict_numerics_and_the_adjoint(monkeypatch, how):
+    from gpuwm.core import launch_observer
+    _clear(monkeypatch, mode="strict" if how == "strict" else None)
+    if how == "wrf_exact":
+        monkeypatch.setenv("GPUWM_WRF_EXACT", "1")
+    if how == "adjoint":
+        monkeypatch.setattr(launch_observer, "OBSERVER", object())
+    assert tfp.enabled() is False
+
+
 def test_fwd_speed_does_not_turn_it_on(monkeypatch):
     _clear(monkeypatch)
+    monkeypatch.setenv("GPUWM_FAST_DEFAULTS", "0")
     monkeypatch.setenv("GPUWM_FWD_SPEED", "1")
     assert tfp.enabled() is False
 
@@ -90,6 +114,7 @@ def test_both_switches_compose_binary32_after_the_rewrite():
 def test_router_takes_the_unit_each_switch_names(monkeypatch):
     from gpuwm.core import thompson, thompson_f32
     _clear(monkeypatch)
+    monkeypatch.setenv("GPUWM_FAST_DEFAULTS", "0")  # by name here; the default is held below
     monkeypatch.setattr(thompson, "get_kernel", thompson.get_kernel)     # restored after the test
     seen = []
     monkeypatch.setattr(tfp, "get_kernel",
@@ -108,6 +133,9 @@ def test_router_takes_the_unit_each_switch_names(monkeypatch):
     assert seen == ["thompson_fast_pow", "thompson_f32_fast_pow", "thompson_f32"]
     # Both off: the ordinary loader the router wraps.
     assert router._ordinary is not None
+    # On by default inside ArWen's doors: the rewritten unit, without the switch set.
+    monkeypatch.setenv("GPUWM_FAST_DEFAULTS", "1")
+    assert router("thompson", "thompson_adapter_entry") == ("thompson_fast_pow", "thompson_adapter_entry")
 
 
 def test_the_units_are_composed_outside_the_shared_loader():

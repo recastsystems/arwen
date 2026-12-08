@@ -124,6 +124,7 @@ from __future__ import annotations
 
 from gpuwm.config import P3_MP_PHYSICS
 from gpuwm.core.device_cache import cuda_cache
+from gpuwm.wrf_exact import ENABLED as WRF_EXACT
 from gpuwm.core.mp_column_schemes import SIX_MASS_TABLE_SCHEMES
 
 from contextlib import contextmanager
@@ -201,6 +202,12 @@ _ADMITTED_AER_OPT = (0, 1, 2, 3)
 # wrf_461 run takes solar_geometry_device below (WOOF's own float32 trig,
 # kernels/rrtmg_legacy_solar.cu), which matches WRF bit for bit.
 # ---------------------------------------------------------------------------
+
+def _driver_rthraten_total(cfg, longwave, shortwave):
+    """RTHRATEN as the driver forms it, LW plus the wrapper's own SW, or
+    None where the caller re-forms it (default dry theta)."""
+    return longwave + shortwave if cfg.use_theta_m or WRF_EXACT else None
+
 
 def radconst(julian):
     """(declin, solcon) from WRF ``radconst`` at the FP32 julian."""
@@ -3084,9 +3091,13 @@ class RRTMGLegacyRadiation:
 
         # Preserve native RTHRATEN before the diagnostic subtraction. The
         # rounded LW + SW residual need not recover this same total.
-        # Dry theta keeps the established output and numerical contract.
-        rthraten_total = (rthratenlw + rthratensw
-                          if cfg.use_theta_m else None)
+        # Dry theta keeps the established output and numerical contract;
+        # strict mode keeps WRF's total there too.  The driver's RTHRATEN
+        # is LW plus the wrapper's SW (module_radiation_driver.F:2690-2696)
+        # and only the published RTHRATENSW is the residual; re-adding the
+        # residual to LW lost a word where the subtraction rounded
+        # (0x38000000 against 0x37ffffff at 19:36 on the 3 km case).
+        rthraten_total = _driver_rthraten_total(cfg, rthratenlw, rthratensw)
         # WRF v4.6.1 module_radiation_driver.F:2870 recovers SW from the
         # rounded total after the SW routine adds its heating to LW.
         # This diagnostic round trip is also part of the wrapper contract.

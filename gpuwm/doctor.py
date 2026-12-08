@@ -6044,6 +6044,20 @@ def _thompson_tables_check() -> Check:
             # mirror, never filled for them, and stays a blocking gap.
             from gpuwm.table_assets import auto_stage_applies
             automatic = auto_stage_applies()
+            if automatic:
+                # Not a gap: the first run stages them (and stops by name if
+                # it cannot).  Breakage it closes (3.0.12 fresh install): a
+                # `MISSING` line for tables nobody needs to stage by hand.
+                return Check(
+                    "thompson tables", "info",
+                    f"{', '.join(a.filename for a in fetchable)} not staged "
+                    f"yet at {root}; the first mp_physics=8 or 28 run "
+                    f"downloads and checks them ({total_mib:.0f} MiB) itself",
+                    "gpuwm fetch-tables\n"
+                    "  # optional: stages them ahead of the first run, or\n"
+                    "  # offline with --from DIR",
+                    brief=f"{len(fetchable)} table(s) staged by the first run "
+                          f"({total_mib:.0f} MiB)")
             return Check(
                 "thompson tables", "missing",
                 f"{', '.join(a.filename for a in fetchable)} not staged "
@@ -6393,16 +6407,22 @@ def _geog_tree_checks(geog: Path, *,
 
     checks: list[Check] = []
     if not geog.is_dir():
-        # A tree nobody has fetched yet is the documented state of a
-        # fresh install (the download is an explicit opt-in), so it
-        # reports but does not fail the exit code.  A *partial* tree
-        # below stays blocking -- that one is a corrupted download.
+        # Every default forecast builds its terrain, land use and soil from
+        # this tree and is refused at its start without it, so an absent
+        # tree blocks: a README step (`gpuwm fetch-geog`) has not been run.
+        # It used to count as opt-in, and doctor said `0 of them blocking`
+        # over an install whose plain `gpuwm go` could not start.  `gpuwm
+        # setup` without --with-geog skips it on purpose and leaves it out of
+        # its own exit code (:func:`unfetched_geography`).  A *partial* tree
+        # below blocks too -- that one is a corrupted download.
         return [Check(
             "WPS_GEOG", "missing",
             f"{geog} does not exist (the default geog_root).  Nothing "
-            "that builds static fields can run without it",
+            "that builds static fields can run without it: a default "
+            "forecast is refused at its start",
             GEOG_HINT, action="gpuwm fetch-geog",
-            brief=f"{geog} does not exist", blocking=False)]
+            brief=f"{geog} does not exist", blocking=True,
+            severity=SEVERITY_UNREACHABLE)]
     if GEOG_CONSUMER_WRF in wanted:
         absent = sorted(name for name in GEOG_DATASETS
                         if not (geog / name).is_dir())
@@ -6474,6 +6494,13 @@ def _geog_tree_checks(geog: Path, *,
             else f"{geog}: all {consumer} datasets indexed",
             action if missing else "", action=action if missing else None))
     return checks
+
+
+def unfetched_geography(check: Check) -> bool:
+    """True for the finding of a geography tree that was never fetched (not a partial one)."""
+
+    return (check.name == "WPS_GEOG" and check.status == "missing"
+            and (check.brief or "").endswith(" does not exist"))
 
 
 def _mesh_geog_checks(geog: Path) -> list[Check]:
@@ -7836,8 +7863,10 @@ def blocking_gaps(checks: list[Check]) -> list[Check]:
         beside the bundled Jacobi kernel.
 
     ``opt-in`` (does not block)
-        An explicit choice the operator has not made: the ~16 GB
-        WPS_GEOG download, the ``dev`` extra.
+        An explicit choice the operator has not made: the ``dev`` extra,
+        the MPAS static geography on a WRF-only tree.  The WPS_GEOG tree
+        itself is not one: a default forecast cannot start without it,
+        so a tree that was never fetched is ``unreachable``.
 
     Two boundary cases are worth stating because they were argued.  A
     door that is genuinely unreachable but lives only in the CLI
@@ -7855,8 +7884,9 @@ def blocking_gaps(checks: list[Check]) -> list[Check]:
     not run a forecast -- and ``gpuwm run-plan --probe`` inherited it
     as ``"ready": true``.  An installer script that trusts an exit code
     shipped that box.  The 1.3.1 -> 1.4.0 ``gpuwm setup`` regression
-    this function was originally written for is still handled, by the
-    ``opt-in`` severity: an unfetched WPS_GEOG tree still exits 0.
+    this function was originally written for is handled in ``gpuwm
+    setup`` itself: without ``--with-geog`` it skips the tree on purpose,
+    says so, and leaves that one finding out of its exit code.
     """
 
     return [check for check in checks

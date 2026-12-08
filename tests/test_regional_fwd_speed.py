@@ -699,6 +699,9 @@ def test_thompson_f32_is_off_by_default_and_leaves_the_ordinary_unit_alone(monke
 
     _clear_env(monkeypatch)
     monkeypatch.setenv(thompson_f32.ENV, "1")
+    # The binary32 unit alone: GPUWM_THOMPSON_FAST_POW is on by default in fast numerics, and with it the
+    # router hands out the binary32 unit of the algebraic-power source (test_thompson_fast_pow.py).
+    monkeypatch.setenv("GPUWM_THOMPSON_FAST_POW", "0")
     monkeypatch.setattr(thompson, "get_kernel", thompson.get_kernel)   # restored after the test
     seen = []
     monkeypatch.setattr(thompson_f32, "get_kernel", lambda func: seen.append(func) or ("f32", func))

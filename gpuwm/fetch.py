@@ -88,6 +88,7 @@ not cases.
 from __future__ import annotations
 
 from collections import OrderedDict
+from collections.abc import Mapping
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
@@ -509,6 +510,102 @@ def mapped_record_levels(source: str, *, profile: str | None = None) -> dict[str
                 return None
             wanted.setdefault(name, set()).update(levels)
     return wanted
+
+
+#: Index names a record profile may also bind (DPT: the RRFS member's 2 m
+#: dewpoint).  Kept apart from :data:`NCEP_IDX_NAMES` so no other source's
+#: record selection changes with it.
+PROFILE_IDX_NAMES = {**NCEP_IDX_NAMES, (0, 0, 6): "DPT"}
+
+
+def _mapping_record_levels(mapping: Mapping[str, object], fields=None,
+                           names: Mapping[tuple, str] = PROFILE_IDX_NAMES) -> dict[str, set[str]] | None:
+    """``{VAR: {LEVEL, ...}}`` one mapping binds for ``fields`` (every field when None), by ``.idx`` name."""
+
+    vertical = (mapping.get("coordinates") or {}).get("vertical") or {}
+    ladder = (vertical.get("levels") or ()
+              if vertical.get("kind") == "pressure" and vertical.get("units") == "Pa"
+              else ())
+    wanted: dict[str, set[str]] = {}
+    for field_name, field in (mapping.get("fields") or {}).items():
+        if fields is not None and field_name not in fields:
+            continue
+        for selector in field.get("selectors") or ():
+            if selector.get("format") != "grib2":
+                return None
+            name = names.get((selector.get("discipline"), selector.get("category"), selector.get("parameter")))
+            kind = selector.get("level_type")
+            if name is None:
+                return None
+            if kind == 100:
+                pressures = (field.get("published_levels") or {}).get("levels") or ladder
+                if not pressures:
+                    return None
+                levels = {f"{float(value) / 100.0:g} mb" for value in pressures}
+            elif kind == 1:
+                levels = {"surface"}
+            elif kind == 101:
+                levels = {"mean sea level"}
+            elif kind == 103:
+                levels = {f"{float(selector['level_value']):g} m above ground"}
+            elif kind == 106 and selector.get("second_level_type") == 106:
+                levels = {f"{float(selector['level_value']):g}-"
+                          f"{float(selector['second_level_value']):g} m below ground"}
+            else:
+                return None
+            wanted.setdefault(name, set()).update(levels)
+    return wanted
+
+
+def profile_role_record_levels(plan, profile: str) -> dict[str, dict[str, set[str]]] | None:
+    """``{file role: {VAR: {LEVEL}}}`` a packaged profile reads from each file of a route with further supplements.
+
+    A route whose prep declares ``extra_supplements`` (an RRFS member and its
+    deterministic companion) reads two sources through two mappings: each
+    primary file through the profile's own mapping, each further supplement
+    through the contributing mapping its composition binding pins, for that
+    binding's fields alone (its own, the companion levels it stacks and the
+    columns it lends).  None for every other route, which keeps the one-mapping
+    selection.  Breakage it prevents: ``--record-profile
+    rrfs-ens-member-companion-grib2-v1`` refused ("cannot be named by the NCEP
+    index"), and the one-mapping rule would have cut the companion's 45 levels
+    to the member's 14.
+    """
+
+    extra = tuple(plan.route.prep.get("extra_supplements") or ())
+    if not extra:
+        return None
+    from gpuwm.source_authorities import packaged_authorities, packaged_contributing_mappings
+
+    authorities = packaged_authorities(profile)
+    composition = json.loads(Path(authorities["composition"]).read_bytes())
+    contributors = packaged_contributing_mappings(profile)
+    by_data_role = {str(binding.get("data_role")): binding
+                    for binding in (composition.get("field_sources") or {}).values()}
+    supplement_role = {str(spec["from"]).split(":", 1)[1]: str(spec["role"])
+                       for spec in extra if str(spec.get("from", "")).startswith("role:")}
+    primary = json.loads(Path(authorities["mapping"]).read_bytes())
+    chosen: dict[str, dict[str, set[str]]] = {}
+    for row in plan.route.files:
+        data_role = supplement_role.get(row.role)
+        if data_role is None:
+            pairs = _mapping_record_levels(primary)
+        else:
+            binding = by_data_role.get(data_role)
+            if binding is None or binding.get("mapping_role") not in contributors:
+                raise ValueError(
+                    f"--record-profile {profile}: its composition binds no contributing source to the route's "
+                    f"{data_role} files ({row.role}); choose the profile written for this route")
+            companion = binding.get("companion") or {}
+            fields = set(binding.get("fields") or ()) | set(companion.get("fields") or ()) \
+                | set(companion.get("lent_columns") or ())
+            pairs = _mapping_record_levels(
+                json.loads(Path(contributors[binding["mapping_role"]]).read_bytes()), fields)
+        if not pairs:
+            raise ValueError(f"--record-profile {profile}: the records of file role {row.role} cannot be named "
+                             "by the NCEP index")
+        chosen[row.role] = pairs
+    return chosen
 
 
 def gfs_record_selection(source: str,
@@ -7807,26 +7904,34 @@ def _route_fetch_main(args, source: str) -> int:
         source_parameters=getattr(args, "source_parameters", None))
     if getattr(args, "record_profile", None):
         import re
-        pairs = mapped_record_levels(source, profile=args.record_profile)
-        if not pairs:
+        role_pairs = profile_role_record_levels(plan, args.record_profile)
+        pairs = mapped_record_levels(source, profile=args.record_profile) if role_pairs is None else None
+        if role_pairs is None and not pairs:
             raise ValueError("the requested --record-profile cannot be named by the NCEP index")
         from dataclasses import replace
         def selected_object(obj):
             if not obj.record_index or obj.record_index.get("format") != "ncep-idx":
                 raise ValueError("--record-profile requires a table object's NCEP record index")
+            wanted = pairs if role_pairs is None else role_pairs[obj.role]
             # The file row declares its vertical domain (pressure, surface,
             # height or soil). Keep mapped selectors in that domain only:
             # the pressure half of a pair cannot carry the surface clauses.
             domains = [clause[1] for clause in obj.record_index["select"]]
             selected = [[re.escape(var), "|".join(re.escape(v) for v in sorted(levels)
                          if any(re.fullmatch(pattern, v) for pattern in domains))]
-                        for var, levels in sorted(pairs.items())]
+                        for var, levels in sorted(wanted.items())]
             selected = [clause for clause in selected if clause[1]]
             selection = {"format": "ncep-idx", "select": selected,
                          "why": f"packaged profile {args.record_profile}, file role {obj.role}"}
             return replace(obj, record_index=selection)
         plan = replace(plan, record_profile=args.record_profile, objects=tuple(
             selected_object(obj) for obj in plan.objects))
+    if getattr(args, "companion_cache", None) is not None:
+        if not plan.route.prep.get("extra_supplements"):
+            raise ValueError(f"--companion-cache: {source} fetches no companion objects to share; "
+                             "drop the option for this source")
+        from dataclasses import replace as _replace
+        plan = _replace(plan, companion_cache=Path(args.companion_cache).resolve())
     with _fetch_out(args.out):
         if not args.force_refetch:
             fetch_routes.check_prior_request(args.out, plan)
@@ -9773,6 +9878,10 @@ def register_cli(subparsers) -> None:
              "and always works; 'auto' (default) uses the backbone when "
              "it is built")
     parser.add_argument("--record-profile", help="for a table route, fetch the records a packaged mapping binds by the NCEP index")
+    parser.add_argument("--companion-cache", type=Path, default=None, metavar="DIR",
+                        help="for a route whose members share a companion (rrfs-ens): keep each companion object "
+                             "once under DIR/<cycle folder>/ and hard-link it into --out; the members of one "
+                             "cycle fetched with the same DIR move the companion once")
     parser.add_argument(
         "--mode", default=None, choices=FETCH_MODES,
         help="the byte transport.  hrrr: "

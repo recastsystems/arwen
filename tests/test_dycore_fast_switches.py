@@ -1,10 +1,12 @@
-"""The three experimental dycore switches: off by default, refused where they cannot hold.
+"""The four dycore switches: three on by default in fast numerics, one opt-in; refused where they cannot hold.
 
 The breakages these prevent: a value-changing kernel switched on without being
-asked (a default forecast would move); a switch honoured under strict numerics
-or GPUWM_WRF_EXACT=1, whose runs promise the reference arithmetic; a switch
-honoured while the regional adjoint records, whose tape has no rule for the fast
-kernels; and GPUWM_FWD_SPEED=1 silently widening to parts its page does not list.
+asked (GPUWM_DYCORE_FAST_SLOW is not a default; the three defaults must stay off with
+=0 by name and under GPUWM_FAST_DEFAULTS=0, which restores the 3.0.12 default run);
+a fast kernel run under strict numerics or GPUWM_WRF_EXACT=1, whose runs promise the
+reference arithmetic (asked for by name it is refused; on by default it is silently
+off); a fast kernel run while the regional adjoint records, whose tape has no rule for
+the fast kernels; and GPUWM_FWD_SPEED=1 silently widening to parts its page does not list.
 """
 import pytest
 
@@ -12,22 +14,77 @@ from gpuwm.core import dycore_fast
 
 SWITCHES = [(dycore_fast.ACOUSTIC_ENV, dycore_fast.acoustic_enabled),
             (dycore_fast.ADVECTION_ENV, dycore_fast.advection_enabled),
-            (dycore_fast.DEFORMATION_ENV, dycore_fast.deformation_enabled)]
+            (dycore_fast.DEFORMATION_ENV, dycore_fast.deformation_enabled),
+            (dycore_fast.SLOW_ENV, dycore_fast.slow_enabled)]
 
 
 @pytest.fixture(autouse=True)
 def _clean(monkeypatch):
+    from gpuwm import numerics
     for env, _ in SWITCHES:
         monkeypatch.delenv(env, raising=False)
-    monkeypatch.delenv("GPUWM_FWD_SPEED", raising=False)
+    for env in ("GPUWM_FWD_SPEED", "GPUWM_FWD_SPEED_ALL", "GPUWM_FAST_DEFAULTS", "GPUWM_WRF_EXACT",
+                "GPUWM_NUMERICS"):
+        monkeypatch.delenv(env, raising=False)
+    # Inside one of ArWen's own doors (regional_speed.arwen_door_scope), where the defaults apply.
+    monkeypatch.setenv("GPUWM_FAST_DEFAULTS", "1")
+    monkeypatch.setattr(numerics, "_mode", None)
 
 
-@pytest.mark.parametrize("env,enabled", SWITCHES)
-def test_off_by_default_and_not_part_of_the_speed_group(env, enabled, monkeypatch):
+DEFAULTS = SWITCHES[:3]
+
+
+def test_the_defaults_are_the_three_and_slow_is_not_one():
+    from gpuwm.core import regional_speed
+    assert [env for env, _ in DEFAULTS] == [e for e in regional_speed.FAST_DEFAULT_ENVS
+                                            if e.startswith("GPUWM_DYCORE_FAST_")]
+    assert dycore_fast.SLOW_ENV not in regional_speed.FAST_DEFAULT_ENVS
+
+
+@pytest.mark.parametrize("env,enabled", DEFAULTS)
+def test_on_by_default_in_fast_numerics_and_off_when_set_to_0(env, enabled, monkeypatch):
+    from gpuwm import numerics
+    from gpuwm.core import launch_observer
+    monkeypatch.setattr(launch_observer, "OBSERVER", None)
+    assert enabled() is True
+    assert numerics._mode is None  # asking does not fix the process's numerics
+    monkeypatch.setenv("GPUWM_FWD_SPEED", "1")
+    assert enabled() is True
+    monkeypatch.setenv(env, "0")
+    assert enabled() is False
+    monkeypatch.delenv(env)
+    monkeypatch.setenv("GPUWM_FAST_DEFAULTS", "0")
+    assert enabled() is False
+
+
+@pytest.mark.parametrize("strict_env", [("GPUWM_WRF_EXACT", "1"), ("GPUWM_NUMERICS", "strict")])
+@pytest.mark.parametrize("env,enabled", DEFAULTS)
+def test_on_by_default_is_silently_off_under_strict_numerics(env, enabled, strict_env, monkeypatch):
+    monkeypatch.setenv(*strict_env)
+    assert enabled() is False
+    assert dycore_fast.requested(env) is False  # no fast buffers planned for a strict run
+
+
+@pytest.mark.parametrize("env,enabled", DEFAULTS)
+def test_on_by_default_is_silently_off_under_the_adjoint_tape(env, enabled, monkeypatch):
+    from gpuwm.core import launch_observer
+    monkeypatch.setattr(launch_observer, "OBSERVER", lambda *a, **k: None)
+    assert enabled() is False
+
+
+def test_slow_is_off_by_default_and_not_part_of_the_speed_group(monkeypatch):
+    env, enabled = SWITCHES[3]
     assert enabled() is False
     monkeypatch.setenv("GPUWM_FWD_SPEED", "1")
     assert enabled() is False
     monkeypatch.setenv(env, "0")
+    assert enabled() is False
+
+
+@pytest.mark.parametrize("env,enabled", DEFAULTS)
+def test_the_three_are_not_part_of_the_speed_group(env, enabled, monkeypatch):
+    monkeypatch.setenv("GPUWM_FAST_DEFAULTS", "0")
+    monkeypatch.setenv("GPUWM_FWD_SPEED", "1")
     assert enabled() is False
 
 
@@ -94,6 +151,15 @@ def test_the_fast_units_are_composed_outside_the_shared_loader():
     smag = dycore_fast.unit_source("smag_deform_fast")
     assert smag.startswith(kernels.module_source("smag2d"))
     assert "void wrf_smag_deform_fast(" in smag
+    slow = dycore_fast.unit_source("dycore_slow_fast")
+    assert slow.startswith(kernels.module_source("dycore"))
+    for name in ("slow_pgf_shfl_fast", "coriolis_buoy_shfl_fast", "slow_geopotential_3d_fast",
+                 "small_step_zero_pp_3d_fast", "small_step_init_3d_fast"):
+        assert f"void {name}(" in slow, name
+    eos = dycore_fast.unit_source("eos_fast")
+    assert eos.startswith(kernels.module_source("diagnostics"))
+    assert "void calc_p_alpha_3d_fast(" in eos
+    assert "dycore_slow_fast" not in loader and "eos_fast" not in loader
     with pytest.raises(ValueError, match="no fast dycore unit"):
         dycore_fast.unit_source("advection")
 
@@ -169,3 +235,49 @@ def test_the_page_names_every_switch():
     page = (Path(__file__).resolve().parents[1] / "docs" / "regional-fast.md").read_text(encoding="utf-8")
     for env, _ in SWITCHES:
         assert f"`{env}=1`" in page
+
+
+def _slow_cfg(**kw):
+    from types import SimpleNamespace
+    base = dict(use_theta_m=0, h_sca_adv_order=5, v_sca_adv_order=3, h_mom_adv_order=5,
+                open_x=False, open_y=False, specified=True, nested=False, zadvect_implicit=0)
+    base.update(kw)
+    return SimpleNamespace(**base)
+
+
+@pytest.mark.parametrize("cfg_kw,has_msf", [
+    ({"use_theta_m": 1}, True), ({"h_sca_adv_order": 3}, True), ({"h_mom_adv_order": 3}, True),
+    ({"open_x": True, "specified": False}, True), ({}, False),
+], ids=["theta_m", "h_sca_3", "h_mom_3", "open_radiative", "no_msf"])
+def test_the_fused_slow_forcing_keeps_out_of_every_case_it_cannot_hold(cfg_kw, has_msf):
+    """GPUWM_DYCORE_FAST_SLOW's fused large-step forcing covers map-factor domains at fifth order with dry
+    potential temperature and periodic or specified boundaries.  The breakage this prevents: the fused kernels
+    (which carry no moist-theta, lower-order or radiative-boundary arm) taking a domain they would solve wrongly."""
+    from types import SimpleNamespace
+    from gpuwm.core import dycore  # noqa: F401  (the launchers read their only caller from sys.modules)
+    state = SimpleNamespace(has_msf=has_msf)
+    assert dycore_fast.slow_applies(state, _slow_cfg(**cfg_kw)) is False
+    assert dycore_fast.slow_applies(SimpleNamespace(has_msf=True), _slow_cfg()) is True
+    assert dycore_fast.slow_applies(SimpleNamespace(has_msf=True),
+                                    _slow_cfg(specified=False)) is True
+
+
+def test_the_w_loading_reads_cqw_only_where_cq_sums_the_same_species():
+    """The fused buoyancy reads the stage's cqw only for the Thompson schemes, whose cq sums exactly the six
+    masses the ordinary buoyancy loads; every other scheme reads its species in the ordinary moist mode.  The
+    breakage this prevents: a scheme whose cq counts other species (Kessler's three, hail, registered slots)
+    loading w with the wrong water."""
+    import numpy as np
+    from types import SimpleNamespace
+    q = np.zeros((2, 3, 4), np.float32)
+    six = dict(qv=q, qc=q, qr=q, qi=q, qs=q, qg=q, qh=None, p=q)
+    assert dycore_fast._buoyancy_species(SimpleNamespace(**six), SimpleNamespace(mp_physics=8), True)[0] == -1
+    assert dycore_fast._buoyancy_species(SimpleNamespace(**six), SimpleNamespace(mp_physics=28), True)[0] == -1
+    assert dycore_fast._buoyancy_species(SimpleNamespace(**six), SimpleNamespace(mp_physics=8), False)[0] == 2
+    assert dycore_fast._buoyancy_species(SimpleNamespace(**six), SimpleNamespace(mp_physics=6), True)[0] == 2
+    hail = dict(six, qh=q)
+    assert dycore_fast._buoyancy_species(SimpleNamespace(**hail), SimpleNamespace(mp_physics=8), True)[0] == 3
+    kessler = dict(qv=q, qc=q, qr=q, qi=None, qs=None, qg=None, qh=None, p=q)
+    assert dycore_fast._buoyancy_species(SimpleNamespace(**kessler), SimpleNamespace(mp_physics=1), True)[0] == 1
+    dry = dict(qv=None, p=q)
+    assert dycore_fast._buoyancy_species(SimpleNamespace(**dry), SimpleNamespace(mp_physics=0), False)[0] == 0

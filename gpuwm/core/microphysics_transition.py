@@ -1693,9 +1693,47 @@ def _nssl2_edge_kernel(name, nssl_cccn, nssl_shapes=(0.0, 1.0), *, extra_defines
     if _nssl2_concentration(nssl_cccn) != np.float32(0.5e9):
         defines += (("NSSL2_VARIABLE_CCCN", 1),)
         coefficient_args = (_nssl2_background_ccn(nssl_cccn),)
+    from gpuwm.core import regional_speed
+    if regional_speed.fast_libm_enabled():
+        # GPUWM_REGIONAL_FAST_LIBM (experimental, opt-in): the edge's number
+        # diagnosis in binary32, a module of its own (_fast_edge_module).
+        return (_fast_edge_module(tuple(sorted(defines))).get_function(name),
+                coefficient_args)
     kernel = (get_kernel_int_defines("nest_microphysics", name, tuple(sorted(defines)))
               if defines else get_kernel("nest_microphysics", name))
     return kernel, coefficient_args
+
+
+#: Compile options of the fast edge module: the ordinary unit's RawModule-route
+#: options (as gpuwm.core.dycore_fast's composed units take them), plus its defines.
+FAST_EDGE_OPTIONS = ("-std=c++17", "-ftz=true")
+_FAST_EDGE_MODULES = {}
+
+
+def fast_edge_source() -> str:
+    """The nest edge unit under GPUWM_REGIONAL_FAST_LIBM (regional_speed.rewrite_nest_microphysics_fast_libm)."""
+    from gpuwm.core.kernels import module_source
+    from gpuwm.core.regional_speed import rewrite_nest_microphysics_fast_libm
+    return rewrite_nest_microphysics_fast_libm(module_source("nest_microphysics"))
+
+
+def _fast_edge_module(defines):
+    """The binary32 edge module for ``defines``, compiled once per card.
+
+    Composed and compiled here, not in the shared loader or the unit's own
+    text, which the frozen-module pins seal.
+    """
+    import cupy as cp
+    from gpuwm import numerics
+    key = (defines, int(cp.cuda.Device().id), numerics.mode())
+    module = _FAST_EDGE_MODULES.get(key)
+    if module is None:
+        from gpuwm.core.kernels import _load_module_preserving_subnormals
+        options = FAST_EDGE_OPTIONS + tuple(f"-D{k}={int(v)}" for k, v in defines)
+        module = _load_module_preserving_subnormals(
+            "nest_microphysics_fast", fast_edge_source(), options)
+        _FAST_EDGE_MODULES[key] = module
+    return module
 
 
 def launch_mp8_to_mp18_parent_field(

@@ -39,6 +39,7 @@ as printed.
 
 from __future__ import annotations
 
+import contextlib
 from dataclasses import dataclass, field, replace
 from datetime import datetime, timedelta, timezone
 from concurrent.futures import ThreadPoolExecutor
@@ -46,7 +47,7 @@ import functools
 import hashlib
 import json
 import os
-from pathlib import Path
+from pathlib import Path, PurePosixPath
 import re
 import shlex
 import time
@@ -149,7 +150,9 @@ ROUTE_TABLE_SHA256 = (
     # 3.0.8: the ICON kept-alive rung's "why" names no machine (the shipped-files scan refused its host words).
     # Moved by 3.0.11: nam218's two publication eras (the archive's 2017-03-21 12Z
     # file-name change), the later one refused by name.
-    "0fb974c75946340eeeed6629bdd8a5d136f8e8076a3520c16293c726f5311ffc"
+    # Moved by refs/engine-refs-domains: the rrfs-ens-ak, -hi and -pr member
+    # routes (Alaska polar-stereographic, Hawaii and Puerto Rico Mercator).
+    "6a7736d7c14dea4655d772e289d16b176bb5b76567bab7d1b090d95b8feb3f09"
 )
 
 #: Sources whose acquisition predates the route table and keeps its own
@@ -1930,6 +1933,11 @@ class FetchPlan:
     pinned_host: str | None = None
     source_parameters: tuple[tuple[str, str], ...] = ()
     record_profile: str | None = None
+    #: ``--companion-cache``: a folder shared by several fetches of one
+    #: cycle (the members of an ensemble), holding each further-supplement
+    #: object once.  Not part of the request's identity: the bytes are the
+    #: same either way.
+    companion_cache: Path | None = None
 
     @property
     def source_id(self) -> str:
@@ -3062,6 +3070,25 @@ def run_plan(plan: FetchPlan, *, out: Path, force: bool = False,
             continue
 
         rungs = promoted.get(obj.relpath, ladder)
+        cached = _companion_cache_slot(plan, obj)
+        if cached is not None:
+
+            def _shared(obj=obj, dest=dest, magic=magic, relpath=obj.relpath, role=obj.role, lead=obj.lead,
+                        rungs=rungs, slot=cached) -> dict:
+                def download() -> dict:
+                    return _download_along_ladder(plan, obj, dest, magic=magic, fetch=fetch, opener=opener,
+                                                  progress=progress, ladder=rungs, records=records)
+
+                entry = _through_companion_cache(slot, dest, download, progress=progress, source=plan.source_id)
+                entry = {**entry, "relpath": relpath, "role": role, "lead": lead}
+                _write_json(_recovery_path(out, obj), {
+                    "request": _request_identity(plan), "key": obj.key, "file": entry})
+                return entry
+
+            jobs.append(fetch_pool.TransferJob(
+                name=obj.relpath, url=rungs[0].url(obj.key) if obj.key else obj.url, action=_shared,
+                token=_object_token(obj), path=dest))
+            continue
 
         def _get(obj=obj, dest=dest, magic=magic, relpath=obj.relpath,
                  role=obj.role, lead=obj.lead, rungs=rungs,
@@ -3211,6 +3238,114 @@ def run_plan(plan: FetchPlan, *, out: Path, force: bool = False,
     return payload
 
 
+#: The receipt beside each object in a companion cache.
+COMPANION_CACHE_SCHEMA = "gpuwm-companion-cache-object-v1"
+
+
+def _companion_cache_slot(plan: FetchPlan, obj) -> Path | None:
+    """Where one further-supplement object lives in ``plan.companion_cache``, or None.
+
+    ``CACHE/<object's cycle folder>/sel-<digest>/<name>``: the cycle folder is
+    the object's own remote path up to its file name (``rrfs.YYYYMMDD/HH``),
+    and the digest names the record selection, so a fetch that takes the
+    companion's condensate never shares a file with one that does not.
+    """
+
+    if plan.companion_cache is None:
+        return None
+    roles = {str(spec["from"]).split(":", 1)[1] for spec in plan.route.prep.get("extra_supplements") or ()
+             if str(spec.get("from", "")).startswith("role:")}
+    if obj.role not in roles:
+        return None
+    selection = hashlib.sha256(json.dumps(
+        {"key": obj.key or obj.url, "records": obj.record_index}, sort_keys=True, default=str).encode()
+    ).hexdigest()[:16]
+    remote = PurePosixPath(str(obj.key or obj.relpath))
+    folder = PurePosixPath(*remote.parts[-3:-1]) if len(remote.parts) >= 3 else PurePosixPath(plan.source_id)
+    return Path(plan.companion_cache, *folder.parts, f"sel-{selection}", remote.name)
+
+
+@contextlib.contextmanager
+def _exclusive(path: Path):
+    """An exclusive advisory lock on ``path`` held for the block (fcntl, or msvcrt on Windows)."""
+
+    with open(path, "a+b") as handle:
+        try:
+            import fcntl
+        except ImportError:  # Windows
+            import msvcrt
+            handle.seek(0)
+            while True:
+                try:
+                    msvcrt.locking(handle.fileno(), msvcrt.LK_LOCK, 1)
+                    break
+                except OSError:
+                    continue
+            try:
+                yield
+            finally:
+                handle.seek(0)
+                msvcrt.locking(handle.fileno(), msvcrt.LK_UNLCK, 1)
+            return
+        fcntl.flock(handle, fcntl.LOCK_EX)
+        try:
+            yield
+        finally:
+            fcntl.flock(handle, fcntl.LOCK_UN)
+
+
+def _through_companion_cache(slot: Path, dest: Path, download, *, progress, source: str) -> dict:
+    """Hard-link ``slot`` into ``dest``, downloading it into the cache first under a lock when it is absent.
+
+    The cache keeps one verified copy per object and record selection; every
+    member's fetch folder gets a hard link (a copy across file systems), and
+    its manifest entry carries the object's sha256 from the cache receipt.
+    """
+
+    import shutil
+
+    slot.parent.mkdir(parents=True, exist_ok=True)
+    receipt = slot.with_name(slot.name + ".entry.json")
+    with _exclusive(slot.with_name(slot.name + ".lock")):
+        if dest.exists():
+            dest.unlink()
+        dest.parent.mkdir(parents=True, exist_ok=True)
+        if slot.is_file() and receipt.is_file():
+            entry = json.loads(receipt.read_text(encoding="utf-8"))
+            if slot.stat().st_size != int(entry.get("bytes", -1)):
+                raise ValueError(f"companion cache object {slot} is {slot.stat().st_size} bytes where its receipt "
+                                 f"says {entry.get('bytes')}; remove it and fetch again")
+            try:
+                os.link(slot, dest)
+            except OSError:
+                shutil.copyfile(slot, dest)
+            progress(f"fetch {source}: {dest.name} from the companion cache")
+            return {**entry, "reused": True, "adopted": False, "downloaded": False,
+                    "companion_cache": str(slot)}
+        entry = download()
+        tmp = slot.with_name(slot.name + ".part")
+        if tmp.exists():
+            tmp.unlink()
+        try:
+            os.link(dest, tmp)
+        except OSError:
+            shutil.copyfile(dest, tmp)
+        os.replace(tmp, slot)
+        _write_json(receipt, {"schema": COMPANION_CACHE_SCHEMA,
+                              **{key: value for key, value in entry.items()
+                                 if key not in {"relpath", "role", "lead", "reused", "adopted", "downloaded"}}})
+        return {**entry, "reused": False, "adopted": False, "downloaded": True, "companion_cache": str(slot)}
+
+
+def _extra_supplement_rows(plan: FetchPlan) -> list[dict[str, object]]:
+    """``[{role, files}]`` of the route's further supplements, in table order."""
+
+    rows: dict[str, list[str]] = {}
+    for role, path in plan.extra_supplement_files:
+        rows.setdefault(role, []).append(str(path))
+    return [{"role": role, "files": files} for role, files in rows.items()]
+
+
 def _plan_manifest(plan: FetchPlan, entries, composed, receipt, *,
                    probe_receipt=None, complete: bool | None = None) -> dict:
     """The route manifest for ``entries``; ``complete`` only on an as-posted fetch."""
@@ -3249,6 +3384,14 @@ def _plan_manifest(plan: FetchPlan, entries, composed, receipt, *,
                                  for path in plan.supplement_files],
         },
     }
+    extra = _extra_supplement_rows(plan)
+    if extra:
+        # Written only for a route that declares further supplements (a
+        # member's deterministic companion), so every other manifest is
+        # unchanged.  Breakage it prevents: `source-intermediate --fetch-dir`
+        # read supplement_role alone and refused every rrfs-ens compose with
+        # "missing rrfs_ens_companion_data" (2026-12-07).
+        payload["prep"]["extra_supplements"] = extra
     if complete is not None:
         # The as-posted fetch republishes this file as each lead lands;
         # a reader tells the verified prefix from the whole window here.

@@ -1490,9 +1490,20 @@ def test_every_scratch_call_site_is_classified(d01_cfg, monkeypatch):
     known |= set(pf.scratch_slot_registry(d01_cfg, n_lbc_intervals=2))
     known |= set(pf.scratch_slot_registry(
         RunConfig(**_TINY, moist=True, mp_physics=8, moist_adv_opt=1), n_lbc_intervals=2))
+    # GPUWM_THOMPSON_F32's binary32 cloud booking (3.0.12) keeps the column water
+    # before the fallout in mp_cloud_before_fast, priced with the switch asked for.
+    monkeypatch.setenv("GPUWM_THOMPSON_F32", "1")
+    for mp in (8, 28):
+        known |= set(pf.scratch_slot_registry(
+            RunConfig(**_TINY, moist=True, mp_physics=mp,
+                      thompson_cloud_surface_booking=True), n_lbc_intervals=2))
+    monkeypatch.delenv("GPUWM_THOMPSON_F32")
     monkeypatch.delenv("GPUWM_DYCORE_FAST_ACOUSTIC")
     monkeypatch.delenv("GPUWM_DYCORE_FAST_ADVECTION")
     known_prefixes = {"cu_", "smag_r", "lbc_weights_",
+                      # GPUWM_RK3_GRAPH: registry shapes under the switch (the nine held
+                      # tendencies), lifetime row "rk3g_phy_*", restart REBUILT_SCRATCH_PREFIXES "rk3g_".
+                      "rk3g_phy_",
                       # GPUWM_REGIONAL_YSU_REUSE: registry shapes under the switch, restart
                       # REBUILT_SCRATCH_PREFIXES entry.
                       "ysu_out_",
@@ -1725,6 +1736,8 @@ def test_every_scratch_call_site_is_classified(d01_cfg, monkeypatch):
         ("gpuwm/core/fast_sbm_runtime.py", "apply", "fsbm_frame_"),
         ("gpuwm/core/mpas_column_suite.py", "run_phase1", "physics_"),
         ("gpuwm/core/wsm_family.py", "apply", "mp_"),
+        # GPUWM_RK3_GRAPH's extra scalar tendencies, named by the scheme's extra_scalars.
+        ("gpuwm/core/rk3_graph.py", "_stabilize_physics_tendencies", "rk3g_phy_ex_"),
         # PBL work planes named from the scheme's own output table
         # (physics_inventory.BOULAC_COLUMN_OUTPUTS, temf.PBL_TENDENCIES) and
         # SMS-3DTKE's workspace helper (km5.compute.work).
@@ -4116,8 +4129,16 @@ def test_rrtmgp_chunk_loops_and_mcica_seed_are_column_local(monkeypatch):
                 assert (isinstance(reader, ast.Call)
                         and ast.unparse(reader.func) == "cp.empty")
             elif isinstance(reader, ast.Compare):
-                assert (ast.unparse(reader)
-                        == "chunk_ncol == self.column_chunk")
+                # GPUWM_RRTMG_FAST's path counters keep the widest chunk seen (telemetry: it never
+                # meets a value).
+                assert ast.unparse(reader) in (
+                    "chunk_ncol == self.column_chunk",
+                    f"chunk_ncol > _FUSED_PATH_COUNTERS['{band}_max_chunk_ncol']")
+            elif (isinstance(reader, ast.Call) and ast.unparse(reader.func) == "int"
+                    and isinstance(parent[reader], ast.Assign)
+                    and ast.unparse(parent[reader].targets[0])
+                    == f"_FUSED_PATH_COUNTERS['{band}_max_chunk_ncol']"):
+                pass
             else:
                 assert (isinstance(reader, ast.Call)
                         and ast.unparse(reader.func) == "workspace.phase")

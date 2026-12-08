@@ -371,6 +371,8 @@ def validate_ranked_physics(cfg):
 def validate_device_road(options, tiles=None, domains=()):
     if not options.enabled:
         return
+    from gpuwm.core.storm_scale_fast import refuse_if_split_or_streamed
+    refuse_if_split_or_streamed(road="[devices]")
     if (getattr(tiles, "enabled", False)
             or any(getattr(getattr(dc, "tiles", None), "enabled", False)
                    for dc in domains)):
@@ -416,6 +418,8 @@ def validate_tree_devices(exp):
     options = getattr(exp, "devices", DEVICES_OFF)
     if not options.enabled:
         return ()
+    from gpuwm.core.storm_scale_fast import refuse_if_split_or_streamed
+    refuse_if_split_or_streamed(road="[devices]")
     domains = tuple(exp.domains)
     split = options.split_grid_ids(dc.grid_id for dc in domains)
     for dc in domains:

@@ -32,8 +32,11 @@ def test_shared_loader_is_pinned_after_qualified_port_merges():
     # byte-identical to 7e598eb6da with the switch off.
     # Re-pinned at 3.0.11 (the refusal removals let the loader lift its in-file limits): the legacy word
     # replays read 0 differing words between 7e598eb6da and 8d60782023 in all three families (source-extension.json).
+    # Re-pinned on exact/3.0.13 (b64262be94): the strict classic Thompson unit composes
+    # glibc_flt32_fma.cuh; no default unit's source moves (tests/test_flg_wiring.py, and the default
+    # 3 km HRRR-route forecasts are byte-identical to 2c146f5f3d).
     root = Path(__file__).resolve().parents[1]
-    assert hashlib.sha256((root / "gpuwm/core/kernels/__init__.py").read_bytes()).hexdigest() == "90a19e6e5b741cf4a2e4bdac6fc733b8d289af4d093b1de555bd7f02f7635041"
+    assert hashlib.sha256((root / "gpuwm/core/kernels/__init__.py").read_bytes()).hexdigest() == "4ec90c7f4b3f57770b1b1366b109d4814e0961258780db2bade89be6ca016ca2"
 
 
 def test_fast_transcendentals_leave_the_strict_replay_image_unchanged(monkeypatch):

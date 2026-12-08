@@ -32,8 +32,15 @@ absent, equal family masses are the recorded default. Partial or inconsistent
 recorded weights are refused.
 
 For every whole output hour the command writes per-family and combined mean,
-spread, exceedance probabilities and existing PMM fields. Thresholds come from
-the shared ensemble product table, with 30 and 40 dBZ added for verification.
+spread, exceedance probabilities and existing PMM fields. Fields and thresholds
+are the ones the manifest's `products` declares (the shared ensemble product
+table when it declares none), with 30 and 40 dBZ added to reflectivity for
+verification. NMEP and LPMM radii the manifest declares are reduced and drawn
+only with `--neighbourhood` (experimental, off by default; LPMM is left out of
+a group whose members carry unequal weights). Fields other than reflectivity
+are drawn when `--render-fields` names them, when they carry neighbourhood
+products, or when the manifest declares thresholds other than the table's;
+each drawn field gets its own family sheet.
 PMM samples the member-weighted reflectivity distribution using the weighted
 mean's spatial ranks. Tied ranks share their matched value. Combined PMM is
 computed from the weighted member distribution, not from averaging family PMMs.
@@ -56,7 +63,8 @@ scan's offset in the receipt. `--offline` requires an existing matching cache.
 An absent or unreachable observation is recorded as unavailable and exits 2.
 
 Use `--valid-time YYYY-MM-DDTHH:MM:SS` repeatedly to select saved instants,
-including sub-hour frames. History precipitation is relative to the earliest
+including sub-hour frames, or `--all-frames` for every saved instant. Member
+files may use the MPAS history name form (`history.YYYY-MM-DD_HH.MM.SS.nc`). History precipitation is relative to the earliest
 retained history for that domain, which is recorded in its product attributes.
 Preserve the initial frame if a full forecast accumulation is required.
 

@@ -112,10 +112,11 @@ include docs/public/receipts/surface-moisture-ledger-accounting.json
 include docs/2.7.5-development-record.md docs/2.7.6-development-record.md
 include docs/ADAPTIVE-TIMESTEP.md docs/AUTOMATIC-STREAMING-SEARCH.md
 include docs/ENSEMBLE_PROVIDERS.md docs/SFIRE-IDEAL.md docs/SFIRE-STATIC.md
+include docs/ensemble-family-products.md
 include docs/adapt-validation-contract.md docs/arbitrary-verified-adapters.md
 include docs/amd-backend.md docs/rocm-license-audit.json
 include docs/ad.md
-include docs/colour-scales.md docs/regional-fast.md
+include docs/colour-scales.md docs/regional-fast.md docs/storm-scale-fast.md
 # The pages the release note and the README send readers to (tests/test_sdist_carries_named_docs.py).
 include docs/receipts/gfs-v17-columns.json
 include docs/receipts/gfs-v17-precipitation-transpose.json

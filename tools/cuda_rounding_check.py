@@ -389,7 +389,11 @@ def source_units(root: Path, *, captures: Path | None = None) -> tuple[list[Unit
                  "rrtmg_fast_lw", "rrtmg_fast_sw", "rrtmg_mcica_cloudy",
                  # The dycore switches' fragments (gpuwm.core.dycore_fast.unit_source appends
                  # each to its ordinary unit); composed_units compiles them as they run.
-                 "smag_deform_fast", "pd_advection_fast",
+                 "smag_deform_fast", "pd_advection_fast", "dycore_slow_fast", "eos_fast",
+                 # The 3.0.12 nest and relaxation kernels, composed after lbc_state.cu
+                 # (gpuwm.core.lbc_nest_units) and nest.cu (gpuwm.core.nest_interp's FORCE
+                 # module); composed_units compiles them as they run.
+                 "lbc_nest", "nest_force",
                  # GFS v17 (experimental, opt-in): gpuwm.core.gfs_radiation_inputs._module and
                  # gpuwm.gfs_v17_start._module compile these without the shared preamble, with their own
                  # REAL defines (and, strict, the glibc_flt64.cuh header); composed_units takes both from
@@ -508,10 +512,22 @@ def composed_units(root: Path) -> list[Unit]:
     dyfast, fastpow = module("dycore_fast"), module("thompson_fast_pow")
     units += [Unit(f"composed:{name}", dyfast.unit_source(name),
                    tuple(dyfast.FAST_UNIT_OPTIONS) + RAW_MODULE_ROUTE_OPTIONS[1:])
-              for name in ("pd_advection_fast", "smag_deform_fast")]
+              for name in ("pd_advection_fast", "smag_deform_fast", "dycore_slow_fast", "eos_fast")]
     units += [Unit(f"composed:{name}", fastpow.unit_source(name),
                    tuple(fastpow.OPTIONS) + RAW_MODULE_ROUTE_OPTIONS[1:])
               for name in (fastpow.UNIT, fastpow.F32_UNIT)]
+    # The 3.0.12 lateral-boundary and FORCE units (default outside strict numerics), the
+    # GPUWM_NEST_FAST_INTERP module and GPUWM_REGIONAL_FAST_LIBM's nest edge module (opt-in).
+    lbc_nest, nest_interp, transition = (module("lbc_nest_units"), module("nest_interp"),
+                                         module("microphysics_transition"))
+    units.append(Unit(f"composed:{lbc_nest.UNIT}", lbc_nest.unit_source(),
+                      tuple(lbc_nest.OPTIONS) + RAW_MODULE_ROUTE_OPTIONS[1:]))
+    for fast in (False, True):
+        source, options = nest_interp.force_module_source(fast)
+        units.append(Unit("composed:nest_force" + ("_fast_interp" if fast else ""), source,
+                          tuple(options)))
+    units.append(Unit("composed:nest_microphysics_fast", transition.fast_edge_source(),
+                      tuple(transition.FAST_EDGE_OPTIONS) + RAW_MODULE_ROUTE_OPTIONS[1:]))
     ruc = module("ruc_spp")
     units.append(Unit("direct:ruc_spp", (kdir / "ruc_spp.cu").read_text(encoding="utf-8"),
                       tuple(ruc.MODULE_OPTIONS)))

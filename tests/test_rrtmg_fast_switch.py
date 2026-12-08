@@ -1,14 +1,16 @@
-"""GPUWM_RRTMG_FAST (experimental, opt-in fast legacy RRTMG): off by default, refused by name
-under strict numerics, not gathered by GPUWM_FWD_SPEED, and assembled from today's ordinary
-sources without touching them.
+"""GPUWM_RRTMG_FAST (fast legacy RRTMG): on by default in fast numerics for the legacy lane since
+3.0.13, off with =0 or GPUWM_FAST_DEFAULTS=0, refused by name under strict numerics, not gathered
+by GPUWM_FWD_SPEED, and assembled from today's ordinary sources without touching them.
 
 THE BREAKAGE THIS PREVENTS
 --------------------------
-* A default forecast compiling the fast arithmetic: the ordinary shortwave and longwave module
-  sources must not contain the fast kernels or words, and the switch must read False (without
-  freezing the numerics mode) when unset.
-* A strict or WRF-exact proof run quietly getting the fast fluxes: the switch must raise, naming
-  itself, under ``--numerics strict`` and ``GPUWM_WRF_EXACT=1``.
+* A restored (GPUWM_FAST_DEFAULTS=0) or =0 forecast compiling the fast arithmetic: the ordinary
+  shortwave and longwave module sources must not contain the fast kernels or words, and the
+  switch must read False there; asking must not freeze the numerics mode.
+* RRTMGP taking its fast form by default: that reach is opt-in by name only.
+* A strict or WRF-exact proof run quietly getting the fast fluxes: by default the switch reads
+  False there, and asked for by name it must raise, naming itself, under ``--numerics strict``
+  and ``GPUWM_WRF_EXACT=1``.
 * ``GPUWM_FWD_SPEED=1`` users silently getting new radiation values on upgrade: that switch's
   documented group does not include legacy RRTMG.
 * An ordinary-source edit leaving the fast module half-assembled: every anchor the assembly uses
@@ -28,18 +30,44 @@ KDIR = pathlib.Path(rrtmg_fast.__file__).resolve().parent / "kernels"
 def _clear(monkeypatch, mode=None):
     from gpuwm import numerics
     monkeypatch.setattr(numerics, "_mode", None)
-    for var in (rrtmg_fast.ENV, "GPUWM_FWD_SPEED", "GPUWM_WRF_EXACT", "GPUWM_NUMERICS"):
+    for var in (rrtmg_fast.ENV, "GPUWM_FWD_SPEED", "GPUWM_FWD_SPEED_ALL", "GPUWM_FAST_DEFAULTS",
+                "GPUWM_WRF_EXACT", "GPUWM_NUMERICS"):
         monkeypatch.delenv(var, raising=False)
+    # Inside one of ArWen's own doors (regional_speed.arwen_door_scope), where the defaults apply.
+    monkeypatch.setenv("GPUWM_FAST_DEFAULTS", "1")
     if mode is not None:
         monkeypatch.setenv("GPUWM_NUMERICS", mode)
 
 
-def test_off_by_default_without_freezing_the_numerics_mode(monkeypatch):
+def test_on_by_default_for_the_legacy_lane_without_freezing_the_numerics_mode(monkeypatch):
     from gpuwm import numerics
     _clear(monkeypatch)
-    assert rrtmg_fast.enabled() is False
+    assert rrtmg_fast.enabled() is True
+    assert rrtmg_fast.enabled(rrtmgp=True) is False
     assert numerics._mode is None
     monkeypatch.setenv(rrtmg_fast.ENV, "0")
+    assert rrtmg_fast.enabled() is False
+    monkeypatch.delenv(rrtmg_fast.ENV)
+    monkeypatch.setenv("GPUWM_FAST_DEFAULTS", "0")
+    assert rrtmg_fast.enabled() is False and rrtmg_fast.enabled(rrtmgp=True) is False
+    assert numerics._mode is None
+
+
+def test_rrtmgp_takes_its_fast_form_by_name_only(monkeypatch):
+    _clear(monkeypatch, mode="fast")
+    assert rrtmg_fast.enabled(rrtmgp=True) is False
+    monkeypatch.setenv(rrtmg_fast.ENV, "1")
+    assert rrtmg_fast.enabled(rrtmgp=True) is True
+
+
+@pytest.mark.parametrize("how", ["strict", "wrf_exact", "adjoint"])
+def test_on_by_default_is_silently_off_under_strict_numerics_and_the_adjoint(monkeypatch, how):
+    from gpuwm.core import launch_observer
+    _clear(monkeypatch, mode="strict" if how == "strict" else None)
+    if how == "wrf_exact":
+        monkeypatch.setenv("GPUWM_WRF_EXACT", "1")
+    if how == "adjoint":
+        monkeypatch.setattr(launch_observer, "OBSERVER", object())
     assert rrtmg_fast.enabled() is False
 
 
@@ -51,6 +79,7 @@ def test_on_in_fast_numerics(monkeypatch):
 
 def test_fwd_speed_does_not_turn_it_on(monkeypatch):
     _clear(monkeypatch, mode="fast")
+    monkeypatch.setenv("GPUWM_FAST_DEFAULTS", "0")
     monkeypatch.setenv("GPUWM_FWD_SPEED", "1")
     assert rrtmg_fast.enabled() is False
 

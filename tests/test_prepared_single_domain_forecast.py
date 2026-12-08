@@ -400,7 +400,9 @@ def test_prepared_runner_capability_query_is_side_effect_free_without_run_args(
         "gfs-pressure", "hafs-a", "hafs-b",
         # 3.0.11: the retired NAM's forecasts and AWIPS 218 analyses, NARR,
         # HRRR Alaska and the public RRFS v1 retrospectives.
-        "nam", "nam218", "narr", "hrrr-ak", "rrfs-public"} | model_table_rows)
+        "nam", "nam218", "narr", "hrrr-ak", "rrfs-public",
+        # 3.0.13: the RRFS ensemble members on the Alaska, Hawaii and Puerto Rico domains.
+        "rrfs-ens-ak", "rrfs-ens-hi", "rrfs-ens-pr"} | model_table_rows)
     assert payload["physics_profile_ids"] == list(runner.PHYSICS_PROFILES)
     assert payload["report_schema"] == runner.REPORT_SCHEMA
     assert payload["window"]["limit_policy"] \

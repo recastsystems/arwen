@@ -1,14 +1,72 @@
 # Regional fast switches
 
-Every switch on this page is off by default, experimental, and changes forecast values when it is on.
-Strict numerics (`--numerics strict`) and `GPUWM_WRF_EXACT=1` refuse each of them by name. With all of
-them off a forecast is byte-identical to one without them.
+Every switch on this page changes forecast values when it is on. Five of them are on by default in fast numerics
+since 3.0.13 (next section); the rest are off by default and experimental. Strict numerics (`--numerics strict`) and
+`GPUWM_WRF_EXACT=1` refuse each of them asked for by name: `gpuwm go`, `gpuwm run`, `gpuwm sim` and the forecast
+runners refuse a switch that is set on at their door, in one line, before anything is fetched or written. With all of
+them off (`GPUWM_FAST_DEFAULTS=0` and none set) a forecast is byte-identical to one without them.
+
+## On by default in fast numerics (3.0.13)
+
+`GPUWM_RRTMG_FAST` (the legacy RRTMG lane), `GPUWM_THOMPSON_FAST_POW`, `GPUWM_DYCORE_FAST_ACOUSTIC`,
+`GPUWM_DYCORE_FAST_ADVECTION` and `GPUWM_DYCORE_FAST_DEFORMATION` are on in every fast-numerics forecast unless set
+to `0`. Each applies only where its scheme runs (classic Thompson for the powers, legacy RRTMG for the radiation).
+
+They apply in ArWen's own doors: every `gpuwm` command (and `python -m gpuwm`), the two prepared forecast runners
+(`gpuwm-prepared-forecast`, `gpuwm-prepared-tree-forecast`), and the library entry points `run_prepared_forecast`
+and `run_prepared_tree`. Entering one sets `GPUWM_FAST_DEFAULTS=1` in the process, so the processes a run starts
+inherit it; a value already set is kept. A program that imports the engine's physics directly (gpuwm-hex, for one)
+runs 3.0.12's arithmetic unless it sets a switch by name or `GPUWM_FAST_DEFAULTS=1`.
+
+- Turn one off by name: `GPUWM_DYCORE_FAST_ADVECTION=0 gpuwm go case.toml`.
+- Restore the whole 3.0.12 default path: `GPUWM_FAST_DEFAULTS=0 gpuwm go case.toml`. That run is byte-identical to
+  3.0.12's default run.
+- Strict numerics, `GPUWM_WRF_EXACT=1` and the regional adjoint keep the ordinary kernels without a word; their runs
+  are byte-identical to 3.0.12's. (Set by name, a switch is still refused there.)
+- `GPUWM_RRTMG_FAST`'s RRTMGP reach is not part of the default: RRTMGP takes its fast form only with
+  `GPUWM_RRTMG_FAST=1` set.
+- A run records the fast defaults it has on: `report.json` key `fast_numerics_defaults` (`on`, `taken`, and
+  `not_read` for a part its suite does not read, such as the Thompson powers under `mp_physics = 28`), and each
+  history file's global attribute `GPUWM_FAST_NUMERICS_DEFAULTS`. A restored or strict run writes neither.
+
+How far values move: the differences are round-off size. At 3 h on the 3 km 200 x 160 x 49 HRRR-route case
+(`mp_physics = 28`, MYNN, RUC, legacy RRTMG; GFS 2026-12-03T12), the five against the ordinary kernels moved 2 m
+temperature by RMS 0.019 K (largest 0.23 K, mean -0.00003 K) and surface pressure by RMS 0.28 Pa; a +0.001 Pa nudge to
+one cell's dry-air mass moved them by RMS 0.019 K (largest 0.22 K) and 0.21 Pa, and two such nudges at different cells
+differed from each other by the same amount. On the same box with classic Thompson, YSU and Noah, the five moved 2 m
+temperature by RMS 0.0069 K and surface pressure by RMS 0.28 Pa against 0.0072 K and 0.32 Pa for the nudge. The
+pattern is the same as the nudge's (a thin strip at the east boundary included), with no mean shift.
+Speed: on a 16 GB card of compute capability 12.0 held alone, the 6 h 3 km 200 x 160 x 49 HRRR-route forecast
+(legacy RRTMG and the three dynamical-core parts taken; `mp_physics = 28` does not read the Thompson powers) stepped in
+a median 52 ms against 53 to 54 ms with `GPUWM_FAST_DEFAULTS=0` (three interleaved runs each; trimmed mean 51.98 against
+53.55 ms, 2.9 % less). Its whole run, start-up and history writing included, took 72.4 to 72.9 s against 72.5 to 76.1 s.
+
+A run with any of them set (or with a gfs_v17 switch of docs/gfs-v17.md) says so on its console
+(`note: experimental switches on ...`), names them in its `report.json` (`experimental_switches`) and in each history
+file's global attribute `GPUWM_EXPERIMENTAL_SWITCHES`, as set (`NAME=value`). A switch set by name that the run's
+suite does not read is said once (`note: ... is not read by this run`) and listed under `not_read` in the report.
+
+`GPUWM_FWD_SPEED_ALL=1` (3.0.13) turns every switch on this page on at once (next section).
 
 Turn one on with its environment variable before `gpuwm run`, `gpuwm sim` or `gpuwm go`, for example:
 
 ```bash
 GPUWM_FWD_SPEED=1 gpuwm run case.toml
 GPUWM_THOMPSON_F32=1 GPUWM_REGIONAL_LES_FAST_LIBM=1 gpuwm run les.toml
+```
+
+## Every switch at once: `GPUWM_FWD_SPEED_ALL=1` (3.0.13)
+
+`GPUWM_FWD_SPEED_ALL=1` turns on every switch on this page: it acts as `GPUWM_FWD_SPEED=1` for that group of six,
+and turns on `GPUWM_REGIONAL_LES_FAST_LIBM`, `GPUWM_THOMPSON_F32`, `GPUWM_THOMPSON_FAST_POW`, `GPUWM_RRTMG_FAST`,
+`GPUWM_DYCORE_FAST_ACOUSTIC`, `GPUWM_DYCORE_FAST_ADVECTION`, `GPUWM_DYCORE_FAST_DEFORMATION`,
+`GPUWM_DYCORE_FAST_SLOW` and `GPUWM_NEST_FAST_INTERP`. Set any of them to `0` to keep that part off. Each switch
+applies only where its scheme runs. Strict numerics and `GPUWM_WRF_EXACT=1` refuse it by name. It covers the switches
+on this page only; the experimental switches of other suites (the gfs_v17 suite's, docs/gfs-v17.md) are not in it.
+
+```bash
+GPUWM_FWD_SPEED_ALL=1 gpuwm go case.toml
+GPUWM_FWD_SPEED_ALL=1 GPUWM_RRTMG_FAST=0 gpuwm go case.toml   # everything but the fast radiation
 ```
 
 ## The `GPUWM_FWD_SPEED=1` group (since 3.0.9)
@@ -18,7 +76,7 @@ part off, or set one alone to `1` to turn on only that part.
 
 | Switch | What it changes |
 |---|---|
-| `GPUWM_REGIONAL_FAST_LIBM` | The regional physics units' software binary64 math words (YSU, revised MM5 and MYNN surface layers, Noah, RUC, Noah-MP, MYNN PBL, WSM/WDM/Morrison microphysics, Grell-Freitas and others) become CUDA's binary32 hardware math, and the acoustic Rayleigh damping uses `__sinf`. Thompson, the large-eddy closure and RRTMG longwave are not in it. |
+| `GPUWM_REGIONAL_FAST_LIBM` | The regional physics units' software binary64 math words (YSU, revised MM5 and MYNN surface layers, Noah, RUC, Noah-MP, MYNN PBL, WSM/WDM/Morrison microphysics, Grell-Freitas and others) become CUDA's binary32 hardware math, and the acoustic Rayleigh damping uses `__sinf`. Since 3.0.13 it also covers the upper-level wind limiter's power, the Rayleigh damping of the map-factor column kernel and of `GPUWM_DYCORE_FAST_ACOUSTIC`'s fused kernel, and a mixed-scheme nest edge's Thompson-to-NSSL number diagnosis (binary64 `pow(x, 0.25)` becomes two binary32 square roots). It also takes the fast physics forms below. Thompson, the large-eddy closure and the RRTMG and RRTMGP solvers are not in it. |
 | `GPUWM_REGIONAL_DYCORE_FAST` | Fused face mass fluxes, the acoustic substeps replayed as one CUDA graph, cached unit map factors for the sixth-order filter. |
 | `GPUWM_REGIONAL_PHY_PREP_REUSE` | One fused kernel for the physics preparation (destaggered winds, heights) into reused scratch. |
 | `GPUWM_REGIONAL_YSU_REUSE` | YSU's column workspace and outputs reused across steps. |
@@ -26,6 +84,32 @@ part off, or set one alone to `1` to turn on only that part.
 | `GPUWM_REGIONAL_MYNN_SCRATCH` | MYNN's scalar-mixing workspace reused across steps. |
 
 No whole-forecast speed for this group has been measured yet; 3.0.9 stated none.
+
+### What `GPUWM_REGIONAL_FAST_LIBM` also does since 3.0.13
+
+- **Fast forms of five units.** MYNN PBL (all three generations), WSM6, P3, Grell-Freitas and Tiedtke
+  (`cu_physics = 6`) are compiled from their ordinary files with a fast form laid over them as they are composed
+  (`gpuwm/core/kernels/fast/<file>.diff`; MYNN's through the shared loader's fast-libm hook, P3's in its own loader,
+  the others in `gpuwm/core/physics_fast.py`, so the shared loader is unchanged). Each form puts binary32 words
+  beside the ordinary ones under the unit's own define (`MYNN_FAST_MATH`, `WSM6_FAST_F32`, `P3_FAST_F32`,
+  `GF_FAST_MATH`, `TIEDTKE_FAST_MATH`), and adds kernels: MYNN's mass-flux plumes marched in registers without the
+  plume scratch, its tendency and prediction kernels without local memory; a WSM6 column kernel held to 96
+  registers that reads the step from device memory; Tiedtke at 128 threads a block. Morrison has no fast form: its
+  driver and kernel are frozen for `mp_physics = 10`, and it keeps the fast libm words it had. The ordinary files are
+  not changed: a default or strict process compiles exactly what it compiled before. A hunk that no longer matches its
+  ordinary file is refused by name, and so is a physics parameter whose literal the fast form repeats.
+- **Binary32 intermediates.** MYNN's, Noah's and the wrf_461 YSU unit's (`ysu`, with its topographic-drag header)
+  binary64 intermediates (`AD_WIDE`) and MYNN's `atanf` become binary32. YSU's default wrf_480 generation (`ysu_480`)
+  keeps its binary64 intermediates.
+- **More units.** The 1980s Kain-Fritsch (`cu_physics = 99`), both Tiedtke schemes, Dudhia shortwave, the legacy RRTMG
+  solar geometry and nest microphysics take the fast libm words.
+- **Multiply-adds.** The fast WSM6 unit and the WSM family's fast build compile with contraction (the ordinary units'
+  no-FMA request serves the WRF column oracles, which grade the ordinary build).
+- **CUDA graph.** The WSM6 call is recorded once and replayed; its column kernel reads the step from device memory,
+  so a changed adaptive step needs no new graph. MYNN has no graph: its call cuts a 3 km domain into column pieces.
+
+`GPUWM_PHYSICS_CUDA_GRAPH=0` turns every physics graph off (the calls run eagerly, with the same arithmetic). A graph is
+also off on a card that two threads share (two slabs of a split run on one card).
 
 ## Binary32 Thompson: `GPUWM_THOMPSON_F32=1` (3.0.10)
 
@@ -35,7 +119,21 @@ binary32 (RTX 5090, RTX PRO 6000, the B300 class) each of those instructions run
 separate unit whose tables, rates and constants are binary32: its compiled code for compute capability 12.0
 has no binary64 instruction (6,442 before). The tables are copied to binary32 once per card.
 
-Not covered: the WRF 4.4 generated column route, the aerosol-aware scheme (`mp_physics = 28`) and TEMPO. With
+Since 3.0.13 the switch also covers the aerosol-aware scheme (`mp_physics = 28`): its five units are compiled as
+binary32 units (`thompson_aerosol_<unit>_f32`: every `double` a `float`, binary32 literals, a subnormal literal 0 and
+one beyond binary32 its largest value, the binary64 rounding words and libm calls their binary32 forms, and the
+scheme's add, subtract, multiply and divide words plain operators, so multiply-adds contract). Its snow and graupel
+fallout runs one thread per column, which since 3.0.13 is also the default form for `mp_physics = 28` in every
+numerics mode (the same words as the level-parallel form it replaced).
+On steps without a reflectivity diagnostic and without moist potential temperature, the aerosol-aware call is recorded
+once as a CUDA graph and replayed (fixed and adaptive steps, with or without a named profile); its binary32 kernels
+(the classic unit's among them) read the step from a module word the graph sets, so a changed adaptive step needs no
+new graph. The classic call runs without a graph: its adapter makes array temporaries, which a capture cannot
+allocate. With `thompson_cloud_surface_booking`, the booked column water is summed in binary32 in one kernel (gated by
+`thompson_f32.enabled()` and refused under strict numerics).
+`GPUWM_FWD_SPEED=1` does not turn this switch on.
+
+Not covered: the WRF 4.4 generated column route and TEMPO. With
 moist potential temperature (`use_theta_m`) the adapter's entry and finish kernels keep the ordinary unit. The
 regional adjoint refuses the switch by name.
 
@@ -44,8 +142,9 @@ regional adjoint refuses the switch by name.
 The TKE closure (`km_opt = 2` and `3`: calculate_N2 and tke_km) and the `km_opt = 5` closure call float32
 math words that compute in binary64, on every cell of every step. With the switch on they use CUDA's binary32
 `powf`, `expf` and `logf`; their compiled code for compute capability 12.0 has no binary64 instruction
-(892 and 587 before). The units keep their IEEE division and square root. `GPUWM_FWD_SPEED=1` does not turn
-this switch on.
+(892 and 587 before). The units keep their IEEE division and square root. Since 3.0.13 the closure units' fixed
+0.5 and 1.5 powers are taken as square roots: the stable mixing length's `(|g/theta dtheta/dz|)**0.5` is `sqrtf`, and
+the dissipation's `tke**1.5` is `tke * sqrtf(tke)`. `GPUWM_FWD_SPEED=1` does not turn this switch on.
 
 ## Fast legacy RRTMG: `GPUWM_RRTMG_FAST=1` (3.0.12)
 
@@ -67,6 +166,16 @@ angle where the ordinary solver divides by it, and the arithmetic above rounds d
 rate moves and the forecast with them. `GPUWM_FWD_SPEED=1` does not turn this switch on. Its group is the six switches
 above, and its fast libm leaves RRTMG longwave out on purpose.
 
+### RRTMGP under `GPUWM_RRTMG_FAST` (3.0.13)
+
+The switch also covers RRTMGP (`ra_lw_physics = ra_sw_physics = 4` with the RTE+RRTMGP variant): its solver and McICA
+units take their fast form (`kernels/fast/rrtmgp_rte_default.cu.diff` and `rrtmgp_mcica.cu.diff`, composed when the
+units are loaded with `RRTMGP_FAST_MATH`): binary32 exponentials and divisions in the two-stream solvers, McICA masks
+as one bit per g-point (a column with no cloud writes zeros and stops), and, without chemistry aerosols or staged
+solvers, one kernel per column for the longwave gas optics and solve and one for the shortwave, on 50,000-column
+chunks (both standalone and with a resident `SharedRRTMGPChunkWorkspace` attached). The McICA input checks and
+gas-optics range validation stay. `GPUWM_FWD_SPEED=1` and `GPUWM_REGIONAL_FAST_LIBM=1` leave RRTMGP alone.
+
 ## Algebraic powers in classic Thompson: `GPUWM_THOMPSON_FAST_POW=1` (3.0.12)
 
 The classic Thompson scheme (`mp_physics = 8`, the WRF 4.6.1 generation) forms its drop and crystal size slopes and its
@@ -84,8 +193,9 @@ within 2 of `powf(x, 3.0f)`. `cbrtf` is within 1 unit of the true cube root; `po
 binary32 one third and lies up to 9.5 units from it, so the two differ by up to 10 units. No form equals the call it
 replaces, so the forecast moves.
 With `GPUWM_THOMPSON_F32=1` set as well, the binary32 unit is built from the rewritten source. Not the WRF 4.4 column
-route, `mp_physics = 28` or TEMPO. With moist potential temperature, the adapter's entry and finish kernels keep the
-ordinary unit. The regional adjoint refuses the switch by name. `GPUWM_FWD_SPEED=1` does not turn it on.
+route, `mp_physics = 28` or TEMPO: on those a run that sets it says once that it does not read it. With moist
+potential temperature, the adapter's entry and finish kernels keep the ordinary unit. The regional adjoint refuses the switch by name. `GPUWM_FWD_SPEED=1` does not turn it on.
+
 ## Dycore acoustic columns: `GPUWM_DYCORE_FAST_ACOUSTIC=1` (3.0.12)
 
 The acoustic substep runs two column kernels. With the switch on, the mass, theta and Omega update forms the
@@ -125,3 +235,43 @@ terrain-following fields the tensors differ from the ordinary kernel's by at mos
 the forecast moves. The ordinary kernel keeps the diff_opt = 2 TKE route, the km_opt = 5 package and the ensemble
 batch. Strict numerics, `GPUWM_WRF_EXACT=1` and the regional adjoint refuse it by name; `GPUWM_FWD_SPEED=1` does not
 turn it on.
+
+## Nest boundary interpolation: `GPUWM_NEST_FAST_INTERP=1` (3.0.13)
+
+Each parent step a nest's boundary tables are interpolated from the parent (WRF's `bdy_interp1`): the SINT
+interpolation is compiled without multiply-add contraction so it rounds like its binary64 mirror, and the boundary
+tendency multiplies by the reciprocal of the parent step in binary64. With the switch on, the tables come from a
+second build of the same unit with contraction allowed and the reciprocal in binary32. The VALUE tables (the child's
+own boundary) do not change; the TENDENCY tables move at the binary32 rounding level, and the nest's forecast with
+them. Feedback, nest initialization and preparation keep the ordinary unit. Strict numerics and
+`GPUWM_WRF_EXACT=1` refuse it by name; `GPUWM_FWD_SPEED=1` does not turn it on.
+
+## Dycore large-step forcing: `GPUWM_DYCORE_FAST_SLOW=1` (3.0.13)
+
+Each Runge-Kutta stage forms the large-step forcing of the acoustic system (the equation of state, the horizontal
+pressure gradient, the w buoyancy, the Coriolis and curvature terms and the geopotential forcing) and seeds the
+acoustic perturbations. With the switch on:
+
+- the equation of state runs one thread per cell instead of one per column, with its power p0 x^(cp/cv) formed as
+  `x * exp2f(0.4f * __log2f(x))` (hardware base-2 exponential and logarithm);
+- the horizontal pressure gradient forms each cell's terms once and shares them with the x neighbour by warp shuffle
+  and with the y neighbour through shared memory;
+- the w buoyancy and the Coriolis and curvature terms run as one pass; with the Thompson schemes (`mp_physics` 8 and
+  28) the w water loading reads the stage's moisture factor `cqw` instead of the six species;
+- the geopotential forcing runs on a 3-D grid;
+- the first stage's acoustic seed, whose time-t copies are the stage state, is written as zeros without reading
+  anything; the later stages form it on one 3-D grid.
+
+The sums are added in another order than the ordinary kernels' and the power is a hardware pair, so pressure moves at
+the 1e-6 relative level and the forecast with it. It applies to map-factor domains with fifth-order horizontal
+advection of scalars and momentum, dry potential temperature (`use_theta_m = 0`) and periodic or specified
+lateral boundaries; anything else, and an IEVA stage (`zadvect_implicit = 1`), keeps the ordinary kernels. Strict
+numerics, `GPUWM_WRF_EXACT=1` and the regional adjoint refuse it by name; `GPUWM_FWD_SPEED=1` does not turn it on.
+
+## Storm-scale long-step switches (separate profile, not in `GPUWM_FWD_SPEED_ALL`)
+
+The storm-scale long-step switches (`GPUWM_IEVA_LONG_STEP`, `GPUWM_MULTIRATE_PHYSICS`,
+`GPUWM_SPARSE_RADIATION`) and their named profile (`GPUWM_STORM_SCALE_FAST`) are documented in
+[docs/storm-scale-fast.md](storm-scale-fast.md). They are off by default, are **not** turned on by
+`GPUWM_FWD_SPEED_ALL`, and are refused by name under strict numerics, `GPUWM_WRF_EXACT=1`, regional
+adjoint recording, nested trees, and `[devices]` / `[tiles]` runs.

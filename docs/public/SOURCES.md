@@ -143,6 +143,12 @@ the native CF subset contract (`gpuwm/authorities/native-cf-fetch.v1.json`,
 not plan. `rrfs-ens`: `gpuwm fetch` downloads its public member subset,
 and the wizard does not plan it, because that column stops at 250 hPa and
 carries no land state (its registry row is `explicit_composition_required`).
+`rrfs-ens-ak`, `rrfs-ens-hi` and `rrfs-ens-pr` are the same member subset on
+NOAA's other RRFS v1 domains, each with the deterministic RRFS run of the same
+domain as its companion: Alaska 1649x1105 polar stereographic at 2976 m,
+Hawaii 321x225 and Puerto Rico 544x310 Mercator at 2.5 km (true at 20N),
+cycles from 2026-09-09 12Z to f060 (experimental); the wizard does not plan
+them, for the same reason.
 `gefs-reforecast-land` (the reforecast's static land-surface file) and
 `ncep-r1-seaice` (the NCEP reanalysis' yearly sea-ice file): one time each,
 the surface donors a `gefs-reforecast` fetch downloads beside its members;
@@ -152,7 +158,7 @@ wizard refuses them by that state.
 
 | how the bytes arrive | sources |
 |---|---|
-| table route (whole published objects, in parallel) | `hrrr-prs`, `hrrr-native`, `hrrr-ak`, `rap`, `rap-native`, `rrfs`, `rrfs-public`, `rrfs-ens`, `nam`, `nam218`, `narr`, `gefs`, `gefs-v11`, `gefs-v11-flat`, `gefs-reforecast`, `gefs-reforecast-weekly`, `gefs-reforecast-land`, `ncep-r1-seaice`, `gfs-pressure`, `hafs-a`, `hafs-b`, `aigfs`, `aigefs`, `ecmwf-open-data`, `ecmwf-open-data-0p1`, `ecmwf-ens`, `aifs`, `icon-global`, `icon-eu`, `icon-d2`, `gem-gdps`, `gem-hrdps`, `gem-rdps` |
+| table route (whole published objects, in parallel) | `hrrr-prs`, `hrrr-native`, `hrrr-ak`, `rap`, `rap-native`, `rrfs`, `rrfs-public`, `rrfs-ens`, `rrfs-ens-ak`, `rrfs-ens-hi`, `rrfs-ens-pr`, `nam`, `nam218`, `narr`, `gefs`, `gefs-v11`, `gefs-v11-flat`, `gefs-reforecast`, `gefs-reforecast-weekly`, `gefs-reforecast-land`, `ncep-r1-seaice`, `gfs-pressure`, `hafs-a`, `hafs-b`, `aigfs`, `aigefs`, `ecmwf-open-data`, `ecmwf-open-data-0p1`, `ecmwf-ens`, `aifs`, `icon-global`, `icon-eu`, `icon-d2`, `gem-gdps`, `gem-hrdps`, `gem-rdps` |
 | native CF subset (the publisher's own subsetting service) | `20crv3-cf` (NOAA PSL THREDDS, annual per-variable files) |
 | hand-written transport (publisher-side subsetting) | `gfs`, `gdas` (NOMADS grib-filter or the S3 archive), `hrrr` (`.idx` byte ranges, live-cycle wait), `era5` (the public ARCO Zarr store with no key, or a Copernicus CDS retrieval under your own key) |
 

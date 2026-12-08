@@ -3311,6 +3311,10 @@ def run_prepared_tree(
     The receipt records both the configured horizon and the cycle endpoint.
 
     """
+    # A library entry point of ArWen's own forecast: the fast defaults apply in this process
+    # (gpuwm.core.regional_speed.arwen_door_scope).
+    from gpuwm.core import regional_speed as _regional_speed
+    _regional_speed.arwen_door_scope()
     if restart is not None:
         # A resume continues its checkpoint's TEMPO generation.
         from dataclasses import replace as _replace_inputs
@@ -3468,6 +3472,11 @@ def run_prepared_tree(
     progress_path = evidence / "progress.json"
     runtime._preparation_progress(observer, "restore-prepared-domain-tree")
     exp = inputs.experiment
+    # GPUWM_THOMPSON_FAST_POW asked for by name where no domain reads it: said once, or refused under
+    # strict numerics, before the first step (as in the single-domain runner).
+    from gpuwm.core import thompson_fast_pow
+    if not any(thompson_fast_pow.reads(domain.run) for domain in exp.domains):
+        thompson_fast_pow.check_suite(exp.domains[0].run)
     from gpuwm.case_data import trace_gas_overrides_from_config
     trace_gas_overrides = trace_gas_overrides_from_config(
         inputs.experiment_config, expected_sha256=inputs.authority_sha256["experiment_config"])
@@ -5088,6 +5097,7 @@ def run_prepared_tree(
     mynn_column_chunk = mynn_column_chunk_receipt()
     from gpuwm.hydro.runtime import current_settings as _hydro_settings, activation_receipt
     from gpuwm import numerics as _numerics
+    from gpuwm.core.regional_speed import report_fields as _regional_speed_record
     from gpuwm.free_threading import host_threads_report as _host_threads_report
     from gpuwm.smoke_receipts import receipt as smoke_execution_receipt
     report = {
@@ -5097,6 +5107,8 @@ def run_prepared_tree(
         # Read by the release gate's defaults-active leg (R15); see the
         # single-domain report.
         "numerics": _numerics.receipt(),
+        # The experimental switches on (absent for a default run); see the single-domain report.
+        **_regional_speed_record(),
         "host_threads": _host_threads_report(),
         **({} if inputs.physics_profile_assertion is None else
            {"physics_profile_assertion": dict(inputs.physics_profile_assertion)}),
@@ -5780,6 +5792,13 @@ def main(argv=None, *, observer=None) -> int:
     refusal = announce_for_main("gpuwm-prepared-tree-forecast")
     if refusal is not None:
         print(f"prepared_domain_tree_forecast: {refusal}", file=sys.stderr)
+        return 2
+    # The experimental switches, as in the single-domain runner.
+    from gpuwm.core import regional_speed
+    try:
+        regional_speed.door()
+    except ValueError as error:
+        print(f"prepared_domain_tree_forecast: {error}", file=sys.stderr)
         return 2
     if "--show-capabilities" in argv:
         print("prepared_domain_tree_forecast: --show-capabilities must be "
