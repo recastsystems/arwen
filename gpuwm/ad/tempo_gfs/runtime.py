@@ -82,7 +82,8 @@ def load_twin_module(source: str, options: tuple):
     from cupy.cuda import compiler
     material = "\n".join((source, *options, arch, repr(cp.cuda.nvrtc.getVersion())))
     key = hashlib.sha256(material.encode()).hexdigest()[:32]
-    cache = os.environ.get("CUPY_CACHE_DIR") or str(Path.home() / ".cupy" / "kernel_cache")   # CuPy's documented cache
+    # CuPy's own kernel cache folder, by CuPy's own rule (cupy/cuda/_compiler_cache.py)
+    cache = os.environ.get("CUPY_CACHE_DIR") or os.path.expanduser("~/.cupy/kernel_cache")
     path = Path(cache) / f"tempo_gfs_twin_sm{arch}_{key}.cubin"
     if not path.is_file():
         path.parent.mkdir(parents=True, exist_ok=True)

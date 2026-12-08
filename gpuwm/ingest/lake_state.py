@@ -299,7 +299,8 @@ def _fetch(url, path):
         with partial.open('rb') as f:
             if f.read(3) not in (b'CDF', b'\x89HD'):
                 raise ValueError('response is not NetCDF')
-        partial.replace(path)
+        from gpuwm.filesystem_paths import replace_file_with_retry
+        replace_file_with_retry(partial, path)   # Windows: a second fetcher's replace no longer raises PermissionError
     finally:
         if not keep:
             partial.unlink(missing_ok=True)

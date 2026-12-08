@@ -86,22 +86,6 @@
     "status": "unresolved"
    },
    {
-    "call_sha256": "12473d5cc821333a6f1ff8a8f58c34f79cefaa5f36bfcf41b823cc6319a0fb82",
-    "constructor": "RawModule",
-    "factory": "__init__",
-    "factory_sha256": "966a8e5811d521312d4b346434c4d9be6934350cfaa2d9d35a58d2a6975515cb",
-    "file": "gpuwm/ad/gfs_v17/analytical/tempo325_ad_fast.py",
-    "status": "unresolved"
-   },
-   {
-    "call_sha256": "12473d5cc821333a6f1ff8a8f58c34f79cefaa5f36bfcf41b823cc6319a0fb82",
-    "constructor": "RawModule",
-    "factory": "__init__",
-    "factory_sha256": "a50747df376159099a658552114ffac8a867eab935533ef84a16e8dd53b6b8c9",
-    "file": "gpuwm/ad/tempo_gfs/runtime.py",
-    "status": "unresolved"
-   },
-   {
     "call_sha256": "128448711859c3c6e1ccb0c6d6b8781bd54ca6f90e9f6bdc098674f62386b13f",
     "constructor": "RawKernel",
     "factory": "_validation_batch_kernel",
@@ -1176,6 +1160,22 @@
    {
     "call_sha256": "7b7f32832ef7a1301b719482b727902be09b5066e983383c7e2bc4b4213915cd",
     "constructor": "RawModule",
+    "factory": "load_twin_module",
+    "factory_sha256": "3c5dbd399016847781f33110888cc5ebb9a524ace200f0f631c78e8100c897b2",
+    "file": "gpuwm/ad/gfs_v17/analytical/tempo325_ad_fast.py",
+    "status": "unresolved"
+   },
+   {
+    "call_sha256": "7b7f32832ef7a1301b719482b727902be09b5066e983383c7e2bc4b4213915cd",
+    "constructor": "RawModule",
+    "factory": "load_twin_module",
+    "factory_sha256": "fd9295da1392600752f623007c64d5156744abbf0aa7c938d8efbd03950d43a7",
+    "file": "gpuwm/ad/tempo_gfs/runtime.py",
+    "status": "unresolved"
+   },
+   {
+    "call_sha256": "7b7f32832ef7a1301b719482b727902be09b5066e983383c7e2bc4b4213915cd",
+    "constructor": "RawModule",
     "factory": "module",
     "factory_sha256": "94e7c820f4dd6f3bee92aa88603cc742bed3aad40ec716c0c338e03b29fc9f66",
     "file": "gpuwm/ocean/nsst/__init__.py",
@@ -1315,6 +1315,22 @@
     "factory": "load",
     "factory_sha256": "032480ca649bd3d55c8068a349a0281f822f6ab474f4bd3475bc9ee66da48a99",
     "file": "gpuwm/kernel_aot.py",
+    "status": "unresolved"
+   },
+   {
+    "call_sha256": "8e664696b18870d0f7e5cfe25b83b991cace369bf9bd6e8235a94bdb80975b0c",
+    "constructor": "RawModule",
+    "factory": "load_twin_module",
+    "factory_sha256": "3c5dbd399016847781f33110888cc5ebb9a524ace200f0f631c78e8100c897b2",
+    "file": "gpuwm/ad/gfs_v17/analytical/tempo325_ad_fast.py",
+    "status": "unresolved"
+   },
+   {
+    "call_sha256": "8e664696b18870d0f7e5cfe25b83b991cace369bf9bd6e8235a94bdb80975b0c",
+    "constructor": "RawModule",
+    "factory": "load_twin_module",
+    "factory_sha256": "fd9295da1392600752f623007c64d5156744abbf0aa7c938d8efbd03950d43a7",
+    "file": "gpuwm/ad/tempo_gfs/runtime.py",
     "status": "unresolved"
    },
    {
@@ -1563,6 +1579,14 @@
     "factory": "_kernel",
     "factory_sha256": "7b42601b5d322903bc05b762fe3dd70b2d89e37e12a9fe21ad6140dcc8c414ed",
     "file": "gpuwm/core/noah_sfcdiags.py",
+    "status": "unresolved"
+   },
+   {
+    "call_sha256": "a6d074acbef599a6d8ab13619f27d8c906326ea4a74c753f22d78d89f18ae133",
+    "constructor": "compile_program",
+    "factory": "load_twin_module",
+    "factory_sha256": "3c5dbd399016847781f33110888cc5ebb9a524ace200f0f631c78e8100c897b2",
+    "file": "gpuwm/ad/gfs_v17/analytical/tempo325_ad_fast.py",
     "status": "unresolved"
    },
    {
@@ -1899,6 +1923,14 @@
     "factory": "_ugwp_psl_t16_module",
     "factory_sha256": "be97ecfea9ce6eaac018f2012f945b773e575c7981c1ccf5f8cc12e31a1fc388",
     "file": "gpuwm/core/gfs_v17_pbl_conv_gwd_fast.py",
+    "status": "unresolved"
+   },
+   {
+    "call_sha256": "ca3493e6a37e820cb9eda4a526fa1844b855c5e9e1b544663c5469aea54713c2",
+    "constructor": "compile_using_nvrtc",
+    "factory": "load_twin_module",
+    "factory_sha256": "fd9295da1392600752f623007c64d5156744abbf0aa7c938d8efbd03950d43a7",
+    "file": "gpuwm/ad/tempo_gfs/runtime.py",
     "status": "unresolved"
    },
    {
@@ -5163,7 +5195,7 @@
    },
    {
     "file": "gpuwm/ad/gfs_v17/analytical/tempo325_ad_fast.py",
-    "sha256": "2a39c0a0a17d3e3bc36d861212d33196c69b43976e1ac8774b92bcacd478bf0c"
+    "sha256": "eaf6c7ff31eaf697f68f979b07ba4133f847c3c2f74a50118a7f7a903a89a9c3"
    },
    {
     "file": "gpuwm/ad/gfs_v17/radiation/step.py",
@@ -5287,7 +5319,7 @@
    },
    {
     "file": "gpuwm/ad/tempo_gfs/runtime.py",
-    "sha256": "af91f5417e4e1ddb5cd802a83294f17cd0a93d71da5c2a5e5b297b36b84b4c6b"
+    "sha256": "eeda6e78d4ad699d2ad6e08e8706d4a8a558422da57f1dcadc0d65f7f67b5c95"
    },
    {
     "file": "gpuwm/backend/__init__.py",
@@ -5847,7 +5879,7 @@
    },
    {
     "file": "gpuwm/gfs_v17_start.py",
-    "sha256": "29393a5de1999e38c95c79422bd2d5eb2e86da7d2995be6debc7071110511a67"
+    "sha256": "7973e2e3493f693e58fce84e4c2003b434ad35a3bf22fd7273c13b704852fe6a"
    },
    {
     "file": "gpuwm/hip_doctor.py",
@@ -26084,7 +26116,7 @@
    },
    "source_sha256": "171a81f81ec8a761f6de3876dbbab65232e3955fb3191df9e9d62db83ab59d18"
   },
-  "literal:gpuwm/gfs_v17_start.py:380": {
+  "literal:gpuwm/gfs_v17_start.py:389": {
    "assessment": "static_diagnostic_only",
    "coverage": "compiled",
    "dataflow_differences": {

@@ -275,7 +275,8 @@ def _publish_verified(target: Path, write, runtime_name: str, *, verify: bool, e
         write(partial)
         if verify and not _skip_verify():
             verify_fix_file(partial, runtime_name, env_var=env_var)
-        os.replace(partial, target)
+        from gpuwm.filesystem_paths import replace_file_with_retry
+        replace_file_with_retry(partial, target)   # Windows: a second writer's replace no longer raises PermissionError
     except BaseException:
         partial.unlink(missing_ok=True)
         raise

@@ -20,7 +20,7 @@ Fixed:
   type's porosity (0.45 on urban cells) is held at it, with liquid at or below total; on that 60 km start this holds
   199 cells whose soil type is wetter at the source points. On by default; every other cell away from glaciers starts
   as before. Every gfs_v17 start since 3.0.8 was affected; gpuwm-hex keys its start cache on the engine module, so a
-  start cached from an earlier engine is not reused.
+  start cached from an earlier engine is not reused. The start build is described in docs/gfs-v17.md.
 - Experimental, opt-in derivatives: with `GPUWM_GFS_V17_ANALYTICAL_AD=1` and `GPUWM_AD_STABILIZE=1` set together,
   the gfs_v17 TEMPO derivative now holds precipitation as the stabilisation policy asks. Since 3.0.9 that switch
   built the binary32 analytical TEMPO twin, which has no held form, whatever the policy said: over 30 steps of the
@@ -28,7 +28,7 @@ Fixed:
   centred differences at four step sizes read between -1.2e3 and 2.5e3. Held precipitation now takes the
   regularized binary64 twin, with one line saying so; on a binary32 or mixed TEMPO runtime the pair is refused in
   one line naming the two ways on. Without held precipitation the switch takes the analytical twin as before.
-  Forecasts are unchanged.
+  Forecasts are unchanged. The two switches are described in docs/adjoint.md.
 - Experimental, opt-in derivatives: the generated binary64 TEMPO twin, the TEMPO derivative of the gfs_v17 adjoint,
   stopped at its first record with cudaErrorIllegalAddress on cards of compute capability 8.6 and 8.9 once a warp
   held columns that call the cloud fall speed and columns that do not: the card's own build computed a wrong local

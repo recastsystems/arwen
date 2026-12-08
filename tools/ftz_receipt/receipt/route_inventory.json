@@ -9,13 +9,13 @@
     "cupy.ReductionKernel",
     "cupy.cuda.compiler.compile_using_nvrtc"
   ],
-  "site_count": 572,
+  "site_count": 573,
   "site_count_by_kind": {
     "cupy.ElementwiseKernel": 49,
     "cupy.RawKernel": 58,
     "cupy.RawModule": 348,
     "cupy.ReductionKernel": 12,
-    "cupy.cuda.compiler.compile_using_nvrtc": 105
+    "cupy.cuda.compiler.compile_using_nvrtc": 106
   },
   "site_count_by_surface": {
     "other": {
@@ -26,7 +26,7 @@
       "cupy.RawKernel": 13,
       "cupy.RawModule": 163,
       "cupy.ReductionKernel": 8,
-      "cupy.cuda.compiler.compile_using_nvrtc": 58
+      "cupy.cuda.compiler.compile_using_nvrtc": 59
     },
     "tests": {
       "cupy.ElementwiseKernel": 6,
@@ -218,19 +218,19 @@
     },
     {
       "file": "gpuwm/ad/gfs_v17/analytical/tempo325_ad_fast.py",
-      "line": 3072,
-      "column": 22,
+      "line": 3069,
+      "column": 15,
       "surface": "package",
       "constructor": "cp.RawModule",
       "constructor_kind": "cupy.RawModule",
-      "enclosing": "__init__",
+      "enclosing": "load_twin_module",
       "takes_caller_options": true,
       "options_argument_present": true,
-      "options_expression": "opts",
+      "options_expression": "options",
       "options": null,
       "options_element_expressions": null,
       "options_are_literal": false,
-      "text": "self.module = cp.RawModule(code=self.source, options=opts)"
+      "text": "return cp.RawModule(code=source, options=options)"
     },
     {
       "file": "gpuwm/ad/gfs_v17/radiation/step.py",
@@ -860,19 +860,35 @@
     },
     {
       "file": "gpuwm/ad/tempo_gfs/runtime.py",
-      "line": 105,
-      "column": 22,
+      "line": 81,
+      "column": 15,
       "surface": "package",
       "constructor": "cp.RawModule",
       "constructor_kind": "cupy.RawModule",
-      "enclosing": "__init__",
+      "enclosing": "load_twin_module",
       "takes_caller_options": true,
       "options_argument_present": true,
-      "options_expression": "opts",
+      "options_expression": "options",
       "options": null,
       "options_element_expressions": null,
       "options_are_literal": false,
-      "text": "self.module = cp.RawModule(code=self.source, options=opts)"
+      "text": "return cp.RawModule(code=source, options=options)"
+    },
+    {
+      "file": "gpuwm/ad/tempo_gfs/runtime.py",
+      "line": 90,
+      "column": 19,
+      "surface": "package",
+      "constructor": "compiler.compile_using_nvrtc",
+      "constructor_kind": "cupy.cuda.compiler.compile_using_nvrtc",
+      "enclosing": "load_twin_module",
+      "takes_caller_options": true,
+      "options_argument_present": true,
+      "options_expression": "options",
+      "options": null,
+      "options_element_expressions": null,
+      "options_are_literal": false,
+      "text": "cubin, _ = compiler.compile_using_nvrtc(source, options=options, arch=arch)"
     },
     {
       "file": "gpuwm/backend/__init__.py",
@@ -4272,7 +4288,7 @@
     },
     {
       "file": "gpuwm/gfs_v17_start.py",
-      "line": 362,
+      "line": 371,
       "column": 11,
       "surface": "package",
       "constructor": "cp.RawModule",
@@ -4288,7 +4304,7 @@
     },
     {
       "file": "gpuwm/gfs_v17_start.py",
-      "line": 380,
+      "line": 389,
       "column": 11,
       "surface": "package",
       "constructor": "cp.RawModule",

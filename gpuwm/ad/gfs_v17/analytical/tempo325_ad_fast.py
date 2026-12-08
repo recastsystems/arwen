@@ -3069,18 +3069,16 @@ def load_twin_module(source: str, options: tuple, target: str | None):
         return cp.RawModule(code=source, options=options)
     import hashlib
     from cupy.cuda import nvrtc
+    from gpuwm.nvrtc_cache_key import compile_program
     ver = nvrtc.getVersion()
     key = hashlib.sha256(repr((target, tuple(options), tuple(ver))).encode() + source.encode()).hexdigest()[:24]
-    cache = Path(os.environ.get("CUPY_CACHE_DIR") or Path.home() / ".cupy" / "kernel_cache")
+    # CuPy's own kernel cache folder, by CuPy's own rule (cupy/cuda/_compiler_cache.py)
+    cache = Path(os.environ.get("CUPY_CACHE_DIR") or os.path.expanduser("~/.cupy/kernel_cache"))
     cache.mkdir(parents=True, exist_ok=True)
     path = cache / f"gpuwm-tempo-twin-{key}.ptx"
     if not path.is_file():
-        prog = nvrtc.createProgram(source, "tempo325_twin.cu", [], [])
-        try:
-            nvrtc.compileProgram(prog, list(options) + [f"-arch={target}"])
-            ptx = nvrtc.getPTX(prog)
-        finally:
-            nvrtc.destroyProgram(prog)
+        ptx = compile_program(source, list(options) + [f"-arch={target}"], name="tempo325_twin.cu",
+                              target="ptx", nvrtc=nvrtc)
         ptx = (ptx.decode() if isinstance(ptx, bytes) else ptx).rstrip(chr(0))
         tmp = path.with_name(path.name + f".{os.getpid()}.part")
         tmp.write_text(ptx)

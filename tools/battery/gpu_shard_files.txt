@@ -1647,6 +1647,14 @@ tests/test_rk3_graph_gpu.py
 tests/test_strict_wrf461_seeds_20240521.py
 tests/test_multicard_async_health_cfl_gpu.py
 
+# 3.0.14 fixes: a whole gfs_v17 start through build_start beside a glacier on both remap paths, and the binary64
+# TEMPO twin recording and reversing one warp of divergent real 60 km columns in its own process.
+tests/test_gfs_v17_start_glacier.py
+tests/test_ad_tempo_twin_build_arch.py
+# The binary32 TEMPO twin's build target under NVRTC 12 on compute capability 12.x (prevents a wrong reverse); the
+# conftest marks the whole file gpu (it reaches cupy), so a CPU leg collects none of it.
+tests/test_ad_tempo325_twin_compile_target.py
+
 # SHARD-2-BEGIN
 tests/test_gf_deep_cuda.py
 tests/test_gf_shallow_cuda.py
@@ -1688,10 +1696,3 @@ tests/test_ntiedtke_post_run_parity.py
 tests/test_ntiedtke_prep_parity.py
 tests/test_ntiedtke_uscale_parity.py
 tests/test_ntiedtke_workspace.py
-# 3.0.14 fixes: a whole gfs_v17 start through build_start beside a glacier on both remap paths, and the binary64
-# TEMPO twin recording and reversing one warp of divergent real 60 km columns in its own process.
-tests/test_gfs_v17_start_glacier.py
-tests/test_ad_tempo_twin_build_arch.py
-# The binary32 TEMPO twin's build target under NVRTC 12 on compute capability 12.x (prevents a wrong reverse); the
-# conftest marks the whole file gpu (it reaches cupy), so a CPU leg collects none of it.
-tests/test_ad_tempo325_twin_compile_target.py
