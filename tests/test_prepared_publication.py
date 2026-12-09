@@ -573,6 +573,8 @@ def test_the_on_demand_set_is_read_from_the_tagged_declaration(publication):
                                                     "rw_opera", "rw_soundings", "rw_nextgen_verify",
                                                     "rw_hydro_world", "rw_hydro_params", "rw_hydrofabric",
                                                     "nextgen-reservoir-prepare", "rw_hydro_init",
+                                                    # 3.0.14: the opt-in NCEP suite programs.
+                                                    "rw_rrfs_upp", "rw_ncep_products", "rw_href",
                                                     # 2.9.4 capability lanes, declared on demand: ocean
                                                     # preparation (cap-waves-couple), ocean SST verification
                                                     # (cap-slab-ocean), ice observation binding (cap-fzra),

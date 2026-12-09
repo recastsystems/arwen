@@ -1056,6 +1056,14 @@
    {
     "call_sha256": "7b7f32832ef7a1301b719482b727902be09b5066e983383c7e2bc4b4213915cd",
     "constructor": "RawModule",
+    "factory": "_dry_module",
+    "factory_sha256": "1338d938376960bf2ea7d88b9f2454da78e5da83ba70e3917a1dff1450a25c6a",
+    "file": "gpuwm/core/tempo_regional_dry.py",
+    "status": "unresolved"
+   },
+   {
+    "call_sha256": "7b7f32832ef7a1301b719482b727902be09b5066e983383c7e2bc4b4213915cd",
+    "constructor": "RawModule",
     "factory": "_module",
     "factory_sha256": "4e1da84c0b3f05514babf2c7def442a01f79199fda2992621a7c680d0ee44760",
     "file": "gpuwm/spectral_nudging/surface_gpu.py",
@@ -1161,7 +1169,7 @@
     "call_sha256": "7b7f32832ef7a1301b719482b727902be09b5066e983383c7e2bc4b4213915cd",
     "constructor": "RawModule",
     "factory": "load_twin_module",
-    "factory_sha256": "3c5dbd399016847781f33110888cc5ebb9a524ace200f0f631c78e8100c897b2",
+    "factory_sha256": "c49d521be648196773f3c3498f509ebb12c052fafa5a02321ba42dc72adbd424",
     "file": "gpuwm/ad/gfs_v17/analytical/tempo325_ad_fast.py",
     "status": "unresolved"
    },
@@ -1321,7 +1329,7 @@
     "call_sha256": "8e664696b18870d0f7e5cfe25b83b991cace369bf9bd6e8235a94bdb80975b0c",
     "constructor": "RawModule",
     "factory": "load_twin_module",
-    "factory_sha256": "3c5dbd399016847781f33110888cc5ebb9a524ace200f0f631c78e8100c897b2",
+    "factory_sha256": "c49d521be648196773f3c3498f509ebb12c052fafa5a02321ba42dc72adbd424",
     "file": "gpuwm/ad/gfs_v17/analytical/tempo325_ad_fast.py",
     "status": "unresolved"
    },
@@ -1585,7 +1593,7 @@
     "call_sha256": "a6d074acbef599a6d8ab13619f27d8c906326ea4a74c753f22d78d89f18ae133",
     "constructor": "compile_program",
     "factory": "load_twin_module",
-    "factory_sha256": "3c5dbd399016847781f33110888cc5ebb9a524ace200f0f631c78e8100c897b2",
+    "factory_sha256": "c49d521be648196773f3c3498f509ebb12c052fafa5a02321ba42dc72adbd424",
     "file": "gpuwm/ad/gfs_v17/analytical/tempo325_ad_fast.py",
     "status": "unresolved"
    },
@@ -2195,6 +2203,14 @@
     "factory": "__init__",
     "factory_sha256": "30a63f8768f1cf391ba8f773bd6e1e00dc13ec3f2740f663080796ca20d30a54",
     "file": "gpuwm/core/noahmp_gfs.py",
+    "status": "unresolved"
+   },
+   {
+    "call_sha256": "f28cb81f3ebb7ba9ab4d8ac8a9db32218927e79b96598e6e0495453a8bf0c6db",
+    "constructor": "RawModule",
+    "factory": "load_twin_module",
+    "factory_sha256": "c49d521be648196773f3c3498f509ebb12c052fafa5a02321ba42dc72adbd424",
+    "file": "gpuwm/ad/gfs_v17/analytical/tempo325_ad_fast.py",
     "status": "unresolved"
    },
    {
@@ -5195,7 +5211,7 @@
    },
    {
     "file": "gpuwm/ad/gfs_v17/analytical/tempo325_ad_fast.py",
-    "sha256": "eaf6c7ff31eaf697f68f979b07ba4133f847c3c2f74a50118a7f7a903a89a9c3"
+    "sha256": "e6f318b25ee551149f708e8f3ba4be51c7514acbdc449ef02b98a8eed5639278"
    },
    {
     "file": "gpuwm/ad/gfs_v17/radiation/step.py",
@@ -5371,7 +5387,7 @@
    },
    {
     "file": "gpuwm/core/dycore.py",
-    "sha256": "315840783492d1d71d925b23444a06b1cc8cce05e8c48355817896b488b3f7b0"
+    "sha256": "f960c2e00a398ba91e9680c893acc93f47b709167324e99090efba9a6ba07d96"
    },
    {
     "file": "gpuwm/core/etanew.py",
@@ -5455,7 +5471,7 @@
    },
    {
     "file": "gpuwm/core/kernel_frame_recordings.py",
-    "sha256": "848c6f60d3a0fb2b5dc8f1c2678ed78b3c95ae7a59c0026095608ae04a0f83c3"
+    "sha256": "26a22bf6fb53c489ebf9e0379aae18643bbd4c961817e822acd2e11d5ac598f1"
    },
    {
     "file": "gpuwm/core/kernels/__init__.py",
@@ -5479,7 +5495,7 @@
    },
    {
     "file": "gpuwm/core/microphysics_aerosol.py",
-    "sha256": "37391f82408d11cf6f35d3751c64091c08fcc36f5708f6de7b8efe1ef44ee239"
+    "sha256": "119e5a828c1b3c7f551594d3a426340bd8d115287496825eddd92c3c0ce05eda"
    },
    {
     "file": "gpuwm/core/microphysics_transition.py",
@@ -5543,7 +5559,7 @@
    },
    {
     "file": "gpuwm/core/noahmp_frame_provenance.py",
-    "sha256": "855430b03d6f21ab6c6f4fffffafc39a2c6d81b1697b8c6cd858fb0855ffb81b"
+    "sha256": "88323720bd12d41fcc7eabbbde5905e504c53c9f4750bc416eef1f5aa11d0c41"
    },
    {
     "file": "gpuwm/core/noahmp_gfs.py",
@@ -5607,7 +5623,7 @@
    },
    {
     "file": "gpuwm/core/preflight.py",
-    "sha256": "b2b70e2e24a0424b0fa2c577c8680732d3eb4e83499a777fe5c3af9aeb56a830"
+    "sha256": "1e8e0bf3c3130d985e92ce144a3edf39c3ecf82bd31794ba4a3a13bc76c82b8e"
    },
    {
     "file": "gpuwm/core/refl.py",
@@ -5742,6 +5758,10 @@
     "sha256": "69ebadddad279ff08bd69de6144ab7f558171db6c06fa0aede1a5ea05aa30144"
    },
    {
+    "file": "gpuwm/core/tempo_regional_dry.py",
+    "sha256": "a2c8fa95e4ad5c05ec07e98ac17625f38345863116a1c62e1285cfe2741e0577"
+   },
+   {
     "file": "gpuwm/core/tempo_runtime.py",
     "sha256": "af63c2b2a063cafe9334c11cec25db72cdc4558291a7641812db2455b88a0c8d"
    },
@@ -5799,7 +5819,7 @@
    },
    {
     "file": "gpuwm/doctor.py",
-    "sha256": "31a2239943ab4444a05f902b511fc773e3ad9b1c68346bfcd20d49ba0be60b22"
+    "sha256": "dbedadcf39eed45006089f490eebc9eeb16e4809f13bafe22e4a50330d443c80"
    },
    {
     "file": "gpuwm/ensemble/batch_fluxes.py",
@@ -5843,7 +5863,7 @@
    },
    {
     "file": "gpuwm/ensemble/batch_products.py",
-    "sha256": "96b08d0eaab8fd80a7e562db0398b33a2553bc13b5e453e1e3380466bb7a6c15"
+    "sha256": "42623839bc0575d71b36e8fabe3175d6ba0f6326ed29701d1f14eef4238ded24"
    },
    {
     "file": "gpuwm/ensemble/batch_ruc.py",
@@ -7102,6 +7122,10 @@
    {
     "file": "gpuwm/core/tempo_mixed.py",
     "sha256": "f14046ada8b701d6aa7a3da87ed83c00b88df67a55bdf3aa796878ac5314eea1"
+   },
+   {
+    "file": "gpuwm/core/tempo_regional_dry.py",
+    "sha256": "0aad2806d3b6f9169043abd72b36683788bc9596dda4f3a386dd15f8899c513b"
    },
    {
     "file": "gpuwm/core/tempo_runtime.py",

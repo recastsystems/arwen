@@ -4670,6 +4670,57 @@ def _global_wrf_attrs(
     name = grid_name_for(identity.get("grid_id", 1))
     if name:
         attrs[GRID_NAME_ATTR] = name
+    attrs.update(model_label_attrs())
+    return attrs
+
+
+#: What made a run's frames when a driver other than the engine's own doors
+#: ran it, read from the environment by :func:`model_label_attrs` and stamped
+#: as the ``GPUWM_MODEL_LABEL`` (and ``GPUWM_MODEL_VERSION``) global
+#: attributes.  Both renderers already read them: ``rw_wrfbatch`` prints the
+#: label as the map's model token, and :func:`gpuwm.render.source_label_for`
+#: prints ``label version`` as the source line.  Unset, nothing is written and
+#: the maps say ``WOOF`` and ``source: WOOF <the executing version>`` as before.
+#:
+#: THE BREAKAGE THIS PREVENTS (hex 0.7.6 walk, 8 Dec 2026): a nest added to a
+#: hex run (``gpuwm-hex add-nest``) drew maps saying ``WOOF`` and ``source:
+#: WOOF 3.0.13`` beside a parent whose maps said ``hex`` and ``source: Hex
+#: forecast``; the driver had no way to name the run it drove.
+MODEL_LABEL_ENV = "GPUWM_MODEL_LABEL"
+MODEL_VERSION_ENV = "GPUWM_MODEL_VERSION"
+MODEL_LABEL_ATTR = "GPUWM_MODEL_LABEL"
+MODEL_VERSION_ATTR = "GPUWM_MODEL_VERSION"
+
+
+def model_label_attrs() -> dict[str, str]:
+    """The ``GPUWM_MODEL_LABEL`` / ``GPUWM_MODEL_VERSION`` attributes every
+    frame of this run carries, or ``{}`` when the environment names none.
+
+    Whitespace is collapsed.  A label the metadata row would not print (over
+    32 characters, a control character or ``|``) or a version holding one of
+    those is refused by name rather than written and silently dropped there.
+    A version with no label is refused too: the renderers read the version
+    only beside a label.
+    """
+
+    raw_label = os.environ.get(MODEL_LABEL_ENV, "")
+    raw_version = os.environ.get(MODEL_VERSION_ENV, "")
+    label = " ".join(raw_label.split())
+    version = " ".join(raw_version.split())
+    if not label:
+        if version:
+            raise ValueError(f"{MODEL_VERSION_ENV}={raw_version!r} names a version and "
+                             f"{MODEL_LABEL_ENV} names no model; set both or neither")
+        return {}
+    if len(label) > 32 or "|" in label or any(not ch.isprintable() for ch in label):
+        raise ValueError(f"{MODEL_LABEL_ENV}={raw_label!r}: a model label is at most 32 printable "
+                         "characters and no '|' (the map metadata row's rule)")
+    if "|" in version or any(not ch.isprintable() for ch in version):
+        raise ValueError(f"{MODEL_VERSION_ENV}={raw_version!r}: a model version is printable "
+                         "text with no '|'")
+    attrs = {MODEL_LABEL_ATTR: label}
+    if version:
+        attrs[MODEL_VERSION_ATTR] = version
     return attrs
 
 

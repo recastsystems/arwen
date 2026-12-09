@@ -208,6 +208,16 @@ estimate may not fit, where only the layers its atmospheric window
 cannot crop are certain, is a warning. `run-plan --estimate` reports the
 stream as `disk.compose_scratch_bytes`.
 
+`gpuwm go CONFIG --prepare-only` stops at the preparation's seal, so its
+disk check admits what it writes: the download, the preparation and its
+frame stream. Before the download it prints one `go: disk:` line with that
+need, what the forecast from the preparation will write later (history,
+checkpoints and pictures, priced as a full `gpuwm go` prices them), and the
+free space, and says when the two together will not fit on that disk. The
+forecast, `gpuwm go CONFIG --prepared-root PREPARED`, prices its history,
+checkpoints and pictures again against the disk it writes to before it
+starts.
+
 ## Source spellings
 
 `--source` takes the id in the tables above or any other spelling in

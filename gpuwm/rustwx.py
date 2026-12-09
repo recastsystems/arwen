@@ -972,6 +972,21 @@ def renderer_env() -> dict[str, str]:
             if assets.is_dir():
                 env["RUSTWX_BASEMAP_DIR"] = str(assets)
                 break
+    # The renderer's default map label ("WOOF <version>") is read at run time,
+    # so a version-only release reuses the native renderer unchanged. The
+    # executing package is the authority: a value left in the caller's
+    # environment by another install must not label this one's maps.
+    try:
+        from gpuwm.provenance import UNKNOWN_VERSION
+        from gpuwm.provenance_gate import executing_version
+        version = executing_version()
+    except Exception:  # noqa: BLE001
+        version = None
+    if version and version != UNKNOWN_VERSION:
+        env["GPUWM_ENGINE_VERSION"] = version
+    else:
+        # Unknown here: the bare WOOF label, never another install's number.
+        env.pop("GPUWM_ENGINE_VERSION", None)
     return env
 
 
@@ -2119,6 +2134,15 @@ def find_ensemble_product_renderer(renderer: Path | None = None) -> Path | None:
     return renderer
 
 
+class RendererPairRefused(RuntimeError, ValueError):
+    """rw_ensbatch refused its sibling rw_wrfbatch: the two are not from one build.
+
+    A RuntimeError for the callers that already catch one, and a ValueError so the
+    ``gpuwm`` refusal boundary prints it as one line with exit 2. Breakage it prevents:
+    ``gpuwm ensemble-products`` with a mismatched pair ended in a Python traceback
+    whose last line was this refusal (rc 1)."""
+
+
 def _sibling_refusal(result) -> None:
     """Raise the launcher's own one-line refusal when rw_ensbatch stopped on its sibling rw_wrfbatch.
 
@@ -2127,7 +2151,18 @@ def _sibling_refusal(result) -> None:
     if result.returncode:
         line = next((text.strip() for text in (result.stderr or "").splitlines() if text.strip()), "")
         if "sibling rw_wrfbatch" in line:
-            raise RuntimeError(line)
+            raise RendererPairRefused(line)
+
+
+def require_matched_renderer_pair(renderer: Path) -> None:
+    """Refuse a mismatched rw_ensbatch / rw_wrfbatch pair before any reduction or output.
+
+    Breakage it prevents: ``gpuwm ensemble-products`` reduced the first frame on the
+    GPU and wrote its product files before the first map draw met the refusal."""
+    probe = subprocess.run([str(renderer), "--ensemble-products-abi"],
+                           capture_output=True, text=True, timeout=_PROBE_TIMEOUT_S,
+                           env=renderer_env())
+    _sibling_refusal(probe)
 
 
 def require_ensemble_diagnostic_reducer(renderer: Path | None = None) -> Path:

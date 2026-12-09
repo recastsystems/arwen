@@ -40,8 +40,15 @@ threshold corner bits per member cell. Optional `*_members` contains only
 the requested two-dimensional headline diagnostic, used for Rust postage
 stamp pages of up to 16 members. When member labels or `parent_family`
 metadata are present, `*_members` carries JSON string attributes
-`member_labels` and `member_families` so postage stamps render
-`<family> <member>`, falling back to `Member N` only when absent. These planes exist only in the private
+`member_labels` and `member_families`: a stamp's title names the member
+and its subtitle line the family, falling back to `Member N` only when
+absent. A member that carries a `gpuwm-member-provenance` record (a
+`gpuwm ensemble` run) is titled with its member ID (`m03`) and its
+subtitle gives the short recipe: source and source member, the cycle it
+started from (`12Z`, or `07/18Z` when members start on several days),
+a physics arm other than the base, and a perturbation
+(`gfs 06Z thompson-ysu wind 1.5 m/s`). The record's own `label`, its
+canonical JSON identity, is never a title. These planes exist only in the private
 render-source CDF5 cache and are removed after rendering and durable manifest
 publication. The public aggregate CDF5 omits them. These fields are not member wrfouts.
 

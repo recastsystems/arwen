@@ -518,6 +518,21 @@ BUNDLED_ARTIFACTS: tuple[BundledArtifact, ...] = (
         "rw_ice_verify", "executable", bridges.RUSTWX_CRATE_RELATIVE,
         "GPUWM_ICE_VERIFY", "freezing-rain and ice observation binding",
         on_demand=True),
+    # The NCEP suite doors (experimental, opt-in; 3.0.10): gpuwm.ncep_suite.hiresw drives the first two,
+    # rw_href writes the HREF v3-style and SREF grid 212 products. Not in the platform wheel; staged on first use.
+    BundledArtifact(
+        "rw_rrfs_upp", "executable", bridges.RUSTWX_CRATE_RELATIVE,
+        "GPUWM_RW_RRFS_UPP",
+        "NOAA field-set GRIB2 (RRFS v2 prslev/natlev, NAM awphys and hiresf, HiresW extras)",
+        on_demand=True),
+    BundledArtifact(
+        "rw_ncep_products", "executable", bridges.RUSTWX_CRATE_RELATIVE,
+        "GPUWM_RW_NCEP_PRODUCTS", "NOAA-shaped HiresW ARW product files (python -m gpuwm.ncep_suite.hiresw)",
+        on_demand=True),
+    BundledArtifact(
+        "rw_href", "executable", bridges.RUSTWX_CRATE_RELATIVE,
+        "GPUWM_RW_HREF", "HREF v3-style and SREF grid 212 ensemble products",
+        on_demand=True),
     BundledArtifact(
         "rw_hail", "executable", bridges.RUSTWX_CRATE_RELATIVE,
         "GPUWM_RW_HAIL", "MRMS MESH and SPC hail size verification",
@@ -1551,6 +1566,12 @@ NATIVE_BUILD_INPUTS: dict[str, tuple[str, ...]] = {
                      # intermediate writer.
                      "gpuwm/authorities/rw-wps-hrrr-prs-grib2.mapping.json",
                      "gpuwm/authorities/rw-wps-hrrr-native-grib2.mapping.json",
+                     # ...and the REFS/RRFS mappings mapped-engine embeds
+                     # (grib.rs include_str!, e292c7466f).
+                     "gpuwm/authorities/rw-wps-rrfs-ens-member-companion-ak-grib2.mapping.json",
+                     "gpuwm/authorities/rw-wps-rrfs-ens-member-companion-hi-grib2.mapping.json",
+                     "gpuwm/authorities/rw-wps-rrfs-ens-member-companion-pr-grib2.mapping.json",
+                     "gpuwm/authorities/rw-wps-rrfs-prslev-2dfld-pr-grib2.mapping.json",
                      "tools/grib1_bridge/src/wps_intermediate.rs",
                      "tools/preparation_resources.rs",
                      # static-fields' SFIRE debug controls include the
@@ -1565,10 +1586,11 @@ NATIVE_BUILD_INPUTS: dict[str, tuple[str, ...]] = {
                      # include_str! (golden/hex-rrfs, 2.9.0).
                      "gpuwm/data/ruc/oracle/soil_ingest.csv",
                      "gpuwm/data/thompson/oracle-aero/aero-init-profile-column.csv",
-                     # rw-wrfbatch's build.rs embeds the engine version it
-                     # reads from the root pyproject.toml (0c1fc01f9), so a
-                     # version bump must rebuild every crate that reaches it.
-                     "pyproject.toml",
+                     # rw-wrfbatch resolves GPUWM_ENGINE_VERSION from the
+                     # runtime environment (set by gpuwm.rustwx.renderer_env),
+                     # never by reading pyproject.toml at compile time, so a
+                     # version-only bump (e.g. 3.0.13 -> 3.0.14) reuses all
+                     # 72 binaries in the rustwx closure cleanly.
                      # 2.9.4 capabilities campaign include_str! tables:
                      # development branch's hub-height products, observations,
                      # TKE sources and turbine power curves (rw-wrfbatch,
@@ -1601,6 +1623,10 @@ NATIVE_BUILD_INPUTS: dict[str, tuple[str, ...]] = {
                      # HRRR mappings (2ed5afdc7's HRRRv1 corner test).
                      "gpuwm/authorities/rw-wps-hrrr-prs-grib2.mapping.json",
                      "gpuwm/authorities/rw-wps-hrrr-native-grib2.mapping.json",
+                     "gpuwm/authorities/rw-wps-rrfs-ens-member-companion-ak-grib2.mapping.json",
+                     "gpuwm/authorities/rw-wps-rrfs-ens-member-companion-hi-grib2.mapping.json",
+                     "gpuwm/authorities/rw-wps-rrfs-ens-member-companion-pr-grib2.mapping.json",
+                     "gpuwm/authorities/rw-wps-rrfs-prslev-2dfld-pr-grib2.mapping.json",
                      "gpuwm/data/ruc/oracle/soil_ingest.csv",
                      "gpuwm/data/thompson/oracle-aero/aero-init-profile-column.csv",
                      "gpuwm/data/hubwind_observations.json",
@@ -1609,8 +1635,7 @@ NATIVE_BUILD_INPUTS: dict[str, tuple[str, ...]] = {
                      "gpuwm/data/turbine_power_curves.json",
                      "gpuwm/authorities/rw-wps-archive-layouts.v1.json",
                      "gpuwm/authorities/sfire-albers-crs.v1.json",
-                     "gpuwm/authorities/sfire-input-fields.v1.json",
-                     "pyproject.toml"),
+                     "gpuwm/authorities/sfire-input-fields.v1.json"),
     "tools/region_global_dealias": ("tools/region_global_dealias",),
     "tools/arwen-tui": (
         "tools/arwen-tui", "tools/arwen-ui-vendor",
@@ -1629,6 +1654,10 @@ NATIVE_BUILD_INPUTS: dict[str, tuple[str, ...]] = {
         "tools/region_global_dealias",
         "gpuwm/authorities/rw-wps-hrrr-prs-grib2.mapping.json",
         "gpuwm/authorities/rw-wps-hrrr-native-grib2.mapping.json",
+        "gpuwm/authorities/rw-wps-rrfs-ens-member-companion-ak-grib2.mapping.json",
+        "gpuwm/authorities/rw-wps-rrfs-ens-member-companion-hi-grib2.mapping.json",
+        "gpuwm/authorities/rw-wps-rrfs-ens-member-companion-pr-grib2.mapping.json",
+        "gpuwm/authorities/rw-wps-rrfs-prslev-2dfld-pr-grib2.mapping.json",
         "gpuwm/data/ruc/oracle/soil_ingest.csv",
         "gpuwm/data/thompson/oracle-aero/aero-init-profile-column.csv",
         "gpuwm/data/hubwind_observations.json",
@@ -1637,8 +1666,7 @@ NATIVE_BUILD_INPUTS: dict[str, tuple[str, ...]] = {
         "gpuwm/data/turbine_power_curves.json",
         "gpuwm/authorities/rw-wps-archive-layouts.v1.json",
         "gpuwm/authorities/sfire-albers-crs.v1.json",
-        "gpuwm/authorities/sfire-input-fields.v1.json",
-        "pyproject.toml"),
+        "gpuwm/authorities/sfire-input-fields.v1.json"),
 }
 
 # The forcing and gauge tools reach the shared reader, and optional forcing

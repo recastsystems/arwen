@@ -151,23 +151,24 @@ jobs:
           path: ${{ runner.temp }}/prepared-packet
           if-no-files-found: error
           retention-days: 30
+          compression-level: 0
 
   # Nothing is published from a commit whose ci did not pass: ci failed on
   # 2.7.6, 2.7.7 and 2.8.0 while this workflow succeeded on all three. The
   # tested controller waits, bounded, for the latest push or dispatch ci run
-  # of the captured publication commit. A successful retry supersedes an
-  # earlier failure; a PR merge check cannot qualify the released bytes.
+  # of the tagged publication commit ($GITHUB_SHA, verified equal to
+  # release_authority's commit in prepare). Runs in parallel with
+  # release_authority's ~2 GB asset capture instead of waiting for it.
   # Every job that reads or writes a public index waits here.
   ci:
     if: github.event_name != 'pull_request'
-    needs: [controller, release_authority]
+    needs: [controller]
     runs-on: ubuntu-24.04
     timeout-minutes: 200
     permissions:
       actions: read
     env:
-      PUBLICATION_COMMIT: ${{ needs.release_authority.outputs.commit }}
-      PUBLICATION_MANIFEST_SHA256: ${{ needs.release_authority.outputs.manifest_sha256 }}
+      PUBLICATION_COMMIT: ${{ github.sha }}
     steps:
       - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5
         with:
@@ -214,6 +215,7 @@ jobs:
         run: echo "$CONTROLLER_SHA256  tools/promote_prepared_release.py" | sha256sum --check --strict
       - name: prove all six distributions and exact native bundles
         run: |
+          [ "$PUBLICATION_COMMIT" = "$GITHUB_SHA" ]
           python -m pip install 'twine>=7,<8' 'setuptools>=77' packaging
           python tools/promote_prepared_release.py verify --packet "$RUNNER_TEMP/prepared-packet" --repo "$GITHUB_WORKSPACE" --out "$RUNNER_TEMP/release-proof"
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
@@ -222,10 +224,24 @@ jobs:
           path: ${{ runner.temp }}/release-proof
           if-no-files-found: error
           retention-days: 30
+          compression-level: 0
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: release-proof-meta
+          path: |
+            ${{ runner.temp }}/release-proof/PROOF.json
+            ${{ runner.temp }}/release-proof/PUBLICATION-ASSETS.json
+            ${{ runner.temp }}/release-proof/bridge-pins.json
+            ${{ runner.temp }}/release-proof/bridge-bundle-manifest.json
+          if-no-files-found: error
+          retention-days: 30
+          compression-level: 0
 
+  # Runs in parallel with test immediately after prepare; assets still gates on
+  # both test and both qualify legs before any public mutation can happen.
   qualify:
     if: github.event_name != 'pull_request'
-    needs: [test, release_authority, prepare]
+    needs: [controller, release_authority, prepare]
     strategy:
       fail-fast: false
       matrix:
@@ -261,11 +277,11 @@ jobs:
           path: ${{ runner.temp }}/prepared-packet
       - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
         with:
-          name: release-proof
+          name: release-proof-meta
           path: ${{ runner.temp }}/release-proof
       - name: verify the tested controller
         env:
-          CONTROLLER_SHA256: ${{ needs.test.outputs.controller_sha256 }}
+          CONTROLLER_SHA256: ${{ needs.controller.outputs.controller_sha256 }}
         run: echo "$CONTROLLER_SHA256  tools/promote_prepared_release.py" | sha256sum --check --strict
       - name: qualify a fresh platform installation without a forecast
         env:
@@ -297,7 +313,7 @@ jobs:
           path: controller
       - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
         with:
-          name: release-proof
+          name: release-proof-meta
           path: ${{ runner.temp }}/release-proof
       - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
         with:
@@ -359,10 +375,13 @@ jobs:
       - name: prove both startup companion index entries
         run: python controller/promote_prepared_release.py wait-index --proof "$RUNNER_TEMP/release-proof" --project gpuwm-kernels-startup --out "$RUNNER_TEMP/STARTUP-INDEX.json"
 
-  # OIDC alone: no checkout, GitHub credential, build or asset mutation here.
-  publish:
+  # OIDC alone: gpuwm-data and gpuwm-kernels have no dependency on
+  # gpuwm-kernels-startup, so they publish in parallel with publish_startup
+  # (separate environments: pypi vs pypi-startup) and both finish before publish
+  # uploads the first engine wheel.
+  publish_companions:
     if: github.event_name != 'pull_request'
-    needs: [test, release_authority, prepare, assets, publish_startup]
+    needs: [test, release_authority, prepare, assets]
     runs-on: ubuntu-24.04
     permissions:
       id-token: write
@@ -406,6 +425,36 @@ jobs:
           packages-dir: upload-kernels/
       - name: prove both kernel companion index entries
         run: python controller/promote_prepared_release.py wait-index --proof "$RUNNER_TEMP/release-proof" --project gpuwm-kernels --out "$RUNNER_TEMP/KERNELS-INDEX.json"
+
+  # OIDC alone: no checkout, GitHub credential, build or asset mutation here.
+  # Runs only after all three companions (publish_startup and publish_companions)
+  # are indexed on PyPI.
+  publish:
+    if: github.event_name != 'pull_request'
+    needs: [test, release_authority, prepare, assets, publish_startup, publish_companions]
+    runs-on: ubuntu-24.04
+    permissions:
+      id-token: write
+    environment: pypi
+    env:
+      PUBLICATION_COMMIT: ${{ needs.release_authority.outputs.commit }}
+      PUBLICATION_MANIFEST_SHA256: ${{ needs.release_authority.outputs.manifest_sha256 }}
+    steps:
+      - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5
+        with:
+          python-version: '3.11'
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+        with:
+          name: publication-controller
+          path: controller
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+        with:
+          name: release-proof
+          path: ${{ runner.temp }}/release-proof
+      - name: verify the tested controller
+        env:
+          CONTROLLER_SHA256: ${{ needs.test.outputs.controller_sha256 }}
+        run: echo "$CONTROLLER_SHA256  controller/promote_prepared_release.py" | sha256sum --check --strict
       - id: native
         name: reconcile and stage only missing platform engine wheels
         run: python controller/promote_prepared_release.py stage-missing --proof "$RUNNER_TEMP/release-proof" --dists "$RUNNER_TEMP/release-proof/dists" --project gpuwm --phase native --out upload-native
@@ -429,7 +478,7 @@ jobs:
 
   release:
     if: github.event_name != 'pull_request'
-    needs: [test, release_authority, publish_startup, publish]
+    needs: [test, release_authority, publish_startup, publish_companions, publish]
     runs-on: ubuntu-24.04
     permissions:
       contents: read
@@ -446,7 +495,7 @@ jobs:
           path: controller
       - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
         with:
-          name: release-proof
+          name: release-proof-meta
           path: ${{ runner.temp }}/release-proof
       - name: verify the tested controller
         env:

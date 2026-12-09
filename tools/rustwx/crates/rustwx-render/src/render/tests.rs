@@ -2631,6 +2631,67 @@ fn dimensionless_units_carry_no_colorbar_label() {
     }
 }
 
+/// hex 0.7.6 walk (8 Dec 2026): on a limited-area render the points off the mesh carry NaN, the
+/// shaded field stops at the domain's rim, and barbs anchored just inside the rim drew their shafts
+/// and feathers over the unshaded ground past it.  A barb glyph now lies wholly inside its own
+/// layer's data.
+#[test]
+fn barb_glyph_stays_inside_its_own_data() {
+    let (nx, ny) = (41usize, 31usize);
+    let inside = |i: usize| i <= 20;
+    let mut data = vec![f64::NAN; nx * ny];
+    let mut u = vec![f32::NAN; nx * ny];
+    let mut v = vec![f32::NAN; nx * ny];
+    for j in 0..ny {
+        for i in 0..nx {
+            if inside(i) {
+                data[j * nx + i] = 1.5;
+                u[j * nx + i] = -30.0; // an easterly: the shaft points east, out of the data
+                v[j * nx + i] = 0.0;
+            }
+        }
+    }
+    let mut opts = RenderOpts::default();
+    opts.width = 400;
+    opts.height = 300;
+    opts.colorbar = false;
+    opts.cmap = sample_cmap();
+    let plain = render_to_image(&data, ny, nx, &opts);
+    opts.barbs = vec![BarbOverlay {
+        direction_projection: None,
+        direction_arrows: false,
+        u,
+        v,
+        ny,
+        nx,
+        stride_x: 5,
+        stride_y: 5,
+        spacing_px: 0.0,
+        color: Rgba::new(0, 200, 0),
+        halo_color: Rgba::TRANSPARENT,
+        halo_width: 0,
+        width: 2,
+        length_px: 40.0,
+    }];
+    let barbed = render_to_image(&data, ny, nx, &opts);
+    // the colour the map shows where there is no data
+    let empty = *plain.get_pixel(opts.width * 85 / 100, opts.height / 2);
+    let shaded = *plain.get_pixel(opts.width * 20 / 100, opts.height / 2);
+    assert_ne!(empty, shaded, "the test needs shaded and unshaded ground");
+    let on_empty = plain
+        .pixels()
+        .zip(barbed.pixels())
+        .filter(|(a, b)| **a == empty && a != b)
+        .count();
+    let on_data = plain
+        .pixels()
+        .zip(barbed.pixels())
+        .filter(|(a, b)| **a != empty && a != b)
+        .count();
+    assert!(on_data > 0, "barbs inside the data must still be drawn");
+    assert_eq!(on_empty, 0, "{on_empty} barb pixel(s) drawn on ground with no data");
+}
+
 /// 1.2.0's 250 hPa whole-globe map drew a row of barbs above the globe's top edge: anchors on the
 /// outermost projected row passed the anchor-only test and their shafts and feathers crossed the
 /// edge.  A glyph is now drawn only when all of it lies inside the projected footprint.

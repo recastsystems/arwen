@@ -1291,15 +1291,24 @@ fn run() -> Result<(), String> {
                 raw_area_cell.as_deref(),
             )
             .map_err(|e| e.to_string())?;
-            Ok((mesh, spacing, topology))
+            // A limited-area mesh's boundary rings: the headline names the cells inside them, as the maps draw.
+            let boundary_mask = mesh_file
+                .read_f64("bdyMaskCell")
+                .ok()
+                .filter(|values| values.len() == mesh.n_cells())
+                .map(|values| values.iter().map(|value| *value as i32).collect::<Vec<i32>>());
+            Ok((mesh, spacing, topology, boundary_mask))
         },
     );
-    let (mut mesh, spacing, topology) = read?;
+    let (mut mesh, spacing, topology, boundary_mask) = read?;
     mesh.source_sha256 = digest?;
     let sampler = PointSampler::build(&mesh, &topology, &spacing.spacing_metres, args.points.clone())
         .map_err(|e| e.to_string())?;
     let grid_label = args.grid_label.clone().or_else(|| {
-        rw_mpas::convert::grid_label(Some(&args.model_label), &spacing.spacing_metres)
+        // The maps' own rule over the cells the maps draw, finest first: a region's sounding and its maps
+        // name one range (hex 0.7.6 walk: `hex 6.2-3 km` here against `Core zoom 3-6.9 km` on the maps).
+        rw_mpas::convert::points_grid_label(Some(&args.model_label), &spacing.spacing_metres,
+                                            boundary_mask.as_deref())
     });
     let headline = grid_label.clone().unwrap_or_else(|| args.model_label.clone());
     for (k, p) in sampler.points.iter().enumerate() {

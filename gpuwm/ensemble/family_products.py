@@ -388,8 +388,14 @@ def _read_input(item):
 def run_products(run, out, *, member_map=None, dx_m=3000., offline=False,
                  mrms_cache=None, renderer=None, hours=None, all_frames=False,
                  render_fields=None, neighbourhood=False, half_widths=(0, 1, 3, 5, 10)):
-    import cupy as cp
     from gpuwm import rustwx
+    renderer = rustwx.find_ensemble_product_renderer(renderer)
+    if renderer is None:
+        raise RuntimeError("family products require the installed Rust ensemble renderer")
+    # A mismatched rw_ensbatch / rw_wrfbatch pair is refused here, in the launcher's one line,
+    # before any member is read, reduced or written.
+    rustwx.require_matched_renderer_pair(renderer)
+    import cupy as cp
     from gpuwm.obs.mrms_fetch import MrmsCompositeCache, bbox_around
     from gpuwm.obs.obspack import read_geo_pack, read_grid_pack
     from gpuwm.verify.obs.regrid import build_plan, apply_plan
@@ -399,9 +405,6 @@ def run_products(run, out, *, member_map=None, dx_m=3000., offline=False,
     order = [m["member_id"] for m in roster["members"]]
     out = Path(out)
     out.mkdir(parents=True, exist_ok=True)
-    renderer = rustwx.find_ensemble_product_renderer(renderer)
-    if renderer is None:
-        raise RuntimeError("family products require the installed Rust ensemble renderer")
     result = dict(schema=SCHEMA, input_receipt=str(source.resolve()), roster=roster,
                   frames=[], scores=[], parallelism={"reducers": "GPU", "readers": available_cpu_count(),
                   "render": "Rust Rayon", "verification": "Rust Rayon"})

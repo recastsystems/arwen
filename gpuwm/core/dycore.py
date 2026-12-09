@@ -1408,6 +1408,34 @@ def _wrf_smag_grid_args(state: DomainState, cfg: RunConfig, *,
             np.int32(moist)]
 
 
+# WRF's eager deformation kernel (``wrf_smag_deform``) computes every cell from
+# its inputs alone, so its launch shape changes no output word.  A (32, 8, 1)
+# block spans eight rows of 32 columns, which lets neighbouring rows share the
+# u, v, w and geopotential cache lines the tensors read; the flat (_TPB, 1, 1)
+# row it replaced re-read them per row.  Every route that launches the eager
+# kernel (strict numerics, GPUWM_FAST_DEFAULTS=0, GPUWM_WRF_EXACT=1, constant-K,
+# km_opt 2/3 and the km_opt 5 driver) goes through this launcher; the default
+# fast route launches ``wrf_smag_deform_fast`` at the same shape.
+_SMAG_DEFORM_BLOCK = (32, 8, 1)
+
+
+def _smag_deform_grid(nz: int, ny: int, nx: int) -> tuple:
+    bx, by, _ = _SMAG_DEFORM_BLOCK
+    return ((nx + bx - 1) // bx, (ny + by - 1) // by, nz)
+
+
+def launch_wrf_smag_deform(common, d11, d22, d12, dims) -> None:
+    """Launch the eager ``wrf_smag_deform`` at :data:`_SMAG_DEFORM_BLOCK`.
+
+    ``common`` is :func:`_wrf_smag_grid_args`; ``dims`` is
+    ``[nz, ny, nx, phb3d, boundary_x, boundary_y]`` as int32 words.
+    """
+    nz, ny, nx = int(dims[0]), int(dims[1]), int(dims[2])
+    get_kernel("smag2d", "wrf_smag_deform")(
+        _smag_deform_grid(nz, ny, nx), _SMAG_DEFORM_BLOCK,
+        tuple(list(common) + [d11, d22, d12] + list(dims)))
+
+
 def launch_wrf_smag2d_km(state: DomainState, cfg: RunConfig,
                           xkmh, xkhh, *, time_t: bool):
     """WRF v4.6.1 ``cal_deform_and_div`` + ``smag2d_km`` on device.
@@ -1446,8 +1474,7 @@ def launch_wrf_smag2d_km(state: DomainState, cfg: RunConfig,
             ((nx + 31) // 32, (ny + 7) // 8, nz), (32, 8, 1),
             tuple(common + [d11, d22, d12] + dims))
     else:
-        get_kernel("smag2d", "wrf_smag_deform")(
-            grid, (_TPB, 1, 1), tuple(common + [d11, d22, d12] + dims))
+        launch_wrf_smag_deform(common, d11, d22, d12, dims)
     tail = [DTYPE(cfg.c_s), DTYPE(_PRANDTL), d11, d22, d12, xkmh, xkhh,
             np.int32(nz), np.int32(ny), np.int32(nx),
             np.int32(state.phb.ndim == 3),
@@ -1523,9 +1550,7 @@ def launch_wrf_isotropic_km(state: DomainState, cfg: RunConfig,
     dims = [np.int32(nz), np.int32(ny), np.int32(nx),
             np.int32(state.phb.ndim == 3),
             np.int32(_boundary_x(cfg)), np.int32(_boundary_y(cfg))]
-    grid = ((nx + _TPB - 1) // _TPB, ny, nz)
-    get_kernel("smag2d", "wrf_smag_deform")(
-        grid, (_TPB, 1, 1), tuple(common + [d11, d22, d12] + dims))
+    launch_wrf_smag_deform(common, d11, d22, d12, dims)
     kmh, kmv, khh, khv = isotropic_km_constants(
         cfg.khdif, cfg.kvdif, cfg.constant_k_prandtl)
     xkmh.fill(kmh)
@@ -1626,8 +1651,7 @@ def launch_wrf_tke_km(state: DomainState, cfg: RunConfig,
             np.int32(state.phb.ndim == 3),
             np.int32(_boundary_x(cfg)), np.int32(_boundary_y(cfg))]
     grid = ((nx + _TPB - 1) // _TPB, ny, nz)
-    get_kernel("smag2d", "wrf_smag_deform")(
-        grid, (_TPB, 1, 1), tuple(common + [d11, d22, d12] + dims))
+    launch_wrf_smag_deform(common, d11, d22, d12, dims)
 
     bn2 = state.scratch((nz, ny, nx + 1), "diff6_x").reshape(-1)[:n_mass]
     bn2 = bn2.reshape((nz, ny, nx))
@@ -1726,8 +1750,7 @@ def launch_wrf_smag3d_km(state: DomainState, cfg: RunConfig,
             np.int32(state.phb.ndim == 3),
             np.int32(_boundary_x(cfg)), np.int32(_boundary_y(cfg))]
     grid = ((nx + _TPB - 1) // _TPB, ny, nz)
-    get_kernel("smag2d", "wrf_smag_deform")(
-        grid, (_TPB, 1, 1), tuple(common + [d11, d22, d12] + dims))
+    launch_wrf_smag_deform(common, d11, d22, d12, dims)
 
     # calculate_N2 inputs: time-t prognostic theta/moisture, current
     # diagnostic p (refreshed against the time-t state by step() before

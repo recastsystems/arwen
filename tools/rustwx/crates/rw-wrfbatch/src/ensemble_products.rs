@@ -609,7 +609,10 @@ impl RenderOptions {
         }
         let input = args.get(1).ok_or("--ensemble-products requires a CDF5 path")?;
         let mut out = None; let mut fields = Vec::new(); let mut domain = "d01".to_string();
-        let mut source = concat!("WOOF ", env!("GPUWM_ENGINE_VERSION")).to_string(); let mut width = 1200; let mut height = 900;
+        let mut source = match std::env::var("GPUWM_ENGINE_VERSION") {
+            Ok(version) if !version.trim().is_empty() => format!("WOOF {}", version.trim()),
+            _ => String::from("WOOF"),
+        }; let mut width = 1200; let mut height = 900;
         let mut products = vec!["mean", "spread", "min", "max", "prob", "paintball", "postage", "pmm", "spaghetti", "nmep", "lpmm"].into_iter().map(str::to_string).collect::<Vec<_>>();
         let mut i = 2;
         while i < args.len() {
@@ -856,6 +859,64 @@ mod tests {
         let page = postage_page(4, 4, &stamp);
         assert_eq!((page.width(), page.height()), (1920, 1440));
         assert_eq!(page.get_pixel(1919, 1439).0, [246, 248, 250, 255]);
+    }
+    /// Latitudes and longitudes of a 3 km Lambert conformal grid of `ny` x `nx` points centred on 38.5 N 97.5 W
+    /// (the HRRR / RRFS CONUS frame: true latitude 38.5, standard longitude -97.5), spherical earth.
+    fn conus_lambert_grid(ny: usize, nx: usize) -> (Vec<f32>, Vec<f32>) {
+        let (r, dx) = (6_370_000.0f64, 3_000.0f64);
+        let (phi1, lam0) = (38.5f64.to_radians(), -97.5f64.to_radians());
+        let n = phi1.sin();
+        let t = |phi: f64| (std::f64::consts::FRAC_PI_4 + phi / 2.0).tan();
+        let f = phi1.cos() * t(phi1).powf(n) / n;
+        let rho0 = r * f / t(phi1).powf(n);
+        let (mut lat, mut lon) = (Vec::with_capacity(ny * nx), Vec::with_capacity(ny * nx));
+        for j in 0..ny {
+            for i in 0..nx {
+                let x = (i as f64 - (nx - 1) as f64 / 2.0) * dx;
+                let y = (j as f64 - (ny - 1) as f64 / 2.0) * dx;
+                let rho = (x * x + (rho0 - y) * (rho0 - y)).sqrt();
+                let theta = x.atan2(rho0 - y);
+                lat.push((2.0 * (r * f / rho).powf(1.0 / n).atan() - std::f64::consts::FRAC_PI_2).to_degrees() as f32);
+                lon.push((lam0 + theta / n).to_degrees() as f32);
+            }
+        }
+        (lat, lon)
+    }
+    /// A postage stamp of a 3 km CONUS member (1799 x 1059 points drawn in a 480 x 360 stamp, about five points per
+    /// pixel) draws a small echo. THE BREAKAGE THIS CLOSES: a member whose only echo was a few points at or above the
+    /// scale floor got no pixel at all (each pixel takes the value at its centre), while the empty-map note, which
+    /// reads the values, stayed off, so the stamp was blank with no "No values to plot" (REFS m001, 8 Dec 2026). The
+    /// echo here is m001's own three points at or above 10 dBZ that 13Z (11.57, 10.28, 10.12 dBZ, an L of three
+    /// points), placed on the CONUS grid; moving it must change the stamp, and only near the two places.
+    #[test] fn a_conus_member_stamp_draws_a_three_point_echo() {
+        let (ny, nx) = (1059usize, 1799usize);
+        let (lat, lon) = conus_lambert_grid(ny, nx);
+        let style = field_style("refl", "dBZ").expect("the reflectivity style");
+        let dir = std::env::temp_dir().join(format!("rw-stamp-echo-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let stamp = |j: usize, i: usize, slug: &str| {
+            let mut values = vec![-35.0f32; ny * nx];
+            for (dj, di, v) in [(0usize, 0usize, 11.57f32), (0, 1, 10.28), (1, 0, 10.12)] {
+                values[(j + dj) * nx + i + di] = v;
+            }
+            values.iter_mut().for_each(|v| *v = style.convert.apply(*v));
+            let path = plane(&dir, "d01", "2026-12-08_13:00:00", ("rrfs-ens".into(), "2026-12-08_13:00:00".into()),
+                             &lat, &lon, ny, nx, slug.into(), "m001 composite reflectivity".into(), values,
+                             style.display_units.clone(), style.scale.clone(), vec![], true, 480, 360).unwrap();
+            image::open(&path).unwrap().to_rgba8()
+        };
+        let mut changed = Vec::new();
+        for (j, i) in [(529usize, 900usize), (700, 1301), (301, 451), (850, 333)] {
+            let here = stamp(j, i, &format!("here_{j}_{i}"));
+            let there = stamp(200, 1600, &format!("there_{j}_{i}"));
+            let differing: Vec<(u32, u32)> = here.enumerate_pixels().zip(there.pixels())
+                .filter(|((_, _, a), b)| a != b).map(|((x, y, _), _)| (x, y)).collect();
+            changed.push(((j, i), differing.len()));
+            assert!(!differing.is_empty(), "the echo at point ({j}, {i}) drew no pixel on the stamp");
+            assert!(differing.len() <= 8, "moving three points changed {} pixels", differing.len());
+        }
+        eprintln!("stamp pixels changed by moving the echo: {changed:?}");
+        let _ = std::fs::remove_dir_all(&dir);
     }
     #[test] fn roster_mask_is_checked() {
         assert!(validate_probability(&[0.3, f32::NAN], &[10.0, 9.0], 10).is_ok());

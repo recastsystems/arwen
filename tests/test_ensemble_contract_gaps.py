@@ -394,3 +394,84 @@ def test_gap5_a_mismatched_renderer_pair_is_refused_in_the_launchers_own_words(t
     with pytest.raises(RuntimeError) as caught:
         rustwx.require_ensemble_diagnostic_reducer()
     assert str(caught.value) == line
+
+
+def test_gap5_ensemble_products_refuses_a_mismatched_renderer_pair_in_one_line(tmp_path, capsys, monkeypatch):
+    """Through the `gpuwm ensemble-products` front door a mismatched rw_ensbatch / rw_wrfbatch pair is one
+    refusal line on stderr with exit 2, before any output is written. It ended in a Python traceback (rc 1)."""
+    import stat
+    from gpuwm import provenance_gate
+    from gpuwm.cli import main as cli_main
+
+    monkeypatch.setattr(provenance_gate, "announce", lambda *a, **k: None)
+
+    line = ("rw_ensbatch: sibling rw_wrfbatch ABI/version mismatch (expected A, got B); "
+            "rebuild or reinstall rw_ensbatch and rw_wrfbatch together")
+    fake = tmp_path / "rw_ensbatch"
+    fake.write_text(f"#!/bin/sh\necho '{line}' >&2\nexit 1\n")
+    fake.chmod(fake.stat().st_mode | stat.S_IXUSR)
+    out = tmp_path / "products"
+    rc = cli_main(["ensemble-products", str(tmp_path / "ensemble-manifest.json"), "--out", str(out),
+                   "--renderer", str(fake), "--offline"])
+    err = capsys.readouterr().err
+    assert rc == 2
+    assert "Traceback" not in err
+    assert err.strip().splitlines() == [f"gpuwm ensemble-products: {line}"]
+    assert not out.exists()
+
+
+def test_gap5_the_renderer_pair_refusal_reaches_every_front_door_as_a_refusal(tmp_path, monkeypatch):
+    """The launcher's refusal is a ValueError, which the `gpuwm` print boundary shows as one line with exit 2,
+    and still a RuntimeError for the callers that catch one. As a bare RuntimeError it left as a traceback."""
+    import stat
+    from gpuwm import rustwx
+
+    fake = tmp_path / "rw_ensbatch"
+    fake.write_text("#!/bin/sh\necho 'rw_ensbatch: sibling rw_wrfbatch ABI/version mismatch' >&2\nexit 1\n")
+    fake.chmod(fake.stat().st_mode | stat.S_IXUSR)
+    monkeypatch.setenv("GPUWM_RW_ENSBATCH", str(fake))
+    with pytest.raises(ValueError) as caught:
+        rustwx.require_ensemble_diagnostic_reducer()
+    assert isinstance(caught.value, RuntimeError)
+    assert str(caught.value) == "rw_ensbatch: sibling rw_wrfbatch ABI/version mismatch"
+
+
+def test_gap2_a_gpuwm_ensemble_members_provenance_gives_readable_postage_titles(tmp_path):
+    """A `gpuwm ensemble` member's metadata row carries its provenance record, whose "label" is the record's
+    canonical JSON. The stamp title names the member and the subtitle its short recipe; the title was the JSON."""
+    from gpuwm.ensemble.lineage import trajectory_records
+    from gpuwm.netcdf_bridge import open_dataset
+
+    records, _ = trajectory_records(
+        [{"source": "gfs", "cycle": "2026-10-31T12"}, {"source": "gfs", "cycle": "2026-10-31T06"},
+         {"source": "gfs", "cycle": "2026-10-31T12"}],
+        variants=[{"name": "base"}, {"name": "base"}, {"name": "thompson-ysu", "wind": 1.5}])
+    assert all(row["label"].startswith("{") for row in records)
+    # production.py merges each record into the member's metadata row.
+    metadata = tuple({**row, "member_id": member, "seed": row["seed"]} for member, row in enumerate(records))
+    lat = np.array([[35.0, 35.0], [35.1, 35.1]], dtype=np.float32)
+    lon = np.array([[-98.0, -97.9], [-98.0, -97.9]], dtype=np.float32)
+    members_arr = np.zeros((3, 2, 2), dtype=np.float32)
+    req = batch_products.FieldProducts("refl", "dBZ", (35.0,), postage_stamp=True)
+    outputs = {"refl:mean": members_arr[0], "refl:spread": members_arr[0], "refl:min": members_arr[0],
+               "refl:max": members_arr[0], "refl:finite_count": np.full((2, 2), 3, dtype=np.uint32),
+               "refl:probability": np.zeros((1, 2, 2), dtype=np.float32), "refl:members": members_arr}
+    products = SimpleNamespace(calls=1, _xp=np, members=3, fields={"refl": members_arr}, requests=(req,),
+                               outputs=outputs, member_metadata=metadata)
+    path = batch_products.write_product_frame(tmp_path / "stamps.nc", products, valid_time="2026-10-31T13:00:00",
+                                              latitude=lat, longitude=lon)
+    with open_dataset(path) as ds:
+        var = ds.variables["refl_members"]
+        assert json.loads(var.member_labels) == ["m00", "m01", "m02"]
+        assert json.loads(var.member_families) == ["gfs 12Z", "gfs 06Z", "gfs 12Z thompson-ysu wind 1.5 m/s"]
+
+
+def test_gap2_postage_recipe_names_the_day_when_members_start_on_several_days_and_keeps_plain_labels():
+    record = {"schema": "gpuwm-member-provenance.v2", "member": 4, "source": "rrfs-ens", "source_member": 3,
+              "cycle": "2026-07-17 18:00:00", "physics_arm": "base"}
+    assert batch_products._provenance_stamp_words({"member_id": 4}, record, several_days=True) == (
+        "m04", "rrfs-ens 3 17/18Z")
+    # A plain label (the hex door's `m001 12Z`) is kept as it was, with its family.
+    products = SimpleNamespace(members=1, member_metadata=(
+        {"member_id": 0, "label": "m001 12Z", "provenance": {**record, "parent_family": "physics"}},))
+    assert batch_products._member_stamp_metadata(products) == (["m001 12Z"], ["physics"])

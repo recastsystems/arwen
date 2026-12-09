@@ -100,3 +100,33 @@ def test_zero_hour_seed_follows_the_rank_cells(tmp_path):
     f = _fields()
     mcs._seed_gfs_surface_from_start(str(path), f, NCOL, cells=cells, nmesh=nmesh)
     np.testing.assert_allclose(f["snow"], cells.astype(float))
+
+
+# k-icec: the history's xice (gfs-sfcf icec) is the ice concentration the GFS host steps on, from 0 h on.
+# THE BREAKAGE THESE PREVENT (hex 0.7.5 known issue, 60 km, 3 Dec 2026 00Z ifs and aifs starts): the history's icec
+# was the init's sea ice, 1 at every water cell whose source skin was below 271 K, while the host ran on GFS's own
+# concentration (median 0.93 there).
+def test_sea_ice_published_from_the_host_concentration():
+    fice = np.array([0.0, 0.0, 0.0, 0.62, 0.0, 0.18])
+    pool = {"sea_land_ice_mask": MASK.copy(), "sea_ice_area_fraction_of_sea_area_fraction": fice}
+    f = _fields()
+    f["xice"] = np.array([0.0, 0.0, 1.0, 1.0, 0.0, 1.0], np.float32)     # the init's 271 K ice
+    mcs._publish_gfs_surface(pool, f, NCOL)
+    np.testing.assert_allclose(f["xice"], fice.astype(np.float32))
+    fice[3] = 0.55                       # the sea-ice step melts the ice
+    mcs._publish_gfs_surface(pool, f, NCOL)
+    assert f["xice"][3] == np.float32(0.55)
+
+
+def test_zero_hour_frame_takes_the_start_sea_ice(tmp_path):
+    netCDF4 = pytest.importorskip("netCDF4")
+    path = tmp_path / "x.gfs_v17.nc"
+    fice = np.array([0.0, 0.0, 0.0, 0.93, 0.0, 0.2])
+    with netCDF4.Dataset(path, "w") as d:
+        d.createDimension("nCells", NCOL)
+        d.createVariable("gfs_slmsk", "f8", ("nCells",))[:] = MASK.astype(float)
+        d.createVariable("gfs_fice", "f8", ("nCells",))[:] = fice
+    f = _fields()
+    f["xice"] = np.array([0.0, 0.0, 1.0, 1.0, 0.0, 1.0], np.float32)
+    mcs._seed_gfs_surface_from_start(str(path), f, NCOL)
+    np.testing.assert_allclose(f["xice"], fice.astype(np.float32))

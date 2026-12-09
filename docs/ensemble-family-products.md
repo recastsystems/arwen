@@ -2,7 +2,10 @@
 
 `gpuwm ensemble-products RUN --out OUT` reads an existing ensemble receipt and
 its retained diagnostics. It launches no forecast. It reduces on the GPU and
-renders through `gpuwm.rustwx` and `rw_wrfbatch`.
+renders through `gpuwm.rustwx` and `rw_wrfbatch`. An `rw_ensbatch` whose
+`rw_wrfbatch` beside it is from another build is refused in the launcher's one
+line (exit 2) before any member is read or any output is written; install or
+build the two together.
 
 `RUN` can name a mass launcher's `ensemble-set.json`, a native
 `ensemble-manifest.json`, or a folder containing one manifest. Select an explicit

@@ -2866,6 +2866,10 @@ _CHECKED_ARTIFACTS = {
     "rw_bathy": "the `surge bathymetry` line",
     "rw_ocean_verify": "the `ocean SST verification` line",
     "rw-wind-table": "the `wind turbine tables` line",
+    # 3.0.10: the opt-in NCEP suite doors (gpuwm.ncep_suite.hiresw, rw_href).
+    "rw_rrfs_upp": "the `NOAA field-set GRIB2 writer` line",
+    "rw_ncep_products": "the `NCEP product-file writer` line",
+    "rw_href": "the `HREF and SREF ensemble products` line",
     "grib1_bridge": "the `bridge ...` lines",
     "gfs_grib2_bridge": "the `bridge ...` lines",
     "hrrr_grib2_bridge": "the `bridge ...` lines",
@@ -4215,6 +4219,11 @@ _CAPABILITY_TOOLS = {
     "rw_tc_vitals": ("TC vitals decoder", "the opt-in vortex initialization (gpuwm.tc)"),
     "rw_tc_rmw_score": ("TC radius-of-maximum-wind score", "TC verification (gpuwm.tc)"),
     "tc-verify": ("TC verification", "matched TC verification (gpuwm.tc)"),
+    # 3.0.10: the opt-in NCEP suite doors bundled with no doctor line
+    # (test_every_bundled_artifact_is_covered_by_a_check failed on them).
+    "rw_rrfs_upp": ("NOAA field-set GRIB2 writer", "the opt-in HiresW products (gpuwm.ncep_suite.hiresw)"),
+    "rw_ncep_products": ("NCEP product-file writer", "the opt-in HiresW products (gpuwm.ncep_suite.hiresw)"),
+    "rw_href": ("HREF and SREF ensemble products", "the opt-in HREF and SREF products (rw_href)"),
 }
 
 

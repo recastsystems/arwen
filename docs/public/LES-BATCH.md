@@ -84,8 +84,18 @@ gpuwm les-batch compare runs/les runs/alone         # byte comparison, member by
 
 Output: `member####/wrfout_d01_<time>` history frames, a final restart
 archive `member####/gpuwmrst_final.npz` and `member####/member-receipt.json`,
-plus `les-batch-manifest.json` for the batch. The last progress line gives the
-batch rate from the run's own clock:
+plus `les-batch-manifest.json` for the batch.
+
+The first history frame is the start state. Its near-ground fields, which no
+surface scheme has written yet, are diagnosed from the start state's own
+columns: `T2` and `TH2` are the temperature and potential temperature
+extrapolated to the ground from the lowest three levels, `Q2` is the lowest
+level's water vapour and `PSFC` the ground pressure. Its `OLR` (full physics)
+is the first radiation call's, which radiates the start state, so the first
+frame is written after the first step. Later frames, the restart and the
+forecast do not change with this.
+
+The last progress line gives the batch rate from the run's own clock:
 
 ```
 les-batch: 32 of 32 members completed; timed stepping ... s wall for ... model s in total: ... model hours per card-hour

@@ -4173,6 +4173,8 @@ def disk_admission_refusal(plan: RunPlan, exp, *, raw: Mapping[str, Any], data,
                            prep_root: Path | None = None,
                            warn: Callable[[str, str, str | None], None] | None = None,
                            hydro_config=None, hydro_args=None,
+                           prepare_only: bool = False,
+                           say: Callable[[str], None] | None = None,
                            ) -> DiskRefusal | None:
     """The refusal for a run its disks cannot hold, or None: the one disk admission.
 
@@ -4203,6 +4205,16 @@ def disk_admission_refusal(plan: RunPlan, exp, *, raw: Mapping[str, Any], data,
     ``warn`` is told ``(message, detail, folder)`` when a windowed
     source's stream may not fit where its certain part does
     (:func:`gpuwm.disk_budget.disk_warning`); such a run is admitted.
+
+    ``prepare_only`` admits a preparation that stops at its seal
+    (``gpuwm go --prepare-only``) on what it writes: the download, the
+    preparation and its frame stream.  The history, checkpoints and
+    pictures are the forecast's, written later by ``gpuwm go
+    --prepared-root`` into its own run folder and priced by that door
+    (:func:`gpuwm.disk_budget.preparation_only`).  ``say`` is then told,
+    once the preparation is admitted, the one line with both shares and
+    the free space (:func:`gpuwm.disk_budget.preparation_disk_line`), so
+    the whole need is seen before the preparation is spent.
     """
 
     from gpuwm import disk_budget
@@ -4233,6 +4245,9 @@ def disk_admission_refusal(plan: RunPlan, exp, *, raw: Mapping[str, Any], data,
                     folders=(str(hydro_root),))
         else:
             projection["preparation_bytes"] = int(projection.get("preparation_bytes") or 0) + hydro_bytes
+    later = None
+    if prepare_only:
+        projection, later = disk_budget.preparation_only(projection)
     if (projection.get("compose_scratch") or {}).get("composes"):
         from gpuwm.ingest.source_coverage import (COMPOSE_SCRATCH_ENV,
                                                   compose_scratch_override_refusal)
@@ -4254,7 +4269,9 @@ def disk_admission_refusal(plan: RunPlan, exp, *, raw: Mapping[str, Any], data,
     run_free = disk_budget.free_bytes(run_dir)
     refusal = disk_budget.disk_refusal(
         projection, run_free, download_free=download_free,
-        scratch_free=scratch_free, scratch_folder=scratch_folder)
+        scratch_free=scratch_free, scratch_folder=scratch_folder,
+        **({} if later is None else {"subject": "this preparation",
+                                     "remedy": disk_budget.PREPARATION_DISK_REMEDY}))
     stream_basis = (f"Frame stream: {projection['compose_scratch']['basis']}.  "
                     if scratch_folder is not None else "")
     if refusal is not None:
@@ -4277,6 +4294,10 @@ def disk_admission_refusal(plan: RunPlan, exp, *, raw: Mapping[str, Any], data,
     if caution is not None and warn is not None:
         warn(caution[0].upper() + caution[1:] + ".", stream_basis.strip(),
              None if scratch_folder is None else str(scratch_folder))
+    if later is not None and say is not None:
+        say(disk_budget.preparation_disk_line(
+            projection, later, run_free, download_free=download_free,
+            scratch_free=scratch_free))
     return None
 
 

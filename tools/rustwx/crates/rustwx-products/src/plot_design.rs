@@ -693,6 +693,7 @@ pub fn operational_fill_scale_for_recipe_in(
                 VerticalSelector::IsobaricHpa(250) => (-70.0, -29.0, 1.0, Some((-40.0, 70.0))),
                 VerticalSelector::IsobaricHpa(300) => (-70.0, -29.0, 1.0, Some((-40.0, 70.0))),
                 VerticalSelector::IsobaricHpa(500) => (-50.0, 6.0, 1.0, Some((-40.0, 70.0))),
+                VerticalSelector::IsobaricHpa(600) => (-45.0, 16.0, 1.0, Some((-40.0, 80.0))),
                 VerticalSelector::IsobaricHpa(700) => (-40.0, 26.0, 1.0, Some((-40.0, 90.0))),
                 VerticalSelector::IsobaricHpa(850) => (-40.0, 40.0, 5.0, Some((-40.0, 110.0))),
                 _ => (-50.0, 50.5, 0.5, Some((-40.0, 120.0))),
@@ -1096,6 +1097,12 @@ pub fn operational_contour_layer_for_values(
             vertical: rustwx_core::VerticalSelector::IsobaricHpa(700),
             ..
         } => operational_height_contour_policy(range_step(100.0, 401.0, 6.0)),
+        // 600 hPa stands near 4,200 m: 330-510 dam covers the polar winter to the tropics.
+        FieldSelector {
+            field: CanonicalField::GeopotentialHeight,
+            vertical: rustwx_core::VerticalSelector::IsobaricHpa(600),
+            ..
+        } => operational_height_contour_policy(range_step(330.0, 511.0, 6.0)),
         FieldSelector {
             field: CanonicalField::GeopotentialHeight,
             vertical: rustwx_core::VerticalSelector::IsobaricHpa(850),

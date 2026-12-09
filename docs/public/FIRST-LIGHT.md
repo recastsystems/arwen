@@ -26,7 +26,7 @@ the shape of the path will not.
   (venvs, data, outputs) reached 7.6 GB, dominated by hourly output
   frames at ~198 MB each.
 - Static geography: the WPS_GEOG tree, staged by `gpuwm fetch-geog`
-  (~1.3 GB one-time download, ~16 GB unpacked; see
+  (~2.7 GB one-time download, ~34 GB unpacked; see
   [DATA.md](DATA.md#static-geography-wps_geog)).
 
 ## 1. Install (measured: a few minutes from clean)
@@ -69,7 +69,7 @@ python -m venv .venv && source .venv/bin/activate
 python -m pip install -e gpuwm-data
 python -m pip install -e '.[gpu-cu12,render]'   # or gpu-cu13
 gpuwm fetch-tables --wif   # optional: the first run stages missing tables and the aerosol climatology
-gpuwm fetch-geog       # WPS_GEOG static tree: ~1.3 GB down, ~16 GB unpacked
+gpuwm fetch-geog       # WPS_GEOG static tree: ~2.7 GB down, ~34 GB unpacked
 for workspace in tools/grib1_bridge tools/rustwx tools/arwen-tui tools/zarr_bridge tools/rw_wps tools/region_global_dealias tools/nextgen_hydrofabric tools/nextgen_forcing tools/nextgen_verify tools/hydro_world tools/hydro_world_params tools/nextgen_reservoir_prepare tools/hydro_world_init tools/ocean_prepare tools/rw-bathy tools/wind-table tools/nextgen_output tools/rw_icechunk tools/cam_tables tools/waves_data tools/dfi-runtime tools/tslist_bridge tools/aerosol_grid tools/storm_merge tools/tc_vitals tools/tc_frames_io tools/tc-verify; do
   (cd "$workspace" && cargo fetch --locked && cargo build --release --locked --offline)
 done
@@ -84,7 +84,7 @@ python -m venv .venv; .\.venv\Scripts\Activate.ps1
 python -m pip install -e gpuwm-data
 python -m pip install -e '.[gpu-cu12,render]'   # or gpu-cu13
 gpuwm fetch-tables --wif   # optional: the first run stages missing tables and the aerosol climatology
-gpuwm fetch-geog       # WPS_GEOG static tree: ~1.3 GB down, ~16 GB unpacked
+gpuwm fetch-geog       # WPS_GEOG static tree: ~2.7 GB down, ~34 GB unpacked
 foreach ($workspace in 'tools\grib1_bridge', 'tools\rustwx', 'tools\arwen-tui', 'tools\zarr_bridge', 'tools\rw_wps', 'tools\region_global_dealias', 'tools\nextgen_hydrofabric', 'tools\nextgen_forcing', 'tools\nextgen_verify', 'tools\hydro_world', 'tools\hydro_world_params', 'tools\nextgen_reservoir_prepare', 'tools\hydro_world_init', 'tools\ocean_prepare', 'tools\rw-bathy', 'tools\wind-table', 'tools\nextgen_output', 'tools\rw_icechunk', 'tools\cam_tables', 'tools\waves_data', 'tools\dfi-runtime', 'tools\tslist_bridge', 'tools\aerosol_grid', 'tools\storm_merge', 'tools\tc_vitals', 'tools\tc_frames_io', 'tools\tc-verify') {
   Push-Location $workspace; cargo fetch --locked; cargo build --release --locked --offline; Pop-Location
 }
@@ -479,7 +479,7 @@ ensemble/probabilistic families): reflectivity composite and 1 km,
 the 2 m temperature/dewpoint/RH families with 10 m wind variants,
 MSLP + winds, PWAT, cloud cover, the 200/250/300/500/700/850 mb chart
 families (height/temperature/dewpoint/RH/absolute vorticity with
-winds), SB/ML/MU CAPE and CIN, SRH, bulk shear, STP, the heavy ECAPE
+winds) and the 600 mb temperature/height/winds map, SB/ML/MU CAPE and CIN, SRH, bulk shear, STP, the heavy ECAPE
 family (`--heavy`), and multi-hour windowed accumulations (run-total
 QPF, wind/UH maxima, ...) on whole-hour multi-frame runs.  Whatever
 your output fields prove out renders -- measured on the committed

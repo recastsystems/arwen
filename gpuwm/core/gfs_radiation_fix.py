@@ -20,6 +20,8 @@ from pathlib import Path
 from urllib.parse import urlparse
 from urllib.request import url2pathname
 
+from gpuwm.filesystem_paths import replace_file_with_retry
+
 GFS_RADIATION_MANIFEST_SCHEMA = "gpuwm-gfs-v17-radiation-fix-v1"
 GFS_RADIATION_OPTICS_FILES = (
     "optics_BC.dat", "optics_DU.dat", "optics_OC.dat", "optics_SS.dat", "optics_SU.dat",
@@ -275,8 +277,10 @@ def _publish_verified(target: Path, write, runtime_name: str, *, verify: bool, e
         write(partial)
         if verify and not _skip_verify():
             verify_fix_file(partial, runtime_name, env_var=env_var)
-        from gpuwm.filesystem_paths import replace_file_with_retry
-        replace_file_with_retry(partial, target)   # Windows: a second writer's replace no longer raises PermissionError
+        # Not a bare os.replace: on Windows the second of two writers publishing at once was refused with
+        # PermissionError 13 (public ci 48102746724, cpu windows-2025); the helper renames with POSIX semantics and
+        # backs off, and both writers hold the same checked bytes.
+        replace_file_with_retry(partial, target)
     except BaseException:
         partial.unlink(missing_ok=True)
         raise

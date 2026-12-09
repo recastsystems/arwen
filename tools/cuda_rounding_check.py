@@ -959,6 +959,15 @@ def public_inventory(data: dict) -> dict:
             for key, value in data.items()}
 
 
+def _nvrtc_version() -> list[int] | None:
+    """Installed NVRTC major/minor version without opening a CUDA device."""
+    try:
+        from cupy.cuda import nvrtc
+        return list(nvrtc.getVersion())
+    except Exception:
+        return None
+
+
 def _compare_job(payload):
     unit, arches, options = payload
     return compare_unit(unit, arches, **options)
@@ -1019,8 +1028,10 @@ def main(argv=None) -> int:
             units = [unit for unit in units if any(pattern in unit.key for pattern in args.unit)]
             if not units:
                 raise ValueError("requested unit filter matched no source")
+        current_nvrtc = _nvrtc_version()
         data = {"inventory": public_inventory(source_inventory), "units": [],
                 "architectures": args.arch or list(DEFAULT_ARCHITECTURES),
+                "nvrtc_version": current_nvrtc,
                 "interpretation": "Compiler signatures are diagnostics; equal signatures do not prove word identity."}
         options = {"keep_ptx": args.keep_ptx, "nvrtc_library": args.nvrtc_library,
                    "nvdisasm": args.nvdisasm, "native_only": args.native_only,
@@ -1030,20 +1041,29 @@ def main(argv=None) -> int:
             previous = json.loads(args.reuse_audit.read_text(encoding="utf-8"))
             if previous["architectures"] != data["architectures"]:
                 raise ValueError("reused compiler receipts must have the same target sequence")
-            for row in previous["units"]:
-                if row["errors"] or row["native_errors"]:
-                    continue
-                reused[row["unit"]] = row
+            previous_nvrtc = previous.get("nvrtc_version")
+            nvrtc_matches = (
+                previous_nvrtc is None
+                or current_nvrtc is None
+                or list(previous_nvrtc) == list(current_nvrtc)
+            )
+            if nvrtc_matches:
+                for row in previous["units"]:
+                    if row["errors"] or row["native_errors"]:
+                        continue
+                    reused[row["unit"]] = row
 
-        def record(row):
+        def record(row, *, persist: bool = True):
             data["units"].append(row)
             comparison = row["native_differences"] if args.native_only else row["differences"]
             counts = {arch: len(sites) for arch, sites in comparison.items()}
             print(f"{row['unit']}: {row['status']} {counts}", flush=True)
-            # A detached interrupted sweep retains every completed receipt.
-            args.json.write_text(json.dumps(data, indent=1) + "\n", encoding="utf-8")
+            if persist:
+                # A detached interrupted sweep retains every completed receipt.
+                args.json.write_text(json.dumps(data, indent=1) + "\n", encoding="utf-8")
 
         pending_units = []
+        reused_count = 0
         for unit in units:
             row = reused.get(unit.key)
             if (row is not None
@@ -1053,9 +1073,12 @@ def main(argv=None) -> int:
                     and (not args.nvdisasm or all("sass_sha256" in row["compiled"].get(str(arch), {})
                                                  for arch in data["architectures"]))):
                 row = dict(row, receipt_reused=True)
-                record(row)
+                record(row, persist=False)
+                reused_count += 1
             else:
                 pending_units.append(unit)
+        if reused_count:
+            args.json.write_text(json.dumps(data, indent=1) + "\n", encoding="utf-8")
         if args.workers == 1:
             for unit in pending_units:
                 record(compare_unit(unit, data["architectures"], **options))

@@ -1379,6 +1379,7 @@ tests/test_ad_regional_proven.py
 tests/test_ad_torch_front.py
 tests/test_ad_regional_held.py
 tests/test_ad_regional_les.py
+tests/test_ad_regional_fd_processes.py
 tests/test_no_forecast_gate.py
 tests/test_ntiedtke_aliasing_audit.py
 tests/test_ntiedtke_call_order_vs_source.py
@@ -3592,3 +3593,27 @@ tests/test_ad_tempo_twin_build_arch.py
 # TempoPhase2 ad_mode: "full" (the default) unchanged, "damped" and "passthrough" opt-in through the constructor
 # keyword, each with its exact transpose (prevents a mode that changes the default derivative).
 tests/test_tempo_phase2_ad_mode.py
+# fetch-geog --help states each selection size from the fetch table, and the user pages quote the same table (prevents the
+# help stating the part --datasets wrf leaves out, 5.4 GiB, where the fetch stages 27.7 GB).
+tests/test_fetch_geog_help_sizes.py
+# The restored default path (GPUWM_FAST_DEFAULTS=0) is stated as every history variable word-identical in README and
+# docs/regional-fast.md, the 3.0.13 CHANGELOG form (prevents a byte-identical claim the files do not meet: GPUWM_VERSION differs).
+tests/test_fast_defaults_restore_wording.py
+# gpuwm bench report: the benchmark statistic from a run's own progress.jsonl, held against the campaign parser's
+# arithmetic, and go's closing lines in launch.log (prevents a report that disagrees with the published method).
+tests/test_bench_report.py
+# The mp=28 restart identity under thompson_version = "wrf_39_noaa" binds the fork tables it reads (prevents a
+# fresh install stopping the first forecast on the v4.6.1 tables it never loads).
+tests/test_thompson_fork_restart_identity.py
+# gpuwm domain --grid NXxNY: the stated root equals the hand edit it replaces, its forcing area is the stated
+# grid's, and the four refusals (prevents a stated grid the wizard's other figures do not describe).
+tests/test_domain_wizard_grid.py
+# gpuwm check --prepared-root binds a go --prepare-only run folder as gpuwm go --prepared-root does (prevents check
+# refusing, as "differs from the portable source manifest", a bundle go runs), and prices the verified bundle.
+tests/test_check_prepared_bem_price.py
+# go's own disk admission before its folder claim and fetch; --prepare-only is admitted on its download and
+# preparation and says the forecast's share (prevents a preparation refused for history and pictures it never writes).
+tests/test_go_disk_admission.py
+# gpuwm les-batch's first history frame waits one step for the first radiation call's OLR and is otherwise the
+# start state's frame (prevents a first frame of zeros in T2, TH2, Q2 and OLR).
+tests/test_les_batch_first_frame.py

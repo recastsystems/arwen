@@ -242,6 +242,71 @@ def test_stage1_runner_hands_a_long_list_to_pytest_by_folder(tmp_path, monkeypat
     assert kwargs["env"][stage1_select.ROOT_VARIABLE] == str(root.resolve())
 
 
+def _serial_root(tmp_path, known=()):
+    root = _stage1_root(tmp_path, "tests/test_light.py\ntests/test_heavy.py\n")
+    for name in ("tests/test_light.py", "tests/test_heavy.py"):
+        (root / name).write_text("def test_x(): pass\n", encoding="utf-8")
+    (root / run_stage1.SERIAL_WINDOWS).write_text(
+        "# heavy\ntests/test_heavy.py # a pool sized to the machine\n", encoding="utf-8")
+    (root / run_stage1.KNOWN_WINDOWS).write_text("".join(row + "\n" for row in known), encoding="utf-8")
+    return root
+
+
+def test_windows_runs_the_serial_files_after_the_parallel_pass_with_no_workers(tmp_path, monkeypatch):
+    """THE BREAKAGE THIS PREVENTS: on the hosted windows-2025 runner (16 GB, no overcommit) the census and
+    composition pricing pools ran beside three xdist siblings and ran out of memory (public ci 48102746724:
+    ArrayMemoryError 496 MiB, BrokenProcessPool, 6 errors). They now run after the parallel pass, alone; none
+    of their tests is dropped."""
+    root = _serial_root(tmp_path, ["tests/test_light.py::test_x | light known",
+                                   "tests/test_heavy.py::test_x | heavy known"])
+    monkeypatch.setattr(run_stage1, "publication_files", lambda root: [])
+    calls = []
+
+    def call(command, **kwargs):
+        known = kwargs["env"].get(stage1_select.KNOWN_VARIABLE)
+        calls.append((command, pathlib.Path(known).read_text(encoding="utf-8") if known else None))
+        return 0
+
+    monkeypatch.setattr(run_stage1.subprocess, "call", call)
+    arguments = ["-q", "-n", "4", "--dist", "loadfile", "--junitxml=out/stage1.xml", "-m", "not gpu"]
+    assert run_stage1.main(["--root", str(root), "--platform", "windows", "--minimum", "1",
+                            "--", *arguments]) == 0
+    (parallel, parallel_known), (serial, serial_known) = calls
+    assert "tests/test_heavy.py" not in parallel and "tests/test_light.py" in parallel
+    assert parallel[parallel.index("-n") + 1] == "4" and parallel_known == "tests/test_light.py::test_x | light known\n"
+    assert serial == [sys.executable, "-m", "pytest", "-p", stage1_select.PLUGIN, "-q",
+                      "--junitxml=out/stage1-serial.xml", "-m", "not gpu", "tests/test_heavy.py"]
+    assert serial_known == "tests/test_heavy.py::test_x | heavy known\n"
+
+
+def test_linux_keeps_the_serial_files_in_its_parallel_pass(tmp_path, monkeypatch):
+    root = _serial_root(tmp_path)
+    monkeypatch.setattr(run_stage1, "publication_files", lambda root: [])
+    calls = []
+    monkeypatch.setattr(run_stage1.subprocess, "call", lambda command, **kwargs: calls.append(command) or 0)
+    assert run_stage1.main(["--root", str(root), "--minimum", "1", "--", "-n", "2"]) == 0
+    (command,) = calls
+    assert "tests/test_heavy.py" in command and "tests/test_light.py" in command
+
+
+def test_a_failed_parallel_pass_still_runs_the_serial_files_and_fails_the_leg(tmp_path, monkeypatch):
+    root = _serial_root(tmp_path)
+    monkeypatch.setattr(run_stage1, "publication_files", lambda root: [])
+    codes = iter([1, 0])
+    calls = []
+    monkeypatch.setattr(run_stage1.subprocess, "call",
+                        lambda command, **kwargs: calls.append(command) or next(codes))
+    assert run_stage1.main(["--root", str(root), "--platform", "windows", "--minimum", "1"]) == 1
+    assert len(calls) == 2 and calls[1][-1] == "tests/test_heavy.py"
+    assert "-p" not in calls[1]  # no known failure of its own: the selection plugin is not loaded
+
+
+def test_the_shipped_serial_list_names_selected_windows_files_with_reasons():
+    serial = run_stage1.serial_files(ROOT)
+    assert serial and all(serial.values())
+    assert set(serial) <= set(run_stage1.selected_files(ROOT, platform="windows"))
+
+
 def _select_tree(tmp_path, listed):
     (tmp_path / "tests").mkdir()
     for index in range(4):

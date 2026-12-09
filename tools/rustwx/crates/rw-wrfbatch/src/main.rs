@@ -78,7 +78,9 @@ use wrf_process::{WrfProcessMessage, WrfProcessOptions, spawn_process_paths};
 /// `wrf`, whose only registered fetch source is GDEX -- a label this lane
 /// never fetched from.  `--source-label` renames it for stock-WRF files,
 /// which ArWen did not produce and must not claim.
-const DEFAULT_SOURCE_LABEL: &str = concat!("WOOF ", env!("GPUWM_ENGINE_VERSION"));
+fn default_source_label() -> String {
+    cli_contracts::default_source_label()
+}
 
 /// The exact `--abi` line `gpuwm.rustwx.RENDERER_ABI_MARKER` pins.
 ///
@@ -853,7 +855,7 @@ fn parse_args_from(raw: impl IntoIterator<Item = String>) -> Result<Invocation, 
     let mut save_import: Option<PathBuf> = None;
     let mut from_import: Option<PathBuf> = None;
     let mut streamlines: Option<bool> = None;
-    let mut source_label = DEFAULT_SOURCE_LABEL.to_string();
+    let mut source_label = default_source_label();
     let mut overlays_path: Option<PathBuf> = None;
     let mut annotate_path: Option<PathBuf> = None;
     let mut theme_spec: Option<String> = None;
@@ -3571,7 +3573,7 @@ mod tests {
             keep_planes: Vec::new(),
             list_products: false,
             streamlines: None,
-            source_label: DEFAULT_SOURCE_LABEL.to_string(),
+            source_label: default_source_label(),
             overlays: None,
             annotations: None,
             theme: None,

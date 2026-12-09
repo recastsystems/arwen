@@ -30,6 +30,14 @@ else
   echo "provision: REFUSED: $_gpu_leg_data/ad-regional-real lacks storm48 or storm48calm (test_ad_regional_gpu reads them)"
   return 1
 fi
+if [ "${GPUWM_SKIP_NATIVE_ABI_PREFLIGHT:-0}" != "1" ]; then
+  python -m tools.battery.native_abi_preflight --tree "$PWD" --check-env --require-nonempty || {
+    echo "provision: REFUSED: staged native ELF artifacts failed ABI preflight on this image"
+    return 1
+  }
+else
+  echo "provision: native ABI preflight SKIPPED by GPUWM_SKIP_NATIVE_ABI_PREFLIGHT=1; the natives this leg loads are unchecked"
+fi
 echo "provision: GPU leg tables staged and test inputs exported from $_gpu_leg_data"
 unset -f _gpu_leg_stage
 unset _gpu_leg_data

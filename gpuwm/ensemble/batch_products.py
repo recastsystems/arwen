@@ -1243,20 +1243,74 @@ def _member_stamp_metadata(products):
     metadata = getattr(products, "member_metadata", None)
     if not metadata or len(metadata) != count:
         return None, None
+    from gpuwm.ensemble.lineage import READABLE_SCHEMAS
+    records = [_provenance_record(row, READABLE_SCHEMAS) for row in metadata]
+    days = {_cycle_text(record)[:10] for record in records if record and _cycle_text(record)}
     labels, families = [], []
-    for row in metadata:
+    for row, record in zip(metadata, records):
         if not isinstance(row, dict):
             labels.append("")
             families.append("")
             continue
         prov = row.get("provenance") if isinstance(row.get("provenance"), dict) else {}
+        # A provenance record's own "label" is its canonical JSON identity, not a title.
         label = next((str(row[k]).strip() for k in ("label", "member_label", "key", "member_tag", "run_id")
-                      if isinstance(row.get(k), str) and row.get(k).strip()), "")
-        family = next((str(val).strip() for val in (
-            prov.get("parent_family"), row.get("parent_family"), row.get("family"), prov.get("family"))
-            if isinstance(val, str) and val.strip()), "")
+                      if isinstance(row.get(k), str) and row.get(k).strip()
+                      and not row.get(k).lstrip().startswith("{")), "")
+        if not label and record is not None:
+            label, family = _provenance_stamp_words(row, record, several_days=len(days) > 1)
+        else:
+            family = next((str(val).strip() for val in (
+                prov.get("parent_family"), row.get("parent_family"), row.get("family"), prov.get("family"))
+                if isinstance(val, str) and val.strip()), "")
         labels.append(label)
         families.append(family)
     if any(labels) or any(families):
         return labels, families
     return None, None
+
+
+def _provenance_record(row, schemas):
+    """The member provenance record a metadata row carries (merged into the row or under "provenance")."""
+    if not isinstance(row, dict):
+        return None
+    if row.get("schema") in schemas:
+        return row
+    prov = row.get("provenance")
+    return prov if isinstance(prov, dict) and prov.get("schema") in schemas else None
+
+
+def _cycle_text(record):
+    """``YYYY-MM-DDTHH`` of a record's cycle (written as ``...T12``, ``... 12:00:00`` or ISO), else ''."""
+    text = str(record.get("cycle") or "").strip()
+    if len(text) >= 13 and text[4] == "-" and text[7] == "-" and text[10] in "T " and text[11:13].isdigit():
+        return text[:10] + "T" + text[11:13]
+    return ""
+
+
+def _provenance_stamp_words(row, record, *, several_days=False):
+    """(title label, subtitle recipe) of one postage stamp from the member's provenance record.
+
+    The title names the member as the run names it (``m03``); the subtitle carries its short recipe:
+    source and source member, the cycle it started from (``12Z``, or ``07/18Z`` when the members start
+    on more than one day), the physics arm when it is not the base, and a perturbation.
+    Breakage it prevents: the stamp title was the record's canonical JSON label, the whole provenance."""
+    member = row.get("member_id", record.get("member"))
+    label = f"m{member:02d}" if isinstance(member, int) and not isinstance(member, bool) else ""
+    words = []
+    source = str(record.get("source") or "").strip()
+    if source:
+        source_member = record.get("source_member")
+        words.append(source if source_member in (None, "") else f"{source} {source_member}")
+    cycle = _cycle_text(record)
+    if cycle:
+        words.append(f"{cycle[8:10]}/{cycle[11:13]}Z" if several_days else f"{cycle[11:13]}Z")
+    arm = str(record.get("physics_arm") or "").strip()
+    if arm and arm != "base":
+        words.append(arm)
+    perturbation = record.get("perturbation")
+    if isinstance(perturbation, dict) and perturbation.get("kind"):
+        amplitude = perturbation.get("amplitude_m_s")
+        words.append(f"wind {amplitude:g} m/s" if perturbation["kind"] == "uniform-wind"
+                     and isinstance(amplitude, (int, float)) else str(perturbation["kind"]))
+    return label, " ".join(words)

@@ -20,6 +20,9 @@ exclusions. [WRF comparison](https://github.com/recastsystems/arwen/blob/v3.0.14
   `GPUWM_GFS_V17_ANALYTICAL_AD=1` is set; its binary64 twin runs on cards of compute capability 8.6 and 8.9, and
   its binary32 twin passes its dot tests on compute capability 12.x under CUDA 12's compiler. Forecasts are
   unchanged by these three.
+- New: `gpuwm bench report RUN` prints a finished run's seconds per forecast hour and its own timings, and
+  `gpuwm domain --grid NXxNY` writes a root of a stated size; the speed benchmark recipe gives every row its
+  commands. [Benchmark recipe](https://github.com/recastsystems/arwen/blob/v3.0.14/docs/benchmarks.md)
   [Changes in 3.0.14](https://github.com/recastsystems/arwen/blob/v3.0.14/CHANGELOG.md)
 
 ## New in 3.0.13
@@ -212,6 +215,7 @@ With the `gfs_v17` suite at 60 km, the 24-hour binary64 forecast from 21 May 202
 - Forcing, nests and physics. [Configuration](https://github.com/recastsystems/arwen/blob/v3.0.14/docs/public/CONFIGURATION.md) · [Sources](https://github.com/recastsystems/arwen/blob/v3.0.14/docs/public/SOURCES.md) · [Physics](https://github.com/recastsystems/arwen/blob/v3.0.14/docs/public/PHYSICS.md) · [Smoke and air quality](https://github.com/recastsystems/arwen/blob/v3.0.14/docs/public/SMOKE-AND-AIR-QUALITY.md)
 - WRF inputs, forecast restarts and multi-GPU runs. [Pipeline stages](https://github.com/recastsystems/arwen/blob/v3.0.14/docs/public/PIPELINE-STAGES.md) · [WRF inputs](https://github.com/recastsystems/arwen/blob/v3.0.14/docs/public/WRF-INPUTS.md) · [Multi-GPU guide](https://github.com/recastsystems/arwen/blob/v3.0.14/docs/public/MULTIGPU.md)
 - Sensitivity to the starting state. [Adjoints and their checks](https://github.com/recastsystems/arwen/blob/v3.0.14/docs/adjoint.md) · [PyTorch interface](https://github.com/recastsystems/arwen/blob/v3.0.14/docs/ad-torch.md)
+- Speed benchmarks: case, commands and statistic of each row. [Benchmark recipe](https://github.com/recastsystems/arwen/blob/v3.0.14/docs/benchmarks.md)
 - Commands, output fields and products. [CLI manual](https://github.com/recastsystems/arwen/blob/v3.0.14/docs/public/CLI-USER-MANUAL.md) · [Output variables](https://github.com/recastsystems/arwen/blob/v3.0.14/docs/public/OUTPUT-VARIABLES.md) · [GRIB2 export](https://github.com/recastsystems/arwen/blob/v3.0.14/docs/grib2-export.md)
 
 Sub-kilometer storm diagnostics are not resolved tornado dynamics;

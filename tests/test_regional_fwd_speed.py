@@ -522,7 +522,9 @@ def test_noahmp_frame_provenance_tracks_active_fast_libm_and_does_not_freeze_off
     """Frame pricing reflects the identities of the source that is compiled.
 
     3.0.9 read the ordinary identities under GPUWM_REGIONAL_FAST_LIBM=1 and called the
-    fast-compiled units measured."""
+    fast-compiled units measured.  3.0.12 to 3.0.13 priced them at the assumed bound,
+    17.08 GiB of reserve for a 200 x 160 x 49 domain; since 3.0.14 they are priced from
+    the fast-libm rows, which no ordinary row stands in for."""
     from types import SimpleNamespace
     from gpuwm import numerics
     from gpuwm.core import noahmp_frame_provenance as prov
@@ -542,8 +544,13 @@ def test_noahmp_frame_provenance_tracks_active_fast_libm_and_does_not_freeze_off
     assert ids_on != ids_off
     assert prov.unit_identities(fast_libm=False) == ids_off
     basis_on = prov.frame_basis_for_profile(prof)
+    from gpuwm.core import kernel_frame_recordings as kfr
+    # The ordinary row's platform has no fast-libm row: the ceiling over the fast rows.
     assert basis_on.measured is False
-    assert basis_on.assumed_bound is True
+    assert basis_on.assumed_bound is False
+    assert basis_on.fast_libm is True
+    assert basis_on.ceiling_over == kfr.NOAHMP_FAST_LIBM_COMPOSED_FRAME_RECORDINGS
+    assert all(row not in basis_on.ceiling_over for row in usable_off)
 
 
 def test_measure_live_reads_ordinary_identities_with_fast_libm_on(monkeypatch):

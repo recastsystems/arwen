@@ -83,8 +83,10 @@ BANNER_ENV = "GPUWM_PROVENANCE_BANNER"
 #: disagreement below; ``doctor`` reports it as a check; ``report``
 #: packages it for someone else to read; ``update`` prints the command
 #: that fixes it.  A gate that refuses its own diagnostic is a trap.
+#: ``bench`` reads a finished run's own receipts, the version that ran
+#: included, and executes nothing of this install.
 DIAGNOSTIC_COMMANDS = frozenset({
-    "version", "doctor", "report", "update", "cases"})
+    "version", "doctor", "report", "update", "cases", "bench"})
 
 #: The schema of :func:`receipt_block`.  Versioned because receipts
 #: embed it, exactly like ``gpuwm-provenance-v1`` inside it.

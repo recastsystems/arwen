@@ -113,6 +113,25 @@ Takes no options of its own.
 | `--kind {ollama,lm-studio,llama-server,other}` | _(the parser declares no help text for this option)_ |
 | `--model` | the model's name on that server |
 
+## `gpuwm bench`
+
+| option | what it does |
+|---|---|
+| `--explain` | print the full reasoning, alternate routes and per-item evidence behind this command's output, instead of the default one-line-per-item summary |
+
+## `gpuwm bench report`
+
+| argument | what it does |
+|---|---|
+| `RUN_DIR` | the run's --outdir |
+
+| option | what it does |
+|---|---|
+| `--dt SECONDS` | model time step, when the run records none |
+| `--hours A-B` | time forecast hours A to B (e.g. 2-48) instead of the middle-to-last statistic |
+| `--json` | print the result and its inputs as JSON |
+| `--log FILE` | the `gpuwm go` output captured to a file, for launch to done (default: the run's own launch.log) |
+
 ## `gpuwm branch`
 
 | argument | what it does |
@@ -334,11 +353,11 @@ Takes no options of its own.
 | `--json` | machine-readable report |
 | `--met-em DIR` | price a WPS metgrid directory (met_em.d0*.nc and the producing namelist.input), the input of `gpuwm run --met-em`, in place of CONFIG. Reads no WPS_GEOG: the met_em files carry the static fields |
 | `--no-host-memory-gate` | report the HOST RAM of the forcing decode, the CPU preparation and a streamed forecast but do not refuse on it. The counterpart of `gpuwm go --no-memory-gate` for the other budget: MemAvailable is a reading of this second, and a busy box can be momentarily short of RAM a run would have had |
-| `--prepared-root DIR` | verify prepared forecast inputs and price their land cover and retained boundary tables; bind a finished bundle or its live prepared head |
+| `--prepared-root DIR` | verify prepared forecast inputs and price their land cover and retained boundary tables; bind a finished bundle or its live prepared head; a gpuwm go run folder's prepared/ binds the configuration that folder ran, as gpuwm go --prepared-root does |
 | `--rail-mib MIB` | whole-machine device residency ceiling: the budget is additionally capped at RAIL minus what every other process on the card already holds (read from NVML before this process touches CUDA). A property of the host, so there is no default |
 | `--reserve-gib GIB` | override the calibrated reserve policy with a flat reserve |
 | `--vram-gib GIB` | physical VRAM total of the card being sized for. A CEILING on the free figure, never a source of one: a declared --budget-gib plus the reserve can otherwise synthesise more free VRAM than the card physically has |
-| `--wps-namelist FILE` | WPS namelist bound by a single-domain prepared bundle (otherwise the config's sibling namelist) |
+| `--wps-namelist FILE` | WPS namelist bound by a single-domain prepared bundle (otherwise the go run folder's own namelist, else the config's sibling namelist) |
 
 ## `gpuwm companion-domains`
 
@@ -522,6 +541,7 @@ Takes no options of its own.
 | `--forcing GRIB` | era5: explicit forcing GRIB path(s) already on disk (default <data-dir>/era5-combined.grib) |
 | `--forecast-start-hour K` | initialize the run from the cycle's f{K} FORECAST lead instead of its analysis, so start_time = cycle + K h and the boundaries come from f{K+i}. This is how a window deep in a forecast (say f174..f240) is reached without integrating from f000. Every source whose registry row publishes forecast leads takes it; a row that declares none refuses it by name. The initial condition is then itself a K-hour forecast, and every receipt says so |
 | `--geog-root DIR` | staged WPS_GEOG tree, saved for every source (default ${GPUWM_CASE_DATA_ROOT}/WPS_GEOG) |
+| `--grid NXxNY` | root grid in cells, west-east x south-north (e.g. 500x500), written exactly instead of the size the fit chooses around --point; the forcing area and the memory check of the written file follow this grid, and the projection, suite and time step are the wizard's own. One domain only: give --root-dx KM and no --chain |
 | `--hardware-json` | selected target hardware snapshot with measured GPU capacity, available memory and device profile; no local GPU probe |
 | `--history-interval SECONDS` | how often the ROOT domain writes a wrfout, in seconds (default 3600). Must be a whole number of seconds and a whole number of that domain's time steps -- the loader checks both against the exact rational dt and refuses the emitted file otherwise, before it is written |
 | `--hours N` | forecast length (run_seconds = N*3600) |
@@ -814,7 +834,7 @@ Takes no options of its own.
 | `--output-config TOML` | Read [output] formats and icechunk_store from TOML; CLI values override it |
 | `--output-format FORMATS` | Output-format table rows, comma separated (default netcdf); netcdf,icechunk adds atomic native Zarr v3 history |
 | `--physics-arms {fill,all,off}` | _(the parser declares no help text for this option)_ |
-| `--prepare-only` | fetch and stream prepared inputs without starting a forecast |
+| `--prepare-only` | fetch and stream prepared inputs without starting a forecast; its disk check admits the download and the preparation, and says beside them what the forecast from them will write |
 | `--prepared-root DIR` | run this existing prepared bundle without fetch or preparation; add --restart to continue its checkpoint |
 | `--products LIST` | which products the render stage draws: a comma-separated list of catalog slugs, 'all' (the default -- the renderer's whole catalog), or 'none' to stop after the forecast. The same spelling `gpuwm render --products` takes |
 | `--publish-cmd COMMAND` | optional delivery command; manifest JSON on stdin, no shell (default: off) |
@@ -1026,9 +1046,9 @@ Takes no options of its own.
 | option | what it does |
 |---|---|
 | `--allow-upstream-drift` | legacy spelling; refused by the native production route because unpinned geography changes prepared fields under the same dataset version |
-| `--bundle` | fetch NCAR's single geog_high_res_mandatory.tar.gz (2.6 GiB) instead of the per-dataset tarballs and extract the requested datasets from it (fallback; NCAR only) |
+| `--bundle` | fetch NCAR's single geog_high_res_mandatory.tar.gz (2.8 GB) instead of the per-dataset tarballs and extract the requested datasets from it (fallback; NCAR only) |
 | `--config FILE` | resolve only the geography this experiment's domains read; includes selected published static sources. An ArWen Global experiment works too, by path or, with gpuwm-global installed, by its shipped name |
-| `--datasets default\|all\|CONSUMER\|NAME,NAME` | which datasets to stage (default keeps the WRF and mesh set; chem-dust opts into the three upstream dust datasets; all selects every pin). A consumer name stands for one door's whole set: 'wrf' is the 8 the WRF static builder opens, 'mesh' is what gpuwm mesh needs for the static half of its pair. Use '--datasets wrf' to stage only those 8 and skip the rest of the default set, about 5.4 GiB unpacked (--list prints both totals) |
+| `--datasets default\|all\|CONSUMER\|NAME,NAME` | which datasets to stage (default keeps the WRF and mesh set; chem-dust opts into the three upstream dust datasets; all selects every pin). A consumer name stands for one door's whole set: 'wrf' is the 8 the WRF static builder opens, 'mesh' is what gpuwm mesh needs for the static half of its pair. Use '--datasets wrf' to stage only those 8 (~2.6 GB compressed, ~28 GB unpacked) and leave out the other 8 of the default set (~0.1 GB compressed, ~6 GB unpacked); --list prints the plan's own total for any selection |
 | `--explain` | print the full reasoning, alternate routes and per-item evidence behind this command's output, instead of the default one-line-per-item summary |
 | `--keep-archives` | keep the verified tarballs under <root>/.fetch-geog after extraction (default: remove each one after its datasets validate) |
 | `--list` | print the dataset/size/source table and per-dataset staged state, then exit without touching the network (--explain does the same and adds which door needs each dataset and its URL) |
@@ -1168,7 +1188,7 @@ Takes no options of its own.
 | `--output-config TOML` | Read [output] formats and icechunk_store from TOML; CLI values override it |
 | `--output-format FORMATS` | Output-format table rows, comma separated (default netcdf); netcdf,icechunk adds atomic native Zarr v3 history |
 | `--physics-arms {fill,all,off}` | _(the parser declares no help text for this option)_ |
-| `--prepare-only` | fetch and stream prepared inputs without starting a forecast |
+| `--prepare-only` | fetch and stream prepared inputs without starting a forecast; its disk check admits the download and the preparation, and says beside them what the forecast from them will write |
 | `--prepared-root DIR` | run this existing prepared bundle without fetch or preparation; add --restart to continue its checkpoint |
 | `--products LIST` | which products the render stage draws: a comma-separated list of catalog slugs, 'all' (the default -- the renderer's whole catalog), or 'none' to stop after the forecast. The same spelling `gpuwm render --products` takes |
 | `--publish-cmd COMMAND` | optional delivery command; manifest JSON on stdin, no shell (default: off) |

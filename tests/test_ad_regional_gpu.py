@@ -20,6 +20,8 @@ import subprocess
 import sys
 import textwrap
 
+import pytest
+
 from conftest import requires_gpu
 
 
@@ -34,8 +36,10 @@ def _door(tmp_path, *args, verdict_must_pass=True, env=None):
     print(proc.stdout[-6000:])
     out = os.environ.get("GPUWM_AD_REGIONAL_RECEIPT")
     if out and receipt.exists():
-        with open(out, "w", encoding="utf-8") as fh:
+        tmp_out = f"{out}.{os.getpid()}.tmp"
+        with open(tmp_out, "w", encoding="utf-8", newline="\n") as fh:
             fh.write(receipt.read_text(encoding="utf-8"))
+        os.replace(tmp_out, out)
     if verdict_must_pass:
         assert proc.returncode == 0, proc.stdout[-4000:] + proc.stderr[-4000:]
     else:   # exit 1 is the verdict (it reads G3 too); anything else is a crash
@@ -279,8 +283,29 @@ def test_a_window_holding_radiation_is_refused_by_name():
     assert proc.stderr.count("holds that heating from its step 2") == 1, proc.stderr[-4000:]
 
 
+@pytest.fixture(scope="module")
+def real_cases_root(tmp_path_factory):
+    """The real cases' WRF-input folder, found or made once for both cases."""
+    return _real_cases_root(tmp_path_factory.mktemp("ad-real"))
+
+
+# One test per case, each under its own bound.  THE BREAKAGE THIS PREVENTS: both cases ran in one test under
+# the GPU leg's single 1,500 s pytest bound; on a loaded host the pair passed its own verdict (1,236 s) and
+# then ran past the bound, so the leg went red on a test that had passed.  Each bound is twice the slowest
+# wall time measured for the case (_REAL_CASE_SECONDS): storm48-real 1,288 s from an empty kernel cache with one
+# reference process per G3 stage (RTX PRO 6000, 24 cores, 8 Dec 2026); storm48calm-real 430 s there with four
+# processes and its kernels compiled, its cold time unmeasured, so it takes storm48-real's.
+_REAL_CASE_SECONDS = {"storm48-real": 1290, "storm48calm-real": 1290}
+
+
 @requires_gpu
-def test_regional_gates_real_domain_one_step(tmp_path, monkeypatch):
+@pytest.mark.parametrize("case,need", [
+    pytest.param("storm48-real", 0, id="storm48-real",
+                 marks=pytest.mark.timeout(2 * _REAL_CASE_SECONDS["storm48-real"])),
+    pytest.param("storm48calm-real", 2, id="storm48calm-real",
+                 marks=pytest.mark.timeout(2 * _REAL_CASE_SECONDS["storm48calm-real"])),
+])
+def test_regional_gates_real_domain_one_step(case, need, real_cases_root, tmp_path, monkeypatch):
     """The release rule on real 3 km states: storm48-real (the most convective mixed 48 x 48 x 49 window of
     the HRRR-started Iowa storm case) and storm48calm-real (its calmest window), Lambert, through the
     WRF-input door, after 1 h of the engine's own spin-up.
@@ -291,14 +316,13 @@ def test_regional_gates_real_domain_one_step(tmp_path, monkeypatch):
     calm box the dynamics must be judged, not only not failed.
     """
     import cupy  # noqa: F401  (device-bound: conftest's detector reads this import)
-    monkeypatch.setenv("GPUWM_AD_REAL_CASES", _real_cases_root(tmp_path))
-    for case, need in (("storm48-real", 0), ("storm48calm-real", 2)):
-        (tmp_path / case).mkdir()
-        r = _door(tmp_path / case, case, "--steps", "1", "--directions", "white-all,white-dyn,smooth-dyn,fields",
-                  verdict_must_pass=False)
-        win = r["windows"]["1"]
-        assert all(v["bytes_differing"] == 0 for v in win["g1"].values()), case
-        assert win["g4"]["repeat"]["holds"] and win["g4"]["zero_seed"]["holds"], case
-        assert all(v.get("holds") is not False for v in r["kernels"].values()), case
-        _clean_rows_hold(win["g3_clean"], min_judged_dynamics=need)
-        assert r["passed"], case
+    monkeypatch.setenv("GPUWM_AD_REAL_CASES", real_cases_root)
+    (tmp_path / case).mkdir(exist_ok=True)
+    r = _door(tmp_path / case, case, "--steps", "1", "--directions", "white-all,white-dyn,smooth-dyn,fields",
+              verdict_must_pass=False)
+    win = r["windows"]["1"]
+    assert all(v["bytes_differing"] == 0 for v in win["g1"].values()), case
+    assert win["g4"]["repeat"]["holds"] and win["g4"]["zero_seed"]["holds"], case
+    assert all(v.get("holds") is not False for v in r["kernels"].values()), case
+    _clean_rows_hold(win["g3_clean"], min_judged_dynamics=need)
+    assert r["passed"], case

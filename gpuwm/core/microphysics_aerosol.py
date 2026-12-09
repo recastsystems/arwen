@@ -387,7 +387,11 @@ def _apply_thompson_fork_call(
 
     table_owner = load_classic_device_tables(_wrf39_table_root(),
                                              version="wrf_39_noaa")
-    ccn_table = load_aerosol_device_tables(table_root).ccn_activation_table
+    # The fork reads CCN_ACTIVATE.BIN alone from the v4.6.1 root; its process
+    # tables are the fork set verified above, so the v4.6.1 caches are not
+    # its to require.
+    ccn_table = load_aerosol_device_tables(
+        table_root, require_classic_assets=False).ccn_activation_table
 
     save_pre_mp_theta(state)
     refl = state.scratch((nz, ny, nx), "refl_10cm") if refl_10cm_due \
@@ -582,7 +586,10 @@ def _apply_thompson_aerosol_call(
             _hail_table_root(cfg), version=HAIL_TABLE_VERSION)
     else:
         table_owner = load_classic_device_tables(table_root)
-    aerosol_table_owner = load_aerosol_device_tables(table_root)
+    # Under the fork the process tables are the fork set (above): the v4.6.1
+    # caches are neither read nor required, only CCN_ACTIVATE.BIN.
+    aerosol_table_owner = load_aerosol_device_tables(
+        table_root, require_classic_assets=not wrf39)
     drop_evaporation_number = device_drop_evaporation_number_table(
         table_owner)
 

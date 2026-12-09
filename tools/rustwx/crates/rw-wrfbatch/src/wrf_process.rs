@@ -4781,7 +4781,7 @@ fn push_canonical(
 /// of the canonical 37-level ladder the volumes interpolate, so publishing
 /// them is a copy of existing certified planes, never a second
 /// interpolation.
-const ISOBARIC_RECIPE_LEVELS_HPA: [u16; 7] = [200, 250, 300, 500, 700, 850, 925];
+const ISOBARIC_RECIPE_LEVELS_HPA: [u16; 8] = [200, 250, 300, 500, 600, 700, 850, 925];
 
 /// Publish the chart-recipe levels of the interpolated `*_iso` volumes as
 /// canonical selector planes (`geopotential_height_500hpa`, ...).  Values
@@ -5884,6 +5884,45 @@ fn now_unix() -> u64 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Every chart recipe a local run may draw has its pressure-level planes written by the wrfout import: the recipe
+    /// table and this level list are one surface. THE BREAKAGE THIS PREVENTS (hex 0.7.6 products door, 8 Dec 2026):
+    /// every global products view asked for `600mb_temperature_height_winds`, which no renderer through 3.0.14 had a
+    /// recipe for, and a recipe added without its level here would be listed and never drawable.
+    #[test]
+    fn every_local_run_chart_recipe_level_is_written_by_the_import() {
+        let mut checked = 0;
+        for recipe in rustwx_models::built_in_plot_recipes() {
+            let blocked = rustwx_models::plot_recipe_fetch_blockers(recipe.slug, rustwx_core::ModelId::WrfGdex)
+                .map(|blockers| !blockers.is_empty())
+                .unwrap_or(true);
+            if blocked {
+                continue;
+            }
+            let specs = [Some(&recipe.filled), recipe.contours.as_ref(), recipe.barbs_u.as_ref(), recipe.barbs_v.as_ref()];
+            for selector in specs.iter().flatten().filter_map(|spec| spec.selector) {
+                let rustwx_core::VerticalSelector::IsobaricHpa(level) = selector.vertical else {
+                    continue;
+                };
+                if !selector.product.is_default() || !ISOBARIC_RECIPE_FIELDS.contains(&selector.field) {
+                    continue;
+                }
+                checked += 1;
+                assert!(
+                    isobaric_recipe_selector_for_key(&selector.key()).is_some(),
+                    "{} needs {} at {level} hPa, which the wrfout import does not write",
+                    recipe.slug,
+                    selector.key()
+                );
+            }
+        }
+        assert!(checked > 0);
+        for key in ["temperature_600hpa", "geopotential_height_600hpa", "u_wind_600hpa", "v_wind_600hpa"] {
+            let selector = isobaric_recipe_selector_for_key(key);
+            assert!(selector.is_some(), "{key}");
+            assert_eq!(selector.unwrap().vertical, rustwx_core::VerticalSelector::IsobaricHpa(600));
+        }
+    }
 
     #[test]
     fn live_run_identity_is_case_stable_and_profile_scoped() {

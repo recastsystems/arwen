@@ -803,6 +803,9 @@ def build_parser(*, render_only: bool = False, preset_only: bool = False,
     # release-facing pages carry capability statements, this one carries
     # seconds.
     speedrun_register_cli(sub)
+    # The published benchmark rows' statistics, read from a finished run's
+    # own files (docs/benchmarks.md); it runs nothing.
+    _lazy_register("gpuwm.bench_report")(sub)
     adapt_register_cli(sub)
     # The MPAS mesh generator's front door.  `rw_mpas_mesh` reproduced the
     # published NCAR meshes to 1e-11 and had no command anyone could type,

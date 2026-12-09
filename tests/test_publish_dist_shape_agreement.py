@@ -111,13 +111,16 @@ def command(steps, operation, project, phase):
 def test_index_visibility_gates_companion_then_native_then_universal_uploads():
     workflow = yaml.safe_load((ROOT / ".github/workflows/publish.yml").read_text(encoding="utf-8"))
     jobs = workflow["jobs"]
-    # gpuwm-kernels-startup publishes from its own job (environment pypi-startup), which
-    # publish needs: every companion is indexed before the first engine wheel uploads.
+    # gpuwm-kernels-startup publishes from publish_startup (environment pypi-startup)
+    # in parallel with publish_companions (gpuwm-data + gpuwm-kernels, environment pypi);
+    # publish needs both so every companion is indexed before the first engine wheel uploads.
     needs = jobs["publish"]["needs"]
-    assert "publish_startup" in ([needs] if isinstance(needs, str) else needs)
+    publish_needs = [needs] if isinstance(needs, str) else needs
+    assert "publish_startup" in publish_needs
+    assert "publish_companions" in publish_needs
     for job, phases in (("publish_startup", [("startup", "gpuwm-kernels-startup", "all", "all")]),
-                        ("publish", [("data", "gpuwm-data", "all", "all"), ("kernels", "gpuwm-kernels", "all", "all"),
-                                     ("native", "gpuwm", "native", "native"), ("pure", "gpuwm", "pure", "all")])):
+                        ("publish_companions", [("data", "gpuwm-data", "all", "all"), ("kernels", "gpuwm-kernels", "all", "all")]),
+                        ("publish", [("native", "gpuwm", "native", "native"), ("pure", "gpuwm", "pure", "all")])):
         steps = jobs[job]["steps"]
         previous_wait = -1
         for identifier, project, stage_phase, wait_phase in phases:

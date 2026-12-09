@@ -1058,6 +1058,8 @@ def claim_run_root(plan: dict) -> dict:
     ``plan`` is updated in place, because the observer, the render stage
     and the closing report all hold this same dict.
     """
+    from gpuwm.ensemble.wofs_recipe import expansion_claimed
+    expansion_claimed()
 
     root = Path(plan["root"])
     if root == Path(plan["case_root"]):
@@ -2865,6 +2867,24 @@ def registered_closing_lines(completed: dict, *, first_plot_unix_ms: int | None,
                      f"{_elapsed_words((done_unix_ms - LAUNCH_UNIX_MS) / 1000.0)}; "
                      f"per-stage timings in {events_path}")
     return before, after
+
+
+def record_closing_lines(log_path: Path, lines: list[str]) -> None:
+    """Append the closing timing lines (time to first plot, launch to done) to the run's ``launch.log``.
+
+    They were said on the terminal only, so a run folder kept without its
+    captured output had no launch-to-done wall: ``gpuwm bench report`` reads
+    it from here.  A log that cannot be written is not a reason to fail a
+    finished forecast; the terminal already has the lines.
+    """
+
+    if not lines:
+        return
+    try:
+        with Path(log_path).open("a", encoding="utf-8") as log:
+            log.write("".join(f"{line}\n" for line in lines))
+    except OSError:
+        pass
 
 
 def _progress_payload(progress: Path | None) -> dict | None:
@@ -5418,6 +5438,7 @@ def _registered_launch(args, *, config: Path, payload: dict,
                 print(f"go: complete. Output: {output}", file=terminal, flush=True)
                 for line in after:
                     print(line, file=terminal, flush=True)
+                record_closing_lines(log_path, after)
             return record
 
     first_plot: dict = {}
@@ -6644,7 +6665,11 @@ def go_main(args, *, observer=None) -> int:
             refuse_unrouted_go_controls(args)
         except ValueError as error:
             raise GoRefusal(str(error)) from error
-    return _go_config_main(args, observer=observer)
+    # A dry run, or a launch refused before it claims a run folder, leaves
+    # nothing beside CONFIG (gpuwm.ensemble.wofs_recipe.expansion_scope).
+    from gpuwm.ensemble.wofs_recipe import expansion_scope
+    with expansion_scope(args):
+        return _go_config_main(args, observer=observer)
 
 
 @_cyclone_go_scope
@@ -7355,7 +7380,8 @@ def _prepare_only_launch(args, *, config, payload, observer=None):
     refusal = runplan.disk_admission_refusal(
         plan, launch_exp, raw=payload, data=None,
         fetch_arguments=plan.fetch_arguments, run_dir=output,
-        hydro_config=config, hydro_args=args)
+        hydro_config=config, hydro_args=args,
+        prepare_only=True, say=_say_disk)
     if refusal is not None:
         raise GoRefusal(refusal)
     # The monthly aerosol dataset the preparation reads, staged before the
@@ -7472,9 +7498,18 @@ def _disk_admission(plan: dict, args) -> None:
         # request's download, a half-finished one included.
         download_keyed=getattr(args, "data_dir", None) is None,
         prep_root=Path(plan["prepared"]), warn=_scratch_caution,
-        hydro_config=config, hydro_args=args)
+        hydro_config=config, hydro_args=args,
+        # --prepare-only stops at the seal: it is admitted on its download
+        # and preparation, and told the forecast's share beside them.
+        prepare_only=bool(getattr(args, "prepare_only", False)), say=_say_disk)
     if refusal is not None:
         raise GoRefusal(refusal)
+
+
+def _say_disk(line: str) -> None:
+    """Say a preparation's whole disk need, the forecast's share included, before its download."""
+
+    print(f"go: {line}", flush=True)
 
 
 def _scratch_caution(message: str, detail: str, folder: str | None) -> None:
@@ -8457,7 +8492,9 @@ def _add_go_arguments(parser) -> None:
                              "folder's prepared bundle, other prepared-cache "
                              "checkpoints also need --prepared-root")
     parser.add_argument("--prepare-only", action="store_true",
-                        help="fetch and stream prepared inputs without starting a forecast")
+                        help="fetch and stream prepared inputs without starting a forecast; "
+                             "its disk check admits the download and the preparation, and "
+                             "says beside them what the forecast from them will write")
     parser.add_argument("--tiles", choices=TILES_MODES, default=None,
                         help="[tiles] mode for this launch's forecast: 'auto' "
                              "streams a domain the card cannot hold through "

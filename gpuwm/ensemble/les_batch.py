@@ -246,11 +246,76 @@ def _sha256(path):
     return digest.hexdigest()
 
 
-def _write_history(state, cfg, member, outdir, seconds):
-    from gpuwm.config import soil_layer_count
-    from gpuwm.io.wrfout import WrfoutWriter, state_frame, wrf_physics_selector_attrs
+def _history_frame(state):
+    from gpuwm.io.wrfout import state_frame
+    return state_frame(state, include_diagnostic_pressure=True)
+
+
+def _start_frame(state):
+    """The first history frame: the start state, with its near-ground diagnostics.
+
+    A real-data start seeds T2, Q2, TH2 and PSFC from its analysis before the
+    first frame (``gpuwm.runtime``). The idealized builder has no analysis and
+    the surface layer first writes them in step 1, so the first frame carried
+    the driver's allocation zeros (and PSFC its 100000 Pa seed). They are
+    diagnosed here from the start state's own columns, the way the engine's
+    idealized fire start does where no surface scheme has written them
+    (``gpuwm.core.sfire_ideal.diagnose_moisture_surface``: WRF's three-level
+    extrapolation of temperature and theta to the ground, the lowest level's
+    vapour, the ground interface pressure ``phy_prep`` gives the surface
+    driver). They go into the frame only: the driver's fields are not
+    touched, so every step, later frame and restart is unchanged.
+    """
+    frame = _history_frame(state)
+    physics = getattr(state, "physics", None)
+    if physics is None or not all(name in frame for name in ("T2", "TH2", "Q2")):
+        return frame
+    import cupy as cp
+    from gpuwm.core.physics import _prepare_atmosphere
+    from gpuwm.core.sfire_ideal import diagnose_moisture_surface
+    surface = {name: cp.zeros(frame["T2"].shape, dtype=cp.float32) for name in ("t2", "th2", "q2", "psfc")}
+    diagnose_moisture_surface(_prepare_atmosphere(state), state.cf1, state.cf2, state.cf3, surface)
+    for name, array in surface.items():
+        if name.upper() in frame:
+            frame[name.upper()] = cp.asnumpy(array)
+    return frame
+
+
+def _radiation_calls(physics):
+    return int(getattr(physics, "call_counts", {}).get("radiation", 0))
+
+
+def _waits_for_first_radiation(frame, physics):
+    """Does the first frame's OLR come from the first radiation call?"""
+    return "OLR" in frame and physics is not None and getattr(physics, "olr", None) is not None
+
+
+def _fill_start_radiation(frame, physics, calls_before):
+    """Put the first radiation call's OLR into the first frame.
+
+    The first step's radiation call radiates the start state (radiation runs
+    first in the step's physics, on the state the step begins from), so its
+    top-of-atmosphere longwave is the start state's OLR. Taken only when that
+    call ran in the step just taken; otherwise the frame keeps the driver's
+    value. Returns whether it was filled.
+    """
     import numpy as np
-    frame = state_frame(state, include_diagnostic_pressure=True)
+    if not _waits_for_first_radiation(frame, physics) or _radiation_calls(physics) <= calls_before:
+        return False
+    olr = physics.olr
+    if not isinstance(olr, np.ndarray):
+        import cupy as cp
+        olr = cp.asnumpy(olr)
+    frame["OLR"] = np.array(olr, dtype=np.float32, copy=True, order="C")
+    return True
+
+
+def _write_history(state, cfg, member, outdir, seconds, frame=None):
+    from gpuwm.config import soil_layer_count
+    from gpuwm.io.wrfout import WrfoutWriter, wrf_physics_selector_attrs
+    import numpy as np
+    if frame is None:
+        frame = _history_frame(state)
     valid = _stamp(member.start, seconds)
     attrs = {"MAP_PROJ": np.int32(0), "MAP_PROJ_CHAR": "Cartesian",
              "START_DATE": _stamp(member.start, 0), "SIMULATION_START_DATE": _stamp(member.start, 0),
@@ -270,6 +335,16 @@ def _write_history(state, cfg, member, outdir, seconds):
 
 
 _HISTORY_LOCK = threading.Lock()
+
+
+def _dycore_step(state, cfg):
+    from gpuwm.core.dycore import step
+    step(state, cfg)
+
+
+def _synchronize():
+    import cupy as cp
+    cp.cuda.get_current_stream().synchronize()
 
 
 class MemberWrittenOff(RuntimeError):
@@ -324,26 +399,50 @@ class MemberRun:
         self.warm = min(shape.warm_steps, self.total)
         self.done = 0
         self.t_go = self.t_end = None
+        # The first frame, held through the first step when its OLR waits
+        # for the first radiation call, with the call count before it.
+        self._held_start_frame = None
+        self._start_radiation_calls = 0
 
     @property
     def alive(self):
         return self.receipt["status"] == "running"
 
-    def _history(self, seconds):
-        path = _write_history(self.state, self.cfg, self.member, self.member_dir, seconds)
+    def _history(self, seconds, frame=None):
+        path = _write_history(self.state, self.cfg, self.member, self.member_dir, seconds, frame=frame)
         self.receipt["histories_sha256"][path.name] = _sha256(path)
 
+    def _open_start_frame(self):
+        frame = _start_frame(self.state)
+        physics = getattr(self.state, "physics", None)
+        if _waits_for_first_radiation(frame, physics):
+            self._held_start_frame = frame
+            self._start_radiation_calls = _radiation_calls(physics)
+        else:
+            self._history(0.0, frame)
+
+    def _close_start_frame(self):
+        frame, self._held_start_frame = self._held_start_frame, None
+        if frame is not None:
+            physics = getattr(self.state, "physics", None) if self.state is not None else None
+            if physics is not None:
+                _fill_start_radiation(frame, physics, self._start_radiation_calls)
+            self._history(0.0, frame)
+
+    def _step(self):
+        _dycore_step(self.state, self.cfg)
+        self.done += 1
+        if self._held_start_frame is not None:
+            self._close_start_frame()
+
     def build(self):
-        import cupy as cp
-        from gpuwm.core.dycore import step
         t0 = time.perf_counter()
         self.cfg, self.state = build_member(self.shape, self.member)
         if self.shape.write_history:
-            self._history(0.0)
+            self._open_start_frame()
         for _ in range(self.warm):
-            step(self.state, self.cfg)
-        self.done = self.warm
-        cp.cuda.get_current_stream().synchronize()
+            self._step()
+        _synchronize()
         self.receipt["build_and_warm_s"] = round(time.perf_counter() - t0, 3)
 
     def start(self):
@@ -351,11 +450,10 @@ class MemberRun:
 
     def advance(self):
         """One step; at check and history points, the health check and files."""
-        from gpuwm.core.dycore import stability_report, step
+        from gpuwm.core.dycore import stability_report
         if self.fail_at_step is not None and self.done == self.fail_at_step:
             self.state.thp.fill(float("nan"))
-        step(self.state, self.cfg)
-        self.done += 1
+        self._step()
         history_due = self.every and self.done % self.every == 0
         if not (self.done % self.check == 0 or history_due or self.done == self.total):
             return
@@ -371,9 +469,9 @@ class MemberRun:
                  f"w_max {float(report['w_max']):.3f}")
 
     def finish(self):
-        import cupy as cp
-        cp.cuda.get_current_stream().synchronize()
+        _synchronize()
         self.t_end = time.perf_counter()
+        self._close_start_frame()
         if self.shape.write_restart:
             from gpuwm.io.restart import write_restart
             with _HISTORY_LOCK:
@@ -387,6 +485,14 @@ class MemberRun:
 
     def write_off(self, error):
         text = str(error) if isinstance(error, MemberWrittenOff) else f"{type(error).__name__}: {error}"
+        if self._held_start_frame is not None:
+            # The first step failed: the start frame is still the start
+            # state, written without the radiation call that did not finish.
+            self._start_radiation_calls = float("inf")
+            try:
+                self._close_start_frame()
+            except Exception as frame_error:
+                self.receipt["start_frame_error"] = f"{type(frame_error).__name__}: {frame_error}"
         self.receipt.update(status="written_off", reason=text, steps=self.done)
         self.log(f"les-batch member {self.member.member_id}: WRITTEN OFF: {text}")
         self.release()

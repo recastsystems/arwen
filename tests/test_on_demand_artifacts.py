@@ -55,7 +55,9 @@ STREAM_DOORS = {"rw_igra2", "rw_amv", "rw_ndbc", "rw_gnssro", "rw_wis2", "rw_pre
                 "rw_history_grib2", "rw_odim", "rw_mpas_static", "rw_mpas_lbc",
                 "rw_mpas_convert", "rw_mpas_geometry", "rw_mpas_mesh",
                 "rw_storm_merge", "rw_tc_vitals", "public-aerosol-build",
-                "aerosol-grid"}
+                "aerosol-grid",
+                # 3.0.10: the opt-in NCEP suite doors (HiresW, HREF/SREF products, the field-set writer).
+                "rw_rrfs_upp", "rw_ncep_products", "rw_href"}
 PLATFORMS = ("linux-x86_64", "win-x86_64")
 REVISION = "a" * 40
 FETCH = "gpuwm fetch-bridges"

@@ -347,10 +347,12 @@ RESOLVED: dict[str, tuple[str, str]] = {
     # the registry now cites :1593 and :1691.  Anchors unchanged.)
     # (3.0.13 merge: the merged dycore changes moved both launchers nine lines down;
     # the registry now cites :1602 and :1700.  Anchors unchanged.)
-    "gpuwm/core/dycore.py:1602": (
+    # (3.0.14 fold N1: the eager deformation launcher above them moved both launchers down;
+    # the registry now cites :1627 and :1724.  Anchors unchanged.)
+    "gpuwm/core/dycore.py:1627": (
         "gpuwm/core/dycore.py",
         "WRF v4.6.1 km_opt=2:"),
-    "gpuwm/core/dycore.py:1700": (
+    "gpuwm/core/dycore.py:1724": (
         "gpuwm/core/dycore.py",
         "WRF v4.6.1 km_opt=3:"),
 }

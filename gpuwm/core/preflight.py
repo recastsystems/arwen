@@ -13993,6 +13993,20 @@ def _prepared_check_inputs(args) -> PreparedCheckInputs | None:
 
     root = Path(root).resolve()
     config = Path(args.config).resolve()
+    # The bundle is checked under the configuration it binds, as `gpuwm go
+    # --prepared-root` launches it: a `go --prepare-only` run folder's
+    # preparation bound its bundle to the authority stage's GENERATED
+    # experiment config and WPS namelist (``<run>/authority/``), so the
+    # configuration the user launched, or the copy the preparation wrote
+    # beside it, was refused "supplied experiment_config differs from the
+    # portable source manifest" here while go ran the same bundle.  The one
+    # binding go makes (:func:`gpuwm.go_cli._prepared_run_bindings`)
+    # answers here too, so check and go cannot disagree; a configuration
+    # that is not the one the folder ran is still refused, by name.
+    from gpuwm.go_cli import _prepared_run_bindings
+    bound = _prepared_run_bindings(args, config)
+    if bound is not None:
+        config = Path(bound).resolve()
     try:
         bundle = stage_cli.resolve_bundle(root)
     except stage_cli.StageRefusal:
@@ -17111,10 +17125,14 @@ def register_cli(subparsers) -> None:
     p.add_argument("--prepared-root", type=Path, default=None, metavar="DIR",
                    help="verify prepared forecast inputs and price their "
                         "land cover and retained boundary tables; "
-                        "bind a finished bundle or its live prepared head")
+                        "bind a finished bundle or its live prepared head; "
+                        "a gpuwm go run folder's prepared/ binds the "
+                        "configuration that folder ran, as gpuwm go "
+                        "--prepared-root does")
     p.add_argument("--wps-namelist", type=Path, default=None, metavar="FILE",
                    help="WPS namelist bound by a single-domain prepared "
-                        "bundle (otherwise the config's sibling namelist)")
+                        "bundle (otherwise the go run folder's own namelist, "
+                        "else the config's sibling namelist)")
     p.add_argument("--alloc", action="store_true",
                    help="construct every persistent allocation on the "
                         "device, zero steps, report measured vs estimate "

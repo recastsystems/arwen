@@ -4,7 +4,8 @@ Every switch on this page changes forecast values when it is on. Five of them ar
 since 3.0.13 (next section); the rest are off by default and experimental. Strict numerics (`--numerics strict`) and
 `GPUWM_WRF_EXACT=1` refuse each of them asked for by name: `gpuwm go`, `gpuwm run`, `gpuwm sim` and the forecast
 runners refuse a switch that is set on at their door, in one line, before anything is fetched or written. With all of
-them off (`GPUWM_FAST_DEFAULTS=0` and none set) a forecast is byte-identical to one without them.
+them off (`GPUWM_FAST_DEFAULTS=0` and none set) every history variable of a forecast is word-identical to one without
+them.
 
 ## On by default in fast numerics (3.0.13)
 
@@ -23,6 +24,10 @@ runs 3.0.12's arithmetic unless it sets a switch by name or `GPUWM_FAST_DEFAULTS
   run is word-identical to 3.0.12's default run (the files differ in the `GPUWM_VERSION` attribute).
 - Strict numerics, `GPUWM_WRF_EXACT=1` and the regional adjoint keep the ordinary kernels without a word; their
   history variables are word-identical to 3.0.12's. (Set by name, a switch is still refused there.)
+- Under strict numerics, `GPUWM_WRF_EXACT=1` and `GPUWM_FAST_DEFAULTS=0` the positive-definite limiter is the
+  one-pass `pd_renorm_apply`. Its two-pass form writes the same words there but measured slower at working shape
+  (0.56 to 0.76 times the one-pass speed at 500 x 400 x 49 and 674 x 540 x 50 on a 24 GB card of compute capability
+  8.9; CHANGELOG 3.0.14), so it is not used in those modes.
 - `GPUWM_RRTMG_FAST`'s RRTMGP reach is not part of the default: RRTMGP takes its fast form only with
   `GPUWM_RRTMG_FAST=1` set.
 - A run records the fast defaults it has on: `report.json` key `fast_numerics_defaults` (`on`, `taken`, and
@@ -76,7 +81,7 @@ part off, or set one alone to `1` to turn on only that part.
 
 | Switch | What it changes |
 |---|---|
-| `GPUWM_REGIONAL_FAST_LIBM` | The regional physics units' software binary64 math words (YSU, revised MM5 and MYNN surface layers, Noah, RUC, Noah-MP, MYNN PBL, WSM/WDM/Morrison microphysics, Grell-Freitas and others) become CUDA's binary32 hardware math, and the acoustic Rayleigh damping uses `__sinf`. Since 3.0.13 it also covers the upper-level wind limiter's power, the Rayleigh damping of the map-factor column kernel and of `GPUWM_DYCORE_FAST_ACOUSTIC`'s fused kernel, and a mixed-scheme nest edge's Thompson-to-NSSL number diagnosis (binary64 `pow(x, 0.25)` becomes two binary32 square roots). It also takes the fast physics forms below. Thompson, the large-eddy closure and the RRTMG and RRTMGP solvers are not in it. |
+| `GPUWM_REGIONAL_FAST_LIBM` | The regional physics units' software binary64 math words (YSU, revised MM5 and MYNN surface layers, Noah, RUC, Noah-MP, MYNN PBL, WSM/WDM/Morrison microphysics, Grell-Freitas and others) become CUDA's binary32 hardware math, and the acoustic Rayleigh damping uses `__sinf`. Since 3.0.13 it also covers the upper-level wind limiter's power, the Rayleigh damping of the map-factor column kernel and of `GPUWM_DYCORE_FAST_ACOUSTIC`'s fused kernel, and a mixed-scheme nest edge's Thompson-to-NSSL number diagnosis (binary64 `pow(x, 0.25)` becomes two binary32 square roots). It also takes the fast physics forms below. Thompson, the large-eddy closure and the RRTMG and RRTMGP solvers are not in it. The memory plan prices the fast Noah-MP images from their own frame readings (`tools/measure_noahmp_frames.py measure --fast-libm`; 456 B a thread at most on sm_89 and sm_120), as it prices the ordinary ones. |
 | `GPUWM_REGIONAL_DYCORE_FAST` | Fused face mass fluxes, the acoustic substeps replayed as one CUDA graph, cached unit map factors for the sixth-order filter. |
 | `GPUWM_REGIONAL_PHY_PREP_REUSE` | One fused kernel for the physics preparation (destaggered winds, heights) into reused scratch. |
 | `GPUWM_REGIONAL_YSU_REUSE` | YSU's column workspace and outputs reused across steps. |
@@ -235,6 +240,10 @@ terrain-following fields the tensors differ from the ordinary kernel's by at mos
 the forecast moves. The ordinary kernel keeps the diff_opt = 2 TKE route, the km_opt = 5 package and the ensemble
 batch. Strict numerics, `GPUWM_WRF_EXACT=1` and the regional adjoint refuse it by name; `GPUWM_FWD_SPEED=1` does not
 turn it on.
+
+The ordinary kernel (`wrf_smag_deform`, the one strict numerics, `GPUWM_FAST_DEFAULTS=0` and `GPUWM_WRF_EXACT=1`
+take) launches on the same 32 x 8 block since 3.0.14 (`dycore.launch_wrf_smag_deform`, every route but the ensemble
+batch). It computes each cell from its inputs alone, so the shape changes no word; only its time changes.
 
 ## Nest boundary interpolation: `GPUWM_NEST_FAST_INTERP=1` (3.0.13)
 

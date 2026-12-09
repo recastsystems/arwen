@@ -192,12 +192,12 @@ bytes are outside the numerical oracle.
   `-ftz=true` to whatever the caller passed, at
   `cupy.cuda.compiler` line 585 (`options += ('-ftz=true',)`), after the
   caller's options, and NVRTC honours the last occurrence.
-  The inventory records 17 distinct caller-supplied option tuples, and 160
-  sites whose options are computed at run time, across the 280 compile sites
+  The inventory records 17 distinct caller-supplied option tuples, and 162
+  sites whose options are computed at run time, across the 282 compile sites
   in the shipped package, each listed here with a site that supplies it:
   - options computed at run time, not a literal tuple --
     `gpuwm/ad/gfs_v17/analytical/rrtmgp_ad_fast.py:744` (self.cp.RawModule),
-    and 159 other site(s)
+    and 161 other site(s)
   - no caller options -- `gpuwm/core/attribute_tracking.py:99`
     (xp.ElementwiseKernel), and 45 other site(s)
   - `-std=c++17` -- `gpuwm/core/acoustic_fusion.py:405` (cp.RawModule), and
@@ -219,7 +219,7 @@ bytes are outside the numerical oracle.
   - `--std=c++17` `--fmad=false` `-DGPUWM_AD_NO_CONTRACTION=1` --
     `gpuwm/ad/regional/families/dycore_core/handlers.py:34` (cp.RawModule),
     and 1 other site(s)
-  - `-std=c++14` -- `gpuwm/core/microphysics_aerosol.py:1538`
+  - `-std=c++14` -- `gpuwm/core/microphysics_aerosol.py:1545`
     (cp.RawModule), and 1 other site(s)
   - `-std=c++17` `--fmad=false` -- `gpuwm/core/kernels/__init__.py:1361`
     (cp.RawModule), and 1 other site(s)

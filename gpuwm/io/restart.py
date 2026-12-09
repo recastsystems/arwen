@@ -3886,7 +3886,43 @@ def _thompson_setup_identity(cfg=None) -> dict:
     }
 
 
-def _thompson_aerosol_setup_identity() -> dict:
+def _thompson_fork_table_identity() -> dict:
+    """Validate and identify the WRF 3.9 fork's process tables.
+
+    The root resolves as the fork adapter resolves it
+    (:func:`gpuwm.physics_compat.thompson_fork_table_root`, which
+    ``initialize_physics`` has already filled through the table admission
+    before any step), so the identity names the bytes the trajectory loads.
+    Like the v4.6.1 identity it only reads: acquisition stays with the
+    adapter's transaction.
+    """
+    from gpuwm.core.thompson_contract import (
+        FORK_REFERENCE_SOURCE,
+        FORK_TABLE_ASSETS,
+        FORK_TABLE_SET_ID,
+        validate_table_assets,
+    )
+    from gpuwm.physics_compat import thompson_fork_table_root
+
+    root = thompson_fork_table_root()
+    try:
+        assets = validate_table_assets(root, FORK_TABLE_ASSETS)
+    except (OSError, TypeError, ValueError) as exc:
+        raise RestartManifestError(
+            f"active Thompson fork table identity is invalid at {root}: {exc}") from exc
+    return {
+        "schema": 1,
+        "table_set": FORK_TABLE_SET_ID,
+        "reference_source": FORK_REFERENCE_SOURCE,
+        "assets": [
+            {"filename": item.filename, "bytes": int(item.bytes),
+             "sha256": item.sha256}
+            for item in assets
+        ],
+    }
+
+
+def _thompson_aerosol_setup_identity(cfg=None) -> dict:
     """Resolved implementation/table identity for ``mp_physics=28``.
 
     mp=8 has carried a ``thompson`` sub-record since it landed, and without
@@ -3920,6 +3956,15 @@ def _thompson_aerosol_setup_identity() -> dict:
     names (gpuwm.config.MP28_AEROSOL_SYNTHETIC_FALLBACK).
     A future WIF metgrid ingest is a different initial condition and must
     move this token rather than resume onto a checkpoint written without it.
+
+    Under ``thompson_version = "wrf_39_noaa"`` (the operational WRF 3.9
+    fork, which the HRRR and RRFS physics rows select) the adapter reads its
+    process tables from the fork's own root
+    (``microphysics_aerosol._wrf39_table_root``) and never the four v4.6.1
+    caches, so ``classic_tables`` names the fork's set there.  Hashing the
+    v4.6.1 caches instead bound bytes the trajectory never read and, on an
+    install that had staged only what the run selects, stopped the first
+    forecast before step 0.
     """
     from gpuwm.core.thompson_aerosol_contract import (
         AEROSOL_TABLE_SET_ID,
@@ -3930,11 +3975,14 @@ def _thompson_aerosol_setup_identity() -> dict:
     from gpuwm.physics_compat import thompson_table_root
 
     root = thompson_table_root()
-    try:
-        classic = _thompson_table_identity(root)
-    except (OSError, TypeError, ValueError) as exc:
-        raise RestartManifestError(
-            f"active Thompson table identity is invalid at {root}") from exc
+    if getattr(cfg, "thompson_version", "wrf_461") == "wrf_39_noaa":
+        classic = _thompson_fork_table_identity()
+    else:
+        try:
+            classic = _thompson_table_identity(root)
+        except (OSError, TypeError, ValueError) as exc:
+            raise RestartManifestError(
+                f"active Thompson table identity is invalid at {root}") from exc
     try:
         # Resolve from the SAME root the adapter used
         # (gpuwm/core/microphysics_aerosol.py:182 takes
@@ -4151,7 +4199,7 @@ def physics_setup_identity(state, cfg) -> dict:
         from gpuwm.core.rcon import table_identity
         microphysics["rcon"] = table_identity()
     if int(cfg.mp_physics) == 28:
-        microphysics["thompson_aerosol"] = _thompson_aerosol_setup_identity()
+        microphysics["thompson_aerosol"] = _thompson_aerosol_setup_identity(cfg)
     if int(cfg.mp_physics) == 18:
         microphysics["restart_contract"] = \
             _nssl2_restart_contract_identity(cfg)

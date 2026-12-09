@@ -1,7 +1,7 @@
 {
   "schema": "measured-legacy-source-extension-v1",
   "baseline": "cd336e62d6e6b6312c9636e0fdfff84801909b6a",
-  "measured_tip": "ea8cd257a6d3adc4618a4b8a677f702e5e41bd4e",
+  "measured_tip": "32c0ee8df0e97d4e41b3a02148def8c63dd0c80a",
   "sources": {
     "gpuwm/core/acoustic.py": {
       "before": {
@@ -29,8 +29,8 @@
         "sha256": "d4cc20c6a23c94f169228d19937724bb678b51b4e597495af09a1672ce8c263b"
       },
       "after": {
-        "bytes": 306259,
-        "sha256": "315840783492d1d71d925b23444a06b1cc8cce05e8c48355817896b488b3f7b0"
+        "bytes": 307288,
+        "sha256": "f960c2e00a398ba91e9680c893acc93f47b709167324e99090efba9a6ba07d96"
       }
     },
     "gpuwm/core/kernels/__init__.py": {
@@ -162,7 +162,7 @@
   },
   "loader_slimming_replay": {
     "receipt": "slimming-loader-source-replay.json",
-    "sha256": "22aeef0e2fcff311f68e2a25d28317c1f95dbbbf533ccbd0ff0222ec86aece3d"
+    "sha256": "9e8e08cdedcb90e7f9e739d8f1569f54794ae0cda66695af5dceb14e76c59b23"
   },
   "module_sources": {
     "acoustic": {

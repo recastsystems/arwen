@@ -3,13 +3,99 @@
 ## 3.0.14 (2026-12-08)
 
 New:
+- `docs/benchmarks.md`: the speed benchmark recipe. Every row (the 600 to 1950 km extents, fast and strict, the 500 x
+  500 square, the 1200 x 1200 strong and 250,000-columns-a-card weak scaling series on one to eight cards, the CONUS
+  3 km recipe on two to eight cards and over 48 h, and 1,000 one-hour ensemble members) with its case, its commands
+  from `gpuwm domain` to `gpuwm bench report`, its card count and its statistic.
+- `gpuwm domain --grid NXxNY` writes the root at exactly NX x NY cells around `--point` (one domain: `--root-dx` and
+  no `--chain`), where a stated grid such as the 500 x 500 to 1414 x 1414 squares of a scaling series was made by
+  editing `nx`/`ny` and `e_we`/`e_sn` after the wizard. The forcing area, the memory check of the written file and
+  the printed extent follow the stated grid; the hand edit left them on the fitted one. For the 3 km 500 x 500 x 50
+  square (GFS 2026-10-31T12) the files equal the hand-edited pair except the forcing area, which now covers the
+  square, and the namelist's column alignment, which the edit had collapsed; the two preparations wrote the same 117
+  prepared data files byte for byte, and only their JSON receipts differ (fetch times, folders and the hashes of the
+  two GFS crops). Refused by name: a ladder with nests, an axis below the suite's boundary zones and stencil, a root
+  its source does not cover, and `--polygon`. Without `--grid` the wizard writes what it wrote before.
+- `gpuwm bench report RUN` prints seconds per forecast hour from a finished `gpuwm go` run's own files and runs
+  nothing: by default the wall from the middle step record of `progress.jsonl` to the last, per forecast hour (on a 2
+  h run, forecast hour 2), or with `--hours A-B` the wall of hours A to B and of each hour in them. Beside it, what
+  the run recorded: forecast plus io from `report.json`, launch to done, cards, grid, time step, numerics and the
+  installed version; `--json` gives all of it with the files read. On the 3 km 200 x 160 x 49 case (GFS
+  2026-10-31T12, 2 h, one card) it prints 7.628 s, the number a separate parser of the same file gives. `gpuwm go`
+  now also appends its closing `time to first plot` and `launch to done` lines to the run's `launch.log`, where the
+  report reads them; until now they were on the terminal only. Forecasts are unchanged.
+- Experimental, opt-in: the NOAA-shaped HiresW ARW, HREF and SREF files are back. 3.0.11 to 3.0.13 took them out
+  because their three programs (`rw_rrfs_upp`, `rw_ncep_products`, `rw_href`) did not pass the release checks;
+  each now carries its build's source stamp and has a Rust test row, and they are fetched on first use from the
+  bridge bundle. `python -m gpuwm.ncep_suite.hiresw post` turns a run of a `configs/ncep-hiresw/` row into
+  `hiresw.tCCz.arw_5km.fFF.<domain>.grib2`; `rw_href` writes the HREF v3 CONUS set and SREF's grid 212 files;
+  `python -m gpuwm.ncep_suite.sref` makes the SREF ARW member configuration. Nothing on a default path calls
+  them. docs/ncep-suite.md.
+- Experimental, opt-in: `GPUWM_TEMPO_REGIONAL_DRY=1` with `GPUWM_FWD_SPEED=1` skips the TEMPO column work in dry,
+  clear columns of a binary32 call with the theta interface. A column whose five hydrometeor masses are exactly zero
+  at every level and that is nowhere supersaturated is written directly; every other column runs through the same
+  pack, column and unpack kernels as before, over the active columns only. The first call of a run, graph capture
+  and overlapping arrays take the published route. On 4,099 columns (700 of them dry) every output word equals the
+  published route's. Unset, nothing changes; set without `GPUWM_FWD_SPEED=1`, the run is refused by name. It applies to
+  the engine's own TEMPO calls; gpuwm-hex's hrrrv5 route runs the MPAS physics port's TEMPO and does not reach it (a
+  1 h 3 km hrrrv5 run with it set wrote the same values in all 628 variables and no skip line).
 - Experimental, opt-in: `gpuwm.ad.tempo_gfs.phase2.TempoPhase2` takes `ad_mode` and `ad_damping_scale` as
   constructor keywords. `"full"` (the default) is unchanged. `"damped"` blends the TEMPO tangent with the identity
   by trajectory-frozen activity weights w = 1 / (1 + r^2), with its exact transpose. `"passthrough"` takes the
   identity tangent and adjoint on theta and the species, with no twin sweeps. No door sets it yet. Forecasts are
   unchanged.
+- `gpuwm adjoint-test` (the regional adjoint gates) runs each one-step G3 stage's finite differences in up to four
+  reference processes at once on the card, where one process ran them all in turn. Each process held one host thread
+  while the card mostly waited: the five stages took 510 of storm48-real's 788 s on a 96 GB card of compute capability
+  12.0 with its kernels compiled. The count is the smallest of four, the cores the run may use, the free card memory
+  over 4 GiB and the directions in the stage; `GPUWM_AD_FD_PROCESSES` sets it, and 1 runs the stages as before. Every
+  direction is judged from the same rows: on storm48-real (96 GB, compute capability 12.0) the receipt with four
+  processes equals the one-process receipt in every G1, G3 and G4 value and verdict. Forecasts are unchanged.
+
+Changed:
+- Strict numerics, `GPUWM_FAST_DEFAULTS=0` and `GPUWM_WRF_EXACT=1` launch WRF's deformation kernel (`wrf_smag_deform`:
+  km_opt 4, constant K, km_opt 2 and 3, and the km_opt 5 package) on a 32 x 8 block, the shape the default route's
+  fast kernel already takes, where each of its five launch sites ran a flat 128-thread row. The kernel computes each
+  cell from its inputs alone and its source is unchanged, so no word moves: on the 3 km Table 3 case (500 x 400 x 49,
+  GFS 2026-10-31 12Z, 2 h through `gpuwm go`, a 24 GB card of compute capability 8.9) the run with
+  `GPUWM_WRF_EXACT=1`, the run with `GPUWM_NUMERICS=strict`, the run with `GPUWM_FAST_DEFAULTS=0` and the default run
+  each wrote history files byte-equal to the same build without the change and equal checkpoint arrays. The kernel
+  itself, open edges, same card: 2.29 to 2.19 ms a call at 500 x 400 x 49 and 4.57 to 4.13 ms at 674 x 540 x 50
+  under strict numerics. The ensemble batch keeps its member-local launch.
 
 Fixed:
+- The RRFS UPP field set (`rw_rrfs_upp`, the `mpassit` frames of an RRFS-MPAS or gpuwm-hex history) wrote the
+  accumulated snow depth (ASNOW, GSD_ACM_SNOD) 1000 times small, and a hex frame's `snowfall_window` map read no
+  snowfall where snow fell: the RRFS RUC land model writes `snowfallac` in metres of snow (its Registry labels it
+  mm), and `rw_mpas_convert` put it unscaled into SNOWFALLAC, which every reader takes in mm. The converter now reads
+  `snowfallac` times 1000 (rw-mpas `fieldmap::carrier_factor`), the one place the frame and the GRIB field both
+  read from. On a 3 km hrrrv5 run over Montana from 8 Dec 2026 17Z, ASNOW at 48.43 N 113.35 W for 0-3 h read
+  5.1e-05 m and now reads 0.0510 m, the history's own 0.050997 m of snow there (4.6 mm of liquid in `snownc`).
+- `rw_mpas_convert --field-set mpassit` stopped with "duplicate variable name 'REFD_MAX'" on any history whose diag
+  stream carries both `refl10cm_max` and `refl10cm_1km_max` (every hrrrv5 run), and would then have stopped on
+  `OLR` (`olr` and `olrtoa`), so `rw_rrfs_upp` had no frame to write. The mpassit set now follows MPASSIT and NOAA's
+  RRFS UPP: REFD_MAX is the hourly maximum 1 km reflectivity (`refl10cm_1km_max`), the instantaneous column maximum
+  `refl10cm_max` is REFC, and OLR is read once (`olrtoa`, else `olr`). A test now fails when any field set writes
+  two rows to one name. The full, surface and record sets are unchanged.
+- The Rust renderer draws the 600 hPa temperature, height and winds map (`600mb_temperature_height_winds`). Every
+  gpuwm-hex global products view has asked for it since 22 Nov, over ground that reaches 3,000 m, and no renderer
+  through 3.0.13 had the recipe, so `rw_wrfbatch --list-products` refused the product and the view drew none of its
+  maps. A wrfout or hex history now writes the 600 hPa temperature, height and wind planes beside the other chart
+  levels, interpolated from the same pressure volumes, and the recipe draws them with its own temperature scale and
+  330-510 dam height contours. Recipes from downloaded model files take the level where the files carry it (HRRR,
+  RAP, NAM, RRFS, GFS, GDAS, ECMWF open data); the rest name the level as missing. Every other map is unchanged.
+- Tests: the two recipe-designer tests that compare the shipped recipe rows with the designer's projection
+  (tests/test_recipe_designer_projection.py) now say they need the rw_wrfbatch renderer's picture catalog when
+  it is not usable. Before, a machine without a renderer priced pictures from the fallback table and reported
+  the recipe data as wrong (25.5 GiB saved against 16.1 computed for tc-2004086s29318), as the public Windows
+  cpu job did. On the Windows cpu job, which builds no renderer, both are listed as known failures naming it.
+  The shipped rows and the designer are unchanged.
+- A whole-globe map drawn about a meridian other than 0 (gpuwm-hex centres the globe on a mesh's fine region) closes
+  the Antarctic land polygon through the South Pole. The ring crosses that map's edge once, and its piece was closed
+  by a straight line across the map at the latitude where the coast meets the edge, so the land stopped near 76 S:
+  on the sea-ice map the land mask left the interior open and the values filled under the land showed as a streaked
+  band of ice. Any ring whose longitude winds a whole turn round a pole is closed the same way; every other ring, and
+  the basemap's Antarctica on a globe drawn about 0 (cut at the pole already), draws as before.
 - A gfs_v17 start (`python -m gpuwm.gfs_v17_start`, the start of every gpuwm-hex gfs_v17 run) no longer carries
   glacier soil into the land cells beside the ice. The land remap took glacier points (soil moisture 1.0, all frozen)
   into the neighbouring land cells, and the ported Noah-MP cold start holds no porosity limit, so those columns
@@ -29,6 +115,11 @@ Fixed:
   regularized binary64 twin, with one line saying so; on a binary32 or mixed TEMPO runtime the pair is refused in
   one line naming the two ways on. Without held precipitation the switch takes the analytical twin as before.
   Forecasts are unchanged. The two switches are described in docs/adjoint.md.
+- Tests: tests/test_doctor.py now expects the doctor's `info` line for Thompson tables that the first
+  mp_physics=8 or 28 run stages itself (the answer since 3.0.12), and `missing` only when first use would not
+  stage them. It asserted `missing` and failed on the public nightly publication_contracts job, whose clean
+  checkout lacks freezeH2O.dat and qr_acr_qg_V4.dat. A new test holds that clean state on every machine.
+  `gpuwm doctor` is unchanged.
 - Experimental, opt-in derivatives: the generated binary64 TEMPO twin, the TEMPO derivative of the gfs_v17 adjoint,
   stopped at its first record with cudaErrorIllegalAddress on cards of compute capability 8.6 and 8.9 once a warp
   held columns that call the cloud fall speed and columns that do not: the card's own build computed a wrong local
@@ -40,8 +131,92 @@ Fixed:
   and its reverse failed its dot tests on a real 3 km start. There the twin is now compiled as compute_89 PTX for
   the driver to build; a driver that cannot read it is refused in one line. Every other compiler and card builds as
   before. 3.0.9 to 3.0.13 were affected. Forecasts are unchanged.
+- Experimental, opt-in derivatives: under CuPy for CUDA 13 (`[gpu-cu13]`, `[ad]`) on a card of compute capability
+  12.x, NVRTC 13 (13.2 and 13.5 measured) also built the binary32 TEMPO twin's reverse wrong, on a smaller scale:
+  on a real 3 km start one column of 30,120 missed its own tangent by 0.2 to 0.7 % in every input field, and the
+  whole-case dot tests read up to 4.0e-4 (gpuwm-hex's card test failed 1 of 24, z_interface 1.13e-4 against its
+  1e-4 bar); compute_120 PTX gave the same numbers. The twin is now compiled as compute_89 PTX on every 12.x card
+  under every NVRTC (every field at most 6.3e-6). When the driver is older than the NVRTC and cannot read its PTX,
+  the PTX is linked for the card by the NVRTC's nvJitLink (in the `[gpu-cu13]` extra); with neither, the run is
+  refused in one line. Other cards build as before. Forecasts are unchanged.
+- Wind barbs on a map whose wind field stops inside the frame (a gpuwm-hex limited-area region, whose points off
+  the mesh hold no value) are drawn only where their whole glyph lies over the wind data. A barb anchored just
+  inside the rim drew its shaft and feathers over the unshaded ground past it: on the hex 0.7.6 regional maps of
+  8 Dec 2026, the Montana 2 m temperature map's south-west and west rim and the Seattle 10 m wind map's west rim near
+  125 W. A map whose wind covers the whole frame draws as before. Forecasts are unchanged.
+- A gpuwm-hex sounding or meteogram names its mesh's spacing by the rule its maps use, finest first, over the cells
+  the maps draw (a limited-area mesh's interior, not the driving model's boundary rings): a 3 km region's Billings
+  sounding read `hex 6.2-3 km` while every map of the same run read `Core zoom 3-6.9 km`; it now reads
+  `hex 3-6.9 km` (8 Dec 2026 17Z HRRR, 280 km core). Forecasts are unchanged.
+- A driver can name the run it drove on every map: `GPUWM_MODEL_LABEL` (at most 32 printable characters, no `|`)
+  and `GPUWM_MODEL_VERSION` in the environment of `gpuwm sim` are written into each history frame, and the maps then
+  show the label as their model token and `source: <label> <version>`. `gpuwm-hex add-nest` sets them, so a nest's
+  maps stop saying `WOOF` and `source: WOOF 3.0.13` beside a parent that says `hex`. Unset, nothing is written and
+  the maps name the engine and the version that ran, as before. Forecasts are unchanged. Described in
+  docs/public/PIPELINE-STAGES.md.
+- `gpuwm ensemble-products` refuses an `rw_ensbatch` whose `rw_wrfbatch` is from another build in the launcher's one
+  line (exit 2) before it reads any member or writes any output; it ended in a Python traceback (rc 1) after reducing
+  and writing a frame.
+- `gpuwm ensemble CONFIG --members N --dry-run` (and `gpuwm go` with a member count) leaves nothing beside CONFIG,
+  and neither does a run refused before it claims its run folder: each left the expanded ladder config and its
+  `.ladder.json`, under a new name every time. The dry run names on stderr the two files a real run writes there; a
+  real run writes them as before. The printed plan is unchanged.
+- A postage stamp, or any map drawn from a grid with more points than the map has pixels, now shows a lone point
+  that takes a colour. Each pixel takes the value at its centre, so a feature of a few points could fall between
+  pixel centres and draw nothing, while the "No values to plot" note, which reads the values, stayed off: a 3 km
+  CONUS member (1,799 x 1,059 points in a 480 x 360 stamp, about five points to a pixel) whose only echo was three
+  points of 10-12 dBZ (the REFS m001 echo of 2026-12-08 13Z, placed at four spots of the CONUS grid) gave a blank
+  stamp with no note at every spot. Such a point now takes one pixel in the colour of the largest value landing in
+  it, only where no pixel around it is coloured, so the edges of drawn features stay as they were, and a grid with no
+  more points than pixels draws as before. On by default.
+- A first `gpuwm go` from `--source rrfs-ens` on a fresh install no longer stops before step 0 with `active Thompson
+  table identity is invalid`. Under `thompson_version = "wrf_39_noaa"` (the HRRR and RRFS physics rows) the restart
+  identity hashed the four v4.6.1 Thompson tables, which such a run never reads and a fresh install has not staged;
+  it now validates and records the fork table set the run reads. Checkpoints written under `wrf_39_noaa` by an
+  earlier version name the other table set and are refused on restart with that reason. Forecasts are unchanged.
+- `gpuwm fetch-geog --help` states each selection's own size from the fetch table: `--datasets wrf` about 2.6 GB to
+  download and about 28 GB unpacked (it said about 5.4 GiB, the part of the default set that selection leaves out;
+  `gpuwm fetch-geog --datasets wrf` stages 27.7 GB), and `--list` gives its totals in GB beside GiB.
+- `gpuwm check CONFIG --prepared-root RUN/prepared` accepts a bundle made by `gpuwm go CONFIG --prepare-only`. It
+  refused every such bundle ("supplied experiment_config differs from the portable source manifest") while `gpuwm go
+  CONFIG --prepared-root` ran it: the preparation binds the authority stage's generated config, and check compared
+  the launched one. check now binds the run folder as go does, so the two doors take the same configurations (the one
+  the folder ran, its `--lake-ice` copy included, or the generated copy) and refuse any other by name. On a 3 km
+  200 x 160 x 49 GFS preparation the check that refused now prices the bundle (6.46 GiB binding phase).
+- `gpuwm go CONFIG --prepare-only` is admitted on the disk its preparation needs. Its disk check also counted the
+  history, checkpoints and pictures of the later forecast, which the preparation never writes: on 3.0.13 a 168 h
+  6 km CONUS preparation of 37.2 GiB was refused on a disk with 156.3 GiB free for 165.1 GiB. Before the download it
+  now prints one line with the preparation's need, what the forecast from it will write and the free space, and
+  says when the two will not fit together there; `gpuwm go --prepared-root` prices the forecast's output before it
+  starts, as before. A plain `gpuwm go` is admitted as before.
+- `gpuwm les-batch` writes physical T2, Q2, TH2, PSFC and OLR in each member's first history frame. T2, Q2, TH2 and
+  OLR were zeros there and PSFC the 100000 Pa allocation seed, from 3.0.11 to 3.0.13. T2 and TH2 are the start
+  state's temperature and potential temperature extrapolated to the ground from the lowest three levels, Q2 its
+  lowest level's vapour and PSFC its ground pressure; OLR is the first radiation call's, which radiates the start
+  state. Later frames, the restart and the forecast are unchanged.
+- Postage stamps of a `gpuwm ensemble` run are titled with the member (`m03`) and the subtitle line gives its
+  short recipe: source, the cycle it started from (`31/06Z`), a physics arm other than the base and a
+  perturbation. Each title was the member's whole provenance record as JSON. Measured on a 4-member, 1 h run of
+  the 600 km 3 km domain from GFS 2026-10-31.
+- With Noah-MP, the fast libm forms (`GPUWM_REGIONAL_FAST_LIBM`, and so `GPUWM_FWD_SPEED` and
+  `GPUWM_FWD_SPEED_ALL`) are priced from readings of the images they compile. Those images had no frame reading, so
+  their local memory was priced at the widest frame any kernel has (65,136 B a thread): `gpuwm check` on a
+  200 x 160 x 49 3 km Noah-MP domain reserved 17.08 GiB of free card memory instead of 2.09 GiB and refused the run
+  on 24 GB and 16 GB cards. The fast images now read the same frames as the ordinary ones (456 B at most, on
+  compute capability 8.9 and 12.0 with NVRTC 13.4.92), and the same check admits the run at a 2.09 GiB reserve.
+  Runs without the switches are priced as before.
 
 Known issues:
+- Strict numerics, `GPUWM_FAST_DEFAULTS=0` and `GPUWM_WRF_EXACT=1` keep the one-pass positive-definite limiter
+  (`pd_renorm_apply`). Its two-pass form (each cell's scale stored once, in the species' own stage array, so no
+  memory is added) writes the same words in all three modes: 2 h runs of a 3 km 200 x 160 x 49 case (GFS
+  2026-10-31T12) through `gpuwm go` were byte-equal in every history variable and checkpoint array. At working shape
+  it is slower on a 24 GB card of compute capability 8.9: 0.69 to 0.76 times the one-pass speed on a dense field and
+  0.56 to 0.64 times on cloud-like fields, at 500 x 400 x 49 and 674 x 540 x 50 (median of 50 interleaved timings,
+  fluxes from `launch_pd_fluxes`). It was not taken.
+- Tests: tools/release/cut/test_battery_reuse.py reads the kept native build's env file back as sh reads it.
+  It compared the line with the bare path and failed on Windows, where the path is quoted; the build was reused
+  there all along. The release tooling is unchanged.
 - A first run from empty kernel caches still compiles the kernels specialised to a card's column chunk sizes or to a
   domain's exact dimensions, once for each new size. On a 2 h forecast of the 3 km 500 x 400 x 49 HRRR-route case
   (GFS 2026-10-31T12) on a 16 GB card of compute capability 12.0, 8 of 219 kernel requests compiled (two MYNN boundary-layer kernels, about
@@ -53,19 +228,9 @@ Known issues:
   chunk sizes or a domain's dimensions: the 3 km 200 x 160 default from empty caches compiled 6 kernels in about
   18 s on cards of compute capability 8.9 and 12.0. `gpuwm run --wrfinput` is complete only with the whole
   first-run pack, which a fresh install downloads from this release's assets on first use.
-- A first `gpuwm go` from `--source rrfs-ens` on a fresh install stops before the forecast with `active Thompson
-  table identity is invalid`; run `gpuwm fetch-tables` once, then run it again.
 - Inside `gpuwm go` the REFS member composition is not memory-priced and uses every core: a 200 x 160 3 km domain
   peaked at 47.5 GB of host memory, and on a 30 GB host the system stops it (exit -9) with no remedy;
   `gpuwm source-intermediate --workers 4` composes the same member at an 11.4 GB peak, within its printed price.
-- Postage stamps of a `gpuwm ensemble` run are titled with the member's whole provenance record as JSON instead of
-  a readable label.
-- Through `gpuwm ensemble-products`, a mismatched `rw_ensbatch` and `rw_wrfbatch` pair ends a Python traceback
-  (rc 1) whose last line is the refusal.
-- `gpuwm les-batch` writes T2, Q2, TH2 and OLR as zeros in each member's first history frame, as in 3.0.12.
-- The memory admission of the fast libm forms (`GPUWM_REGIONAL_FAST_LIBM`, and so `GPUWM_FWD_SPEED` and
-  `GPUWM_FWD_SPEED_ALL`) asks for much more card memory than such a run uses, so on a small or shared card these
-  opt-in switches can be refused for a run that would fit.
 
 ## 3.0.13 (2026-12-08)
 

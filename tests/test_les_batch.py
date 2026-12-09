@@ -5,6 +5,7 @@ import threading
 import numpy as np
 import pytest
 
+from conftest import requires_gpu
 from gpuwm.ensemble import les_batch as lb
 
 
@@ -141,3 +142,59 @@ seed = 3
         name = f"member{member_id:04d}"
         row = lb.compare_member_dirs(tmp_path / "batch" / name, tmp_path / "alone" / name)
         assert row["identical"], row
+
+
+@requires_gpu
+def test_first_frame_carries_start_surface_and_radiation(tmp_path):
+    """A full-physics member's first frame: T2, TH2, Q2 and PSFC diagnosed from the
+    start state, OLR from the first radiation call (equal to the next frame's, the
+    call being held until the next one), every other variable the start state's
+    words, and the same file from the batch and from the member alone."""
+    import netCDF4
+    path = _plan(tmp_path, """
+[les]
+nx = 24
+nz = 40
+minutes = 0.1
+physics = "full"
+radt_minutes = 1.0
+history_interval_s = 3.0
+warm_steps = 2
+check_interval_steps = 5
+[[member]]
+seed = 1
+start = 2026-12-04T18:00:00
+""")
+    plan = lb.load_plan(path)
+    manifest = lb.run_batch(plan, tmp_path / "batch", log=lambda _: None)
+    assert manifest["members"][0]["status"] == "completed"
+    lb.run_alone(plan, 0, tmp_path / "alone", log=lambda _: None)
+    member = tmp_path / "batch" / "member0000"
+    frames = sorted(member.glob("wrfout_d01_*"))
+    assert len(frames) == 3
+
+    def read(path):
+        with netCDF4.Dataset(path) as ds:
+            ds.set_auto_maskandscale(False)
+            return {name: np.array(ds.variables[name][...]) for name in ds.variables}
+
+    first, second = read(frames[0]), read(frames[1])
+    for name, low, high in (("T2", 250.0, 350.0), ("TH2", 250.0, 350.0), ("Q2", 1e-4, 0.05),
+                            ("OLR", 100.0, 450.0), ("PSFC", 9.0e4, 1.1e5)):
+        values = first[name]
+        assert np.isfinite(values).all() and low < float(values.min()) <= float(values.max()) < high, (name, values)
+    assert np.array_equal(first["OLR"], second["OLR"])     # the first call's flux, held to the next frame
+    assert np.array_equal(first["Q2"][0], first["QVAPOR"][0, 0])   # the lowest level's vapour
+    # Every other variable is the start state's own words.
+    cfg, state = lb.build_member(plan.shape, plan.members[0])
+    # TH2 is WRF's three-level extrapolation of theta to the ground.
+    theta = first["T"][0, :3].astype(np.float64) + 300.0
+    ground = float(state.cf1) * theta[0] + float(state.cf2) * theta[1] + float(state.cf3) * theta[2]
+    assert float(np.abs(first["TH2"][0] - ground).max()) < 2e-3
+    start = lb._history_frame(state)
+    changed = {"T2", "TH2", "Q2", "PSFC", "OLR"}
+    for name, words in start.items():
+        if name not in changed:
+            assert np.array_equal(np.asarray(words).reshape(first[name].shape), first[name]), name
+    row = lb.compare_member_dirs(member, tmp_path / "alone" / "member0000")
+    assert row["identical"], row

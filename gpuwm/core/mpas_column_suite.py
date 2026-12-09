@@ -2334,6 +2334,10 @@ _GFS_SURFACE_PUBLISH = (
     ("gsw", "surface_net_downwelling_shortwave_flux", 1.0), ("znt", "surface_roughness_length", 0.01),
     ("snow", "lwe_thickness_of_surface_snow_amount", 1.0),
     ("snowh", "lwe_surface_snow", 0.001),
+    # THE BREAKAGE THIS PREVENTS (hex 0.7.5 known issue k-icec, 60 km, 3 Dec 2026 00Z ifs and aifs starts): the
+    # history's xice (gfs-sfcf icec, slmsk) was the init's sea ice, which no gfs_v17 scheme reads, while the GFS
+    # host stepped on its own concentration: the maps showed ice the model did not run with.
+    ("xice", "sea_ice_area_fraction_of_sea_area_fraction", 1.0),
 )
 
 #: Soil layers a history frame reads (smois, tslb, sh2o; gfs-sfcf soilw/soilt), from the GFS host's Noah-MP
@@ -2374,7 +2378,7 @@ def _xp(a):
 
 
 def _seed_gfs_surface_from_start(path, fields, ncol, *, cells=None, nmesh=None) -> None:
-    """The 0 h history frame's land state from the gfs_v17 start (the state the GFS host starts from).
+    """The 0 h history frame's land state and sea ice from the gfs_v17 start (the state the GFS host starts from).
 
     THE BREAKAGE THIS PREVENTS (4 Dec 2026): the 0 h frame of every gfs_v17 run showed the init's
     decoded snow (the ncep-gfs decode writes twice the snow water: median ratio 2.000 against the analysis) and
@@ -2398,6 +2402,8 @@ def _seed_gfs_surface_from_start(path, fields, ncol, *, cells=None, nmesh=None) 
             put["snow"] = col("gfs_weasd")
         if "gfs_snowd" in names:
             put["snowh"] = col("gfs_snowd") * 0.001
+        if "gfs_fice" in names:
+            put["xice"] = col("gfs_fice")       # the host's ice concentration (k-icec), as _GFS_SURFACE_PUBLISH
         for name, (target, stem) in {"tslb": ("tslb", "gfs_stc"), "smois": ("smois", "gfs_smc"),
                                      "sh2o": ("sh2o", "gfs_slc")}.items():
             if all(f"{stem}{k + 1}" in names for k in range(4)):

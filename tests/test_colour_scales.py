@@ -281,7 +281,9 @@ def test_the_render_door_holds_scales_in_its_run_folder(monkeypatch, tmp_path):
         return [], [], []
 
     monkeypatch.setattr(rustwx, "run_renderer", run_renderer)
-    frame = tmp_path / "wrfout_d03_2026-02-01_03:00:00"
+    # Underscores, the name the package writes on Windows: ":" is not a legal Windows file name
+    # character, so the colon spelling made this test fail on the hosted Windows runner (Errno 22).
+    frame = tmp_path / "wrfout_d03_2026-02-01_03_00_00"
     frame.write_bytes(b"")
     render.render_wrfouts_rust([frame], products="2m_temperature", timeidx=None,
                                outdir=tmp_path / "run", size=None,

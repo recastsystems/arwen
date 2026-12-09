@@ -22,6 +22,7 @@ import argparse
 import hashlib
 import importlib.metadata
 import inspect
+import io
 import os
 import re
 import shutil
@@ -262,6 +263,39 @@ def test_two_threads_staging_one_table_both_get_the_checked_table(clean_env, mon
         t.join(30)
     assert out == {0: dest / entry["runtime_name"], 1: dest / entry["runtime_name"]}, out
     assert (dest / entry["runtime_name"]).read_bytes() == data
+    assert [p.name for p in dest.iterdir()] == [entry["runtime_name"]]
+
+
+def test_a_publish_refused_once_as_windows_refuses_it_still_publishes_the_table(clean_env, monkeypatch):
+    """THE BREAKAGE THIS PREVENTS: on Windows the second of two writers moving a checked table into place at
+    once was refused (PermissionError 13, public ci 48102746724, cpu windows-2025) by a bare os.replace, and its
+    staging failed.  The publish goes through gpuwm.filesystem_paths.replace_file_with_retry; the refusal is
+    played here, once, on every platform."""
+    data = _solar_text().encode()
+    entry = {"runtime_name": "solarconstant_noaa_an.txt", "aliases": [], "bytes": len(data),
+             "sha256": hashlib.sha256(data).hexdigest(), "noaa_key": "fix/am/20220805/global_solarconstant_noaa_an.txt",
+             "url": "https://noaa-nws-global-pds.s3.amazonaws.com/fix/am/20220805/global_solarconstant_noaa_an.txt"}
+    fake = {"schema": grf.GFS_RADIATION_MANIFEST_SCHEMA, "wheel_files": [], "radiation_files": [entry],
+            "photochem_files": [], "merra2_files": []}
+    monkeypatch.setattr(grf, "load_radiation_fix_manifest", lambda path=None: fake)
+    dest = clean_env / "stage"
+    real_replace = os.replace
+    refused = []
+
+    def replace(src, dst):
+        if not refused:
+            refused.append(dst)
+            raise PermissionError(13, "Access is denied")
+        return real_replace(src, dst)
+
+    class Body(io.BytesIO):
+        def __exit__(self, *a):
+            return False
+
+    monkeypatch.setattr(os, "replace", replace)
+    out = grf._stage_entry(entry, dest, urlopen_fn=lambda req, timeout=None: Body(data), allow_network=True)
+    assert refused and out == dest / entry["runtime_name"]
+    assert out.read_bytes() == data
     assert [p.name for p in dest.iterdir()] == [entry["runtime_name"]]
 
 

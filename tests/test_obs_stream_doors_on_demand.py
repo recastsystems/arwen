@@ -81,7 +81,9 @@ def test_the_six_doors_are_bundled_on_demand_and_not_in_the_wheel():
                 "rw_history_grib2", "rw_odim", "rw_mpas_static", "rw_mpas_lbc",
                 "rw_mpas_convert", "rw_mpas_geometry", "rw_mpas_mesh",
                 "rw_storm_merge", "rw_tc_vitals", "public-aerosol-build",
-                "aerosol-grid"})
+                "aerosol-grid"}
+        # 3.0.10: the opt-in NCEP suite doors (HiresW, HREF/SREF products, the field-set writer).
+        | {"rw_rrfs_upp", "rw_ncep_products", "rw_href"})
 
 
 def test_every_stream_with_a_door_names_a_bundled_artifact():

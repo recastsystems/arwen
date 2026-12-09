@@ -15,8 +15,13 @@
 //! (`rrfs-upp-manifest.json`) records every file, every field's status and
 //! per-stage wall time.
 
+/// `GPUWM_BRIDGE_SOURCE_REV=<40-hex commit>`, embedded so the release cut
+/// can prove a staged binary matches the commit being released.
+pub static GPUWM_BRIDGE_SOURCE_REV_STAMP: &str = concat!("GPUWM_BRIDGE_SOURCE_REV=", env!("GPUWM_BRIDGE_SOURCE_REV"));
+
 #[cfg(any(windows, target_os = "linux"))]
 fn main() {
+    let _ = std::hint::black_box(GPUWM_BRIDGE_SOURCE_REV_STAMP);
     use rw_grib2export::rrfs_upp::{self, Carry, Options};
     let mut opts = Options {
         out: std::path::PathBuf::from("."),
@@ -96,4 +101,6 @@ fn main() {
 }
 
 #[cfg(not(any(windows, target_os = "linux")))]
-fn main() {}
+fn main() {
+    let _ = std::hint::black_box(GPUWM_BRIDGE_SOURCE_REV_STAMP);
+}
