@@ -84,8 +84,12 @@ CHANGELOG = "CHANGELOG.md"
 
 #: Files whose links into the public repository's tagged tree must name the
 #: release being cut, and the link pattern whose group 2 is the tag's version.
-#: The disclaimer receipt carries a verbatim copy of one README item, link included.
-TAG_LINK_FILES = ("README.md", "docs/public/receipts/resolved-scale-disclaimer.json")
+#: The disclaimer receipt carries a verbatim copy of one item of
+#: docs/public/RESOLVED-SCALE.md, link included, so the page moves with it: with
+#: only the receipt here, the 3.0.14 bump moved the receipt's copy to v3.0.14
+#: while the page kept v2.9.2, and the receipt no longer regenerated from it.
+TAG_LINK_FILES = ("README.md", "docs/public/RESOLVED-SCALE.md",
+                  "docs/public/receipts/resolved-scale-disclaimer.json")
 TAG_LINK = re.compile(
     r"(https://github\.com/(?:recastsystems/arwen|FahrenheitResearch/arwen)/(?:blob|tree|raw)/v)(\d+\.\d+\.\d+)(/)")
 

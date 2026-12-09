@@ -1258,7 +1258,10 @@ def test_list_products_reports_the_full_catalog(wrfout, tmp_path, capsys):
     # when named (mslp_10m_wind_speed, 500/300/250mb_height_wind_speed,
     # 500mb_cyclonic_vorticity_height_winds, 2m_temperature_mslp_isobars) and
     # the store's cape, cin, nc (grid-scale snow) and olr: 432 + 10 = 442.
-    assert "total=442" in out
+    # The 600 hPa temperature, height and winds map every gpuwm-hex global
+    # products view asks for (7bcb652ee8, 600mb_temperature_height_winds):
+    # 442 + 1 = 443.
+    assert "total=443" in out
     for slug in ("uh_0to1km", "uh_0to2km", "uh_0to3km",
                  "composite_reflectivity_uh0to1km",
                  "composite_reflectivity_uh0to2km",

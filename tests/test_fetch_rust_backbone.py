@@ -615,6 +615,12 @@ def test_a_late_tripwire_quarantines_the_payload_and_says_so(
         tmp_path, monkeypatch):
     """Ordering and accuracy, together: the two halves of one failure."""
 
+    # The soil leg runs beside the atmosphere leg and appends the runtime
+    # surface records through the backbone too.  Without these stand-ins a
+    # soil leg that finished first met the conftest tripwire, and that error,
+    # not this test's, ended the request.
+    from test_fetch import _install_runtime_surface_inputs
+    _install_runtime_surface_inputs(monkeypatch)
     _install_fake_backbone(monkeypatch, CERTIFIED_RECORD_BARS[
         "hrrr-atmosphere"] + 11)
     out = tmp_path / "hrrr"

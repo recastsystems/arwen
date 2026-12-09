@@ -111,6 +111,7 @@ tests/test_verify_release_build_tree.py  needs Git on PATH; it checks real track
 # Ensemble member decks (lane/283-ensemble-batch) skip whole modules when
 # their device or native preparation library is absent.
 tests/test_ensemble_batch_bookkeeping_gpu.py  needs a CUDA device; it is skipped when GPUWM_NO_LOCAL_GPU is set, and a GPU leg with the device runs its member bookkeeping word comparisons.
+tests/test_native_abi_preflight.py  needs Linux; it checks the Linux ELF natives' GLIBC and GLIBCXX symbol versions with readelf, and no other platform builds an ELF native.
 tests/test_ensemble_recentered_gpu.py  needs a CUDA device and CuPy; it is skipped when GPUWM_NO_LOCAL_GPU is set, and a GPU leg with the device runs its recentered member field comparisons.
 # The PyTorch front on the card (gpuwm.ad.torch, the opt-in [torch] / [torch-cu12] extras).
 tests/test_ad_torch_gpu.py  needs PyTorch, CuPy and a CUDA card; it is skipped without them, and a GPU leg with the [torch] extra installed runs the front's checks on storm32 and the kernel compile with PyTorch loaded.

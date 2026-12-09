@@ -141,14 +141,14 @@
       "need_gib": 6.15,
       "budget_gib": 6.75
      },
-     "disk_gib": 24.1,
+     "disk_gib": 24.2,
      "disk_budget_gib": 40,
      "output": {
       "history_interval_s": 3600,
       "nest_history_interval_s": 3600,
       "keep_checkpoints": 1
      },
-     "disk_basis": "the download, 17.4 GiB of HRRR files for 16 forcing times; the preparation, 1.7 GiB; the history files, 1.6 GiB, written every hour on the outer grid; the one checkpoint the run keeps (two while a new one is written), 0.6 GiB; the rendered pictures, 2.8 GiB; as the engine projects them (gpuwm/disk_budget.py, gpuwm/download_budget.py) from sizes measured on real runs; within this card's 40 GiB disk budget",
+     "disk_basis": "the download, 17.4 GiB of HRRR files for 16 forcing times; the preparation, 1.7 GiB; the history files, 1.6 GiB, written every hour on the outer grid; the one checkpoint the run keeps (two while a new one is written), 0.6 GiB; the rendered pictures, 2.9 GiB; as the engine projects them (gpuwm/disk_budget.py, gpuwm/download_budget.py) from sizes measured on real runs; within this card's 40 GiB disk budget",
      "download": {
       "bytes": 18665600000,
       "transfer_bytes": 18665600000,
@@ -293,14 +293,14 @@
       "need_gib": 9.79,
       "budget_gib": 10.75
      },
-     "disk_gib": 33.1,
+     "disk_gib": 33.2,
      "disk_budget_gib": 50,
      "output": {
       "history_interval_s": 3600,
       "nest_history_interval_s": 3600,
       "keep_checkpoints": 1
      },
-     "disk_basis": "the download, 17.4 GiB of HRRR files for 16 forcing times; the preparation, 5.7 GiB; the history files, 5.3 GiB, written every hour on the outer grid; the one checkpoint the run keeps (two while a new one is written), 2.0 GiB; the rendered pictures, 2.8 GiB; as the engine projects them (gpuwm/disk_budget.py, gpuwm/download_budget.py) from sizes measured on real runs; within this card's 50 GiB disk budget",
+     "disk_basis": "the download, 17.4 GiB of HRRR files for 16 forcing times; the preparation, 5.7 GiB; the history files, 5.3 GiB, written every hour on the outer grid; the one checkpoint the run keeps (two while a new one is written), 2.0 GiB; the rendered pictures, 2.9 GiB; as the engine projects them (gpuwm/disk_budget.py, gpuwm/download_budget.py) from sizes measured on real runs; within this card's 50 GiB disk budget",
      "download": {
       "bytes": 18665600000,
       "transfer_bytes": 18665600000,
@@ -430,14 +430,14 @@
       "need_gib": 9.79,
       "budget_gib": 14.54
      },
-     "disk_gib": 33.1,
+     "disk_gib": 33.2,
      "disk_budget_gib": 60,
      "output": {
       "history_interval_s": 3600,
       "nest_history_interval_s": 3600,
       "keep_checkpoints": 1
      },
-     "disk_basis": "the download, 17.4 GiB of HRRR files for 16 forcing times; the preparation, 5.7 GiB; the history files, 5.3 GiB, written every hour on the outer grid; the one checkpoint the run keeps (two while a new one is written), 2.0 GiB; the rendered pictures, 2.8 GiB; as the engine projects them (gpuwm/disk_budget.py, gpuwm/download_budget.py) from sizes measured on real runs; within this card's 60 GiB disk budget",
+     "disk_basis": "the download, 17.4 GiB of HRRR files for 16 forcing times; the preparation, 5.7 GiB; the history files, 5.3 GiB, written every hour on the outer grid; the one checkpoint the run keeps (two while a new one is written), 2.0 GiB; the rendered pictures, 2.9 GiB; as the engine projects them (gpuwm/disk_budget.py, gpuwm/download_budget.py) from sizes measured on real runs; within this card's 60 GiB disk budget",
      "download": {
       "bytes": 18665600000,
       "transfer_bytes": 18665600000,
@@ -584,7 +584,7 @@
       "need_gib": 19.47,
       "budget_gib": 22.06
      },
-     "disk_gib": 68.2,
+     "disk_gib": 68.3,
      "disk_budget_gib": 80,
      "output": {
       "history_interval_s": 3600,
@@ -728,14 +728,14 @@
       "need_gib": 26.08,
       "budget_gib": 29.58
      },
-     "disk_gib": 84.0,
+     "disk_gib": 84.1,
      "disk_budget_gib": 100,
      "output": {
       "history_interval_s": 3600,
       "nest_history_interval_s": 900,
       "keep_checkpoints": 1
      },
-     "disk_basis": "the download, 17.4 GiB of HRRR files for 16 forcing times; the preparation, 5.3 GiB; the history files, 43.2 GiB, written every hour on the outer grid and every 15 minutes on the nests; the one checkpoint the run keeps (two while a new one is written), 4.6 GiB; the rendered pictures, 13.4 GiB; as the engine projects them (gpuwm/disk_budget.py, gpuwm/download_budget.py) from sizes measured on real runs; within this card's 100 GiB disk budget",
+     "disk_basis": "the download, 17.4 GiB of HRRR files for 16 forcing times; the preparation, 5.3 GiB; the history files, 43.2 GiB, written every hour on the outer grid and every 15 minutes on the nests; the one checkpoint the run keeps (two while a new one is written), 4.6 GiB; the rendered pictures, 13.6 GiB; as the engine projects them (gpuwm/disk_budget.py, gpuwm/download_budget.py) from sizes measured on real runs; within this card's 100 GiB disk budget",
      "download": {
       "bytes": 18665600000,
       "transfer_bytes": 18665600000,

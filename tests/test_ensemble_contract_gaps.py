@@ -404,6 +404,12 @@ def test_gap5_ensemble_products_refuses_a_mismatched_renderer_pair_in_one_line(t
     from gpuwm.cli import main as cli_main
 
     monkeypatch.setattr(provenance_gate, "announce", lambda *a, **k: None)
+    # The door is reached through --renderer.  An exported GPUWM_RW_ENSBATCH or
+    # GPUWM_ENSEMBLE_RENDERER outranks it (rustwx.find_ensemble_product_renderer),
+    # and a machine with built natives exports one: the matched real pair then
+    # passed the probe and the run refused the absent manifest instead.
+    monkeypatch.delenv("GPUWM_RW_ENSBATCH", raising=False)
+    monkeypatch.delenv("GPUWM_ENSEMBLE_RENDERER", raising=False)
 
     line = ("rw_ensbatch: sibling rw_wrfbatch ABI/version mismatch (expected A, got B); "
             "rebuild or reinstall rw_ensbatch and rw_wrfbatch together")

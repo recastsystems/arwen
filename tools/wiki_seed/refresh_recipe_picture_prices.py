@@ -84,10 +84,15 @@ def main():
                 if not row.get("fits"):
                     continue
                 where = f"{path.name}/{row['card_gb']}"
-                fit = {"domains": [{key: d[key] for key in
-                                     ("nx", "ny", "nz", "dx_km", "cu_physics")}
-                                    for d in row["domains"]],
+                # The designer's fit: each grid's run settings, its parent, and the
+                # source, whose recipe settings change the history inventory (HRRR's
+                # alb_sol = 1).  Without the source a history figure crossed a 0.1 GiB
+                # rounding edge (tornado-2021-2112102054-01 at 24 GB: 29.8 to 29.7).
+                fit = {"domains": [{"nx": d["nx"], "ny": d["ny"], "nz": d["nz"], "dx_km": d["dx_km"],
+                                    "cu_physics": d["cu_physics"], "parent_id": d.get("parent_id")}
+                                   for d in row["domains"]],
                        "physics": row["physics"]["profile"],
+                       "source": row["source"],
                        "restart_interval_s": 3600, "fetch": None, "chain": None}
                 output = row["output"]
                 saved = (output["history_interval_s"], output["nest_history_interval_s"])
@@ -118,6 +123,10 @@ def main():
                               flush=True)
                         continue
                 price = round(total / GIB, 1)
+                # The disk basis names the parts as the designer projected them, whose
+                # fit carries no restart interval; the total above keeps the hourly
+                # checkpoint the page's run writes.
+                projected = design.projection(dict(fit, restart_interval_s=0.0), run_seconds, *intervals)
                 sentence = row["disk_basis"]
                 sentence = _subn_once(r"the rendered pictures, [0-9.]+ GiB",
                                       f"the rendered pictures, {projected['picture_bytes'] / GIB:.1f} GiB",
