@@ -5024,5 +5024,22 @@ __all__ = [
 ]
 
 
+# --- Names of 3.0.19, kept for programs that import them (tools/release/compare_public_surface.py) ---
+
+
+def under_snow_convention(snapshots, convention):
+    """The series under the config's ``gfs_snow_convention``, and its identity entry."""
+
+    apply = getattr(snapshots, "with_snow_choices", None)
+    if apply is None:
+        return snapshots, {}
+    from gpuwm.ingest.snow_placement import SnowChoices
+    snapshots = apply(SnowChoices(water=convention))
+    return snapshots, snapshots.snow_binding()
+
+
+from gpuwm.boundary_fields import mapping_boundary_species  # noqa: E402,F401
+
+
 if __name__ == "__main__":
     raise SystemExit(main())

@@ -1844,3 +1844,14 @@ __all__ = [
     "ruc_soil_depths",
     "surface_moisture",
 ]
+
+
+# --- Names of 3.0.19, kept for programs that import them (tools/release/compare_public_surface.py) ---
+
+
+def has_soil_ingest(scheme) -> bool:
+    """Whether :func:`preprocess_land_surface_soil` can start ``scheme``."""
+    if int(scheme) in (0, SLABSCHEME, RUCLSMSCHEME, PXLSMSCHEME, *_NOAH_GEOMETRY_SCHEMES):
+        return True
+    from gpuwm.physics_registry import column_surface_contract
+    return (column_surface_contract(scheme) or {}).get("soil_ingest") is not None

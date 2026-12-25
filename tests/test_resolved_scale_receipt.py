@@ -18,6 +18,7 @@ import re
 from pathlib import Path
 
 import pytest
+import tomllib
 
 from tools.check_negation_invariant import check
 from tools.report_resolved_scale_disclaimer import (
@@ -99,7 +100,7 @@ def test_published_items_still_carry_the_authorized_prose():
     assert receipt["figure_variant_authorized"] == "pinned"
 
     # The README links the scale note at this release's own tag (bump_version moves it every release).
-    version = (REPO_ROOT / "gpuwm-kernels/gpuwm_kernels/VERSION").read_text().strip()
+    version = tomllib.loads((REPO_ROOT / "pyproject.toml").read_text(encoding="utf-8"))["project"]["version"]
     assert (f"[scale note](https://github.com/recastsystems/arwen/blob/v{version}/docs/public/RESOLVED-SCALE.md)"
             in (REPO_ROOT / "README.md").read_text())
     readme = find_item(REPO_ROOT / SCALE_PAGE, "- **Resolved scale.**")

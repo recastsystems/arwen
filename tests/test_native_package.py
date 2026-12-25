@@ -8,6 +8,7 @@ so and names the pip line, instead of running older programs.
 
 from __future__ import annotations
 
+import json
 import os
 from pathlib import Path
 import re
@@ -216,15 +217,17 @@ def test_a_staged_checkout_reads_its_own_build(tmp_path, monkeypatch):
     assert bridges.packaged_bridge_dir() == staged
 
 
-def test_gpuwm_pins_its_own_version_of_the_package_everywhere():
+def test_gpuwm_pins_the_package_it_was_released_with_everywhere():
     """With a marker pip would take an older gpuwm, whose wheels hold the programs, where the marker is false."""
 
     _source_tree()
     project = tomllib.loads((ROOT / "pyproject.toml").read_text(encoding="utf-8"))["project"]
     pins = [line for line in project["dependencies"] if re.match(r"gpuwm[-_]native\b", line)]
-    assert pins == [f"gpuwm-native=={project['version']}"]
     version = (ROOT / "gpuwm-native/gpuwm_native/VERSION").read_text(encoding="utf-8").strip()
-    assert version == project["version"]
+    assert pins == [f"gpuwm-native=={version}"]
+    # Its own version, or the published one it carries (tools/release/bump_version.py holds the record to the tree).
+    carried = json.loads((ROOT / "tools/release/carried_companions.json").read_text(encoding="utf-8"))
+    assert version == carried.get("gpuwm-native", project["version"])
 
 
 def test_the_package_declares_its_programs_and_the_repositorys_terms():

@@ -215,11 +215,6 @@ _CONSTRAINTS: dict[str, tuple[str, str]] = {
         "kernel ULP row, frame recording or startup image is recorded for NVRTC 13.5 (2.9.13 GPU gate, "
         "tests/_toolchain_rows.py: no row for NVRTC 13.5 on sm_120).",
     ),
-    "cuda-toolkit": (
-        "cupy-cuda13x",
-        "CuPy loads the toolkit's libraries by name and compiles with its headers and NVRTC, so nothing imports the "
-        "package itself; without it a box with only a driver cannot compile one kernel.",
-    ),
     "nvidia-nvjitlink": (
         "cupy-cuda13x",
         "cuda-toolkit 13.4.3 pins every component but nvJitLink (>=13.4.92,<14); [gpu-cu13] keeps it with NVRTC "

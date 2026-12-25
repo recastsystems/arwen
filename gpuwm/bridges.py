@@ -79,6 +79,10 @@ BRIDGE_ENV = {
 # marker is in :data:`BRIDGE_ABI_MARKERS` below, which is keyed by
 # artifact and not by this map.
 
+#: Through 3.0.19 the programs' place inside the ``gpuwm`` package.  On Linux the files there now start gpuwm-native's
+#: (:mod:`gpuwm.native_forwarders`); gpuwm itself reads :func:`packaged_bridge_dir`.
+PACKAGED_BRIDGE_SUBDIR = ("libexec", "bridges")
+
 #: The bridge crate's path inside a checkout.
 CRATE_RELATIVE = "tools/grib1_bridge"
 

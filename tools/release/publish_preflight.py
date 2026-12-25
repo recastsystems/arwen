@@ -101,7 +101,30 @@ def geog_mirror(cut, fetch=None, read_file=None):
     return report
 
 
+class SomethingDropped(ValueError):
+    """The packet lacks something the last public release had, and no yes for it is written down."""
+
+
+def nothing_dropped(cut, packet, compare=None):
+    """Refuse the publish while the packet's gpuwm lacks anything the last public one offered.
+
+    THE BREAKAGE THIS PREVENTS: a program written against the last release stops because a library, a name, an option or a
+    file it uses is no longer installed.  What is gone is put back, or the yes to that one item is written with its reason
+    into tools/release/dropped_names.tsv."""
+    if compare is None:
+        from tools.release.compare_public_surface import main as compare
+    files = sorted((path for path in Path(packet).iterdir() if path.name.startswith("gpuwm") and path.suffix == ".whl"
+                    or path.name.startswith("gpuwm-") and path.name.endswith(".tar.gz")),
+                   key=lambda path: (not path.name.startswith("gpuwm-"), not path.name.endswith("-none-any.whl"), path.name))
+    out = Path(cut) / "evidence/compared-with-last-public.tsv"
+    out.parent.mkdir(parents=True, exist_ok=True)
+    if compare(["--project", "gpuwm", "--resolve", "--commands", "8", "--out", str(out), "--new", *map(str, files)]):
+        raise SomethingDropped(f"this release lacks something the last public one had; every item is in {out}")
+    return out
+
+
 def check(cut, packet, public_tree, commit):
     workflow_receipt(cut, public_tree, commit)
+    nothing_dropped(cut, packet)
     geog_mirror(cut)
     return capacity(cut, packet)

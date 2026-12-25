@@ -43,6 +43,7 @@ declared working pin file may differ during distribution assembly.
 For a release version `X.Y.Z`, prepare every PyPI distribution:
 
 - `gpuwm-X.Y.Z-py3-none-any.whl`
+- `gpuwm-X.Y.Z.tar.gz`
 - `gpuwm_native-X.Y.Z-py3-none-manylinux_2_28_x86_64.whl`
 - `gpuwm_native-X.Y.Z-py3-none-win_amd64.whl`
 - `gpuwm_native-X.Y.Z-py3-none-any.whl`, without programs
@@ -53,9 +54,9 @@ For a release version `X.Y.Z`, prepare every PyPI distribution:
 - `gpuwm_kernels_startup-X.Y.Z-py3-none-any.whl`
 - `gpuwm_kernels_startup-X.Y.Z.tar.gz`
 
-The engine's source archive, `gpuwm-X.Y.Z.tar.gz`, is a GitHub release asset and
-not a PyPI file: list it under `github.assets`. It is 76 MiB a release of the
-10 GiB PyPI gives a project, and pip installs the engine wheel on every system.
+A companion may carry an earlier version when its files did not change
+(`bump_version.py --to X.Y.Z --keep-companions`): list its published files, the
+same bytes. The native bundles and their manifest then carry that version too.
 
 `gpuwm-native` has no source archive: its sources are the Rust workspaces in the
 engine's. Its Trusted Publisher is `publish.yml` with the environment

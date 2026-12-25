@@ -313,3 +313,11 @@ __all__ = [
     "fss_matrix", "masked_fss", "masked_neighborhood_fraction",
     "matrix_records", "pooled_fss", "shared_validity",
 ]
+
+
+# --- Names of 3.0.19, kept for programs that import them (tools/release/compare_public_surface.py) ---
+
+
+def mean_fss(results: Sequence[FssResult]) -> float | None:
+    """The score of a series: :func:`pooled_fss`, in which an hour without a storm adds nothing."""
+    return pooled_fss(results)

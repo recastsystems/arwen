@@ -14,7 +14,8 @@ standard streams and signals are the program's own.  A library's file is an
 ELF object with no code whose one dependency is the library in gpuwm-native;
 ``dlopen`` resolves every symbol through it.
 
-Only Linux is served: both packages run there only.  This module imports
+Only Linux is served: a shell script and an ELF object do nothing on Windows,
+and the published packages that read the folder run on Linux only.  This module imports
 nothing of gpuwm, because ``setup.py`` runs it by path.
 """
 
@@ -25,21 +26,55 @@ import struct
 #: Where the wheel holds them, inside the ``gpuwm`` package.
 SUBDIR = "libexec/bridges"
 
-#: The programs the published packages ask for at the old path, of the ones
-#: the 3.0.19 wheel held.
+#: Every program the 3.0.19 Linux wheel held.  Published packages ask for eight of them; scripts call the others.
 PROGRAMS = (
+    "arwen-tui",
     "gdt101_remap",
+    "gfs_grib2_bridge",
+    "gpuwm_mapped_engine",
+    "grib1_bridge",
     "grib2_dump",
     "grib2_inventory",
+    "hrrr_grib2_bridge",
     "met_intermediate",
+    "rw_compare",
+    "rw_ensbatch",
+    "rw_fetch",
+    "rw_globe_pack",
+    "rw_grib2export",
     "rw_hex_points",
     "rw_mpas_hostprep",
     "rw_mpas_init",
+    "rw_nbm_slr",
+    "rw_netcdf",
+    "rw_nexrad",
+    "rw_nowcast_frames",
+    "rw_scorecard",
+    "rw_verify",
     "rw_wrfbatch",
+    "rw_zarr",
 )
 
-#: The libraries they load from there.
-LIBRARIES = ("libnetcdf_writer.so",)
+#: Every library it held; the published packages load the first.
+LIBRARIES = (
+    "libnetcdf_writer.so",
+    "libarwen_dfi.so",
+    "libarwen_nextgen_forcing.so",
+    "libgpuwm_preprocess_cpu.so",
+    "libgpuwm_tslist.so",
+    "libobs_regrid.so",
+    "libobs_score.so",
+    "libregion_global_dealias.so",
+    "librw_cam_tables.so",
+    "librw_cu99_launch.so",
+    "librw_isobaric.so",
+    "librw_p3.so",
+    "librw_projected_intermediate.so",
+    "librw_superob.so",
+    "librw_tempo.so",
+    "libstatic_fields.so",
+    "libtc_frames_io.so",
+)
 
 #: gpuwm-native's programs, seen from the old folder.
 _TARGET = "../../../gpuwm_native"
@@ -51,7 +86,7 @@ _TARGET = "../../../gpuwm_native"
 # gpuwm wheel under lib/ and the platform gpuwm-native wheel under lib64/.
 _SCRIPT = """\
 #!/bin/sh
-# gpuwm @VERSION@: this program is in the package gpuwm-native; this file starts it.
+# gpuwm @GPUWM@: this program is in the package gpuwm-native; this file starts it.
 name=@NAME@
 want=@VERSION@
 home=${0%/*}/@TARGET@
@@ -64,20 +99,24 @@ have=
 if [ -f "$home/VERSION" ]; then read -r have < "$home/VERSION" || :; fi
 if [ "$have" = "$want" ] && [ -f "$home/bridges/$name" ]; then exec "$home/bridges/$name" "$@"; fi
 if [ "$have" = "$want" ]; then
-    echo "gpuwm $want: REFUSED: the installed gpuwm-native $want has no $name for this system. Build it from the gpuwm source and name it by its environment variable." >&2
+    echo "gpuwm @GPUWM@: REFUSED: the installed gpuwm-native $want has no $name for this system. Build it from the gpuwm source and name it by its environment variable." >&2
 elif [ -n "$have" ]; then
-    echo "gpuwm $want: REFUSED: $name comes from gpuwm-native $want, and gpuwm-native $have is installed. Run: python -m pip install gpuwm-native==$want" >&2
+    echo "gpuwm @GPUWM@: REFUSED: $name comes from gpuwm-native $want, and gpuwm-native $have is installed. Run: python -m pip install gpuwm-native==$want" >&2
 else
-    echo "gpuwm $want: REFUSED: $name comes from the package gpuwm-native, which is not installed beside gpuwm. Run: python -m pip install gpuwm-native==$want" >&2
+    echo "gpuwm @GPUWM@: REFUSED: $name comes from the package gpuwm-native, which is not installed beside gpuwm. Run: python -m pip install gpuwm-native==$want" >&2
 fi
 exit 127
 """
 
 
-def script(name: str, version: str) -> bytes:
-    """The file that becomes gpuwm-native's program ``name``."""
+def script(name: str, version: str, native: str | None = None) -> bytes:
+    """The file that becomes gpuwm-native's program ``name``.
 
-    return (_SCRIPT.replace("@NAME@", name).replace("@VERSION@", version)
+    ``native`` is the version of gpuwm-native this gpuwm pins, its own unless a release carries an earlier one
+    (3.1.1 pins 3.1.0's programs).
+    """
+
+    return (_SCRIPT.replace("@NAME@", name).replace("@VERSION@", native or version).replace("@GPUWM@", version)
             .replace("@TARGET@", _TARGET).encode("ascii"))
 
 
@@ -121,9 +160,9 @@ def library(name: str) -> bytes:
     return elf + table + bytes(24) + struct.pack("<4I", 1, 1, 0, 0) + dynamic + strings
 
 
-def contents(version: str) -> dict[str, bytes]:
+def contents(version: str, native: str | None = None) -> dict[str, bytes]:
     """File name -> bytes of everything the wheel holds in :data:`SUBDIR`."""
 
-    files = {name: script(name, version) for name in PROGRAMS}
+    files = {name: script(name, version, native) for name in PROGRAMS}
     files.update({name: library(name) for name in LIBRARIES})
     return files

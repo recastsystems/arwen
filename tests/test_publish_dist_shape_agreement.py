@@ -32,7 +32,7 @@ def row(name):
 
 @pytest.fixture
 def manifest():
-    names = [f"gpuwm-{VERSION}-py3-none-any.whl", f"gpuwm_native-{VERSION}-py3-none-any.whl",
+    names = [f"gpuwm-{VERSION}-py3-none-any.whl", f"gpuwm-{VERSION}.tar.gz", f"gpuwm_native-{VERSION}-py3-none-any.whl",
              f"gpuwm_native-{VERSION}-py3-none-manylinux_2_28_x86_64.whl",
              f"gpuwm_native-{VERSION}-py3-none-win_amd64.whl",
              f"gpuwm_data-{VERSION}-py3-none-any.whl", f"gpuwm_data-{VERSION}.tar.gz",
@@ -46,12 +46,12 @@ def manifest():
                                 "release": carried[0], "verification": carried[1]},
             "github": {"repository": REPOSITORY, "target_version": TAG, "assets": [
                 row(f"gpuwm-bridges-{TAG}-linux-x86_64.zip"), row(f"gpuwm-bridges-{TAG}-win-x86_64.zip"),
-                row("bridge-bundle-manifest.json"), row(f"gpuwm-{VERSION}.tar.gz"), *carried]}, "pypi": {"artifacts": [row(name) for name in names]}}
+                row("bridge-bundle-manifest.json"), *carried]}, "pypi": {"artifacts": [row(name) for name in names]}}
 
 
 def test_one_manifest_defines_the_engine_wheel_the_native_wheels_and_companion_pairs(publication, manifest):
     plan = publication.load_manifest(manifest, TAG, COMMIT, REPOSITORY)
-    assert len(plan["pypi"]["gpuwm"]) == 1
+    assert len(plan["pypi"]["gpuwm"]) == 2
     assert len(plan["pypi"]["gpuwm-native"]) == 3
     assert len(plan["pypi"]["gpuwm-data"]) == 2
     assert len(plan["pypi"]["gpuwm-kernels"]) == 2
@@ -60,19 +60,42 @@ def test_one_manifest_defines_the_engine_wheel_the_native_wheels_and_companion_p
         row["filename"] for row in manifest["pypi"]["artifacts"]}
 
 
-def test_the_source_archive_is_a_github_asset_and_never_an_upload(publication, manifest):
-    """76 MiB a release of the 10 GiB PyPI gives gpuwm, which had 0.320 GiB left after 3.0.19 and a release took 0.316.
-    The GitHub release carries it with its sum; a packet that left it out altogether would ship no source archive."""
+def test_the_source_archive_goes_to_pypi_and_to_github(publication, manifest):
+    """3.1.0 left it off PyPI, where people who build from source take it. One row serves both places."""
     archive = f"gpuwm-{VERSION}.tar.gz"
     plan = publication.load_manifest(manifest, TAG, COMMIT, REPOSITORY)
-    assert plan["source_archive"] == row(archive) and archive in plan["expected_names"]
-    assert archive not in {item["filename"] for rows in plan["pypi"].values() for item in rows}
-    absent = deepcopy(manifest)
-    absent["github"]["assets"] = [item for item in absent["github"]["assets"] if item["filename"] != archive]
-    with pytest.raises(publication.PublicationError, match="missing the engine's source archive"):
-        publication.load_manifest(absent, TAG, COMMIT, REPOSITORY)
-    manifest["pypi"]["artifacts"].append(row(archive))
-    with pytest.raises(publication.PublicationError, match="exactly"):
+    assert row(archive) in plan["pypi"]["gpuwm"] and archive in plan["expected_names"]
+
+
+def _with_companion(manifest, package, version):
+    for item in manifest["pypi"]["artifacts"]:
+        if item["filename"].startswith(package + "-"):
+            item.update(row(item["filename"].replace(VERSION, version)))
+    if package == "gpuwm_native":
+        for item in manifest["github"]["assets"]:
+            if item["filename"].startswith("gpuwm-bridges-"):
+                item.update(row(item["filename"].replace(TAG, f"v{version}")))
+    return manifest
+
+
+def test_native_programs_and_kernels_of_an_earlier_release_are_carried(publication, manifest):
+    """3.1.1 changed the engine's extras alone: its programs and kernel images are 3.1.0's published files."""
+    newer = _with_companion(deepcopy(manifest), "gpuwm_native", "9.9.0")
+    for package in ("gpuwm_native", "gpuwm_kernels", "gpuwm_kernels_startup"):
+        manifest = _with_companion(manifest, package, "9.8.6")
+    plan = publication.load_manifest(manifest, TAG, COMMIT, REPOSITORY)
+    assert plan["versions"] == {"gpuwm": VERSION, "gpuwm-data": VERSION, "gpuwm-kernels": "9.8.6",
+                                "gpuwm-kernels-startup": "9.8.6", "gpuwm-native": "9.8.6"}
+    assert plan["native_tag"] == "v9.8.6" and "gpuwm-bridges-v9.8.6-win-x86_64.zip" in plan["expected_names"]
+    with pytest.raises(publication.PublicationError, match="gpuwm-native 9.9.0 is newer than the release"):
+        publication.load_manifest(newer, TAG, COMMIT, REPOSITORY)
+
+
+def test_bundles_of_another_release_than_the_native_wheels_are_refused(publication, manifest):
+    for item in manifest["pypi"]["artifacts"]:
+        if item["filename"].startswith("gpuwm_native-"):
+            item.update(row(item["filename"].replace(VERSION, "9.8.6")))
+    with pytest.raises(publication.PublicationError, match="missing the native bundles"):
         publication.load_manifest(manifest, TAG, COMMIT, REPOSITORY)
 
 
@@ -104,7 +127,7 @@ def test_data_newer_than_the_release_or_of_two_versions_is_refused(publication, 
         publication.load_manifest(_with_data(manifest, "9.9.0"), TAG, COMMIT, REPOSITORY)
 
 
-@pytest.mark.parametrize("missing", range(10))
+@pytest.mark.parametrize("missing", range(11))
 def test_every_distribution_is_required_at_capture(publication, manifest, missing):
     manifest["pypi"]["artifacts"].pop(missing)
     with pytest.raises(publication.PublicationError, match="exactly"):

@@ -31,6 +31,7 @@ def _load():
 
 
 def _copy_tree(tmp_path: Path) -> Path:
+    """Every declaration at gpuwm's own version, as after a release whose companions moved with it."""
     module = _load()
     for relative in {r for r, _, _ in (*module.DECLARATIONS, *module.DATA_DECLARATIONS)} | {
             module.CHANGELOG, module.DATA_RECORD, "gpuwm-data/pyproject.toml", "gpuwm-data/README.md"}:
@@ -40,6 +41,9 @@ def _copy_tree(tmp_path: Path) -> Path:
         target = tmp_path / relative
         target.parent.mkdir(parents=True, exist_ok=True)
         shutil.copyfile(source, target)
+    lead = module.declared(tmp_path)[0][1]
+    for relative, pattern, _ in module.DECLARATIONS:
+        module._rewrite(tmp_path / relative, pattern, lead)
     # The copy holds none of the tables, so its data record describes what the copy does hold.
     record = tmp_path / module.DATA_RECORD
     record.write_text(json.dumps({**module.data_record(tmp_path), "content_sha256": module.data_content(tmp_path)}),
@@ -79,6 +83,35 @@ def test_bumping_moves_every_declaration_and_opens_the_changelog(tmp_path):
     lock = (root / "tools/arwen-tui/Cargo.lock").read_text(encoding="utf-8")
     assert f'name = "arwen-tui"\nversion = "{to}"' in lock
     assert lock.count(to) == 1
+
+
+def test_a_release_of_the_engine_alone_keeps_the_published_programs_and_kernels(tmp_path):
+    """3.1.1 changed the GPU extras: rebuilding 280 MB of programs and kernel images would have cost the users a day."""
+    module = _load()
+    root = _copy_tree(tmp_path)
+    (root / module.CARRIED_RECORD).parent.mkdir(parents=True, exist_ok=True)
+    module.bump(root, "99.1.0")
+    assert module.carried_companions(root) == {}
+    readme = root / "README.md"
+    readme.write_text("https://github.com/recastsystems/arwen/releases/download/v99.1.0/ArWen-99.1.0-Integration-Kit.zip\n"
+                      "pip install gpuwm==99.1.0\n", encoding="utf-8")
+    module.bump(root, "99.1.1", keep_companions=True)
+    assert module.disagreements(root) == []
+    assert module.carried_companions(root) == {
+        "gpuwm-kernels": "99.1.0", "gpuwm-kernels-startup": "99.1.0", "gpuwm-native": "99.1.0"}
+    text = (root / "pyproject.toml").read_text(encoding="utf-8")
+    assert 'version = "99.1.1"' in text
+    assert readme.read_text(encoding="utf-8").splitlines() == [
+        "https://github.com/recastsystems/arwen/releases/download/v99.1.0/ArWen-99.1.0-Integration-Kit.zip",
+        "pip install gpuwm==99.1.1"]
+    for name in ("gpuwm-kernels", "gpuwm-kernels-startup", "gpuwm-native"):
+        assert f'"{name}==99.1.0"' in text
+    (root / "gpuwm-native/gpuwm_native/VERSION").write_text("99.1.1\n", encoding="utf-8")
+    assert module.disagreements(root) == [
+        f"gpuwm-native/gpuwm_native/VERSION says 99.1.1, {module.CARRIED_RECORD} says 99.1.0"]
+    module.bump(root, "99.1.2")  # the next release builds them again
+    assert module.carried_companions(root) == {} and module.disagreements(root) == []
+    assert {version for _, version in module.declared(root)} == {"99.1.2"}
 
 
 def test_changed_data_gets_the_new_version_and_unchanged_data_keeps_its_own(tmp_path):
@@ -297,8 +330,10 @@ def test_install_lines_name_the_release_being_cut(tmp_path):
     packages' pins and the desktop downloads keep their own versions.
     """
     module = _load()
+    own = module.declared(REPO_ROOT)[0][1]
+    native = module.carried_companions(REPO_ROOT).get("gpuwm-native", own)  # the integration kit goes with the programs
     assert [pin for pin in module.release_pins(REPO_ROOT)
-            if pin[2] != module.declared(REPO_ROOT)[0][1]] == []
+            if pin[2] != (native if pin[3] == module.KIT else own)] == []
     root = _copy_tree(tmp_path)
     lead = module.declared(root)[0][1]
     (root / "docs" / "public").mkdir(parents=True, exist_ok=True)

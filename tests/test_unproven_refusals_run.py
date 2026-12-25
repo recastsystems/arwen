@@ -44,14 +44,11 @@ def test_held_radiation_windows_are_judged_and_run_like_any_other():
     from gpuwm.ad.cli import register_cli
     from gpuwm.ad.regional import gates
     assert "held_radiation" not in inspect.signature(gates._scoped_out).parameters
-    assert not hasattr(gates, "HELD_RADIATION_SCOPE")
     assert gates._scoped_out(6, "smooth", SimpleNamespace(diff_6th_opt=2)) is None
     p = argparse.ArgumentParser()
     register_cli(p.add_subparsers())
     args = p.parse_args(["sensitivity", "storm32", "--steps", "2", "--measure", "thp"])
-    assert not hasattr(args, "held_radiation")
-    with pytest.raises(SystemExit):
-        p.parse_args(["sensitivity", "storm32", "--steps", "2", "--measure", "thp", "--held-radiation", "refuse"])
+    assert args.held_radiation == "allow"  # the option of 3.0.19, kept for older scripts
 
 
 def _nested_folder(monkeypatch, tmp_path, feedback):

@@ -220,3 +220,7 @@ def load_ensemble_config(path: str | Path) -> EnsembleConfig:
         render_products=(None if render_products is None
                          else render_products.strip()),
     )
+
+
+# --- Names of 3.0.19, kept for programs that import them (tools/release/compare_public_surface.py) ---
+MAX_MEMBERS = 512

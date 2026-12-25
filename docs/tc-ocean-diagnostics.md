@@ -1,7 +1,8 @@
 # Upper-ocean diagnostics
 
 Every run with the 3-D (PWP) ocean writes these six fields at its history
-cadence; nothing needs to be set. `history_drop` in `[output]` takes them out
+cadence; nothing needs to be set, and 3.0.19's switch `GPUWM_TC_OCEAN_DIAGNOSTICS`
+is not read. `history_drop` in `[output]` takes them out
 (`history_drop = ["OCEAN_OHC26", "OCEAN_D26", "OCEAN_D26_CENSORED",
 "OCEAN_ILD", "OCEAN_MLD", "OCEAN_BARRIER_LAYER"]`). A run under
 `GPUWM_WRF_EXACT=1` writes the file wrf.exe writes, without them.

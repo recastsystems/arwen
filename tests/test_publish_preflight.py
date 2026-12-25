@@ -32,6 +32,12 @@ def test_missing_rehearsal_stops_before_pypi_access(tmp_path, monkeypatch):
         preflight.check(tmp_path, tmp_path, tmp_path, "a" * 40)
 
 
+@pytest.fixture(autouse=True)
+def no_comparison_with_pypi(monkeypatch):
+    """tests/test_compare_public_surface.py covers that step; here it would read PyPI."""
+    monkeypatch.setattr(preflight, "nothing_dropped", lambda *a: None)
+
+
 def test_preflight_writes_capacity_receipt_only_after_rehearsal_validation(tmp_path, monkeypatch):
     events = []
     monkeypatch.setattr(preflight, "require_receipt", lambda *a: events.append("rehearsal"))

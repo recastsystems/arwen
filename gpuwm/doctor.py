@@ -1115,7 +1115,7 @@ def _cuda_headers_remedy(box_major: int | None) -> tuple[str, str]:
         "# That pulls the CUDA runtime and its headers, NVRTC, cuBLAS,",
         "# cuFFT, cuRAND, cuSOLVER and cuSPARSE as wheels: about 1.6 GiB",
         "# installed, measured on a driver-only box.  gpuwm's own GPU",
-        "# extras ask for the parts a forecast uses, so a FRESH install",
+        "# extras ask for the same set, so a FRESH install",
         "# needs nothing beyond the documented pip line; this repairs an",
         "# environment that already exists, or one holding a CuPy older",
         "# than 14.0, which has no [ctk] extra to ask for.",
@@ -1509,8 +1509,8 @@ def _cusolver_hint(box_major: int | None) -> tuple[str, str]:
     preamble = (
         "# only needed for eigensolver='library', or for an ensemble larger\n"
         "  # than this project's own kernel supports.  The default analysis\n"
-        "  # does not use cuSOLVER at all, so this is optional, and the GPU\n"
-        "  # extras leave it out.\n"
+        "  # does not use cuSOLVER at all, so this is optional; the GPU extras\n"
+        "  # install it.\n"
         "  #\n"
         "  # FIRST check whether it is installed but merely unreachable, which\n"
         "  # is the commoner fault and which installing again will not fix:\n"
@@ -1731,8 +1731,7 @@ _IMPORT_NAME = {
     # nvidia namespace package, and the installed version is judged against the declared range.
     "nvidia-cuda-nvrtc": "nvidia",
     "nvidia-nvjitlink": "nvidia",
-    # [gpu-cu12] and [gpu-cu13] install the toolkit parts CuPy opens (cuBLAS, cudart, cuFFT, nvJitLink, NVRTC)
-    # through NVIDIA's cuda-toolkit package; its parts are the same nvidia namespace package.
+    # NVIDIA's toolkit package, named by an extra of CuPy's; its parts are the same nvidia namespace package.
     "cuda-toolkit": "nvidia",
     # The PyTorch front for the adjoints ([torch] and [torch-cu12], experimental, docs/ad-torch.md).
     "torch": "torch",
@@ -8817,6 +8816,13 @@ __all__ = ["Check", "DOCTOR_SOURCES", "DOCTOR_STATE_ENV",  # noqa: F822 -- modul
            "format_brief", "format_report", "geography_gaps", "main",
            "register_cli", "severity_census", "state_path",
            "upgrade_note", "upgrade_note_since"]
+
+
+# --- Names of 3.0.19, kept for programs that import them (tools/release/compare_public_surface.py) ---
+REINSTALL_HINT = (
+    "pip install -e .\n"
+    "  # the installed package is incomplete; reinstall from a clone\n"
+    "  # (or from a rebuilt wheel)")
 
 
 if __name__ == "__main__":                    # pragma: no cover - the door

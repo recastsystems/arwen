@@ -874,3 +874,7 @@ def held_jvp_handlers(held: tuple[str, ...]) -> dict:
         from gpuwm.ad.regional.families.acoustic_adv.pd_advection_ad import held_handlers
         out.update({k: (lambda _meta, pa, ti, _f=fn: _f(pa, ti)) for k, fn in held_handlers()[1].items()})
     return out
+
+
+# --- Names of 3.0.19, kept for programs that import them (tools/release/compare_public_surface.py) ---
+from gpuwm.ad.regional.suite import HELD_RADIATION, note_held_radiation, refuse_held_radiation  # noqa: E402,F401

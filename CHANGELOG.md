@@ -1,5 +1,13 @@
 # Changelog
 
+## 3.1.1 (2026-12-25)
+
+- `gpuwm[gpu-cu12]` and `gpuwm[gpu-cu13]` install the full set of CUDA libraries CuPy asks for, cuRAND, cuSOLVER and cuSPARSE
+  among them: random numbers, linear algebra and sparse matrices work beside a forecast (docs/install.md).
+- `gpuwm run --qv-relaxation-mass` and `gpuwm sensitivity --held-radiation` are on the command line, and on Linux every native
+  program and library answers at `gpuwm/libexec/bridges` as well as in `gpuwm-native`.
+- The source archive is on PyPI. Forecasts, kernels and native programs are those of 3.1.0.
+
 ## 3.1.0 (2026-12-24)
 
 The first release after 3.0.19. docs/public/RELEASE-3.1.0.md holds every change, with its measurements and switches.

@@ -2,7 +2,7 @@
 
 ArWen's `gpuwm` command creates configurations, acquires forcing, prepares model inputs, integrates forecasts, and renders saved history. You can run the complete workflow with `go` or use each stage independently.
 
-This manual describes the interface of gpuwm 3.1.0, the release it ships with. Check your executing version with `gpuwm version`; the command makes no network request unless `--check-pypi` is given. For the keyboard-and-mouse interface, see the [terminal workspace user manual](TUI-USER-MANUAL.md).
+This manual describes the interface of gpuwm 3.1.1, the release it ships with. Check your executing version with `gpuwm version`; the command makes no network request unless `--check-pypi` is given. For the keyboard-and-mouse interface, see the [terminal workspace user manual](TUI-USER-MANUAL.md).
 
 ## Contents
 

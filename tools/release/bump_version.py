@@ -101,6 +101,21 @@ DATA_DECLARATIONS = (
 DATA_PROJECT = "gpuwm-data"
 DATA_RECORD = "tools/release/gpuwm_data_version.json"
 
+#: The companions this release carries as they are published, by name and version: ``{}`` when every one moves with gpuwm.
+#: 3.1.1 changed the engine's extras alone, and its native programs and kernel images are 3.1.0's published files.
+#: ``--keep-companions`` writes it, a plain ``--to`` empties it, and the upload check holds a carried companion to the
+#: bytes the index already serves (tools/promote_prepared_release.py).
+CARRIED_RECORD = "tools/release/carried_companions.json"
+#: Which package a declaration states the version of, where it is not gpuwm itself.
+DECLARED_COMPANION = {
+    ("pyproject.toml", 1): "gpuwm-kernels", ("pyproject.toml", 2): "gpuwm-kernels-startup",
+    ("pyproject.toml", 3): "gpuwm-native", ("gpuwm-native/gpuwm_native/VERSION", 0): "gpuwm-native",
+    ("gpuwm-kernels-startup/gpuwm_kernels_startup/VERSION", 0): "gpuwm-kernels-startup",
+    ("gpuwm-kernels/gpuwm_kernels/VERSION", 0): "gpuwm-kernels",
+    # The terminal is one of gpuwm-native's programs.
+    ("tools/arwen-tui/Cargo.toml", 0): "gpuwm-native", ("tools/arwen-tui/Cargo.lock", 0): "gpuwm-native",
+}
+
 CHANGELOG = "CHANGELOG.md"
 
 #: Files whose links into the public repository's tagged tree must name the
@@ -124,10 +139,12 @@ RELEASE_TAG_LINK = re.compile(
 KIT_LINK = re.compile(
     r"(https://github\.com/(?:recastsystems/arwen|FahrenheitResearch/arwen)/releases/download/v)(\d+\.\d+\.\d+)"
     r"(/ArWen-)(\d+\.\d+\.\d+)(-Integration-Kit\.zip)")
+KIT = "the integration kit link"
 RELEASE_PINS = (
-    (("README.md", "docs/amd-backend.md", "docs/public/SETUP.md"), INSTALL_PIN, (2,), "a pip install of gpuwm"),
+    (("README.md", "docs/amd-backend.md", "docs/install.md", "docs/public/SETUP.md"), INSTALL_PIN, (2,), "a pip install of gpuwm"),
     (("README.md",), RELEASE_TAG_LINK, (2,), "the release notes link"),
-    (("README.md",), KIT_LINK, (2, 4), "the integration kit link"),
+    # The integration kit goes with the native programs: it is made again when they are.
+    (("README.md",), KIT_LINK, (2, 4), KIT),
 )
 
 #: The generator of the two binary licence notices, and the notices it writes.
@@ -159,6 +176,23 @@ def declared(root: Path) -> list[tuple[str, str]]:
             raise SystemExit(f"bump_version: {relative} carries {len(matches)} version declarations, expected {count}")
         found.extend((relative, m) for m in matches)
     return found
+
+
+def carried_companions(root: Path) -> dict[str, str]:
+    """The companions this tree carries at an earlier, published version."""
+    path = root / CARRIED_RECORD
+    return json.loads(path.read_text(encoding="utf-8")) if path.is_file() else {}
+
+
+def companions(root: Path) -> list[str | None]:
+    """For each row of ``declared(root)``, the companion it speaks of, None for gpuwm itself."""
+    seen: dict[str, int] = {}
+    owners = []
+    for relative, _, count in DECLARATIONS:
+        for _ in range(count):
+            owners.append(DECLARED_COMPANION.get((relative, seen.get(relative, 0))))
+            seen[relative] = seen.get(relative, 0) + 1
+    return owners
 
 
 def data_content(root: Path) -> str:
@@ -253,7 +287,7 @@ def release_pins(root: Path) -> list[tuple[str, int, str, str]]:
     return found
 
 
-def _move_pins(root: Path, to: str) -> list[str]:
+def _move_pins(root: Path, to: str, keep_kit: bool = False) -> list[str]:
     """Rewrite every release pin to ``to``; the files changed."""
     touched = []
     for relative in dict.fromkeys(r for files, _, _, _ in RELEASE_PINS for r in files):
@@ -262,8 +296,8 @@ def _move_pins(root: Path, to: str) -> list[str]:
             continue
         text = path.read_bytes().decode("utf-8")
         moved = text
-        for files, pattern, groups, _ in RELEASE_PINS:
-            if relative not in files:
+        for files, pattern, groups, what in RELEASE_PINS:
+            if relative not in files or (keep_kit and what == KIT):
                 continue
 
             def sub(match: re.Match, groups=groups) -> str:
@@ -302,12 +336,20 @@ def relative_links(root: Path) -> list[tuple[int, str]]:
 def disagreements(root: Path) -> list[str]:
     found = declared(root)
     lead = found[0][1]
-    wrong = [f"{relative} says {version}, pyproject.toml says {lead}" for relative, version in found if version != lead]
+    carried = carried_companions(root)
+    number = lambda text: tuple(int(v) for v in text.split("."))
+    wrong = [f"{CARRIED_RECORD} carries {name} {version}, which is not earlier than gpuwm {lead}"
+             for name, version in carried.items() if not number(version) < number(lead)]
+    for (relative, version), companion in zip(found, companions(root)):
+        if version != carried.get(companion, lead):
+            said = f"{CARRIED_RECORD} says {carried[companion]}" if companion in carried else f"pyproject.toml says {lead}"
+            wrong.append(f"{relative} says {version}, {said}")
     wrong.extend(data_disagreements(root))
     wrong.extend(f"{relative}:{number} links the v{version} tree, pyproject.toml says {lead}"
                  for relative, number, version in tag_links(root) if version != lead)
     wrong.extend(f"{relative}:{number}: {what} names {version}, pyproject.toml says {lead}"
-                 for relative, number, version, what in release_pins(root) if version != lead)
+                 for relative, number, version, what in release_pins(root)
+                 if version != (carried.get("gpuwm-native", lead) if what == KIT else lead))
     wrong.extend(f"README.md:{number} links {target} relatively, a 404 on the PyPI page; "
                  f"link https://github.com/recastsystems/arwen/blob/v{lead}/{target}"
                  for number, target in relative_links(root))
@@ -341,12 +383,16 @@ def open_changelog(root: Path, to: str) -> bool:
     return True
 
 
-def bump(root: Path, to: str) -> list[str]:
+def bump(root: Path, to: str, keep_companions: bool = False) -> list[str]:
     if not VERSION.match(to):
         raise SystemExit(f"bump_version: --to wants MAJOR.MINOR.PATCH, got {to!r}")
-    declared(root)  # refuses a tree whose declarations are not where this tool expects them
+    found = declared(root)  # refuses a tree whose declarations are not where this tool expects them
     touched = []
-    for relative, pattern, _ in DECLARATIONS:
+    if keep_companions or carried_companions(root):
+        kept = {name: version for (_, version), name in zip(found, companions(root)) if name} if keep_companions else {}
+        (root / CARRIED_RECORD).write_bytes((json.dumps(kept, indent=2, sort_keys=True) + "\n").encode("utf-8"))
+        touched.append(CARRIED_RECORD)
+    for relative, pattern, _ in DECLARATIONS[:1] if keep_companions else DECLARATIONS:
         _rewrite(root / relative, pattern, to)
         if relative not in touched:
             touched.append(relative)
@@ -357,9 +403,11 @@ def bump(root: Path, to: str) -> list[str]:
             text = path.read_bytes().decode("utf-8")
             path.write_bytes(TAG_LINK.sub(lambda m: m.group(1) + to + m.group(3), text).encode("utf-8"))
             touched.append(relative)
-    touched.extend(r for r in _move_pins(root, to) if r not in touched)
+    touched.extend(r for r in _move_pins(root, to, keep_companions) if r not in touched)
     if open_changelog(root, to):
         touched.append(CHANGELOG)
+    if keep_companions:
+        return touched  # the terminal crate did not move, so neither did its notices and its lock's digest
     touched.extend(refresh_terminal_notices(root))
     touched.extend(repin_vendor_lock(root))
     return touched
@@ -410,6 +458,8 @@ def refresh_terminal_notices(root: Path) -> list[str]:
 def main(argv=None) -> int:
     parser = argparse.ArgumentParser(description=__doc__.split("\n\n")[0])
     parser.add_argument("--to", help="the version every declaration moves to")
+    parser.add_argument("--keep-companions", action="store_true",
+                        help="with --to: native programs and kernel images stay the published ones, under their version")
     parser.add_argument("--check", action="store_true", help="report declarations that disagree with pyproject.toml")
     parser.add_argument("--root", type=Path, default=Path(__file__).resolve().parents[2])
     args = parser.parse_args(argv)
@@ -424,9 +474,10 @@ def main(argv=None) -> int:
         if wrong:
             return 1
         print(f"bump_version: every declaration says {declared(root)[0][1]}; "
-              f"gpuwm-data is {data_record(root)['version']}")
+              f"gpuwm-data is {data_record(root)['version']}"
+              + "".join(f"; {name} is {version}, carried" for name, version in sorted(carried_companions(root).items())))
         return 0
-    touched = bump(root, args.to)
+    touched = bump(root, args.to, args.keep_companions)
     for relative in touched:
         print(f"bump_version: {relative} -> {args.to}")
     print(f"bump_version: gpuwm-data is {data_record(root)['version']}")

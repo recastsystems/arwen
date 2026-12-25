@@ -1093,3 +1093,7 @@ def extract(stream: Any, dest: Path) -> int:
 __all__ = ["CONFIG_ENV", "LOCAL", "MACHINE", "Machine", "MachineError", "RENDER", "Registry",
            "card_class", "check", "check_row", "config_path", "extract", "find_wheels", "install",
            "load_rows", "local_data_version", "local_version", "not_ready", "relay", "require_ready", "save_rows", "wheel_name"]
+
+
+# --- Names of 3.0.19, kept for programs that import them (tools/release/compare_public_surface.py) ---
+CARDS = ("12gb", "16gb", "24gb", "32gb")

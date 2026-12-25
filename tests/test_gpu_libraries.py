@@ -1,14 +1,13 @@
 # SPDX-License-Identifier: Apache-2.0
-"""The NVIDIA libraries the GPU extras bring are the ones gpuwm's own code calls.
+"""The GPU extras bring every CUDA library CuPy itself asks for.
 
-THE BREAKAGE THIS PREVENTS: 3.0.19's extras brought cuSPARSE, cuSOLVER and cuRAND through CuPy's ``[ctk]``, 773 MB of a
-2.4 GB install, for a random start, a calibration step and an adjoint check.  Those three compute without them now, and
-a new call of ``cupy.random``, ``cupy.linalg.solve`` or a sparse product would stop every such install at an import
-error in the middle of a run."""
+THE BREAKAGE THIS PREVENTS: gpuwm is installed where people run their own CuPy programs too, and those need more than a
+forecast loads: without cuRAND ``cupy.random.RandomState`` stops with "Failure finding known curand DLL".  The measure
+is CuPy's own ``[ctk]`` list, not what our code calls."""
 from __future__ import annotations
 
-import re
 import tomllib
+from importlib import metadata
 from pathlib import Path
 
 import numpy as np
@@ -16,36 +15,43 @@ import pytest
 from packaging.requirements import Requirement
 
 ROOT = Path(__file__).resolve().parents[1]
-#: What of CuPy loads which library.  cupy.linalg.norm is a plain reduction and loads none.
-CALLS = {
-    "cusparse": r"cupyx\.scipy(?:\.| import (?:\w+, )*)sparse",
-    "cusolver": r"\b(?:cp|cupy|xp)\.linalg\.(?!norm\b)\w+",
-    "curand": r"\b(?:cp|cupy|xp)\.random\b",
-}
-#: Places that name one and need no library from the extras.
-ALLOWED = {
-    # The doctor asks whether cuSOLVER is here, in a process of its own; the check of an AMD card uses ROCm's libraries.
-    ("cusolver", "gpuwm/doctor.py"), ("curand", "gpuwm/hip_doctor.py"),
-}
+#: ``cupy-cuda12x[ctk]`` and ``cupy-cuda13x[ctk]`` of CuPy 14.2 and 14.3, read from their metadata.
+CTK = {"cublas", "cudart", "cufft", "curand", "cusolver", "cusparse", "nvrtc"}
 
 
-def _code(path):
-    """The file without its comments and docstring prose (double backticks)."""
-    return re.sub(r"``[^`]*``|#.*", "", path.read_text(encoding="utf-8"))
-
-
-def test_no_module_calls_a_library_the_gpu_extras_leave_out():
-    found = {(library, path.relative_to(ROOT).as_posix()) for path in sorted((ROOT / "gpuwm").rglob("*.py"))
-             for library, call in CALLS.items() if "cupy" in (text := _code(path)) and re.search(call, text)}
-    assert found - ALLOWED == set(), "compute it without the library, or put the library into both GPU extras"
+def _asked(lines, major):
+    """The toolkit parts a list of requirement lines brings on its own, CuPy's ``[ctk]`` opened."""
+    parts = set()
+    for requirement in map(Requirement, lines):
+        if requirement.name == f"cupy-cuda{major}x" and "ctk" in requirement.extras:
+            parts |= CTK
+        elif requirement.name == "cuda-toolkit":
+            parts |= requirement.extras
+    return parts
 
 
 @pytest.mark.parametrize("major", [12, 13])
-def test_the_gpu_extras_bring_what_gpuwm_loads_and_no_more(major):
-    lines = tomllib.loads((ROOT / "pyproject.toml").read_text())["project"]["optional-dependencies"][f"gpu-cu{major}"]
-    toolkit = next(Requirement(line) for line in lines if line.startswith("cuda-toolkit"))
-    assert toolkit.extras == {"cublas", "cudart", "cufft", "nvjitlink", "nvrtc"}
-    assert not any("[ctk]" in line for line in lines)
+def test_the_gpu_extras_bring_every_library_cupy_asks_for(major):
+    lines = tomllib.loads((ROOT / "pyproject.toml").read_text(encoding="utf-8"))["project"]["optional-dependencies"]
+    assert CTK - _asked(lines[f"gpu-cu{major}"], major) == set(), "a user's own CuPy program stops where one is missing"
+
+
+def test_the_shorter_list_of_3_1_0_is_caught():
+    lines = ["cupy-cuda12x>=14.0", "cuda-toolkit[cublas,cudart,cufft,nvjitlink,nvrtc]==12.*"]
+    assert CTK - _asked(lines, 12) == {"curand", "cusolver", "cusparse"}
+
+
+@pytest.mark.parametrize("major", [12, 13])
+def test_the_list_is_the_installed_cupys_own(major):
+    """CuPy may add a library to ``[ctk]``; the list above must then follow."""
+    try:
+        lines = metadata.requires(f"cupy-cuda{major}x") or []
+    except metadata.PackageNotFoundError:
+        pytest.skip(f"cupy-cuda{major}x is not installed here")
+    toolkit = [r for r in map(Requirement, lines) if r.name == "cuda-toolkit" and r.marker and r.marker.evaluate({"extra": "ctk"})]
+    if not toolkit:
+        pytest.skip("this CuPy states no [ctk] extra")
+    assert set().union(*(r.extras for r in toolkit)) <= CTK
 
 
 def test_the_calibration_step_solves_the_same_system_without_cusolver():

@@ -11,7 +11,8 @@ The one argument is the forecast's output folder. The sea floor and the coast co
 (30 arc-seconds, about 0.9 km) and are fetched for the forecast's area on the first run, then kept in
 `~/.gpuwm/cache/surge`. Nothing else has to be installed: the kernels are compiled the first time by the
 compiler that comes with the pip install, and `rw_bathy`, the program that reads and writes the files, is
-fetched with `gpuwm fetch-bridges` or on first use.
+fetched with `gpuwm fetch-bridges` or on first use. `GPUWM_SURGE_LIBRARY` and `GPUWM_SURGE_DEVICE_CACHE`, which
+named a library built by hand through 3.0.19, are not read: that compiler and CuPy's kernel cache replace them.
 
 What it writes, in `surge/` inside the forecast folder (or `--out`):
 

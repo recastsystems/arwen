@@ -111,6 +111,10 @@ def register_cli(subparsers):
                         "forecast's change; off skips it")
     s.add_argument("--checkpoints", choices=("card", "host"), default="card",
                    help="where --slots keeps its stored states (default card)")
+    s.add_argument("--held-radiation", choices=("allow", "refuse"), default="allow",
+                   help="kept for scripts written before 3.1: a window that calls radiation and then holds its "
+                        "heating runs like any other (allow, the default); refuse stops and says so "
+                        "(docs/adjoint.md, 'Held radiation')")
     s.add_argument("--out", type=Path, default=Path("sensitivity.npz"), help="output file (.npz)")
     _wrfinput_arguments(s)
     s.add_argument("--allow-unproven-arch", action="store_true",
@@ -550,6 +554,7 @@ def sensitivity_main(args) -> int:
                                   maps=args.maps is not None,
                                   held=held, checkpoints=args.checkpoints,
                                   allow_unproven_arch=bool(getattr(args, "allow_unproven_arch", False)),
+                                  held_radiation=getattr(args, "held_radiation", "allow"),
                                   precision=getattr(args, "ad_grad_prec", None),
                                   check=getattr(args, "check", "on") == "on", **stab)
     except RefusedKernel as refusal:

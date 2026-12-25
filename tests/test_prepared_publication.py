@@ -60,7 +60,6 @@ def manifest():
                 row(f"gpuwm-bridges-{TAG}-linux-x86_64.zip"),
                 row(f"gpuwm-bridges-{TAG}-win-x86_64.zip"),
                 row("bridge-bundle-manifest.json"),
-                row(f"gpuwm-{VERSION}.tar.gz"),
                 row("START-HERE.md"),
                 row("gpuwm-carried-physics-v9.8.6-v9.8.7.json"),
                 row("gpuwm-carried-physics-v9.8.6-v9.8.7.verification.json"),
@@ -75,6 +74,7 @@ def manifest():
         "pypi": {
             "artifacts": [
                 row(f"gpuwm-{VERSION}-py3-none-any.whl"),
+                row(f"gpuwm-{VERSION}.tar.gz"),
                 row(f"gpuwm_native-{VERSION}-py3-none-any.whl"),
                 row(f"gpuwm_native-{VERSION}-py3-none-manylinux_2_28_x86_64.whl"),
                 row(f"gpuwm_native-{VERSION}-py3-none-win_amd64.whl"),
@@ -359,11 +359,14 @@ def metadata_fixture(tmp_path, *, project="gpuwm", readme="Prepared release docu
         # The tagged source's data keeps its own version, here an earlier one, and the engine pins it.
         (repo / "gpuwm-data/gpuwm_data").mkdir(parents=True)
         (repo / "gpuwm-data/gpuwm_data/VERSION").write_text("9.8.5\n", encoding="utf-8")
-        (repo / "gpuwm-native/gpuwm_native").mkdir(parents=True)
-        (repo / "gpuwm-native/gpuwm_native/VERSION").write_text(VERSION + "\n", encoding="utf-8")
+        for companion in ("gpuwm-native", "gpuwm-kernels", "gpuwm-kernels-startup"):
+            folder = repo / companion / companion.replace("-", "_")
+            folder.mkdir(parents=True)
+            (folder / "VERSION").write_text(VERSION + "\n", encoding="utf-8")
     (project_root / "pyproject.toml").write_text(config, encoding="utf-8")
     metadata = (f"Metadata-Version: 2.4\nName: {project}\nVersion: {VERSION}\n"
                 + (f"Requires-Dist: numpy>=2.0\nRequires-Dist: gpuwm-data=={pin}\n"
+                   f"Requires-Dist: gpuwm-kernels=={VERSION}\nRequires-Dist: gpuwm-kernels-startup=={VERSION}\n"
                    f"Requires-Dist: gpuwm-native=={native_pin}\n" if project == "gpuwm" else "") +
                 f"Description-Content-Type: text/markdown\n\n{readme}")
     if archive_kind == "wheel":

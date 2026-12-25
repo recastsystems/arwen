@@ -191,10 +191,21 @@ def test_the_wheel_build_leaves_only_the_forwarders_in_the_folder(build, tmp_pat
     folder.mkdir(parents=True)
     for stale in ("rw_zarr", "grib2_dump", "BUNDLE.json"):
         (folder / stale).write_bytes(b"3.0.19")
-    build["_write_forwarders"](tmp_path / "gpuwm", VERSION)
+    build["_write_forwarders"](tmp_path / "gpuwm", VERSION, VERSION)
     assert {path.name: path.read_bytes() for path in folder.iterdir()} == native_forwarders.contents(VERSION)
     if os.name == "posix":
         assert all(os.access(path, os.X_OK) for path in folder.iterdir())
+
+
+def test_the_starter_files_accept_the_programs_this_gpuwm_pins(build):
+    """3.1.1 pins gpuwm-native 3.1.0: compared with gpuwm's own number, every program at the old path refused."""
+
+    assert build["_native_version"](["numpy>=2.0", "gpuwm-native==9.9.8"]) == "9.9.8"
+    with pytest.raises(SystemExit, match="must pin one gpuwm-native"):
+        build["_native_version"](["gpuwm-native==9.9.8", "gpuwm-native==9.9.7"])
+    assert build["_native_version"](["numpy>=2.0"], VERSION) == VERSION
+    text = native_forwarders.script("grib2_dump", VERSION, "9.9.8").decode()
+    assert "want=9.9.8\n" in text and f"gpuwm {VERSION}: REFUSED" in text
 
 
 def test_a_wheel_packed_without_modes_gets_them(build, tmp_path):

@@ -310,6 +310,10 @@ def _parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     parser.add_argument("--bundles", type=Path, required=True)
     parser.add_argument("--release", required=True)
     parser.add_argument(
+        "--native-release",
+        help="the release the native programs were published with, when this one carries an earlier release's; "
+             "by default --release")
+    parser.add_argument(
         "--source-rev", required=True,
         help="full 40-hex git commit being released; every binary in "
              "every bundle must embed a GPUWM_BRIDGE_SOURCE_REV stamp "
@@ -375,8 +379,9 @@ def main(argv: list[str] | None = None) -> int:
     manifest_document = json.loads(manifest_path.read_bytes())
     assert pins_document["schema"] == "gpuwm-bridge-pins-v1"
     assert manifest_document["schema"] == "gpuwm-bridge-bundle-manifest-v1"
-    assert pins_document["release"] == args.release
-    assert manifest_document["release"] == args.release
+    native_release = args.native_release or args.release
+    assert pins_document["release"] == native_release
+    assert manifest_document["release"] == native_release
     assert manifest_document["platforms"] == pins_document["platforms"]
 
     # The per-file cap is enforced ONCE, by `_refuse_over_cap` above, and
@@ -439,7 +444,7 @@ def main(argv: list[str] | None = None) -> int:
         assert bridge_assets.packaged_pins_path().read_bytes() == expected_pins
 
     pins = bridge_assets.load_pins(pins_path if args.dry_run else None)
-    assert pins.release == args.release, pins.release
+    assert pins.release == native_release, pins.release
     assert set(pins.platforms) == set(bridge_assets.SUPPORTED_PLATFORMS)
     assert len(pins.platforms) == 2
 
@@ -605,6 +610,7 @@ def main(argv: list[str] | None = None) -> int:
         "not_proven": list(DRY_RUN_SKIPS) if args.dry_run else [],
         "status": "PASS",
         "release": args.release,
+        "native_release": native_release,
         "source_rev": args.source_rev,
         "source_rev_stamp_verified_in_every_built_binary": True,
         # The two proof lists partition the bundle's binaries, per

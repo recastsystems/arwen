@@ -119,6 +119,17 @@ def test_pins_for_a_different_release_refuse(repo: Path) -> None:
         gate.verify_build_tree(repo)
 
 
+def test_an_engine_that_keeps_the_programs_of_an_earlier_release_takes_its_pins(repo: Path) -> None:
+    (repo / "pyproject.toml").write_text(
+        '[project]\nname = "gpuwm"\nversion = "2.7.0"\ndependencies = ["gpuwm-native==2.6.5"]\n', encoding="utf-8")
+    _git(repo, "-c", "user.name=t", "-c", "user.email=t@localhost", "commit", "-q", "-am", "2.6.5's programs")
+    _pin_working_copy(repo, _pinned(release="v2.6.5"))
+    assert gate.verify_build_tree(repo)["working_pins_release"] == "v2.6.5"
+    _pin_working_copy(repo)
+    with pytest.raises(gate.ReleaseBuildTreeError, match="v2.7.0.*2.6.5"):
+        gate.verify_build_tree(repo)
+
+
 def test_a_missing_platform_refuses(repo: Path) -> None:
     _pin_working_copy(repo, _pinned(platforms=("win-x86_64",)))
     with pytest.raises(gate.ReleaseBuildTreeError, match="linux-x86_64"):

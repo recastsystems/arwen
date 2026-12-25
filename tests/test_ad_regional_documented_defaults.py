@@ -57,5 +57,6 @@ def test_the_command_runs_a_held_radiation_window_as_adjoint_does():
     p = argparse.ArgumentParser(prog="gpuwm")
     cli.register_cli(p.add_subparsers(dest="command"))
     subs = next(a for a in p._actions if isinstance(a, argparse._SubParsersAction)).choices
-    assert not any(a.dest == "held_radiation" for a in subs["sensitivity"]._actions)
+    held = next(a for a in subs["sensitivity"]._actions if a.dest == "held_radiation")  # kept for older scripts
+    assert held.default == "allow"
     assert inspect.signature(Adjoint.__init__).parameters["held_radiation"].default == "allow"

@@ -92,6 +92,14 @@ def declared_version(repo: Path) -> str:
         return str(tomllib.load(stream)["project"]["version"])
 
 
+def native_release(repo: Path, version: str) -> str:
+    """The release whose native bundles the pins name: an engine that pins an earlier gpuwm-native fetches that one's."""
+    with (repo / "pyproject.toml").open("rb") as stream:
+        lines = tomllib.load(stream)["project"].get("dependencies", ())
+    pins = [found[1] for line in lines if (found := re.fullmatch(r"gpuwm-native\s*==\s*(\S+)", line.strip()))]
+    return "v" + (pins[0] if pins else version)
+
+
 def is_release_version(version: str) -> bool:
     """A plain ``X.Y.Z``; anything with a pre, dev, post or local part is not."""
 
@@ -171,7 +179,7 @@ def verify_build_tree(repo: Path = REPO_ROOT, *, version: str | None = None
     receipt["working_pins_release"] = working.get("release")
     receipt["working_pins_platforms"] = sorted(working.get("platforms") or {})
     if release:
-        expected = f"v{version}"
+        expected = native_release(repo, version)
         if not pinned:
             raise ReleaseBuildTreeError(
                 f"version {version} is a release and the working-copy "
@@ -184,7 +192,7 @@ def verify_build_tree(repo: Path = REPO_ROOT, *, version: str | None = None
         if working.get("release") != expected:
             raise ReleaseBuildTreeError(
                 f"the working-copy pins declare release {working.get('release')!r} "
-                f"but pyproject.toml declares version {version}; the wheel "
+                f"but pyproject.toml's version {version} takes the programs of {expected}; the wheel "
                 f"would fetch {working.get('release')!r}'s bundles under "
                 f"{expected}'s name.")
         missing = sorted(set(SUPPORTED_PLATFORMS) - set(working["platforms"]))

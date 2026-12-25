@@ -54,17 +54,18 @@ def main(argv=None) -> int:
     if not re.fullmatch(r'\d+\.\d+\.\d+(?:(?:a|b|rc)\d+)?', args.version):
         parser.error('invalid release version')
     dists, out = args.dists.resolve(), args.out.resolve()
-    # The data keeps its own version while its files stay the same; a packet carries one data wheel, the one pinned.
-    data = sorted(dists.glob('gpuwm_data-*-py3-none-any.whl'))
-    if len(data) != 1:
-        parser.error(f'the packet must carry one gpuwm_data wheel, found {[path.name for path in data]}')
-    wheels = [dists / f'gpuwm-{args.version}-py3-none-any.whl',
-              dists / f'gpuwm_native-{args.version}-py3-none-manylinux_2_28_x86_64.whl',
-              data[0],
-              dists / f'gpuwm_kernels-{args.version}-py3-none-any.whl',
+    # A companion keeps its version while its files stay the same; a packet carries one wheel of each, the one pinned.
+    def companion(name, suffix='any'):
+        found = sorted(dists.glob(f'{name}-*-py3-none-{suffix}.whl'))
+        if len(found) != 1:
+            parser.error(f'the packet must carry one {name} wheel, found {[path.name for path in found]}')
+        return found[0]
+
+    wheels = [dists / f'gpuwm-{args.version}-py3-none-any.whl', companion('gpuwm_native', 'manylinux_2_28_x86_64'),
+              companion('gpuwm_data'), companion('gpuwm_kernels'),
               # 141dbf24d07: gpuwm requires the startup companion; without it
               # pip refuses the install in the pinned image.
-              dists / f'gpuwm_kernels_startup-{args.version}-py3-none-any.whl']
+              companion('gpuwm_kernels_startup')]
     identities = {p.name: hashlib.sha256(p.read_bytes()).hexdigest() for p in wheels}
     python = out / 'venv/bin/python'
     if args.operation == 'install':

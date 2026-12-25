@@ -131,6 +131,12 @@ reproduce them, not because their proofs are optional:
       tools.release.pypi_capacity --packet <packet> --out <receipt>` also
       performs the read-only check. Configure granted limits in
       `tools/release/pypi_limits.json` in decimal bytes, one line per project.
+- [ ] Compare the built files with the last public release:
+      `python tools/release/compare_public_surface.py --project gpuwm --resolve
+      --commands 8 --new <packet>/gpuwm-*.whl <packet>/gpuwm-*.tar.gz
+      <packet>/gpuwm_*.whl`. The cut publisher runs it and stops at anything
+      that is gone: put it back, or write the owner's yes to that one item, with
+      its reason, into `tools/release/dropped_names.tsv`.
 - [ ] **The committed public snapshot tree equals the verified snapshot,
       file for file, BEFORE the tag.**  Compare `git ls-tree -r HEAD
       --name-only` in the public repo against `find . -type f` in the

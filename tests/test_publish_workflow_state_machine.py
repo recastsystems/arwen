@@ -319,7 +319,7 @@ def controller_case(publication, monkeypatch, tmp_path):
         "gpuwm-native": [f"gpuwm_native-{VERSION}-py3-none-any.whl",
                          f"gpuwm_native-{VERSION}-py3-none-manylinux_2_28_x86_64.whl",
                          f"gpuwm_native-{VERSION}-py3-none-win_amd64.whl"],
-        "gpuwm": [f"gpuwm-{VERSION}-py3-none-any.whl"],
+        "gpuwm": [f"gpuwm-{VERSION}-py3-none-any.whl", f"gpuwm-{VERSION}.tar.gz"],
     }
     dists = tmp_path / "dists"
     dists.mkdir()

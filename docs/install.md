@@ -12,7 +12,7 @@ Windows. On Linux:
 ```bash
 python3 -m venv .venv   # on Debian and Ubuntu, first: sudo apt install python3-venv
 . .venv/bin/activate
-python -m pip install 'gpuwm[all-cu13]==3.1.0'
+python -m pip install 'gpuwm[all-cu13]==3.1.1'
 gpuwm doctor
 ```
 
@@ -22,7 +22,7 @@ On Windows, in PowerShell:
 py -m venv .venv
 Set-ExecutionPolicy -Scope Process RemoteSigned -Force   # Windows runs no scripts until told; this window only
 .\.venv\Scripts\Activate.ps1
-python -m pip install 'gpuwm[all-cu13]==3.1.0'
+python -m pip install 'gpuwm[all-cu13]==3.1.1'
 gpuwm doctor
 ```
 
@@ -292,8 +292,8 @@ the one that matches:
 
 | Your box | Extra | Wheel |
 |---|---|---|
-| CUDA 12.x | `[gpu-cu12]`, or `[all-cu12]` with the renderer | `cupy-cuda12x` |
-| CUDA 13, no 12.x runtime libraries | `[gpu-cu13]`, or `[all-cu13]` | `cupy-cuda13x` |
+| CUDA 12.x | `[gpu-cu12]`, or `[all-cu12]` with the renderer | `cupy-cuda12x[ctk]` |
+| CUDA 13, no 12.x runtime libraries | `[gpu-cu13]`, or `[all-cu13]` | `cupy-cuda13x[ctk]` |
 
 **What comes with it.** A CuPy wheel carries NVRTC -- the
 compiler -- and no CUDA headers, while CuPy's own kernels include the
@@ -308,17 +308,10 @@ CUDA 13 node, 2026-08-17:
 | `pip install cupy-cuda13x` | 274 MiB | all three fail on missing headers |
 | `pip install 'cupy-cuda13x[ctk]'` | 1867 MiB | all three ok |
 
-So the GPU extras bring the parts of NVIDIA's `cuda-toolkit` package that
-gpuwm uses: the runtime and its headers, NVRTC, nvJitLink, cuBLAS and
-cuFFT. cuSPARSE, cuSOLVER and cuRAND (773 MB to download on CUDA 12) are
-left out, because nothing in gpuwm needs them. Your own CuPy code may: a
-sparse product, `cupy.linalg.solve`, `cupy.random`. Add them with
-
-```bash
-pip install "cuda-toolkit[cusparse,cusolver,curand]"
-```
-
-which takes the build that matches the toolkit already installed.
+So the GPU extras ask for `[ctk]`, CuPy's own extra for a matching toolkit
+delivered as wheels: the runtime and its headers, NVRTC, nvJitLink, cuBLAS,
+cuFFT, cuRAND, cuSOLVER and cuSPARSE. All of CuPy works with it, random
+numbers, linear algebra and sparse matrices included.
 
 If this box already has a matching CUDA toolkit, install the two pieces
 separately and skip NVIDIA's packages:
@@ -557,8 +550,8 @@ observation battery and the demo gallery's basemaps.
 
 | Extra | Adds | Needed for |
 |---|---|---|
-| `gpuwm[gpu-cu12]` | `cupy-cuda12x`, `cuda-toolkit` 12 | running the model on a CUDA 12.x box. The toolkit packages (runtime headers, NVRTC, nvJitLink, cuBLAS, cuFFT) let a box that has only a driver compile a kernel and load cuBLAS |
-| `gpuwm[gpu-cu13]` | `cupy-cuda13x`, `cuda-toolkit` 13 | running the model on a CUDA-13-only box |
+| `gpuwm[gpu-cu12]` | `cupy-cuda12x[ctk]` | running the model on a CUDA 12.x box. The toolkit packages (runtime headers, NVRTC, nvJitLink, cuBLAS, cuFFT, cuRAND, cuSOLVER, cuSPARSE) let a box that has only a driver compile a kernel and load cuBLAS |
+| `gpuwm[gpu-cu13]` | `cupy-cuda13x[ctk]` | running the model on a CUDA-13-only box |
 | `gpuwm[gpu]` | alias of `gpu-cu12` | kept so existing install lines keep working |
 | `gpuwm[render]` | `wrf-rust>=0.2.39` | `gpuwm render`'s matplotlib engine, `gpuwm enprod`, and derived quantities. The default rust engine needs none of it. The floor is 0.2.39 because that is the oldest release with wheels for every supported interpreter (cp310-cp314); no environment marker, nothing skipped |
 | `gpuwm[dev]` | `pytest`, `pyyaml`, `setuptools` | running the test battery (setuptools because the wheel-gate tests run `setup.py` with the battery's interpreter) |

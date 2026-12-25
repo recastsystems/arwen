@@ -1,0 +1,218 @@
+# What 3.1.1 does not have that 3.0.19 had: kind<TAB>item<TAB>reason. compare_public_surface.py stops a release at anything not named here.
+environment	GPUWM_SURGE_DEVICE_CACHE	not read: the surge kernels are compiled by CuPy, which keeps its own cache
+environment	GPUWM_SURGE_LIBRARY	not read: the surge kernels are compiled by CuPy, which keeps its own cache
+environment	GPUWM_TC_OCEAN_DIAGNOSTICS	not read: the six ocean fields are always written
+file	gpuwm/data/hydro/demos.v1.json	part of the demo that needed river data without a stated licence; `gpuwm hydro demo` builds its rivers from public-domain data
+file	gpuwm/libexec/bridges/BUNDLE.json	the list of the programs that lay in the wheel; they lie in gpuwm-native, with their own list
+file	gpuwm/ocean/surge/tests/device_guard.c	belonged to the surge library built by hand; the kernels are compiled by CuPy
+file	gpuwm_kernels/verify_oracles/gbmpbl/oracle/FIXTURES.sha256	a check record inside the kernel package that no installed program reads; the kernel package is 3.1.0's
+file	gpuwm_kernels/verify_oracles/gbmpbl/oracle/gbm-cases.bin	a check record inside the kernel package that no installed program reads; the kernel package is 3.1.0's
+file	gpuwm_kernels/verify_oracles/gbmpbl/oracle/gbm-cases.json	a check record inside the kernel package that no installed program reads; the kernel package is 3.1.0's
+file	gpuwm_kernels/verify_oracles/gbmpbl/oracle/gbm-oracle.bin	a check record inside the kernel package that no installed program reads; the kernel package is 3.1.0's
+file	gpuwm_kernels/verify_oracles/gbmpbl/oracle/oracle-report.txt	a check record inside the kernel package that no installed program reads; the kernel package is 3.1.0's
+file	gpuwm_kernels/verify_oracles/gbmpbl/oracle/oracle-sha256sums.txt	a check record inside the kernel package that no installed program reads; the kernel package is 3.1.0's
+file	gpuwm_kernels/verify_oracles/gbmpbl/oracle/roots-oracle.bin	a check record inside the kernel package that no installed program reads; the kernel package is 3.1.0's
+file	gpuwm_kernels/verify_oracles/gfs_pbl/oracle/MANIFEST.json	a check record inside the kernel package that no installed program reads; the kernel package is 3.1.0's
+file	gpuwm_kernels/verify_oracles/gfs_pbl/oracle/cases-g16-ice60.out.xz	a check record inside the kernel package that no installed program reads; the kernel package is 3.1.0's
+file	gpuwm_kernels/verify_oracles/gfs_pbl/oracle/cases-g16-noice180.out.xz	a check record inside the kernel package that no installed program reads; the kernel package is 3.1.0's
+file	gpuwm_kernels/verify_oracles/gfs_pbl/oracle/cases-g16top-ice60.out.xz	a check record inside the kernel package that no installed program reads; the kernel package is 3.1.0's
+file	gpuwm_kernels/verify_oracles/gfs_pbl/oracle/cases-g16top-noice180.out.xz	a check record inside the kernel package that no installed program reads; the kernel package is 3.1.0's
+file	gpuwm_kernels/verify_oracles/gfs_pbl/oracle/cases-g40-ice60.out.xz	a check record inside the kernel package that no installed program reads; the kernel package is 3.1.0's
+file	gpuwm_kernels/verify_oracles/gfs_pbl/oracle/cases-g40-noice180.out.xz	a check record inside the kernel package that no installed program reads; the kernel package is 3.1.0's
+file	gpuwm_kernels/verify_oracles/gfs_pbl/oracle/cases-g61-ice60.out.xz	a check record inside the kernel package that no installed program reads; the kernel package is 3.1.0's
+file	gpuwm_kernels/verify_oracles/gfs_pbl/oracle/cases-g61-noice180.out.xz	a check record inside the kernel package that no installed program reads; the kernel package is 3.1.0's
+file	gpuwm_kernels/verify_oracles/gfs_pbl/oracle/cases-index.json	a check record inside the kernel package that no installed program reads; the kernel package is 3.1.0's
+file	gpuwm_kernels/verify_oracles/keps/oracle/bep-identity.txt	a check record inside the kernel package that no installed program reads; the kernel package is 3.1.0's
+file	gpuwm_kernels/verify_oracles/keps/oracle/compiler.txt	a check record inside the kernel package that no installed program reads; the kernel package is 3.1.0's
+file	gpuwm_kernels/verify_oracles/keps/oracle/divergence-evidence.txt	a check record inside the kernel package that no installed program reads; the kernel package is 3.1.0's
+file	gpuwm_kernels/verify_oracles/keps/oracle/keps-Acold.bin.xz	a check record inside the kernel package that no installed program reads; the kernel package is 3.1.0's
+file	gpuwm_kernels/verify_oracles/keps/oracle/keps-Acold.manifest	a check record inside the kernel package that no installed program reads; the kernel package is 3.1.0's
+file	gpuwm_kernels/verify_oracles/keps/oracle/keps-Adev.bin.xz	a check record inside the kernel package that no installed program reads; the kernel package is 3.1.0's
+file	gpuwm_kernels/verify_oracles/keps/oracle/keps-Adev.manifest	a check record inside the kernel package that no installed program reads; the kernel package is 3.1.0's
+file	gpuwm_kernels/verify_oracles/keps/oracle/keps-Bcold.bin.xz	a check record inside the kernel package that no installed program reads; the kernel package is 3.1.0's
+file	gpuwm_kernels/verify_oracles/keps/oracle/keps-Bcold.manifest	a check record inside the kernel package that no installed program reads; the kernel package is 3.1.0's
+file	gpuwm_kernels/verify_oracles/keps/oracle/keps-Bdev.bin.xz	a check record inside the kernel package that no installed program reads; the kernel package is 3.1.0's
+file	gpuwm_kernels/verify_oracles/keps/oracle/keps-Bdev.manifest	a check record inside the kernel package that no installed program reads; the kernel package is 3.1.0's
+file	gpuwm_kernels/verify_oracles/keps/oracle/libm-report.txt	a check record inside the kernel package that no installed program reads; the kernel package is 3.1.0's
+file	gpuwm_kernels/verify_oracles/keps/oracle/oracle-sha256sums.txt	a check record inside the kernel package that no installed program reads; the kernel package is 3.1.0's
+file	gpuwm_kernels/verify_oracles/keps/wrf471/defined/keps-000001.bin.xz	a check record inside the kernel package that no installed program reads; the kernel package is 3.1.0's
+file	gpuwm_kernels/verify_oracles/keps/wrf471/defined/keps-000002.bin.xz	a check record inside the kernel package that no installed program reads; the kernel package is 3.1.0's
+file	gpuwm_kernels/verify_oracles/keps/wrf471/defined/keps-000003.bin.xz	a check record inside the kernel package that no installed program reads; the kernel package is 3.1.0's
+file	gpuwm_kernels/verify_oracles/keps/wrf471/defined/keps-000004.bin.xz	a check record inside the kernel package that no installed program reads; the kernel package is 3.1.0's
+file	gpuwm_kernels/verify_oracles/keps/wrf471/defined/keps-000060.bin.xz	a check record inside the kernel package that no installed program reads; the kernel package is 3.1.0's
+file	gpuwm_kernels/verify_oracles/keps/wrf471/defined/keps-000120.bin.xz	a check record inside the kernel package that no installed program reads; the kernel package is 3.1.0's
+file	gpuwm_kernels/verify_oracles/keps/wrf471/defined/keps-000180.bin.xz	a check record inside the kernel package that no installed program reads; the kernel package is 3.1.0's
+file	gpuwm_kernels/verify_oracles/keps/wrf471/manifest.json	a check record inside the kernel package that no installed program reads; the kernel package is 3.1.0's
+file	gpuwm_kernels/verify_oracles/keps/wrf471/original/keps-000001.bin.xz	a check record inside the kernel package that no installed program reads; the kernel package is 3.1.0's
+file	gpuwm_kernels/verify_oracles/keps/wrf471/original/keps-000002.bin.xz	a check record inside the kernel package that no installed program reads; the kernel package is 3.1.0's
+file	gpuwm_kernels/verify_oracles/keps/wrf471/original/keps-000003.bin.xz	a check record inside the kernel package that no installed program reads; the kernel package is 3.1.0's
+file	gpuwm_kernels/verify_oracles/keps/wrf471/original/keps-000004.bin.xz	a check record inside the kernel package that no installed program reads; the kernel package is 3.1.0's
+file	gpuwm_kernels/verify_oracles/keps/wrf471/original/keps-000060.bin.xz	a check record inside the kernel package that no installed program reads; the kernel package is 3.1.0's
+file	gpuwm_kernels/verify_oracles/keps/wrf471/original/keps-000120.bin.xz	a check record inside the kernel package that no installed program reads; the kernel package is 3.1.0's
+file	gpuwm_kernels/verify_oracles/keps/wrf471/original/keps-000180.bin.xz	a check record inside the kernel package that no installed program reads; the kernel package is 3.1.0's
+file	gpuwm_kernels/verify_oracles/mrf/oracle/build-receipt.txt	a check record inside the kernel package that no installed program reads; the kernel package is 3.1.0's
+file	gpuwm_kernels/verify_oracles/mrf/oracle/mrf-cases.json	a check record inside the kernel package that no installed program reads; the kernel package is 3.1.0's
+file	gpuwm_kernels/verify_oracles/mrf/oracle/mrf-levels.csv	a check record inside the kernel package that no installed program reads; the kernel package is 3.1.0's
+file	gpuwm_kernels/verify_oracles/mrf/oracle/mrf-surface.csv	a check record inside the kernel package that no installed program reads; the kernel package is 3.1.0's
+file	gpuwm_kernels/verify_oracles/mrf/oracle/native-real-capture.json	a check record inside the kernel package that no installed program reads; the kernel package is 3.1.0's
+file	gpuwm_kernels/verify_oracles/mrf/oracle/oracle-sha256sums.txt	a check record inside the kernel package that no installed program reads; the kernel package is 3.1.0's
+file	gpuwm_kernels/verify_oracles/mynn/oracle/driver-families-gsd41-asis.csv.gz	a check record inside the kernel package that no installed program reads; the kernel package is 3.1.0's
+file	gpuwm_kernels/verify_oracles/mynn/oracle/driver-families-gsd41-ml1-provenance.txt	a check record inside the kernel package that no installed program reads; the kernel package is 3.1.0's
+file	gpuwm_kernels/verify_oracles/mynn/oracle/driver-families-gsd41-ml1.csv.gz	a check record inside the kernel package that no installed program reads; the kernel package is 3.1.0's
+file	gpuwm_kernels/verify_oracles/mynn/oracle/driver-families-gsd41-provenance.txt	a check record inside the kernel package that no installed program reads; the kernel package is 3.1.0's
+file	gpuwm_kernels/verify_oracles/mynn/oracle/driver-families-gsd41.csv.gz	a check record inside the kernel package that no installed program reads; the kernel package is 3.1.0's
+file	gpuwm_kernels/verify_oracles/mynn/oracle/driver-families-provenance.txt	a check record inside the kernel package that no installed program reads; the kernel package is 3.1.0's
+file	gpuwm_kernels/verify_oracles/mynn/oracle/driver-families.csv.gz	a check record inside the kernel package that no installed program reads; the kernel package is 3.1.0's
+file	gpuwm_kernels/verify_oracles/mynn/oracle/driver-families2.csv.gz	a check record inside the kernel package that no installed program reads; the kernel package is 3.1.0's
+file	gpuwm_kernels/verify_oracles/mynn/oracle/variance-gsd41-provenance.txt	a check record inside the kernel package that no installed program reads; the kernel package is 3.1.0's
+file	gpuwm_kernels/verify_oracles/mynn/oracle/variance-gsd41.csv	a check record inside the kernel package that no installed program reads; the kernel package is 3.1.0's
+file	gpuwm_kernels/verify_oracles/mynn471/images/sm_120-nz49-fast-4a4cd949cb3676a6.cubin	a check record inside the kernel package that no installed program reads; the kernel package is 3.1.0's
+file	gpuwm_kernels/verify_oracles/mynn471/images/sm_120-nz49-fast-4a4cd949cb3676a6.json	a check record inside the kernel package that no installed program reads; the kernel package is 3.1.0's
+file	gpuwm_kernels/verify_oracles/mynn471/images/sm_120-nz49-fast-4a4cd949cb3676a6.log	a check record inside the kernel package that no installed program reads; the kernel package is 3.1.0's
+file	gpuwm_kernels/verify_oracles/mynn471/images/sm_120-nz49-strict-4a4cd949cb3676a6.cubin	a check record inside the kernel package that no installed program reads; the kernel package is 3.1.0's
+file	gpuwm_kernels/verify_oracles/mynn471/images/sm_120-nz49-strict-4a4cd949cb3676a6.json	a check record inside the kernel package that no installed program reads; the kernel package is 3.1.0's
+file	gpuwm_kernels/verify_oracles/mynn471/images/sm_120-nz49-strict-4a4cd949cb3676a6.log	a check record inside the kernel package that no installed program reads; the kernel package is 3.1.0's
+file	gpuwm_kernels/verify_oracles/mynn471/images/sm_89-nz49-fast-4a4cd949cb3676a6.cubin	a check record inside the kernel package that no installed program reads; the kernel package is 3.1.0's
+file	gpuwm_kernels/verify_oracles/mynn471/images/sm_89-nz49-fast-4a4cd949cb3676a6.json	a check record inside the kernel package that no installed program reads; the kernel package is 3.1.0's
+file	gpuwm_kernels/verify_oracles/mynn471/images/sm_89-nz49-fast-4a4cd949cb3676a6.log	a check record inside the kernel package that no installed program reads; the kernel package is 3.1.0's
+file	gpuwm_kernels/verify_oracles/mynn471/images/sm_89-nz49-strict-4a4cd949cb3676a6.cubin	a check record inside the kernel package that no installed program reads; the kernel package is 3.1.0's
+file	gpuwm_kernels/verify_oracles/mynn471/images/sm_89-nz49-strict-4a4cd949cb3676a6.json	a check record inside the kernel package that no installed program reads; the kernel package is 3.1.0's
+file	gpuwm_kernels/verify_oracles/mynn471/images/sm_89-nz49-strict-4a4cd949cb3676a6.log	a check record inside the kernel package that no installed program reads; the kernel package is 3.1.0's
+file	gpuwm_kernels/verify_oracles/mynn480/images/sm_120-nz49-fast-69c282b702a1e966.cubin	a check record inside the kernel package that no installed program reads; the kernel package is 3.1.0's
+file	gpuwm_kernels/verify_oracles/mynn480/images/sm_120-nz49-fast-69c282b702a1e966.json	a check record inside the kernel package that no installed program reads; the kernel package is 3.1.0's
+file	gpuwm_kernels/verify_oracles/mynn480/images/sm_120-nz49-strict-69c282b702a1e966.cubin	a check record inside the kernel package that no installed program reads; the kernel package is 3.1.0's
+file	gpuwm_kernels/verify_oracles/mynn480/images/sm_120-nz49-strict-69c282b702a1e966.json	a check record inside the kernel package that no installed program reads; the kernel package is 3.1.0's
+file	gpuwm_kernels/verify_oracles/mynn480/images/sm_120-nz50-fast-7ffbbdd4ed3ee4dc.cubin	a check record inside the kernel package that no installed program reads; the kernel package is 3.1.0's
+file	gpuwm_kernels/verify_oracles/mynn480/images/sm_120-nz50-fast-7ffbbdd4ed3ee4dc.json	a check record inside the kernel package that no installed program reads; the kernel package is 3.1.0's
+file	gpuwm_kernels/verify_oracles/mynn480/images/sm_120-nz50-strict-7ffbbdd4ed3ee4dc.cubin	a check record inside the kernel package that no installed program reads; the kernel package is 3.1.0's
+file	gpuwm_kernels/verify_oracles/mynn480/images/sm_120-nz50-strict-7ffbbdd4ed3ee4dc.json	a check record inside the kernel package that no installed program reads; the kernel package is 3.1.0's
+file	gpuwm_kernels/verify_oracles/mynn480/images/sm_89-nz49-fast-69c282b702a1e966.cubin	a check record inside the kernel package that no installed program reads; the kernel package is 3.1.0's
+file	gpuwm_kernels/verify_oracles/mynn480/images/sm_89-nz49-fast-69c282b702a1e966.json	a check record inside the kernel package that no installed program reads; the kernel package is 3.1.0's
+file	gpuwm_kernels/verify_oracles/mynn480/images/sm_89-nz49-strict-69c282b702a1e966.cubin	a check record inside the kernel package that no installed program reads; the kernel package is 3.1.0's
+file	gpuwm_kernels/verify_oracles/mynn480/images/sm_89-nz49-strict-69c282b702a1e966.json	a check record inside the kernel package that no installed program reads; the kernel package is 3.1.0's
+file	gpuwm_kernels/verify_oracles/mynn480/images/sm_89-nz50-fast-7ffbbdd4ed3ee4dc.cubin	a check record inside the kernel package that no installed program reads; the kernel package is 3.1.0's
+file	gpuwm_kernels/verify_oracles/mynn480/images/sm_89-nz50-fast-7ffbbdd4ed3ee4dc.json	a check record inside the kernel package that no installed program reads; the kernel package is 3.1.0's
+file	gpuwm_kernels/verify_oracles/mynn480/images/sm_89-nz50-strict-7ffbbdd4ed3ee4dc.cubin	a check record inside the kernel package that no installed program reads; the kernel package is 3.1.0's
+file	gpuwm_kernels/verify_oracles/mynn480/images/sm_89-nz50-strict-7ffbbdd4ed3ee4dc.json	a check record inside the kernel package that no installed program reads; the kernel package is 3.1.0's
+file	gpuwm_kernels/verify_oracles/pxlsm/oracle/case-modis20-day-vegon.bin	a check record inside the kernel package that no installed program reads; the kernel package is 3.1.0's
+file	gpuwm_kernels/verify_oracles/pxlsm/oracle/case-modis21-lake-defect.bin	a check record inside the kernel package that no installed program reads; the kernel package is 3.1.0's
+file	gpuwm_kernels/verify_oracles/pxlsm/oracle/case-modis21-night-nudge.bin	a check record inside the kernel package that no installed program reads; the kernel package is 3.1.0's
+file	gpuwm_kernels/verify_oracles/pxlsm/oracle/case-modis61-day-nudge-vegon.bin	a check record inside the kernel package that no installed program reads; the kernel package is 3.1.0's
+file	gpuwm_kernels/verify_oracles/pxlsm/oracle/case-nlcd40-day-urban.bin	a check record inside the kernel package that no installed program reads; the kernel package is 3.1.0's
+file	gpuwm_kernels/verify_oracles/pxlsm/oracle/case-nlcd40-night-nudge.bin	a check record inside the kernel package that no installed program reads; the kernel package is 3.1.0's
+file	gpuwm_kernels/verify_oracles/pxlsm/oracle/case-nlcd50-day-nudge-vegon.bin	a check record inside the kernel package that no installed program reads; the kernel package is 3.1.0's
+file	gpuwm_kernels/verify_oracles/pxlsm/oracle/case-nlcd50-day.bin	a check record inside the kernel package that no installed program reads; the kernel package is 3.1.0's
+file	gpuwm_kernels/verify_oracles/pxlsm/oracle/case-usgs-day-init.bin	a check record inside the kernel package that no installed program reads; the kernel package is 3.1.0's
+file	gpuwm_kernels/verify_oracles/pxlsm/oracle/case-usgs-day-nudge.bin	a check record inside the kernel package that no installed program reads; the kernel package is 3.1.0's
+file	gpuwm_kernels/verify_oracles/pxlsm/oracle/case-usgs-night-nudge-init.bin	a check record inside the kernel package that no installed program reads; the kernel package is 3.1.0's
+file	gpuwm_kernels/verify_oracles/pxlsm/oracle/case-usgs-night.bin	a check record inside the kernel package that no installed program reads; the kernel package is 3.1.0's
+file	gpuwm_kernels/verify_oracles/pxlsm/oracle/case-usgs28-day.bin	a check record inside the kernel package that no installed program reads; the kernel package is 3.1.0's
+file	gpuwm_kernels/verify_oracles/pxlsm/oracle/cases-index.json	a check record inside the kernel package that no installed program reads; the kernel package is 3.1.0's
+file	gpuwm_kernels/verify_oracles/pxlsm/oracle/compiler.txt	a check record inside the kernel package that no installed program reads; the kernel package is 3.1.0's
+file	gpuwm_kernels/verify_oracles/pxlsm/oracle/libm-report.txt	a check record inside the kernel package that no installed program reads; the kernel package is 3.1.0's
+file	gpuwm_kernels/verify_oracles/pxlsm/oracle/literals.txt	a check record inside the kernel package that no installed program reads; the kernel package is 3.1.0's
+file	gpuwm_kernels/verify_oracles/pxlsm/oracle/o0-vs-asbuilt.txt	a check record inside the kernel package that no installed program reads; the kernel package is 3.1.0's
+file	gpuwm_kernels/verify_oracles/pxlsm/oracle/oracle-sha256sums.txt	a check record inside the kernel package that no installed program reads; the kernel package is 3.1.0's
+file	gpuwm_kernels/verify_oracles/pxlsm/oracle/out-modis20-day-vegon.bin	a check record inside the kernel package that no installed program reads; the kernel package is 3.1.0's
+file	gpuwm_kernels/verify_oracles/pxlsm/oracle/out-modis21-lake-defect.bin	a check record inside the kernel package that no installed program reads; the kernel package is 3.1.0's
+file	gpuwm_kernels/verify_oracles/pxlsm/oracle/out-modis21-night-nudge.bin	a check record inside the kernel package that no installed program reads; the kernel package is 3.1.0's
+file	gpuwm_kernels/verify_oracles/pxlsm/oracle/out-modis61-day-nudge-vegon.bin	a check record inside the kernel package that no installed program reads; the kernel package is 3.1.0's
+file	gpuwm_kernels/verify_oracles/pxlsm/oracle/out-nlcd40-day-urban.bin	a check record inside the kernel package that no installed program reads; the kernel package is 3.1.0's
+file	gpuwm_kernels/verify_oracles/pxlsm/oracle/out-nlcd40-night-nudge.bin	a check record inside the kernel package that no installed program reads; the kernel package is 3.1.0's
+file	gpuwm_kernels/verify_oracles/pxlsm/oracle/out-nlcd50-day-nudge-vegon.bin	a check record inside the kernel package that no installed program reads; the kernel package is 3.1.0's
+file	gpuwm_kernels/verify_oracles/pxlsm/oracle/out-nlcd50-day.bin	a check record inside the kernel package that no installed program reads; the kernel package is 3.1.0's
+file	gpuwm_kernels/verify_oracles/pxlsm/oracle/out-usgs-day-init.bin	a check record inside the kernel package that no installed program reads; the kernel package is 3.1.0's
+file	gpuwm_kernels/verify_oracles/pxlsm/oracle/out-usgs-day-nudge.bin	a check record inside the kernel package that no installed program reads; the kernel package is 3.1.0's
+file	gpuwm_kernels/verify_oracles/pxlsm/oracle/out-usgs-night-nudge-init.bin	a check record inside the kernel package that no installed program reads; the kernel package is 3.1.0's
+file	gpuwm_kernels/verify_oracles/pxlsm/oracle/out-usgs-night.bin	a check record inside the kernel package that no installed program reads; the kernel package is 3.1.0's
+file	gpuwm_kernels/verify_oracles/pxlsm/oracle/out-usgs28-day.bin	a check record inside the kernel package that no installed program reads; the kernel package is 3.1.0's
+file	gpuwm_kernels/verify_oracles/pxlsm/oracle/pxlsm-tables.txt	a check record inside the kernel package that no installed program reads; the kernel package is 3.1.0's
+file	gpuwm_kernels_startup/data/kernel-packs/firstrun-8ea73a3ec712119ca29cf53e92f3cb31e197047910d00c3f132d373066d5ab09.json.xz	a kernel image named by the sum of its kernels; 3.1.0's images stand in its place
+file	gpuwm_kernels_startup/data/kernel-packs/gfdleta-026d684e590f2d21c84c8b36db0ab61e932ab16f8417dee17f8cbac72e58fa4e.json.xz	a kernel image named by the sum of its kernels; 3.1.0's images stand in its place
+file	gpuwm_kernels_startup/data/kernel-packs/gfdleta-8ea73a3ec712119ca29cf53e92f3cb31e197047910d00c3f132d373066d5ab09.json.xz	a kernel image named by the sum of its kernels; 3.1.0's images stand in its place
+imported	gpuwm.ad.regional.suite.sys	a standard-library name the module happened to import
+imported	gpuwm.hydro_demo.PurePosixPath	a standard-library name the module happened to import
+imported	gpuwm.hydro_demo.ThreadPoolExecutor	a standard-library name the module happened to import
+imported	gpuwm.hydro_demo.perf_counter	a standard-library name the module happened to import
+imported	gpuwm.ocean.surge.device.C	a standard-library name the module happened to import
+imported	gpuwm.ocean.surge.device.Path	a standard-library name the module happened to import
+imported	gpuwm.ocean.surge.device.hashlib	a standard-library name the module happened to import
+imported	gpuwm.ocean.surge.device.os	a standard-library name the module happened to import
+imported	gpuwm.ocean.surge.device.shutil	a standard-library name the module happened to import
+imported	gpuwm.ocean.surge.device.subprocess	a standard-library name the module happened to import
+imported	gpuwm.ocean.surge.driver.os	a standard-library name the module happened to import
+imported	gpuwm.ocean.surge.driver.shutil	a standard-library name the module happened to import
+member	gpuwm.ingest.regular_netcdf.RegularNetcdfSnapshot.analyzed_species	still there: every snapshot carries its own, and the class inherits None
+name	gpuwm.doctor.GEOG_HINT	still answered: gpuwm.doctor computes it when it is asked for
+name	gpuwm.ensemble.batch_layout_trials.layout_trial_workspace_bytes	the member-innermost layout of the batch trials: no route selected it, and it gave other last digits than the forecast
+name	gpuwm.ensemble.batch_layout_trials.layout_trial_workspace_inventory	the member-innermost layout of the batch trials: no route selected it, and it gave other last digits than the forecast
+name	gpuwm.ensemble.batch_layout_trials.layout_trial_workspace_payload_bytes	the member-innermost layout of the batch trials: no route selected it, and it gave other last digits than the forecast
+name	gpuwm.ensemble.batch_layout_trials.pack_member_innermost	the member-innermost layout of the batch trials: no route selected it, and it gave other last digits than the forecast
+name	gpuwm.ensemble.batch_layout_trials.unpack_member_innermost	the member-innermost layout of the batch trials: no route selected it, and it gave other last digits than the forecast
+name	gpuwm.ensemble.roster.MAX_LEAD_HOURS	a limit that no longer exists; the module's text keys saved ensemble starts, so it is not touched here
+name	gpuwm.hydro_demo.prepare	part of the demo that needed river data without a stated licence; `gpuwm hydro demo` builds its rivers from public-domain data
+parameter	gpuwm.ensemble.batch_layout_trials.advection_family_source(layout)	the member-innermost layout of the batch trials: no route selected it, and it gave other last digits than the forecast
+parameter	gpuwm.ensemble.batch_layout_trials.flux_trial_source(layout)	the member-innermost layout of the batch trials: no route selected it, and it gave other last digits than the forecast
+parameter	gpuwm.ensemble.batch_layout_trials.omega_trial_source(layout)	the member-innermost layout of the batch trials: no route selected it, and it gave other last digits than the forecast
+parameter	gpuwm.ensemble.batch_layout_trials.prepare_advection_family_trial(layout)	the member-innermost layout of the batch trials: no route selected it, and it gave other last digits than the forecast
+parameter	gpuwm.ensemble.batch_layout_trials.prepare_flux_div_trial(layout)	the member-innermost layout of the batch trials: no route selected it, and it gave other last digits than the forecast
+parameter	gpuwm.ensemble.batch_layout_trials.prepare_omega_trial(layout)	the member-innermost layout of the batch trials: no route selected it, and it gave other last digits than the forecast
+parameter	gpuwm.ensemble.batch_layout_trials.prepare_stage_trials(layout)	the member-innermost layout of the batch trials: no route selected it, and it gave other last digits than the forecast
+parameter	gpuwm.geog_assets.geography_for_run(geog_root)	the folder is found by the run itself; the call without it does the same
+taken	gpuwm domain --physics-profile 20crv3-wsm6-ysu-mm5-noah-kf-rte-rrtmgp-implemented-unverified-v1	still accepted: the name is read as the same suite without the label
+taken	gpuwm domain --physics-profile lin-mp2-ysu-mm5-noah-rrtmg-legacy-implemented-unverified-v1	still accepted: the name is read as the same suite without the label
+taken	gpuwm domain --physics-profile thompson-mp8-mynn-mynn-ruc-dudhia-implemented-unverified-v1	still accepted: the name is read as the same suite without the label
+taken	gpuwm domain --physics-profile thompson-mp8-mynn-mynn-ruc-rte-rrtmgp-implemented-unverified-v1	still accepted: the name is read as the same suite without the label
+taken	gpuwm domain --physics-profile wsm6-mynn-mynn-noah-no-radiation-implemented-unverified-v1	still accepted: the name is read as the same suite without the label
+taken	gpuwm domain --physics-profile wsm6-mynn-mynn-noah-rte-rrtmgp-implemented-unverified-v1	still accepted: the name is read as the same suite without the label
+taken	gpuwm domain --physics-profile wsm6-mynn-mynn-noahmp-no-radiation-expert-only-v1	still accepted: the name is read as the same suite without the label
+taken	gpuwm domain --physics-profile wsm6-mynn-mynn-noahmp-rte-rrtmgp-expert-only-v1	still accepted: the name is read as the same suite without the label
+taken	gpuwm domain --physics-profile wsm6-mynn-mynn-ruc-no-radiation-implemented-unverified-v1	still accepted: the name is read as the same suite without the label
+taken	gpuwm domain --physics-profile wsm6-mynn-mynn-ruc-rte-rrtmgp-implemented-unverified-v1	still accepted: the name is read as the same suite without the label
+taken	gpuwm domain --physics-profile wsm6-ysu-mm5-noahmp-no-radiation-expert-only-v1	still accepted: the name is read as the same suite without the label
+taken	gpuwm domain --physics-profile wsm6-ysu-mm5-ruc-no-radiation-implemented-unverified-v1	still accepted: the name is read as the same suite without the label
+taken	gpuwm run --iau-mode 4d	3.0.19 stopped at this word too, with its reason
+taken	gpuwm run --iau-mode split	3.0.19 stopped at this word too, with its reason
+word	GPUWM_SURGE_DEVICE_CACHE	not read: the surge kernels are compiled by CuPy, which keeps its own cache
+word	GPUWM_SURGE_LIBRARY	not read: the surge kernels are compiled by CuPy, which keeps its own cache
+word	GPUWM_TC_OCEAN_DIAGNOSTICS	not read: the six ocean fields are always written
+word	Pleim-Xiu	a word of a message or of a generated kernel's local name
+word	additional_trial_workspace_bytes	the member-innermost layout of the batch trials: no route selected it, and it gave other last digits than the forecast
+word	additional_trial_workspace_payload_bytes	the member-innermost layout of the batch trials: no route selected it, and it gave other last digits than the forecast
+word	additional_workspace_bytes	the member-innermost layout of the batch trials: no route selected it, and it gave other last digits than the forecast
+word	additional_workspace_payload_bytes	the member-innermost layout of the batch trials: no route selected it, and it gave other last digits than the forecast
+word	cache_reused	part of the demo that needed river data without a stated licence; `gpuwm hydro demo` builds its rivers from public-domain data
+word	cuda-build.log	belonged to the surge library built by hand; the kernels are compiled by CuPy
+word	cuda_build	belonged to the surge library built by hand; the kernels are compiled by CuPy
+word	demo.json	part of the demo that needed river data without a stated licence; `gpuwm hydro demo` builds its rivers from public-domain data
+word	field_theta	the member-innermost layout of the batch trials: no route selected it, and it gave other last digits than the forecast
+word	field_u	the member-innermost layout of the batch trials: no route selected it, and it gave other last digits than the forecast
+word	field_v	the member-innermost layout of the batch trials: no route selected it, and it gave other last digits than the forecast
+word	field_w	the member-innermost layout of the batch trials: no route selected it, and it gave other last digits than the forecast
+word	flux_ru	the member-innermost layout of the batch trials: no route selected it, and it gave other last digits than the forecast
+word	flux_rv	the member-innermost layout of the batch trials: no route selected it, and it gave other last digits than the forecast
+word	flux_ww	the member-innermost layout of the batch trials: no route selected it, and it gave other last digits than the forecast
+word	gpuwm-nextgen-demo-v1	part of the demo that needed river data without a stated licence; `gpuwm hydro demo` builds its rivers from public-domain data
+word	gpuwm-nextgen-demos-v1	part of the demo that needed river data without a stated licence; `gpuwm hydro demo` builds its rivers from public-domain data
+word	hydro.toml	part of the demo that needed river data without a stated licence; `gpuwm hydro demo` builds its rivers from public-domain data
+word	inv1	a word of a message or of a generated kernel's local name
+word	nextgen_demo_runner	part of the demo that needed river data without a stated licence; `gpuwm hydro demo` builds its rivers from public-domain data
+word	not_selected	a word of a message or of a generated kernel's local name
+word	not_staged	a word of a message or of a generated kernel's local name
+word	nvidia-cuda-runtime	a word of a message or of a generated kernel's local name
+word	observed_buffer_pool_charge_bytes	the member-innermost layout of the batch trials: no route selected it, and it gave other last digits than the forecast
+word	one_at_a_time_for_companion_sources	a word of a message or of a generated kernel's local name
+word	packaged-rw-wps-rap-wrfprs-grib2-v1	the mapping takes more fields and has a name of its own
+word	packaged-rw-wps-rrfs-prslev-2dfld-grib2-v1	the mapping takes more fields and has a name of its own
+word	runtime_wall_seconds	part of the demo that needed river data without a stated licence; `gpuwm hydro demo` builds its rivers from public-domain data
+word	scaffolds	a file name inside a test case, built in two pieces before
+word	state_layout	the member-innermost layout of the batch trials: no route selected it, and it gave other last digits than the forecast
+word	surge_test_guard	belonged to the surge library built by hand; the kernels are compiled by CuPy
+word	tendency_theta	the member-innermost layout of the batch trials: no route selected it, and it gave other last digits than the forecast
+word	tendency_u	the member-innermost layout of the batch trials: no route selected it, and it gave other last digits than the forecast
+word	tendency_v	the member-innermost layout of the batch trials: no route selected it, and it gave other last digits than the forecast
+word	tendency_w	the member-innermost layout of the batch trials: no route selected it, and it gave other last digits than the forecast
+word	the_column_loop_runs_on_the_host	a word of a message or of a generated kernel's local name
+word	transitions_in_step	the member-innermost layout of the batch trials: no route selected it, and it gave other last digits than the forecast
+word	with_gfs_snow_convention	a method of an internal class; mapped_direct.under_snow_convention still takes the same words
+word	wk82_identity_r1.toml	a file name inside a test case, built in two pieces before

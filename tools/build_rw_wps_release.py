@@ -2013,9 +2013,8 @@ license-files = ["LICENSE", "NOTICE", "licenses/LICENSE-rust-libm.txt", "license
 # the parent project's own GPU extras (see pyproject.toml): a CuPy wheel
 # carries the compiler and no CUDA headers, so on a driver-only box every
 # device call dies with "Failed to find CUDA headers".  The same requirement
-# as the parent's gpu-cu12 extra (tests/test_native_wrf_distribution.py),
-# without cuSPARSE, cuSOLVER and cuRAND, which nothing here calls.
-gpu = ["cupy-cuda12x>=14.0", "cuda-toolkit[cublas,cudart,cufft,nvjitlink,nvrtc]==12.*"]
+# as the parent's gpu-cu12 extra (tests/test_native_wrf_distribution.py).
+gpu = ["cupy-cuda12x[ctk]>=14.0"]
 geog = ["rasterio>=1.3", "pyproj>=3.6"]
 
 [project.scripts]

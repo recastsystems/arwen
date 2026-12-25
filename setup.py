@@ -17,6 +17,7 @@ from __future__ import annotations
 import functools
 import json
 import os
+import re
 import runpy
 import shutil
 import subprocess
@@ -133,7 +134,18 @@ def _refuse_unpinned_wheel() -> None:
 _FORWARDERS = runpy.run_path(str(_HERE / "gpuwm" / "native_forwarders.py"))
 
 
-def _write_forwarders(package: Path, version: str) -> None:
+def _native_version(requires, own: str | None = None) -> str:
+    """The version of gpuwm-native this gpuwm pins: what its starter files must accept."""
+
+    pins = [found[1] for line in requires or () if (found := re.fullmatch(r"gpuwm-native\s*==\s*(\S+)", line.strip()))]
+    if not pins and own:  # a tree that pins no programs starts its own
+        return own
+    if len(pins) != 1:
+        raise SystemExit(f"setup.py: REFUSED: gpuwm must pin one gpuwm-native version, found {pins}")
+    return pins[0]
+
+
+def _write_forwarders(package: Path, version: str, native: str) -> None:
     """gpuwm's old program folder in the build tree: the forwarders and nothing else.
 
     A build tree left by 3.0.19 still holds that release's programs there,
@@ -142,7 +154,7 @@ def _write_forwarders(package: Path, version: str) -> None:
 
     folder = package / _FORWARDERS["SUBDIR"]
     folder.mkdir(parents=True, exist_ok=True)
-    files = _FORWARDERS["contents"](version)
+    files = _FORWARDERS["contents"](version, native)
     for stale in folder.iterdir():
         if stale.name not in files:
             stale.unlink()
@@ -368,7 +380,8 @@ class _OperationalBuildPy(_BuildPy):
     def run(self) -> None:
         super().run()
         if not getattr(self, "editable_mode", False):
-            _write_forwarders(Path(self.build_lib) / "gpuwm", self.distribution.get_version())
+            _write_forwarders(Path(self.build_lib) / "gpuwm", self.distribution.get_version(),
+                              _native_version(self.distribution.install_requires, self.distribution.get_version()))
             own_folders_into_package(Path(self.build_lib))
 
     def find_package_modules(self, package, package_dir):  # noqa: D102
