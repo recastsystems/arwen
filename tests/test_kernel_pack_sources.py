@@ -32,6 +32,23 @@ def test_every_shipped_kernel_row_is_composed_by_this_tree(tool):
     assert not changed and not any(stale.values()), "\n".join([*changed, *tool.describe(stale)])
 
 
+def test_a_pack_that_no_recording_asks_for_keeps_its_proofs(tool, tmp_path, monkeypatch):
+    """THE BREAKAGE (3.0.20): MSKF without aerosol has a pack of its own.  ``--write`` tried a ledger call only when some
+    recorded first run carried its defines, so those sources lost their proof and ``--prune`` would have dropped their
+    rows."""
+    pack = next(path for path in tool.shipped_packs() if path.name.startswith("mskf-"))
+    held = {row["source_sha256"] for row in tool.read_rows(pack)[1]}
+    before = json.loads(tool.LEDGER.read_text(encoding="utf-8"))["sources"]
+    assert held <= set(before) and any(len(before[source]["call"]) > 2 for source in held)
+    ledger = tmp_path / "ledger.json"
+    ledger.write_text(json.dumps({"schema": tool.SCHEMA, "sources": {source: before[source] for source in held}}))
+    monkeypatch.setattr(tool, "LEDGER", ledger)
+    monkeypatch.setattr(tool, "shipped_packs", lambda: [pack])
+    monkeypatch.setattr(tool, "MODES", {mode: tool.MODES[mode] for mode in {before[source]["mode"] for source in held}})
+    assert tool.write_ledger([])["without_a_call"] == []
+    assert json.loads(ledger.read_text(encoding="utf-8"))["sources"] == {source: before[source] for source in held}
+
+
 def test_a_row_whose_source_moved_is_named(tool, monkeypatch):
     """The same check on a ledger whose call composes another source: the rows of that source are reported, no others."""
     ledger = json.loads(tool.LEDGER.read_text(encoding="utf-8"))

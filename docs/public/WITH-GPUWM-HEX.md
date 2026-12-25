@@ -1,51 +1,34 @@
-# gpuwm with gpuwm-hex
+# ArWen with gpuwm-hex
 
-gpuwm-hex is the global model of this family: a GPU port of the
-MPAS-Atmosphere v8.4.2 dynamical core on unstructured, variable-resolution
-meshes. It owns no physics of its own. Every physics column runs through
-gpuwm, and its initial conditions, product maps, soundings and scores are
-drawn by gpuwm's Rust tools. So a gpuwm-hex release is always paired with a
-gpuwm release.
+gpuwm-hex is the mesh model of this family: a GPU port of the MPAS-Atmosphere v8.4.2 dynamical core on unstructured,
+variable-resolution meshes, global and regional. ArWen (`gpuwm`) runs forecasts on a WRF grid. The two install side by side
+and share one Python environment.
 
-The gpuwm-hex release on PyPI is 0.3.3. Its wheel declares `gpuwm>=2.8.0,<2.8.1`, so
-`pip install gpuwm-hex` in this environment replaces this gpuwm with 2.8.0 and it ships no
-runner for `gpuwm preset`. Keep gpuwm-hex 0.3.3 in its own environment.
+## Installing both
 
-`gpuwm preset list` and `gpuwm preset check` count the installed gpuwm-hex: a runner that will
-not import, or a release outside the preset's declared range, is a blocker with the install
-command beside it, and `gpuwm preset prepare` and `gpuwm preset run` refuse with the same words
-before any card is touched.
+On x86-64 Linux, in the environment that holds `gpuwm[all-cu13]`:
 
-## What gpuwm provides to gpuwm-hex
+```sh
+python -m pip install 'gpuwm-hex[gpu-cu13]'
+gpuwm-hex doctor
+```
 
-- **Physics seam.** `gpuwm.core.mpas_column_suite.run_mpas_column_physics`
-  runs any registered scheme selection on MPAS columns.
-- **Variable-resolution convection.** New Tiedtke uses each cell's own grid
-  spacing, so it can run across a mesh whose cells range from 60 to 3 km.
-- **Physics fixes hex relied on.** Kain-Fritsch accumulated convective rain no
-  longer steps backwards; RRTMGP keeps positive layers above the model top
-  (hex meshes produced non-finite longwave heating there).
-- **Initial conditions.** `met_intermediate` reads DWD ICON global through its
-  table row, and is in the bridge bundle (`gpuwm fetch-bridges` installs it).
-  `rw_mpas_init` computes its momentum columns in parallel, with unchanged
-  bytes.
-- **Products.** `rw_mpas_convert --remap product` (interpolated state,
-  area-conservative accumulated precipitation, nearest categories, with a
-  precipitation budget line per frame) and `--jobs N`, and the `global-mesh` and `region:NAME` render
-  windows with the `GPUWM_GRID_LABEL` source label that hex's product views
-  ask for.
-- **Soundings and meteograms.** `rw_hex_points` draws them at named points.
-  It ships in the platform wheels and the bridge bundle (`gpuwm fetch-bridges`
-  installs it), and `gpuwm doctor` checks it. To use another build, point the
-  hex door at it with `$GPUWM_HEX_RW_HEX_POINTS`.
+Beside `gpuwm[all-cu12]` the extra is `gpuwm-hex[gpu-cu12]`. gpuwm-hex 0.7.5 or newer works with this gpuwm: it asks for
+gpuwm 3.0.14 or later in the 3.x series, so installing it leaves the installed gpuwm in place. The plain `gpu` extra is
+CUDA 12; in a CUDA 13 environment it would replace the toolkit and add a second CuPy.
 
-## What does not work together yet
+`gpuwm preset list` says which model presets the installed gpuwm-hex can run, and `gpuwm preset check` names what is missing.
 
-- **WOOF point runs on hex** (a regional point forecast handing off to a hex
-  fine core) are refused by name: the projected-intermediate producer they need
-  is not qualified.
-- A suite (`gpuwm suite`) row that runs hex plans and validates; running it
-  unattended needs the same `--bindings` document as any other row.
+## What each one brings
+
+gpuwm-hex carries MPAS's own physics suites (`convection_permitting`, `mesoscale_reference`) and NOAA's `hrrrv5`. ArWen
+supplies the rest:
+
+- **Physics on MPAS columns.** `gfs_v17`, the default of a global run, and every scheme selection of ArWen's registry run
+  through `gpuwm.core.mpas_column_suite.run_mpas_column_physics`.
+- **Starts and boundaries.** The analyses gpuwm-hex starts from are fetched and decoded by gpuwm's Rust readers.
+- **Maps, soundings and meteograms.** `rw_mpas_convert`, `rw_wrfbatch` and `rw_hex_points` draw them; they ship in
+  `gpuwm-native`. `$GPUWM_HEX_RW_HEX_POINTS` names another build of the last one.
 
 ## Global composed sources through rw-wps
 

@@ -4,7 +4,8 @@ The breakages this file names, from a user walk on a computer with no
 geography tree (the state the Linux install left):
 
 - the event page's button and New forecast's Start each wrote a run
-  folder and launched a run that failed at once;
+  folder and launched a run that failed at once (a run now fetches the
+  tiles under its own domains);
 - the failed run's page then read "declared input(s) ... geog_root (a
   folder named in the page server's log)" above "fix the plan document
   and re-run": the log held no such folder, the plan was not what was
@@ -30,7 +31,6 @@ from gpuwm.gui.api import Api
 from gpuwm.gui.server import build_server, serve_in_thread
 
 from test_gui_server import DRAFT, FakeRunner, NoGeography, dead_pid, make_run, request
-from test_gui_wiki import Era5Runner, _event_with
 
 FETCH = "gpuwm fetch-geog --datasets wrf"
 JS = Path(__file__).resolve().parents[1] / "gpuwm" / "gui" / "static" / "js"
@@ -66,76 +66,52 @@ def no_geography(tmp_path, monkeypatch):
 
 # ------------------------------------------------------------------ the start buttons
 
-def test_new_forecast_start_without_geography_is_refused_and_writes_nothing(tmp_path, no_geography):
+def test_new_forecast_starts_without_geography(tmp_path, no_geography):
+    """The run fetches the tiles under its own domains, so an empty computer starts one (refused until 3.0.20)."""
     runner = NoGeography()
     server = _serve(tmp_path, runner)
     try:
-        for body in (DRAFT, {**DRAFT, "dry_run": True}):
-            response, refused = request(server, "POST", "/api/create/start", body=body)
-            assert response.status == 409, refused
-            assert refused["message"].startswith("This computer has no geography data yet.")
-            assert FETCH in refused["fix"] and "GB" in refused["fix"]
-            # The page never shows a machine path, the tree's included.
-            assert str(tmp_path) not in json.dumps(refused)
-        assert runner.launched == [] and _made(server) == []
-        # Half a tree is named as that, with how much is missing.
-        stage_geography(no_geography)
-        shutil.rmtree(next(p for p in no_geography.iterdir()))
-        response, refused = request(server, "POST", "/api/create/start", body=DRAFT)
-        assert response.status == 409 and "incomplete" in refused["message"] and FETCH in refused["fix"]
-        assert _made(server) == []
-        # Set up, the same start goes.
-        stage_geography(no_geography)
-        response, started = request(server, "POST", "/api/create/start", body=DRAFT)
-        assert response.status == 200, started
+        for body in ({**DRAFT, "dry_run": True}, DRAFT):
+            response, started = request(server, "POST", "/api/create/start", body=body)
+            assert response.status == 200, started
         assert runner.launched and _made(server) == [DRAFT["name"]]
     finally:
         server.shutdown()
         server.server_close()
 
 
-def test_the_event_button_without_geography_is_refused_and_writes_nothing(tmp_path, no_geography, monkeypatch):
-    from gpuwm.gui import api as api_module
-
-    monkeypatch.setattr(api_module, "disk_free_gib", lambda path: 500.0)
-
-    class Runner(Era5Runner):
-        missing_geography = NoGeography.missing_geography
-
-    runner = Runner()
-    server = _serve(tmp_path, runner)
-    try:
-        event = _event_with("era5")
-        for dry in (False, True):
-            response, refused = request(server, "POST", "/api/wiki/simulate",
-                                        body={"event": event["id"], "card_gb": 16, "dry_run": dry})
-            assert response.status == 409, refused
-            assert FETCH in refused["fix"] and "geography" in refused["message"]
-            assert str(tmp_path) not in json.dumps(refused)
-        assert runner.launched == [] and _made(server) == []
-        stage_geography(no_geography)
-        response, started = request(server, "POST", "/api/wiki/simulate", body={"event": event["id"], "card_gb": 16})
-        assert response.status == 200, started
-        assert runner.launched and _made(server) == [started["run"]]
-    finally:
-        server.shutdown()
-        server.server_close()
+def test_a_start_that_declares_its_tree_is_refused_without_one(tmp_path, no_geography):
+    """[case_data] reads the tree exactly as named, so that start would fail at once."""
+    from gpuwm.gui.api import ApiError, refuse_without_geography
+    refuse_without_geography(NoGeography())
+    with pytest.raises(ApiError) as refused:
+        refuse_without_geography(NoGeography(), route="experiment")
+    assert refused.value.message.startswith("This computer has no geography data yet.")
+    assert FETCH in refused.value.fix and "GB" in refused.value.fix
+    # The page never shows a machine path, the tree's included.
+    assert str(tmp_path) not in refused.value.message + refused.value.fix
+    # Half a tree is named as that, with how much is missing.
+    stage_geography(no_geography)
+    shutil.rmtree(next(p for p in no_geography.iterdir()))
+    with pytest.raises(ApiError, match="incomplete"):
+        refuse_without_geography(NoGeography(), route="experiment")
+    stage_geography(no_geography)
+    refuse_without_geography(NoGeography(), route="experiment")
 
 
-def test_a_ready_run_without_geography_stays_ready(tmp_path, no_geography):
+def test_a_ready_run_that_names_an_absent_tree_stays_ready(tmp_path, no_geography):
     runner = NoGeography()
     server = _serve(tmp_path, runner)
     try:
         run = make_run(server.root, "later", plan=True)
-        response, refused = request(server, "POST", "/api/runs/later/start", body={})
-        assert response.status == 409 and FETCH in refused["fix"]
-        assert runs.status(run)["state"] == "ready" and runner.launched == []
-        # A plan that names its own tree is checked there.
         elsewhere = tmp_path / "elsewhere"
-        stage_geography(elsewhere)
         plan = json.loads((run / "plan.json").read_text(encoding="utf-8"))
         plan["run_options"] = {"geog_root": str(elsewhere)}
         (run / "plan.json").write_text(json.dumps(plan), encoding="utf-8")
+        response, refused = request(server, "POST", "/api/runs/later/start", body={})
+        assert response.status == 409 and FETCH in refused["fix"]
+        assert runs.status(run)["state"] == "ready" and runner.launched == []
+        stage_geography(elsewhere)
         response, started = request(server, "POST", "/api/runs/later/start", body={})
         assert response.status == 200, started
     finally:
@@ -273,23 +249,21 @@ def test_a_remedy_written_as_terminal_comments_keeps_its_words(tmp_path):
     assert files.plain_message("gpuwm fetch-tables  # about 40 MB", paragraph=True) == "gpuwm fetch-tables"
 
 
-def test_the_linux_steps_give_the_geography_size_the_tool_gives():
+def test_the_readme_gives_the_geography_size_the_tool_gives():
     # The Linux note said fetch-geog "downloads several gigabytes". The page's refusal quotes the tool's own figures,
     # and the disk the tree takes once unpacked is the one a user has to find room for.
-    # 2.9.0: the steps run the bare command (the default set, which carries the
-    # mesh builder's soil archive that `gpuwm doctor` requires once the wheel
-    # bundles that builder), and name `--datasets wrf` with its own figures.
+    # The install steps no longer stage the world: a forecast downloads the part under its own domains.
     from gpuwm.geog_assets import GEOG_ARCHIVES, GEOG_CONSUMER_WRF, datasets_staged_for, size_phrase
 
     readme = (Path(__file__).resolve().parents[1] / "README.md").read_text(encoding="utf-8")
-    linux = readme[readme.index("### Linux"):]
-    steps = linux[:linux.index("```", linux.index("```") + 3)]
-    assert "gpuwm fetch-geog\n" in steps and "--datasets" not in steps
-    note = " ".join(linux[linux.index("`fetch-geog` sets up"):].split("\n\n", 1)[0].split())
+    assert not re.search(r"^gpuwm fetch-geog", readme, re.M)
+    note = " ".join(readme[readme.index("`gpuwm fetch-geog` stages the whole world"):].split("\n\n", 1)[0].split())
     default = tuple(a.dataset for a in GEOG_ARCHIVES if a.fetch_by_default)
     compressed, unpacked = re.findall(r"~([\d.]+) GB", size_phrase(default))
     assert f"about {compressed} GB" in note and f"about {unpacked} GB of disk once unpacked" in note
-    compressed, unpacked = re.findall(r"~([\d.]+) GB", size_phrase(datasets_staged_for(GEOG_CONSUMER_WRF)))
+    # --datasets wrf stages two of soilgrids' seven folders (b47a7ddb38): the size of what that door stages.
+    compressed, unpacked = re.findall(r"~([\d.]+) GB", size_phrase(datasets_staged_for(GEOG_CONSUMER_WRF),
+                                                                  consumers=(GEOG_CONSUMER_WRF,)))
     assert "`--datasets wrf`" in note and f"about {compressed} GB, about {unpacked} GB unpacked" in note
     assert "several gigabytes" not in note
 
@@ -424,3 +398,41 @@ def test_a_stopped_forecasts_article_says_why_it_stopped(tmp_path, node):
 def test_a_finished_forecasts_article_has_no_end_note(tmp_path, node):
     drawn = _article(tmp_path, node, {"event": "completed", "stage": "finalize", "dry_run": False})
     assert drawn["note"] is None and "null" not in drawn["text"]
+
+
+#: Home folders as a user's machine names them, built from their parts: the release scan refuses a literal one in a
+#: shipped file (work/build_release_snapshot.py), and these are examples, not a developer's machine.
+_POSIX_HOME_RUNS = "/".join(("", "home", "me", "runs"))
+_WINDOWS_PROFILE = "\\".join(("C:", "Users", "Jane Doe"))
+_MAC_HOME_X = "/".join(("", "Users", "jane doe", "x"))
+
+
+@pytest.mark.parametrize("folder", ["/work/runs/gfs-parent", "/data/me/case", "/scratch/x/y.nc", _POSIX_HOME_RUNS,
+                                    "/opt/dlami/nvme/job/run", "/a/b", "C:\\runs\\case", "D:/wx/case",
+                                    "\\\\nas\\share\\case"])
+def test_a_machine_path_leaves_the_page_wherever_the_machine_keeps_it(folder, capsys):
+    """THE BREAKAGE: a run folder under /work, /data or /scratch stood on the page; only /home, /tmp and eight more
+    roots were taken out."""
+    said = files.scrub(f"No such file or directory ({folder}). Then: cwd={folder} at:{folder}")
+    assert folder not in said and said.count(files.PATH_WORDS) == 3
+    assert folder in capsys.readouterr().err
+
+
+@pytest.mark.parametrize("folder", ["/work/my runs/gfs parent", _WINDOWS_PROFILE + "\\runs\\case", _MAC_HOME_X])
+@pytest.mark.parametrize("quote", ["'", '"'])
+def test_a_quoted_path_with_a_space_goes_whole(folder, quote):
+    said = files.scrub(f"cannot open {quote}{folder}{quote}: no such file")
+    assert said == f"cannot open {quote}{files.PATH_WORDS}{quote}: no such file"
+
+
+def test_an_unquoted_path_under_a_home_with_a_space_leaves_no_name(monkeypatch):
+    monkeypatch.setattr(files.Path, "home", classmethod(lambda cls: _WINDOWS_PROFILE))
+    assert files.scrub(f"cannot open {_WINDOWS_PROFILE}\\runs\\case: no such file") == (
+        f"cannot open {files.PATH_WORDS} no such file")
+
+
+@pytest.mark.parametrize("text", ["the wind was 5 m/s and 3 kg/m3/s", "read https://example.org/a/b/c", "GET /api/runs/x/y",
+                                  "2 m dew point / 2 m temperature", "docs/public/ENSEMBLE.md", "T2/TD2/RH2",
+                                  "ask '/api/runs/x/y' again", "24/7/365 and 1/2/3"])
+def test_a_slash_that_starts_no_path_stays_on_the_page(text):
+    assert files.scrub(text) == text

@@ -8,7 +8,7 @@
 
 import { h, append, bar, fill, paceLine, prepLine, waitLine } from "./core.js";
 import * as api from "./api.js";
-import { notice, errorText } from "./router.js";
+import { notice, errorText, go } from "./router.js";
 import { grids, gridOutline, domainNumber, placesAt, gridForPicture, borrowGeoref, lonLatBox, boundsBox, screenRings,
   wrapLon } from "./geo.js";
 import { placePicture, drawPlaced } from "./field.js";
@@ -84,12 +84,16 @@ export async function openViewer(app, runId, wanted = null, route = "results") {
   // received (running, with Stop), so the note says so and Resume updates starts following again.
   const resumeBtn = h("button", { class: "qchip", type: "button" }, V.resume_updates);
   const followNote = h("div", { class: "loose", hidden: true }, h("span", { class: "lnote" }, V.follow_lost), resumeBtn);
+  // A forecast that was stopped, failed or lost its computer goes on from its last checkpoint, as a run of its own.
+  const continueWords = h("span", { class: "lnote" });
+  const continueBtn = h("button", { class: "qchip", type: "button" }, V.continue_run);
+  const continueNote = h("div", { class: "loose", hidden: true }, continueWords, continueBtn);
   // What the engine warned about for this attempt (a warm bubble above 10 K, say): it ran as configured, and the
   // warning stays here after it ends. The text is the engine's, set as text.
   const warningList = h("div", { class: "runwarnings" });
   const warningHead = h("summary", {});
   const warningNote = h("div", { class: "loose warnnote", hidden: true }, h("details", {}, warningHead, warningList));
-  const notes = h("div", { class: "mvnotes" }, warningNote, followNote, basemapNote, staleNote, loose);
+  const notes = h("div", { class: "mvnotes" }, warningNote, continueNote, followNote, basemapNote, staleNote, loose);
   const lightbox = h("div", { class: "lightbox", hidden: true });
   app.stage.append(top, zoom, picker, timebar, legend, readout, card, notes);
   // the full picture sits over everything, the list included
@@ -693,6 +697,9 @@ export async function openViewer(app, runId, wanted = null, route = "results") {
     staleNote.hidden = !(st.state === "stale" && s.times.length);
     basemapNote.hidden = !st.basemap_missing;
     followNote.hidden = !st.follow_lost;
+    const goesOn = s.detail && s.detail.continue;
+    continueNote.hidden = !goesOn || !["stopped", "failed", "stale"].includes(st.state);
+    if (goesOn) continueWords.textContent = fill(V.can_continue, { time: longTime(parseTime(goesOn.at)) || goesOn.at });
     drawWarnings(st.library_warnings || []);
     if (st.state === "ready") {
       const start = actionButton(V.start, { kind: "primary", request: () => ({ path: `${api.runPath(runId)}/start` }), onclick: async () => {
@@ -757,6 +764,18 @@ export async function openViewer(app, runId, wanted = null, route = "results") {
     warningList.replaceChildren(...list.map((item) => h("p", {}, item.message, item.detail ? h("span", { class: "dim" }, ` ${item.detail}`) : null)));
   }
 
+  continueBtn.addEventListener("click", async () => {
+    continueBtn.disabled = true;
+    try {
+      const reply = await api.post(`${api.runPath(runId)}/continue`);
+      notice(reply.message);
+      go(`${route || "watch"}/${encodeURIComponent(reply.run)}`);
+    } catch (err) {
+      if (!s.dead) notice(errorText(err), "stop");
+    } finally {
+      continueBtn.disabled = false;
+    }
+  });
   resumeBtn.addEventListener("click", async () => {
     resumeBtn.disabled = true;
     try {
@@ -849,7 +868,11 @@ export async function openViewer(app, runId, wanted = null, route = "results") {
         drawLive();
         drawTrack();
         card.hidden = !cardWanted();
-        if (was !== st.state) { soon(); if (app.onchange) app.onchange(); }
+        if (was !== st.state) {
+          // An end brings what only the run's record says: the checkpoint it can go on from.
+          if (["stopped", "failed", "stale"].includes(st.state)) refreshAll().catch(() => soon()); else soon();
+          if (app.onchange) app.onchange();
+        }
       },
       resolved_plan: async () => {
         try {

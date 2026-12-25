@@ -101,7 +101,8 @@ def grid_default_profile(row: dict[str, Any], finest_m: float, domains: int) -> 
 
     for spacing in row.get("spacing_defaults") or []:
         admitted = spacing.get("admitted_nested") if domains > 1 else spacing.get("admitted")
-        if admitted and finest_m < float(spacing["finest_dx_below_m"]):
+        if (admitted and finest_m < float(spacing["finest_dx_below_m"])
+                and finest_m >= float(spacing.get("finest_dx_at_or_above_m", 0.0))):
             return spacing["profile_id"]
     return row.get("default_profile")
 

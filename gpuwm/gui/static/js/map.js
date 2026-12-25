@@ -12,7 +12,7 @@
 // forecast will have.
 
 const KM_PER_DEG = 111.32;
-const MIN_KM = 50;
+const MIN_KM = 5;
 const MAX_KM = 8000;
 const HANDLE_PX = 9;
 
@@ -330,7 +330,8 @@ export function boxMap(canvas, opts = {}) {
     return null;
   }
 
-  const clampKm = (v) => Math.round(Math.max(MIN_KM, Math.min(MAX_KM, v)) / 10) * 10;
+  // To the nearest 10 km, and to the nearest km for a small box.
+  const clampKm = (v) => { const km = Math.max(MIN_KM, Math.min(MAX_KM, v)); const to = km < 100 ? 1 : 10; return Math.round(km / to) * to; };
   const changed = () => { state.fit = null; draw(); if (opts.onchange) opts.onchange(state.box); };
 
   let drag = null;

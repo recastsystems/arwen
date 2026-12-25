@@ -773,7 +773,7 @@ def test_mp8_freeze_receipt_still_holds_at_the_wp12b_tip():
         "gpuwm/core/kernels/thompson.cu has changed; the entire mp=8 "
         "numerics guarantee rests on it being byte-frozen")
 
-    assembled = kernel_loader.module_source("thompson")
+    assembled = kernel_loader._strict_words("thompson", kernel_loader.module_source("thompson"))
     assert hashlib.sha256(assembled.encode("utf-8")).hexdigest() == \
         frozen.THOMPSON_COMPILED_SOURCE_SHA256, (
         "the assembled nvrtc source string for module 'thompson' changed "

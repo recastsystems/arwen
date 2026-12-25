@@ -41,7 +41,10 @@ MANIFEST = "PUBLICATION-ASSETS.json"
 #: the packet's 100,344,077 B Linux wheel, which PyPI accepts.
 PYPI_FILE_CAP_BYTES = 104_857_600
 BRIDGE_MANIFEST = "bridge-bundle-manifest.json"
-PROJECTS = ("gpuwm-data", "gpuwm-kernels", "gpuwm-kernels-startup", "gpuwm")
+#: The project that holds the programs, the same name as gpuwm/native_package.py's (this file runs alone).
+NATIVE_PROJECT = "gpuwm-native"
+NATIVE_PREFIX = "gpuwm_native/bridges/"
+PROJECTS = ("gpuwm-data", "gpuwm-kernels", "gpuwm-kernels-startup", NATIVE_PROJECT, "gpuwm")
 SHA256 = re.compile(r"[0-9a-f]{64}\Z")
 COMMIT = re.compile(r"[0-9a-f]{40}\Z")
 FILENAME = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]*\Z")
@@ -118,6 +121,23 @@ def _rows(value, label: str) -> dict[str, dict]:
     return result
 
 
+def data_version(names, version: str) -> str:
+    """The version of the ``gpuwm-data`` pair a packet carries.
+
+    The data keeps its version while its files stay the same (3.0.20 on), so
+    the pair names its own; it is this release's or an earlier one, never a
+    later one. check_metadata holds it to the tagged source and to the pin in
+    the engine wheels.
+    """
+    found = sorted({match.group(1) for match in (re.fullmatch(r"gpuwm_data-(.+?)(?:-py3-none-any\.whl|\.tar\.gz)", name)
+                                                 for name in names) if match})
+    require(len(found) == 1 and bool(re.fullmatch(r"[0-9]+\.[0-9]+\.[0-9]+[A-Za-z0-9.]*", found[0])),
+            f"PyPI manifest must declare one gpuwm-data version, found {found}")
+    release = lambda text: tuple(int(v) for v in re.match(r"(\d+)\.(\d+)\.(\d+)", text).groups())
+    require(release(found[0]) <= release(version), f"gpuwm-data {found[0]} is newer than the release {version}")
+    return found[0]
+
+
 def load_manifest(document: dict, tag: str, commit: str, repository: str) -> dict:
     require(isinstance(document, dict), "publication manifest must be an object")
     require(document.get("schema") == "arwen.publication-assets.v1", "unsupported publication manifest schema")
@@ -133,19 +153,24 @@ def load_manifest(document: dict, tag: str, commit: str, repository: str) -> dic
     version = tag[1:]
     github_rows = _rows(github.get("assets"), "github.assets")
     pypi_rows = _rows(pypi.get("artifacts"), "pypi.artifacts")
+    data = data_version(pypi_rows, version)
     expected = {
         f"gpuwm-{version}-py3-none-any.whl",
-        f"gpuwm-{version}-py3-none-manylinux_2_28_x86_64.whl",
-        f"gpuwm-{version}-py3-none-win_amd64.whl",
-        f"gpuwm-{version}.tar.gz",
-        f"gpuwm_data-{version}-py3-none-any.whl",
-        f"gpuwm_data-{version}.tar.gz",
+        f"gpuwm_native-{version}-py3-none-any.whl",
+        f"gpuwm_native-{version}-py3-none-manylinux_2_28_x86_64.whl",
+        f"gpuwm_native-{version}-py3-none-win_amd64.whl",
+        f"gpuwm_data-{data}-py3-none-any.whl",
+        f"gpuwm_data-{data}.tar.gz",
         f"gpuwm_kernels-{version}-py3-none-any.whl",
         f"gpuwm_kernels-{version}.tar.gz",
         f"gpuwm_kernels_startup-{version}-py3-none-any.whl",
         f"gpuwm_kernels_startup-{version}.tar.gz",
     }
-    require(set(pypi_rows) == expected, "PyPI manifest must declare exactly the three engine wheels, engine sdist and all three companion wheel/sdist pairs")
+    require(set(pypi_rows) == expected, "PyPI manifest must declare exactly the engine wheel, the three gpuwm-native wheels and all three companion wheel/sdist pairs")
+    # The engine's source archive is a GitHub asset alone (3.0.20 on): 76 MiB a release of the 10 GiB PyPI gives the
+    # project, and pip never needed it, since the engine wheel installs on every system.
+    archive = f"gpuwm-{version}.tar.gz"
+    require(archive in github_rows, f"GitHub manifest is missing the engine's source archive {archive}")
     for row in pypi_rows.values():
         require(row["bytes"] <= PYPI_FILE_CAP_BYTES,
                 f"distribution exceeds PyPI's per-file cap of {PYPI_FILE_CAP_BYTES:,} B: {row['filename']} is {row['bytes']:,} B")
@@ -172,6 +197,8 @@ def load_manifest(document: dict, tag: str, commit: str, repository: str) -> dic
         combined[name] = row
     return {
         "tag": tag, "version": version, "commit": commit, "repository": repository,
+        "source_archive": github_rows[archive],
+        "versions": {project: data if project == "gpuwm-data" else version for project in PROJECTS},
         "desktop_source_revision": document["desktop_source_revision"],
         "carried_physics": carried,
         "rows": combined, "pypi": {
@@ -500,6 +527,41 @@ def _metadata(path: Path) -> tuple[email.message.Message, dict[str, bytes]]:
         return email.message_from_string(archive.extractfile(metas[0]).read().decode("utf-8")), sources
 
 
+def own_folders(repo: Path) -> tuple[str, tuple[str, ...]]:
+    """(prefix, names): where the engine wheel holds the source tree's own top-level folders.
+
+    setup.py moves the folders gpuwm/own_folders.py names into the package, so that no other wheel writes over them.
+    Read from the tagged source. Breakage it prevents: 3.1.0's packet was refused on
+    ``gpuwm/_own/mpas_cycle_bridge/__init__.py``, a file the public tree holds as ``mpas_cycle_bridge/__init__.py``.
+    """
+    path = repo / "gpuwm/own_folders.py"
+    if not path.is_file():
+        return "", ()
+    found = {}
+    for node in ast.parse(path.read_text(encoding="utf-8")).body:
+        if (isinstance(node, ast.Assign) and len(node.targets) == 1 and isinstance(node.targets[0], ast.Name)
+                and node.targets[0].id in ("FOLDER", "NAMES")):
+            found[node.targets[0].id] = ast.literal_eval(node.value)
+    require(set(found) == {"FOLDER", "NAMES"}, f"{path} does not name its folder and the folders in it")
+    return f"gpuwm/{found['FOLDER']}/", tuple(found["NAMES"])
+
+
+def wheel_name(name: str, own: tuple[str, tuple[str, ...]]) -> str:
+    """Where the engine wheel holds a file named by its path in the source tree."""
+    prefix, names = own
+    return prefix + name if prefix and name.split("/", 1)[0] in names else name
+
+
+def source_name(name: str, own: tuple[str, tuple[str, ...]]) -> str:
+    """The path in the source tree of a file named by its place in the engine wheel."""
+    prefix, names = own
+    if prefix and name.startswith(prefix):
+        inner = name[len(prefix):]
+        require(inner.split("/", 1)[0] in names, f"wheel holds an undeclared folder of its own: {name}")
+        return inner
+    return name
+
+
 def expected_python_files(repo: Path, project: str = "gpuwm") -> set[str]:
     from setuptools import find_namespace_packages
     from setuptools.command.egg_info import FileList
@@ -565,6 +627,9 @@ def expected_python_files(repo: Path, project: str = "gpuwm") -> set[str]:
 def check_python_inventory(path: Path, repo: Path, project: str) -> None:
     _, sources = _metadata(path)
     expected = expected_python_files(repo, project)
+    if project == "gpuwm":
+        own = own_folders(repo)
+        expected = {wheel_name(name, own) for name in expected}
     require(set(sources) == expected,
             f"wheel Python inventory differs from tagged source: missing={sorted(expected - set(sources))}, extra={sorted(set(sources) - expected)}")
 
@@ -572,7 +637,7 @@ def check_python_inventory(path: Path, repo: Path, project: str) -> None:
 def on_demand_artifacts(repo: Path) -> set[str]:
     """Names the tagged gpuwm/bridge_assets.py declares ``on_demand=True``.
 
-    They are in each platform bundle and its pins and are not in the platform
+    They are in each platform bundle and its pins and are not in the gpuwm-native
     wheel; the first door that needs one stages it from the bundle. Read from
     the tagged source rather than from the wheel under test, so a wheel cannot
     excuse its own missing file.
@@ -593,14 +658,14 @@ def on_demand_artifacts(repo: Path) -> set[str]:
 
 
 def check_embedded_natives(path: Path, pins: dict, platform: str | None, on_demand: set[str]) -> dict:
-    """The platform wheel embeds the pinned bundle's binaries less the on-demand ones, byte for byte."""
-    prefix = "gpuwm/libexec/bridges/"
+    """The gpuwm-native wheel holds the pinned bundle's binaries less the on-demand ones, byte for byte."""
+    prefix = NATIVE_PREFIX
     with zipfile.ZipFile(path) as archive:
         names = archive.namelist()
         require(len(names) == len(set(names)), "duplicate native wheel archive member")
         held = {name[len(prefix):] for name in names if name.startswith(prefix) and not name.endswith("/")}
         if platform is None:
-            require(not held, "pure wheel contains embedded native artifacts")
+            require(not held, f"{path.name} is for every system and contains native artifacts of one")
             return {"platform": None, "artifacts": 0}
         pinned = pins["platforms"][platform]["binaries"]
         _rows(pinned, "native bundle pins")
@@ -629,6 +694,14 @@ def check_metadata(path: Path, project: str, version: str, repo: Path) -> dict:
     require(re.sub(r"[-_.]+", "-", metadata.get("Name", "")).lower() == project, f"wrong distribution name: {path.name}")
     require(metadata.get("Version") == version and Version(version).local is None, f"wrong or non-publishable version: {path.name}")
     require(project in PROJECTS, "unknown package project")
+    if project == "gpuwm":
+        required = "\n".join(metadata.get_all("Requires-Dist") or [])
+        for companion in ("gpuwm-data", NATIVE_PROJECT):
+            # A pin with a marker would let pip take an older gpuwm where the marker is false.
+            pins = re.findall(rf"^{re.escape(companion)}\s*\(?==\s*([^\s;,)]+)\)?\s*$", required, re.M)
+            package = companion.replace("-", "_")
+            source = (repo / companion / package / "VERSION").read_text(encoding="utf-8").strip()
+            require(pins == [source], f"{path.name} pins {companion} {pins}, the tagged source's is {source}")
     project_root = repo if project == "gpuwm" else repo / project
     pyproject = tomllib.loads((project_root / "pyproject.toml").read_text(encoding="utf-8"))
     config = pyproject["project"]
@@ -645,10 +718,11 @@ def check_metadata(path: Path, project: str, version: str, repo: Path) -> dict:
         readme = readme["file"]
     normalize = lambda text: text.replace("\r\n", "\n").strip()
     require(normalize(metadata.get_payload()) == normalize((project_root / readme).read_text(encoding="utf-8")), f"distribution README differs from tagged source: {path.name}")
+    own = own_folders(repo) if project == "gpuwm" and path.suffix == ".whl" else ("", ())
     for name, payload in sources.items():
         parts = PurePosixPath(name)
         require(not parts.is_absolute() and ".." not in parts.parts and "\\" not in name, "unsafe distribution source path")
-        source = project_root / name
+        source = project_root / source_name(name, own)
         require(source.is_file() and source.read_bytes() == payload, f"distribution source differs from public checkout: {name}")
     return {"filename": path.name, "project": project, "version": version,
             "metadata_version": metadata["Metadata-Version"], "python_files": len(sources)}
@@ -695,30 +769,28 @@ def verify(args) -> None:
     metadata_records = []
     for project in PROJECTS:
         for row in plan["pypi"][project]:
-            metadata_records.append(check_metadata(assets / row["filename"], project, plan["version"], repo))
+            metadata_records.append(check_metadata(assets / row["filename"], project, plan["versions"][project], repo))
             if row["filename"].endswith(".whl"):
                 check_python_inventory(assets / row["filename"], repo, project)
-                if project == "gpuwm":
+                if project in (NATIVE_PROJECT, "gpuwm"):
                     platform = "win-x86_64" if row["filename"].endswith("-win_amd64.whl") else "linux-x86_64" if row["filename"].endswith("-manylinux_2_28_x86_64.whl") else None
                     check_embedded_natives(assets / row["filename"], read_json(pins), platform,
                                            on_demand_artifacts(repo))
     files = [assets / row["filename"] for project in PROJECTS for row in plan["pypi"][project]]
-    checked_run([sys.executable, "-m", "twine", "check", "--strict", *map(str, files)], log=args.out / "twine-check.log")
-    engine_wheels = [row for row in plan["pypi"]["gpuwm"] if row["filename"].endswith(".whl")]
-
-    def _verify_wheel(row):
-        checked_run([sys.executable, "-m", "tools.verify_release_artifacts", "--dry-run",
-            "--wheel", str(assets / row["filename"]), "--sdist", str(assets / f"gpuwm-{plan['version']}.tar.gz"),
-            "--pins", str(pins), "--manifest", str(generated), "--bundles", str(assets),
-            "--release", plan["tag"], "--source-rev", plan["commit"],
-            "--receipt", str(args.out / (row["filename"] + ".proof.json"))], cwd=repo)
-
-    with ThreadPoolExecutor(max_workers=max(1, len(engine_wheels))) as pool:
-        list(pool.map(_verify_wheel, engine_wheels))
+    archive = assets / plan["source_archive"]["filename"]
+    metadata_records.append(check_metadata(archive, "gpuwm", plan["version"], repo))
+    checked_run([sys.executable, "-m", "twine", "check", "--strict", *map(str, files), str(archive)], log=args.out / "twine-check.log")
+    engine, = [row["filename"] for row in plan["pypi"]["gpuwm"]]
+    checked_run([sys.executable, "-m", "tools.verify_release_artifacts", "--dry-run",
+        "--wheel", str(assets / engine), "--sdist", str(archive),
+        *[item for row in plan["pypi"][NATIVE_PROJECT] for item in ("--native-wheel", str(assets / row["filename"]))],
+        "--pins", str(pins), "--manifest", str(generated), "--bundles", str(assets),
+        "--release", plan["tag"], "--source-rev", plan["commit"],
+        "--receipt", str(args.out / (engine + ".proof.json"))], cwd=repo)
 
     def _collision_check(project):
-        status, payload = fetch_index(project, plan["version"])
-        missing = reconcile_index(plan["pypi"][project], status, payload, project, plan["version"])
+        status, payload = fetch_index(project, plan["versions"][project])
+        missing = reconcile_index(plan["pypi"][project], status, payload, project, plan["versions"][project])
         return project, {"http_status": status, "missing": [r["filename"] for r in missing]}
 
     with ThreadPoolExecutor(max_workers=len(PROJECTS)) as pool:
@@ -757,12 +829,13 @@ def smoke(args) -> None:
     assets = args.packet / "assets"
     version = plan["version"]
     suffix = "win_amd64" if args.platform == "win-x86_64" else "manylinux_2_28_x86_64"
-    wheel = assets / f"gpuwm-{version}-py3-none-{suffix}.whl"
+    wheel = assets / f"gpuwm-{version}-py3-none-any.whl"
+    native = assets / f"gpuwm_native-{version}-py3-none-{suffix}.whl"
     runtime = args.out / "venv"
     venv.EnvBuilder(with_pip=True).create(runtime)
     python = runtime / ("Scripts/python.exe" if os.name == "nt" else "bin/python")
-    companions = [assets / f"{project.replace('-', '_')}-{version}-py3-none-any.whl"
-                  for project in PROJECTS if project != "gpuwm"]
+    companions = [native, *[assets / f"{project.replace('-', '_')}-{plan['versions'][project]}-py3-none-any.whl"
+                            for project in PROJECTS if project not in ("gpuwm", NATIVE_PROJECT)]]
     checked_run([str(python), "-m", "pip", "install", str(wheel) + "[render]",
                  *map(str, companions)], log=args.out / "install.log")
     outside = args.out / "outside"
@@ -774,7 +847,7 @@ def smoke(args) -> None:
                PYTHONDONTWRITEBYTECODE="1", PYTHONSAFEPATH="1", GPUWM_NO_LOCAL_GPU="1")
     receipt = args.out / "native-proof.json"
     checked_run([str(python), "-I", "-B", str(args.repo / "tools/verify_release_artifacts.py"),
-        "--wheel", str(wheel), "--sdist", str(assets / f"gpuwm-{version}.tar.gz"),
+        "--wheel", str(wheel), "--native-wheel", str(native), "--sdist", str(assets / f"gpuwm-{version}.tar.gz"),
         "--pins", str(args.proof / "bridge-pins.json"), "--manifest", str(args.proof / BRIDGE_MANIFEST),
         "--bundles", str(assets), "--release", plan["tag"], "--source-rev", plan["commit"],
         "--repo-root", str(args.repo), "--stage", str(args.out / "native-stage"), "--receipt", str(receipt)], cwd=outside, env=env)
@@ -788,12 +861,12 @@ def smoke(args) -> None:
 
 
 def check_indexes(proven: dict) -> None:
-    # Serial on purpose: four small reads, and the order is pinned by
+    # Serial on purpose: five small reads, and the order is pinned by
     # tests/test_publish_workflow_state_machine.py, which publish.yml's test job runs.
     plan = proven["plan"]
     for project in PROJECTS:
-        status, payload = fetch_index(project, plan["version"])
-        reconcile_index(plan["pypi"][project], status, payload, project, plan["version"])
+        status, payload = fetch_index(project, plan["versions"][project])
+        reconcile_index(plan["pypi"][project], status, payload, project, plan["versions"][project])
 
 
 def promote(args) -> None:
@@ -822,8 +895,8 @@ def stage_missing(args) -> None:
     # Reconcile all projects before each project's upload, not only the first.
     check_indexes(proven)
     check_files(args.dists, [row for project in PROJECTS for row in plan["pypi"][project]])
-    status, payload = fetch_index(args.project, plan["version"])
-    missing = reconcile_index(rows, status, payload, args.project, plan["version"])
+    status, payload = fetch_index(args.project, plan["versions"][args.project])
+    missing = reconcile_index(rows, status, payload, args.project, plan["versions"][args.project])
     selected = {row["filename"] for row in phase_rows(rows, args.project, args.phase)}
     missing = [row for row in missing if row["filename"] in selected]
     require(not args.out.exists() or not any(args.out.iterdir()), "upload directory must be empty")
@@ -837,14 +910,14 @@ def wait_index(args) -> None:
     proven = proof(args.proof)
     plan = proven["plan"]
     rows = plan["pypi"][args.project]
-    result = wait_for_index(args.project, plan["version"], rows, fetch_index, timeout=args.timeout,
+    result = wait_for_index(args.project, plan["versions"][args.project], rows, fetch_index, timeout=args.timeout,
                             required=phase_rows(rows, args.project, args.phase))
     write_json(args.out, result)
 
 
 def phase_rows(rows: list[dict], project: str, phase: str) -> list[dict]:
     require(phase in ("all", "native", "pure"), "unknown upload phase")
-    require(phase == "all" or project == "gpuwm", "only engine distributions have native/pure phases")
+    require(phase == "all" or project == NATIVE_PROJECT, f"only {NATIVE_PROJECT} has native/pure phases")
     if phase == "all":
         return rows
     native = lambda row: row["filename"].endswith(("-manylinux_2_28_x86_64.whl", "-win_amd64.whl"))
@@ -857,7 +930,7 @@ def finish(args) -> None:
     release = verify_remote(GitHub(plan["repository"]), proven["captured"], require_public=True)
     with ThreadPoolExecutor(max_workers=len(PROJECTS)) as pool:
         indexes = list(pool.map(
-            lambda project: wait_for_index(project, plan["version"], plan["pypi"][project], fetch_index, timeout=args.timeout),
+            lambda project: wait_for_index(project, plan["versions"][project], plan["pypi"][project], fetch_index, timeout=args.timeout),
             PROJECTS,
         ))
     write_json(args.out, {"schema": "gpuwm.prepared-publication-result.v1", "status": "PASS", "tag": plan["tag"],

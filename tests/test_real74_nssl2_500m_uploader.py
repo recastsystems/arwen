@@ -153,7 +153,7 @@ else:
         # start-up a loaded machine stretches (17 s idle took over 30 s
         # at a load average of 55 on 24 cores).  The four-worker overlap
         # is what proves the parallelism, below.
-        timeout=300,
+        timeout=900,
         env=environment,
     )
 

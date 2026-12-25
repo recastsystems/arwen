@@ -287,24 +287,24 @@ def _sha(data):
     return hashlib.sha256(data).hexdigest()
 
 
-# A start reads more of the operational file than its boundary rows do: the
-# start profile adds the five pressure-level condensates (CLMR, ICMR, RWMR,
-# SNMR, GRLE) and 2 m RH. The adapter row keeps the boundary profile, so RRFS
-# edge rows carry water vapour only, as in 3.0.14. Breakage it prevents: the
-# old start silently dropped five species the file carries, and putting the
-# state profile on the adapter row also put the five on every boundary row.
-# RAP's wrfprs carries the same five on its 39 levels (3.0.16, rap13).
+# The profile a start reads where it is not the boundary run's own.  RRFS and
+# RAP (wrfprs) publish cloud water, cloud ice, rain, snow and graupel on every
+# pressure level, and since 3.0.20 their adapter rows read the five as well, so
+# the edges carry what the start carries.  Breakage it prevents: the edges
+# brought in no cloud and no rain, and every storm stopped at the edge.
 # A REFS member (rrfs-ens, CONUS) publishes no condensate at all: its start
 # takes the same cycle's deterministic RRFS companion's five, level for level
 # (3.0.17).  Breakage it prevents: every ArWen REFS start, own or blended
 # (refs-gfs), began with no cloud or rain, so the first map was empty under
 # the storms and the first one to two hours were lost (17 Dec 2026 winter
-# case: FSS20 27 km at +1 h 0.10 against 0.51 for the RRFS start).  The
-# Alaska, Hawaii and Puerto Rico member rows have no condensate profile and
-# keep their own.
+# case: FSS20 27 km at +1 h 0.10 against 0.51 for the RRFS start).  Alaska,
+# Hawaii and Puerto Rico members take it from the RRFS of their own map.
 _INITIAL_STATE_PROFILES = {"rrfs": "rrfs-prslev-2dfld-state-grib2-v1",
                            "rap13": "rap-wrfprs-state-grib2-v1",
-                           "rrfs-ens": "rrfs-ens-member-companion-condensate-grib2-v1"}
+                           "rrfs-ens": "rrfs-ens-member-companion-condensate-grib2-v1",
+                           "rrfs-ens-ak": "rrfs-ens-ak-member-companion-condensate-grib2-v1",
+                           "rrfs-ens-hi": "rrfs-ens-hi-member-companion-condensate-grib2-v1",
+                           "rrfs-ens-pr": "rrfs-ens-pr-member-companion-condensate-grib2-v1"}
 
 
 def initial_state_profile(source):
@@ -319,13 +319,16 @@ def initial_state_profile(source):
 def own_start_request(hints):
     """The start fetch of a run whose boundary source is also its start (no initial_source).
 
-    A source with a state profile (RRFS) starts from its boundary run's own
-    first lead, the same file read with the state profile, so the start
-    carries the five condensates while the boundary rows keep the adapter's
-    profile. None for every other source, and for a cycle not yet named
-    ("latest"), whose start stays the boundary window's first frame.
+    A source whose start reads more than its edges do (a REFS member, whose
+    cloud is lent by the deterministic run) starts from its boundary run's own
+    first lead, the same files read with the state profile. None for every
+    other source, whose start is the boundary window's first frame, and for a
+    cycle not yet named ("latest").
     """
-    if not initial_state_profile(hints.get("source")):
+    from gpuwm.source_adapters import get_source_adapter
+
+    profile = initial_state_profile(hints.get("source"))
+    if not profile or profile == get_source_adapter(str(hints["source"])).packaged_profile:
         return None
     if str(hints.get("cycle") or "latest") == "latest":
         return None
@@ -442,7 +445,7 @@ class InitialAnalysis:
 
 @contextmanager
 def decode_initial_analysis(request, *, output_parent, grids, valid_time,
-                            workers=None, decoders=None, gfs_snow_convention="wps"):
+                            workers=None, decoders=None, snow_choices=None):
     """Decode exactly one valid time and retain its portable authorities."""
     from gpuwm.mapped_authoring import author_input_manifest
     from gpuwm.mapped_composition import decode_composed_source, mapped_composition_receipt
@@ -480,8 +483,8 @@ def decode_initial_analysis(request, *, output_parent, grids, valid_time,
             snapshots = bundle.regular_snapshots()
             if hasattr(snapshots, "for_grids"):
                 snapshots = snapshots.for_grids(grids)
-            if hasattr(snapshots, "with_gfs_snow_convention"):
-                snapshots = snapshots.with_gfs_snow_convention(gfs_snow_convention)
+            if hasattr(snapshots, "with_snow_choices"):
+                snapshots = snapshots.with_snow_choices(snow_choices)
             times = getattr(snapshots, "valid_times", None)
             if times is None:
                 times = tuple(s.valid_time for s in snapshots)

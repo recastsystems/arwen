@@ -46,8 +46,11 @@ closes by saying it did **not** stage the WPS_GEOG static geography,
 which the next step needs:
 
 ```bash
-gpuwm fetch-geog          # ~2.7 GB down, ~32 GB unpacked, resumable
+gpuwm fetch-geog          # ~2.2 GB down, ~32 GB unpacked, resumable
 ```
+
+`gpuwm go` downloads only the part under its own domains; `gpuwm prep`, which
+this page uses, reads the staged tree.
 
 If a WPS_GEOG tree already exists on the machine, skip this and pass
 `--geog-root` to step 3 instead.

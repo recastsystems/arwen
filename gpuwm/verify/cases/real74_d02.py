@@ -32,6 +32,7 @@ from typing import Callable, Iterable, Mapping, Sequence
 
 import numpy as np
 
+from gpuwm import own_folders
 from gpuwm.case_data import load_experiment_case
 from gpuwm.ingest.nest_init import blend_zone_mask
 from gpuwm.verify import metrics as weather_metrics
@@ -39,7 +40,7 @@ from gpuwm.verify import nest_gates
 
 
 REPOSITORY_ROOT = Path(__file__).resolve().parents[3]
-PRODUCTION_CONFIG = REPOSITORY_ROOT / "configs" / "real74_4dom.toml"
+PRODUCTION_CONFIG = own_folders.path("configs/real74_4dom.toml")
 RUN_SECONDS = 75 * 60
 RESTART_SPLIT_SECONDS = 30 * 60
 

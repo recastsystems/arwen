@@ -92,7 +92,9 @@ var:wrf_ocean_sst,var:wrf_ocean_sst_change`; this uses the normal
 `gpuwm.rustwx`/`rw_wrfbatch` front door without a separate plotter.
 
 Native observation verification is reached with
-`python -m gpuwm.ocean.mixed_layer.verify /absolute/request.json`. Its
+`gpuwm verify sst /absolute/request.json`, or `gpuwm verify sst RUN --oisst
+FILES --buoy ID,LAT,LON,PATH`, which writes that request beside the run from
+its d01 history. Its
 on-demand artifact `rw_ocean_verify` delegates NetCDF decoding to the installed
 `rw_netcdf`, parses NDBC standard-met WTMP in Rust, and writes SST bias,
 RMSE, MAE and paired cooling-change scores. The request uses absolute paths:

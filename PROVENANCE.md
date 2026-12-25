@@ -196,15 +196,15 @@ bytes are outside the numerical oracle.
   `-ftz=true` to whatever the caller passed, at
   `cupy.cuda.compiler` line 667 (`options += ('-ftz=true',)`), after the
   caller's options, and NVRTC honours the last occurrence.
-  The inventory records 16 distinct caller-supplied option tuples, and 167
-  sites whose options are computed at run time, across the 290 compile sites
+  The inventory records 16 distinct caller-supplied option tuples, and 180
+  sites whose options are computed at run time, across the 310 compile sites
   in the shipped package, each listed here with a site that supplies it:
   - options computed at run time, not a literal tuple --
     `gpuwm/ad/gfs_v17/analytical/rrtmgp_ad_fast.py::RrtmgpAnalyticalF32Twin.__init__#0`
-    (cp.RawModule), and 166 other site(s)
+    (cp.RawModule), and 179 other site(s)
   - no caller options --
     `gpuwm/core/attribute_tracking.py::_float64_layer#0`
-    (xp.ElementwiseKernel), and 52 other site(s)
+    (xp.ElementwiseKernel), and 59 other site(s)
   - `-std=c++17` -- `gpuwm/core/acoustic_fusion.py::_module#0`
     (cp.RawModule), and 20 other site(s)
   - `--std=c++17` --
@@ -574,9 +574,10 @@ the 2.8.7 release carries the file; later releases point at it there.
 
 #### D3c — physics substitutions and comparison scope
 
-- The importer maps ra_lw/ra_sw 4 (RRTMG) to RTE+RRTMGP, emitting a
-  structured `SubstitutionReport`; every other unimplemented scheme id is a
-  hard error.  That is a **model-form change with no error bound**.  mp 55
+- The importer keeps ra_lw/ra_sw 4 as WRF's RRTMG; on request
+  (`--rrtmg-variant rte-rrtmgp`, and until 2026-12-21 by default) it maps it
+  to RTE+RRTMGP, emitting a structured `SubstitutionReport`; every other
+  unimplemented scheme id is a hard error.  That is a **model-form change with no error bound**.  mp 55
   (ISHMAEL) was mapped to Morrison 2-moment the same way until 2026-10-12;
   it is now refused by name, and a configuration that runs Morrison in its
   place asks for mp 10.  bl_pbl 11 (Shin-Hong) was a third
@@ -865,7 +866,9 @@ the 2.8.7 release carries the file; later releases point at it there.
 - **The one call that breaks it.** tau33 = 2 K dw/dz is the
   vertical-vertical stress; `vertical_diffusion_w_2`, the divergence of
   it, is handed `xkmh` (`:4145-4155`).
-- **Registered runtime deviation**: ArWen hands that operator `xkmv`.
+- **Registered runtime deviation**: ArWen hands that operator `xkmv`
+  under default numerics. Strict numerics hand it `xkmh`: they promise
+  what WRF computes under the namelist, its failures included.
 - **Why, in one inequality.**  The operator is explicit, so it needs
   `2*K*dt/dz^2 <= 1/2`.  `smag_km` caps the two coefficients on different
   length scales (`:1890-1908`): `xkmv <= mix_upper_bound*mlen_v^2/dt` with

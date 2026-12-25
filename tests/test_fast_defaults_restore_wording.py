@@ -18,10 +18,12 @@ def _flat(path: str) -> str:
     return re.sub(r"\s+", " ", (REPO / path).read_text(encoding="utf-8"))
 
 
-def test_readme_states_the_restored_path_word_identical():
+def test_readme_leaves_the_restored_path_to_the_page_that_states_it():
+    """Where the README names the switch it says what 3.0.20's defaults leave true: it turns the fast parts off."""
     text = _flat("README.md")
-    assert ("`GPUWM_FAST_DEFAULTS=0` restores the 3.0.12 default path: every history variable "
-            "word-identical, the files differing in the `GPUWM_VERSION` attribute") in text
+    assert "byte-identical" not in text and "docs/regional-fast.md" in text
+    if "GPUWM_FAST_DEFAULTS=0" in text:
+        assert "`GPUWM_FAST_DEFAULTS=0` turns the fast parts off" in text
 
 
 def test_regional_fast_page_states_the_restored_path_word_identical():

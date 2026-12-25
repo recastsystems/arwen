@@ -217,7 +217,8 @@ rebuilds it from the checkpoint's lifecycle block (the same seam the case-data
 route and a leg boundary use) before restoring into it, so the nest resumes at
 its fired placement and keeps writing its episode folder. Through 3.0.18 such a
 resume refused (`tree restart refuses a partial/mismatched domain set`). A born
-split nest (`[devices]` with the nest on its own cards) still refuses by name.
+split nest (`[devices]` with the nest on its own cards) resumes the same way: its
+slabs are built on their cards again and filled from the checkpoint.
 
 ## Cost over a long forecast
 

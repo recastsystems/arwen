@@ -26,7 +26,8 @@ names in `run_options.geog_root` or `config.intent.geog_root`) with the check
 answer is HTTP 409 with a `message` saying the computer has no geography data
 yet; incomplete, the `message` says how many datasets are absent. Either way
 the `fix` names `gpuwm fetch-geog --datasets wrf` and its download size, no run
-folder is made, and a Ready run stays Ready. Dry runs answer the same.
+folder is made, and a Ready run stays Ready. A start on the prepared route with
+no tree of its own named is not asked: the run downloads its own tiles. Dry runs answer the same.
 
 ## Physics composer
 
@@ -185,8 +186,7 @@ doors).
 `POST /api/create/start` and `/api/create/fit` take `"preset": ID`. The
 preset fills `profile` (the suite) and `dx_km` when those are blank; an
 explicit value wins. Every shipped preset's spacing is one Create can
-start (the LES preset is 0.5 km, Create's finest outer grid); a preset
-row finer than that is refused by name unless `dx_km` is given.
+start: Create takes the command line's own spacings, 0.05 to 200 km.
 
 A suite the catalog marks `day_only` (the LES preset's) is checked
 against the draft's window on `fit` and on `start`: the same
@@ -529,6 +529,7 @@ computes on it.
     POST /api/runs/RUN/render              {machine, products?, render_section?}
     POST /api/runs/RUN/follow              follows a machine's run or drawing again (launches nothing else)
     POST /api/runs/RUN/stop                stops a run on whichever machine runs it
+    POST /api/runs/RUN/continue            starts a run that goes on from this one's newest whole checkpoint
 
 **A machine, as listed and checked** (`GET /api/machines` rows, `check` replies):
 
@@ -538,7 +539,7 @@ computes on it.
 | `state` | `idle`, `running` (a forecast of ours), `rendering`, `busy` (another owner holds the card), `offline` (with `detail` and `fix` saying why) |
 | `detail` | one line: "idle", "running RUN", "the card is held by <OWNER line>" |
 | `cards` | `[{index, name, memory_total_mib, memory_used_mib, driver}]` |
-| `card` | the card class a plan is sized for: `12gb`, `16gb`, `24gb`, `32gb` |
+| `card` | the card size a plan is sized for: the card's own, such as `10gb`, `24gb` or `96gb` |
 | `vram_gib`, `cuda`, `compute_processes` | |
 | `version_here`, `version_there`, `version_matches` | gpuwm on this computer and there |
 | `offer` | present when the versions differ: `{action: "install", words}` |
@@ -784,11 +785,11 @@ supervisor beside it, it stayed at 0.
 - Ubuntu 22.04 or 24.04 with the NVIDIA driver for the instance's card, and
   `nvidia-smi` on the PATH.
 - `python3` (3.11 or newer) and `python3-venv`.
-- `<workspace>/venv` holding the gpuwm and gpuwm_data wheels of the version the
+- `<workspace>/venv` holding the gpuwm, gpuwm_native and gpuwm_data wheels of the version the
   desktop runs, installed with the extra the driver needs (`gpu-cu12` or
   `gpu-cu13`), so `gpuwm doctor` passes on first boot. (A version mismatch is
   still fixable after boot with Install.)
-- The Rust bridges staged inside that wheel (the platform wheel carries them),
+- The Rust bridges, which the gpuwm_native wheel for Linux carries,
   so `gpuwm render` draws with `rw_wrfbatch` and no build step runs on the
   machine.
 - The static data the routes read: `WPS_GEOG` (as `geog_root` on the row), the

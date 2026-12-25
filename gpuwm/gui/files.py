@@ -23,12 +23,34 @@ import os
 from pathlib import Path
 import re
 import sys
+import tempfile
 import threading
 from typing import Any
 
 from gpuwm.explain import EXPLAIN_MARK
 
-_PATH = re.compile(r"(?:\b[A-Za-z]:[\\/]|\\\\|/(?:home|Users|tmp|mnt|var|opt|root|srv|media|private)/)[^\s'\"]*")
+#: A machine path in a message: a Windows drive or share path, or any absolute Linux or macOS path of two parts or more,
+#: wherever the machine keeps its files.  No list of folders: one let every path under ``/work``, ``/data`` or
+#: ``/scratch`` through to the page.  A quoted path is taken to its closing quote, so one with a space in it goes whole.
+#: A slash inside a word, a unit, a web address or one of the page's own ``/api/`` addresses starts no path.
+_PATH = re.compile(r"(?<=')(?:[A-Za-z]:[\\/]|\\\\|/(?!api/)[^'/\n]+/)[^'\n]*(?=')"
+                   r'|(?<=")(?:[A-Za-z]:[\\/]|\\\\|/(?!api/)[^"/\n]+/)[^"\n]*(?=")'
+                   r"|(?:\b[A-Za-z]:[\\/]|\\\\|(?<![\w./\]})])/(?!api/)[^\s'\"/]+/)[^\s'\"]*")
+
+
+def _own_folders_with_a_space() -> list[str]:
+    """This computer's own folders whose name holds a space (a Windows profile ``Jane Doe``): outside quotes a pattern would
+    stop at the space and leave the rest of the path, the account's name included, on the page."""
+
+    found = []
+    for ask in (Path.home, Path.cwd, lambda: Path(tempfile.gettempdir())):
+        try:
+            folder = str(ask())
+        except (OSError, RuntimeError):
+            continue
+        if " " in folder:
+            found.append(folder)
+    return sorted(set(found), key=len, reverse=True)
 
 
 #: The one way the page writes a moment: "2026-09-24 18:00 UTC" (the time the map viewer and Review show).
@@ -90,7 +112,10 @@ def scrub(text: str, keep=(), *, whole: str | None = None) -> str:
             return path
         return PATH_WORDS
 
-    shown = _PATH.sub(replace, text)
+    shown = text
+    for folder in _own_folders_with_a_space():
+        shown = re.sub(re.escape(folder) + r"[^\s'\"]*", replace, shown)
+    shown = _PATH.sub(replace, shown)
     if shown != text:
         _log_whole(str(whole or text))
     return shown

@@ -429,16 +429,18 @@ pub fn list_s3(agent: &ureq::Agent, request: ListRequest<'_>) -> Result<S3Listin
             url.push_str("&continuation-token=");
             url.push_str(&url_query_encode(token));
         }
-        let mut response = rw_http::get(agent, &url)
-            .map_err(|err| describe_request_failure(err, bucket, prefix))?;
-        if server_date.is_none() {
-            server_date = response
+        let (date, xml) = rw_http::names::fetch(|| {
+            let mut response = rw_http::get(agent, &url)
+                .map_err(|err| describe_request_failure(err, bucket, prefix))?;
+            let date = response
                 .headers()
                 .get("date")
                 .and_then(|value| value.to_str().ok())
                 .and_then(parse_http_date);
-        }
-        let xml = response.body_mut().read_to_string()?;
+            let xml = response.body_mut().read_to_string()?;
+            Ok::<_, Box<dyn Error>>((date, xml))
+        })?;
+        server_date = server_date.or(date);
         // Named at the call site rather than folded into one entry point:
         // the two are different contracts, and which one a page is being
         // held to is decided by what this client sent, not by what came
@@ -718,16 +720,18 @@ pub fn download_object(
         });
     }
     let url = object_url(bucket, &object.key);
-    let mut response = rw_http::get(agent, &url)?;
     let limit = object
         .size_bytes
         .saturating_add(16 * 1024 * 1024)
         .max(64 * 1024 * 1024);
-    let bytes = response
-        .body_mut()
-        .with_config()
-        .limit(limit)
-        .read_to_vec()?;
+    let bytes = rw_http::names::fetch(|| {
+        let mut response = rw_http::get(agent, &url)?;
+        response
+            .body_mut()
+            .with_config()
+            .limit(limit)
+            .read_to_vec()
+    })?;
     if object.size_bytes > 0 && bytes.len() as u64 != object.size_bytes {
         return Err(boxed_error(format!(
             "downloaded byte count mismatch for {}: expected {}, got {}",
@@ -2398,21 +2402,22 @@ pub fn build_agent() -> ureq::Agent {
         rustls::crypto::CryptoProvider::install_default(rustls_rustcrypto::provider()).ok();
     });
     let crypto = std::sync::Arc::new(rustls_rustcrypto::provider());
-    ureq::Agent::config_builder()
-        .timeout_resolve(Some(CONNECT_TIMEOUT))
-        .timeout_connect(Some(CONNECT_TIMEOUT))
-        .timeout_send_request(Some(SEND_REQUEST_TIMEOUT))
-        .timeout_recv_response(Some(RECV_RESPONSE_TIMEOUT))
-        .timeout_recv_body(Some(RECV_BODY_TIMEOUT))
-        .tls_config(
-            ureq::tls::TlsConfig::builder()
-                .provider(ureq::tls::TlsProvider::Rustls)
-                .root_certs(ureq::tls::RootCerts::WebPki)
-                .unversioned_rustls_crypto_provider(crypto)
-                .build(),
-        )
-        .build()
-        .new_agent()
+    rw_http::names::agent(
+        ureq::Agent::config_builder()
+            .timeout_resolve(Some(CONNECT_TIMEOUT))
+            .timeout_connect(Some(CONNECT_TIMEOUT))
+            .timeout_send_request(Some(SEND_REQUEST_TIMEOUT))
+            .timeout_recv_response(Some(RECV_RESPONSE_TIMEOUT))
+            .timeout_recv_body(Some(RECV_BODY_TIMEOUT))
+            .tls_config(
+                ureq::tls::TlsConfig::builder()
+                    .provider(ureq::tls::TlsProvider::Rustls)
+                    .root_certs(ureq::tls::RootCerts::WebPki)
+                    .unversioned_rustls_crypto_provider(crypto)
+                    .build(),
+            )
+            .build(),
+    )
 }
 
 pub fn boxed_error(message: impl Into<String>) -> Box<dyn Error> {

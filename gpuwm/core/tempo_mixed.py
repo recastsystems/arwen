@@ -815,7 +815,7 @@ extern "C" __global__ void tempo_mpas_emission_init(const mp_real* blob,
 """
 
 
-def kernel_source(directory: Path) -> str:
+def kernel_source(directory: Path, snow_moments: str = "upstream") -> str:
     """Expand :data:`KERNEL` with every TEMPO header transformed to mixed precision."""
     from gpuwm.core.tempo_runtime import _QUOTED_INCLUDE
 
@@ -830,11 +830,16 @@ def kernel_source(directory: Path) -> str:
             seen.add(path)
             text = path.read_text(encoding="utf-8")
             if path.parent == directory:
-                text = _mixed_header(text, path.name)
+                if path.name == "tempo_common.cuh" and snow_moments == "mass":
+                    from gpuwm.core.tempo_fast import corrected_snow_moments
+                    text = corrected_snow_moments(text)
+                from gpuwm.core.tempo_fast import taken_whole
+                text = _mixed_header(taken_whole(text, path.name), path.name)
             return expand(text, path.parent)
         return _QUOTED_INCLUDE.sub(one, source)
 
-    return expand(KERNEL, directory)
+    from gpuwm.core.pass_bound import bounded
+    return bounded(expand(KERNEL, directory))
 
 
 def upload_constant_banks(module, blob_f64, layout: list[tuple[str, int]]) -> None:

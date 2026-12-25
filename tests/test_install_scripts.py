@@ -469,7 +469,8 @@ def test_clean_clone_installs_matching_companion_then_engine_and_builds_tui(tmp_
     assert installs == [
         ['-m', 'pip', 'install', '--upgrade', 'pip'],
         ['-m', 'pip', 'list', '--format=freeze', '--disable-pip-version-check'],
-        ['-m', 'pip', 'install', '-e', 'gpuwm-data', '-e', 'gpuwm-kernels', '-e', 'gpuwm-kernels-startup'],
+        ['-m', 'pip', 'install', '-e', 'gpuwm-data', '-e', 'gpuwm-kernels', '-e', 'gpuwm-kernels-startup',
+         '-e', 'gpuwm-native'],
         ['-m', 'pip', 'install', '-e', '.[gpu-cu13,render]'],
     ]
     built = [Path(row['cwd']).name for row in rows

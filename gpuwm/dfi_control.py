@@ -28,8 +28,8 @@ def backward_moisture_refusal(selector, moist_adv_dfi_opt):
     of the time step on their upwind dissipation (gpuwm.core.kernels
     TIME_REVERSED_UPWIND_EDITS: the advection and pd_advection units).
     Breakage this closes: 2 asks for WRF's monotonic transport
-    (advect_scalar_mono), which no moisture transport of this port runs
-    (moist_adv_opt admits 0 and 1); the backward pass would have moved the
+    (advect_scalar_mono), whose kernel this port runs forward only
+    (moist_adv_opt = 2); the backward pass would have moved the
     vapour with the ordinary transport under the monotonic one's name.
     """
     if selector not in (2,3) or moist_adv_dfi_opt in (0,1):
@@ -38,8 +38,7 @@ def backward_moisture_refusal(selector, moist_adv_dfi_opt):
     return (f'moist_adv_dfi_opt = {moist_adv_dfi_opt} with dfi_opt = {selector} '
             f'({SELECTOR_NAMES[selector]}) is not supported: the backward '
             f'integration would move water vapour with the {scheme} transport, '
-            "which this port's moisture transport does not run (moist_adv_opt "
-            'admits 0 and 1). Set moist_adv_dfi_opt = 0 (WRF\'s default) or 1 '
+            'which this port runs forward in time only (moist_adv_opt = 2). Set moist_adv_dfi_opt = 0 (WRF\'s default) or 1 '
             '(positive-definite), or dfi_opt = 1 (DFL), which integrates forward only')
 
 
@@ -69,7 +68,9 @@ def validate_dfi_controls(cfg):
         if type(getattr(cfg,key)) is not int:
             raise ValueError(key+' must be integer seconds')
     if cfg.dfi_fwdstop_seconds <= 0 or (cfg.dfi_opt != 1 and cfg.dfi_bckstop_seconds >= 0):
-        raise ValueError('DFI forward stop must follow the analysis and backward stop must precede it')
+        raise ValueError('DFI forward stop must follow the analysis and backward stop must precede it: set '
+                         'dfi_fwdstop_seconds above 0'+(' and dfi_bckstop_seconds below 0' if cfg.dfi_opt != 1 else '')
+                         +' in [shared] (for example 900'+(' and -900' if cfg.dfi_opt != 1 else '')+')')
     if cfg.dfi_fwdstop_seconds > cfg.run_seconds:
         raise ValueError('DFI forward window extends beyond the configured model end time')
     dt = Fraction(cfg.time_step_dfi) if cfg.time_step_dfi > 0 else Fraction(str(cfg.clock_dt or cfg.dt))
@@ -88,8 +89,10 @@ def validate_dfi_controls(cfg):
         raise ValueError('dfi_time_dim must be positive')
     if any(int(Fraction(duration)/dt)+1 > cfg.dfi_time_dim for duration in durations):
         raise ValueError('dfi_time_dim is smaller than the required native filter coefficient vector')
-    if cfg.moist_adv_dfi_opt not in (0,1,2):
-        raise ValueError('moist_adv_dfi_opt must select a supported WRF moisture advection option')
+    if type(cfg.moist_adv_dfi_opt) is not int or cfg.moist_adv_dfi_opt not in (0,1,2):
+        raise ValueError(f'moist_adv_dfi_opt = {cfg.moist_adv_dfi_opt!r}: the digital filter moves water vapour with 0 '
+                         "(ordinary, WRF's default), 1 (positive definite) or 2 (monotonic). Set one of them; the "
+                         "forecast's own moist_adv_opt is a separate setting and may be 3 or 4 (WENO)")
     for key in ('dfi_write_filtered_input','dfi_write_dfi_history','dfi_constant_bc'):
         if type(getattr(cfg,key)) is not bool:
             raise ValueError(key+' must be boolean')

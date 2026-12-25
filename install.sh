@@ -21,7 +21,8 @@
 #      consent; system Rust and PATH unchanged), or stops naming it;
 #   3. creates .venv if absent on free-threaded CPython 3.14t (see
 #      "Interpreter" below), installs the checkout's gpuwm-data,
-#      gpuwm-kernels and gpuwm-kernels-startup companions, then
+#      gpuwm-kernels, gpuwm-kernels-startup and gpuwm-native
+#      companions, then
 #      installs -e '.[gpu-cuNN,render]' into it,
 #      where NN is the CUDA major this box's driver reports (CuPy
 #      ships one wheel per major and the wrong one dies at its first
@@ -557,14 +558,14 @@ install_python_packages() {
         # shellcheck disable=SC2086
         "$VENV_PY" -m pip uninstall -y $CUPY_HAVE || return 1
     fi
-    # The engine pins its three companions (gpuwm-data, gpuwm-kernels,
-    # gpuwm-kernels-startup) to its own exact version, which PyPI does not
-    # carry before that version is published: all three come from this
+    # The engine pins its four companions (gpuwm-data, gpuwm-kernels,
+    # gpuwm-kernels-startup, gpuwm-native) to exact versions, which PyPI does
+    # not carry before that version is published: all four come from this
     # checkout, as ci.yml installs them, or an unpublished checkout cannot
     # install at all (2.9.12 R11: the kernel companions resolved from PyPI).
-    say "installing the matching gpuwm-data, gpuwm-kernels and gpuwm-kernels-startup companions from this checkout (editable)"
+    say "installing the matching gpuwm-data, gpuwm-kernels, gpuwm-kernels-startup and gpuwm-native companions from this checkout (editable)"
     # shellcheck disable=SC2086
-    "$VENV_PY" -m pip install $PREFER_BINARY -e gpuwm-data -e gpuwm-kernels -e gpuwm-kernels-startup || return 1
+    "$VENV_PY" -m pip install $PREFER_BINARY -e gpuwm-data -e gpuwm-kernels -e gpuwm-kernels-startup -e gpuwm-native || return 1
     say "installing gpuwm with the [$GPU_EXTRA,render] extras (editable)"
     # shellcheck disable=SC2086
     "$VENV_PY" -m pip install $PREFER_BINARY -e ".[$GPU_EXTRA,render]" || return 1
@@ -677,7 +678,7 @@ if [ "$status" -eq 0 ]; then
         say "done -- doctor passes, with these gaps still to stage:"
         grep '^  MISSING' "$doctor_log" | sed 's/^  MISSING /install:   missing /' | cut -c1-160
         say "each gap's line above prints its remedy (geography: gpuwm fetch-geog);"
-        say "a forecast is refused at its start until the geography is staged."
+        say "a forecast downloads the geography under its own domains when it starts."
     else
         say "done -- doctor is clean."
     fi

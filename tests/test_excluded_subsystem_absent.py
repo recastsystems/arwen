@@ -260,10 +260,12 @@ del _GENERATED, _IDENTITY
 #: install lines must give for `pip install` to work.  Breakage it prevents: the
 #: PyTorch front's guide could not tell a user what to install (3.0.8 always leg,
 #: two lines of docs/ad-torch.md).  Any other name under the prefix still fails.
+#: And, since 3.0.20, the published ocean package beside it, and both in the wheel's spelling (an underscore, a version
+#: after it): the list of names the published companions import from gpuwm says which release imports which.
 _FALSE_POSITIVE = re.compile("fore" + "cast" + "|" + "re" + "cast, transformed"
                              + "|" + "_ag" + "ing"
                              + "|" + "re" + "cast" + r"systems/(?:arwen|gpuwm-hex)(?![A-Za-z0-9_-])"
-                             + "|" + r"(?<![A-Za-z0-9_-])" + "re" + "cast" + r"-woof-nam(?![A-Za-z0-9_-])", re.I)
+                             + "|" + r"(?<![A-Za-z0-9_-])" + "re" + "cast" + r"[-_]woof[-_](?:nam|ocean)(?![A-Za-z0-9_]|-[A-Za-z])", re.I)
 
 _TIER1_RE = re.compile("|".join(re.escape(t) for t in _TIER1), re.I)
 
@@ -363,11 +365,20 @@ _ENCODED_IMAGE_FILES = frozenset({
 _ENCODED_IMAGE_VALUE = re.compile(r'("cubin_xz_base64": ")[A-Za-z0-9+/=]*(")')
 
 
+#: Airports whose public name holds the metal (a ranch in New Hampshire, a field in Georgia): the station table that
+#: ``gpuwm soundings --station`` reads, and the claim scan's copy of its first line.  Masked only in these two files,
+#: only as the first word of a two-word name.  Breakage it prevents: a release blocked by the name of an airfield.
+_STATION_NAME_FILES = frozenset({"gpuwm/data/stations/world-stations.v1.json", "gpuwm/verify/ftz_claim_sites.json"})
+_STATION_NAME = re.compile("Sil" + "ver(?= [A-Z][a-z])")
+
+
 def _radar_writer_masked(name: str, text: str) -> str:
     """``text`` with the sanctioned spellings and the encoded kernel images masked, in their pinned files only."""
 
     if name in _ENCODED_IMAGE_FILES:
         text = _ENCODED_IMAGE_VALUE.sub(r"\1\2", text)
+    if name in _STATION_NAME_FILES:
+        text = _STATION_NAME.sub("AIRFIELD", text)
     if name in _DISPLAY_LABEL_FILES:
         text = _DISPLAY_LABEL.sub("DISPLAYLABEL", text)
     if name not in _RADAR_WRITER_FILES:

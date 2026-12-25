@@ -35,6 +35,20 @@ WSM6_287_SHA256 = (
 
 
 # ------------------------------------------- WB5 exact mode: the same bytes --
+#: Corrections of the WSM and WDM kernels that only a default run compiles (kernels._FAST_FIX_DEFINES).
+_FAST_NUMERICS_MACROS = ("WSM_TRACE_ICE_SUBLIMES", "WDM_CCN_TOTAL_FLOOR", "WDM_CLOUD_MAKES_RAIN", "WDM_RAIN_HAS_DROPS",
+                         "FALL_FINDS_LID")
+
+
+def _without_fast_fixes(text: str) -> str:
+    """The text the preprocessor leaves of ``text`` when no macro of _FAST_NUMERICS_MACROS is defined."""
+    for name in _FAST_NUMERICS_MACROS:
+        text = re.sub(r"#ifdef %s\n((?:(?!#).*\n)*)(?:#else\n((?:(?!#).*\n)*))?#endif\n" % name,
+                      lambda m: m.group(2) or "", text)
+        assert name not in text, name
+    return text
+
+
 def _strip_correct_block(text: str) -> str:
     """The source with the correct-mode #ifdef arm removed, #else kept."""
     pattern = re.compile(
@@ -340,7 +354,7 @@ def _strip_wdm6_correct_block(text: str) -> str:
 def test_wb5_wdm6_exact_mode_is_the_2_9_0_kernel_byte_for_byte():
     """With WDM6_PLM_SURFACE undefined the preprocessor hands NVRTC exactly
     the 2.9.0 translation unit (the WRF v4.6.1 word-for-word WDM6)."""
-    stripped = _strip_wdm6_correct_block(WDM6_CU.read_text(encoding="utf-8"))
+    stripped = _without_fast_fixes(_strip_wdm6_correct_block(WDM6_CU.read_text(encoding="utf-8")))
     assert hashlib.sha256(stripped.encode("utf-8")).hexdigest() == WDM6_290_SHA256
 
 
@@ -800,7 +814,7 @@ def _unit_text(unit: str) -> str:
 def test_wb5_wsm_exact_mode_is_the_2_9_0_kernel_byte_for_byte(unit):
     """With <UNIT>_PLM_SURFACE undefined the preprocessor hands NVRTC exactly
     the 2.9.0 translation unit (the WRF v4.6.1 word-for-word kernel)."""
-    stripped = _strip_unit_correct_block(unit, _unit_text(unit))
+    stripped = _without_fast_fixes(_strip_unit_correct_block(unit, _unit_text(unit)))
     assert hashlib.sha256(stripped.encode("utf-8")).hexdigest() == WSM_290_SHA256[unit]
 
 

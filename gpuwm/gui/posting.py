@@ -92,7 +92,8 @@ def readiness_argv(engine_argv, *, plan: Path | None = None, draft: dict[str, An
     if plan is not None:
         return engine_argv("run-plan", str(plan), "--readiness")
     assert draft is not None
-    argv = engine_argv("fetch", "--source", draft["source"], "--cycle", draft["cycle"],
+    from gpuwm.source_adapters import written_source_name
+    argv = engine_argv("fetch", "--source", written_source_name(draft["source"]), "--cycle", draft["cycle"],
                        "--hours", str(int(draft["hours"])))
     if draft.get("start_hour"):
         argv += ["--forecast-start-hour", str(int(draft["start_hour"]))]

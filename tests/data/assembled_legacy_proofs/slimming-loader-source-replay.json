@@ -1,15 +1,15 @@
 {
   "schema": "measured-slimming-loader-source-replay-v1",
-  "base": "b333ab0387aff0013b2ff71d107b15be634e1139",
-  "tip": "cdd00f176d3837f7462470df1bbefacd94ba0974",
+  "base": "049369044d1527c9bf12c9c2f403d6bf42b4ff98",
+  "tip": "1e534bcd47f4dca8a4183b68485594762925e698",
   "source": "gpuwm/core/kernels/__init__.py",
   "before": {
-    "bytes": 117426,
-    "sha256": "d8768a6eec1586eddc64caa05dbcb5b44f4108d557f04efb176c765f9b8b541a"
+    "bytes": 128481,
+    "sha256": "ebc1c3695a57ad8bcd96185a8bf97b4a87c8852b6d292ad2e3d6d854d78b47f5"
   },
   "after": {
-    "bytes": 117426,
-    "sha256": "d8768a6eec1586eddc64caa05dbcb5b44f4108d557f04efb176c765f9b8b541a"
+    "bytes": 128912,
+    "sha256": "e882c874317494a0c405139ba959a0edf730f2ff0ece1353535d639185381229"
   },
   "generator": "tools/assembled_legacy_replay.py",
   "generator_sha256": "f53f4c541b052cdbef7ad554f8aae5b4c624e91a2b40515496b2523bea9e42fb",
@@ -40,22 +40,22 @@
     }
   },
   "artifacts": {
-    "base-coordinate/source-audit.json": "3f09c8227a7b7f581e1732cef7e45f4f7ba6a1d1abdba401510257569eb6237a",
-    "base-coordinate/direct-native-proof.json": "112493b65c948acc85e892e5994c9555d8593baf77ef465cbe992ec622d36851",
-    "tip-coordinate/source-audit.json": "c0b4c5c330d46e1ec2e6b61bbb10c8e5e21b1656395e9cf775af1d14cd79fe5e",
-    "tip-coordinate/direct-native-proof.json": "7155f708046a3741535fbba8d80d437bc9e5229ae4de22ae8c04038636f6a1f7",
-    "base-drivers/source-audit.json": "41d92fe0242113ee90efb74e91e9b5689a685144b83ee7402fbecf48553c77c7",
-    "base-drivers/horizontal-driver.json": "a001e539de1bc38636bec3b80d57ebdb0d5211bce5d6ebf6492bde9519f755ef",
-    "base-drivers/vertical-driver.json": "07c75fcaf07809815c417931b38e2706936e50c8fe35e2ccc2eaf1ff814b9b08",
-    "base-drivers/km-mutations.json": "1d087b7a09b8e2765d214b64847559d135fdba9c7ec7ee11663cfe82aee30d38",
-    "tip-drivers/source-audit.json": "2e3b93d15430d2852e1b68979a5f2c20510b66f26987f1b93da23c5997d570f8",
-    "tip-drivers/horizontal-driver.json": "a001e539de1bc38636bec3b80d57ebdb0d5211bce5d6ebf6492bde9519f755ef",
-    "tip-drivers/vertical-driver.json": "07c75fcaf07809815c417931b38e2706936e50c8fe35e2ccc2eaf1ff814b9b08",
-    "tip-drivers/km-mutations.json": "1d087b7a09b8e2765d214b64847559d135fdba9c7ec7ee11663cfe82aee30d38",
-    "base-acoustic/source-audit.json": "bea78b9469bf03e33f207fdea2e415f34ca51f258d45a6c6cfda0c7a6ae3e396",
-    "base-acoustic/acoustic-published-default-proof.json": "20993c4c0ed710bf1c0ff9dcf603f88bddc69cacfeab670915c775e2897c5d42",
-    "tip-acoustic/source-audit.json": "24738b16e0daa681610b46f3c096fb789ea9a345fdd68026fd456287986b699d",
-    "tip-acoustic/acoustic-published-default-proof.json": "e5715b03051e8df8db92355fbfd573856e35fea109e26e9311ef74da371bc2d1"
+    "base-coordinate/source-audit.json": "a948d5b6b7dbfec287b6ec2e1a8da4a71fe8902864378881fb48bb1c72820209",
+    "base-coordinate/direct-native-proof.json": "5cf9f825a89b361e55708f8554fe93de539664f06bf562cf3569b92573fecc62",
+    "tip-coordinate/source-audit.json": "8f1d163355c540b223d49e48133460b5985c1a1a63a2249962ceb959c7f45474",
+    "tip-coordinate/direct-native-proof.json": "9aa00e2f86eae8773bdce8bef89a5e396b674fef5120f68783923f45175099f7",
+    "base-drivers/source-audit.json": "6adebf49e4ec5eb2926b3215b0a88579ec4a13e65f7490435745b79861c89f3d",
+    "base-drivers/horizontal-driver.json": "50821e0b1687ac40d82f68a8899d9ba6098fe744cc5432f352014dfe98194689",
+    "base-drivers/vertical-driver.json": "dc885ef548db054fe70741b907fe880939b2e01e655b70fd56453b693d7310f1",
+    "base-drivers/km-mutations.json": "ae5ad465e9bd4262f945e04cf3d8b5563957af4a1f7d2ac7a4f7db305369d57a",
+    "tip-drivers/source-audit.json": "4a799eee352c768df20c0b6993950c3a22d5b8b424ad1262a9eaad192e0f4050",
+    "tip-drivers/horizontal-driver.json": "50821e0b1687ac40d82f68a8899d9ba6098fe744cc5432f352014dfe98194689",
+    "tip-drivers/vertical-driver.json": "dc885ef548db054fe70741b907fe880939b2e01e655b70fd56453b693d7310f1",
+    "tip-drivers/km-mutations.json": "ae5ad465e9bd4262f945e04cf3d8b5563957af4a1f7d2ac7a4f7db305369d57a",
+    "base-acoustic/source-audit.json": "3d2b4434033f82518f796a7dee7bd2c5182c3723cf6cb4f21e634c3604942916",
+    "base-acoustic/acoustic-published-default-proof.json": "3e94a0c89298ac2c7701084988253b362207ec1d342c48317d743a62c8a74a88",
+    "tip-acoustic/source-audit.json": "2919d86884809030f9e1b16349fb4f270bef122144b73fcd4ad3dd503e9bc56d",
+    "tip-acoustic/acoustic-published-default-proof.json": "092630349d0c79d28fbc2a24841e3f4384c4cddb479ea03c6ce877628206637d"
   },
   "ysu_comment_transition": {
     "before": "21a4a38e2682777da75c5634f5ff94d68aa52ed9d6a416acc2dbfec03b9570ba",
@@ -65,7 +65,7 @@
     "identical_without_comments": true
   },
   "capture_identity": {
-    "device": "b'NVIDIA GeForce RTX 5070 Ti'",
+    "device": "b'NVIDIA GeForce RTX 5090'",
     "compute_capability": [
       12,
       0
@@ -74,9 +74,9 @@
       13,
       4
     ],
-    "cupy_version": "14.2.0",
+    "cupy_version": "14.3.0",
     "module_source_sha256": {
-      "smag2d": "7dec200c373ce4a01684df3dca4d3797b511bba4c50c0c71465f979a2fb380a2",
+      "smag2d": "bcbec696c8cad79ef66bdde7ed40ce6ee7d982dc716a0481be2f0cb043ca6be4",
       "diff_opt1": "64d789c7a9be25abd81a0b1cdc0df84c11be5a61df2bfef92c50ea2d68162699",
       "acoustic": "d4c1442ae180397e26e7573c3e2405a9191b2f36f335f2c4bf3b0cd3714dbe85"
     },
@@ -120,12 +120,12 @@
   "moved_sources": {
     "gpuwm/core/dycore.py": {
       "sealed": {
-        "bytes": 313461,
-        "sha256": "77e946efbe94e17720e377c73ffabd692b0cb9865bcc289f09919d9b8cb5b204"
+        "bytes": 325398,
+        "sha256": "d456cd037e35baefeb918c5ebf4407cdc9e4e60bae1c67f9a26123f179beee0e"
       },
       "after": {
-        "bytes": 313503,
-        "sha256": "733faf38427b1a625cbb1a466eb19618537458e9717984453e5b5302df3c1e13"
+        "bytes": 328589,
+        "sha256": "5c0a6b726aaee0ff31cf962de6f800c524f79883eb6b6a49f01f6e89e675e59e"
       }
     }
   },

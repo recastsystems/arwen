@@ -59,7 +59,8 @@ def _slab_answers(monkeypatch, state, cfg):
         empty=np.empty, float32=np.float32, asnumpy=np.asarray))
     seen = []
 
-    def diagnose(slab, cfg):
+    def diagnose(slab, cfg, *, frame=None):
+        assert frame == "start"      # the frame's own rule (gpuwm.core.refl.refl_melting_for)
         seen.append(_answers(slab, cfg))
         return np.zeros_like(slab.qv)
     monkeypatch.setattr("gpuwm.core.state_reflectivity.diagnose", diagnose)

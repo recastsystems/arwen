@@ -116,13 +116,17 @@ def unpack_wheel(wheel: Path, root: Path, expected: str | None = None) -> dict:
                 'installed_files': len(installed) + 1, 'license_files': sorted(licenses)}
 
 
-def validate_engine_inputs(engine: Path, data: Path, bundle: Path, revision: str) -> list[dict]:
+#: Where the gpuwm-native wheel holds the programs.
+NATIVE_PREFIX = 'gpuwm_native/bridges/'
+
+
+def validate_engine_inputs(engine: Path, native: Path, data: Path, bundle: Path, revision: str) -> list[dict]:
     # Reuse the engine's source-stamp and vendored-ABI contract. This import is
     # for assembly only; its source path is never written into the runtime.
     sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
     from gpuwm import bridge_assets, bridges
     metadata = []
-    for path, name in ((engine, 'gpuwm'), (data, 'gpuwm-data')):
+    for path, name in ((engine, 'gpuwm'), (data, 'gpuwm-data'), (native, 'gpuwm-native')):
         with zipfile.ZipFile(path) as z:
             entries = [n for n in z.namelist() if n.endswith('.dist-info/METADATA')]
             if len(entries) != 1:
@@ -131,12 +135,16 @@ def validate_engine_inputs(engine: Path, data: Path, bundle: Path, revision: str
             if m['Name'] != name:
                 raise ValueError(f'Unexpected distribution in {path.name}')
             metadata.append(m)
-    if metadata[0]['Version'] != metadata[1]['Version']:
-        raise ValueError('Engine/data package versions differ')
+    # The data keeps its own version while its files stay the same, so the engine's pin is what pairs the two.
+    pins = [line.replace(' ', '') for line in metadata[0].get_all('Requires-Dist') or []]
+    for companion in metadata[1:]:
+        if f"{companion['Name']}=={companion['Version']}" not in pins:
+            raise ValueError(f"The engine wheel does not pin {companion['Name']} {companion['Version']}")
     with zipfile.ZipFile(engine) as z:
-        prefix = 'gpuwm/libexec/bridges/'
-        manifest = json.loads(z.read(prefix + 'BUNDLE.json'))
         pins = json.loads(z.read('gpuwm/data/bridges/bridge-pins.json'))['platforms']['win-x86_64']
+    with zipfile.ZipFile(native) as z:
+        prefix = NATIVE_PREFIX
+        manifest = json.loads(z.read(prefix + 'BUNDLE.json'))
         # The wheel carries the declared artifacts less the on-demand ones; the
         # bundle and its pins carry every one (gpuwm fetch-bridges installs the rest).
         expected = {a.name: a for a in bridge_assets.wheel_artifacts()}
@@ -158,17 +166,17 @@ def validate_engine_inputs(engine: Path, data: Path, bundle: Path, revision: str
         pin = pins['bundle']
         if bundle.name != pin['filename'] or bundle.stat().st_size != pin['bytes'] or digest(bundle) != pin['sha256']:
             raise ValueError('Native/map bundle does not match the exact engine wheel pins')
-        with zipfile.ZipFile(bundle) as native:
+        with zipfile.ZipFile(bundle) as packed:
             assets = pins['assets']
             expected_names = {r['filename'] for r in pins['binaries']} | {r['path'] for r in assets}
-            if len(native.namelist()) != len(expected_names) or set(native.namelist()) != expected_names:
+            if len(packed.namelist()) != len(expected_names) or set(packed.namelist()) != expected_names:
                 raise ValueError('Native/map bundle member set differs from engine pins')
             for row in rows:
-                if native.read(row['filename']) != z.read(prefix + row['filename']):
+                if packed.read(row['filename']) != z.read(prefix + row['filename']):
                     raise ValueError(f'Native/map bundle and wheel differ: {row["filename"]}')
             for row in assets:
                 safe_parts(row['path'])
-                payload = native.read(row['path'])
+                payload = packed.read(row['path'])
                 if len(payload) != row['bytes'] or hashlib.sha256(payload).hexdigest() != row['sha256']:
                     raise ValueError(f'Basemap asset does not match engine pin: {row["path"]}')
         return assets
@@ -180,13 +188,14 @@ def main() -> None:
     p.add_argument('--wheelhouse', type=Path, required=True)
     p.add_argument('--lock', type=Path, default=Path(__file__).parent / 'release/desktop-runtime-windows-cp313.lock.json')
     p.add_argument('--engine-wheel', type=Path)
+    p.add_argument('--native-wheel', type=Path, help='the win_amd64 gpuwm-native wheel of the engine wheel')
     p.add_argument('--data-wheel', type=Path)
     p.add_argument('--bridge-bundle', type=Path)
     p.add_argument('--source-revision')
     p.add_argument('--output', type=Path, required=True)
     a = p.parse_args()
-    if bool(a.engine_wheel) != bool(a.data_wheel):
-        p.error('Engine and data wheels must be supplied together')
+    if not bool(a.engine_wheel) == bool(a.data_wheel) == bool(a.native_wheel):
+        p.error('Engine, native and data wheels must be supplied together')
     if bool(a.engine_wheel) != bool(a.bridge_bundle):
         p.error('The matching native/map bundle is required with the engine/data wheels')
     if a.engine_wheel and not re.fullmatch(r'[0-9a-f]{40}', a.source_revision or ''):
@@ -202,17 +211,17 @@ def main() -> None:
     for path, expected in inputs:
         if not path.is_file() or digest(path) != expected:
             p.error(f'Locked runtime input missing or changed: {path.name}')
-    assets = validate_engine_inputs(a.engine_wheel, a.data_wheel, a.bridge_bundle, a.source_revision) if a.engine_wheel else []
+    assets = validate_engine_inputs(a.engine_wheel, a.native_wheel, a.data_wheel, a.bridge_bundle, a.source_revision) if a.engine_wheel else []
     a.output.mkdir(parents=True)
     unpack_python(a.python_archive, a.output, lock['python']['sha256'])
     rows = [unpack_wheel(a.wheelhouse / row['filename'], a.output, row['sha256']) for row in lock['dependencies']]
     if a.engine_wheel:
-        rows += [unpack_wheel(a.engine_wheel, a.output), unpack_wheel(a.data_wheel, a.output)]
-        with zipfile.ZipFile(a.bridge_bundle) as native:
+        rows += [unpack_wheel(wheel, a.output) for wheel in (a.engine_wheel, a.native_wheel, a.data_wheel)]
+        with zipfile.ZipFile(a.bridge_bundle) as packed:
             for row in assets:
-                target = a.output / 'Lib/site-packages/gpuwm/libexec/bridges' / row['path']
+                target = a.output / 'Lib/site-packages' / NATIVE_PREFIX / row['path']
                 target.parent.mkdir(parents=True, exist_ok=True)
-                target.write_bytes(native.read(row['path']))
+                target.write_bytes(packed.read(row['path']))
     manifest = {'schema': 'arwen.desktop-runtime.v1', 'status': 'ASSEMBLED_REQUIRES_RELOCATION_CHECK',
                 'python': lock['python'], 'input_lock_sha256': digest(a.lock),
                 'source_revision': a.source_revision, 'contains_engine': bool(a.engine_wheel),

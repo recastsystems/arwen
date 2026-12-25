@@ -327,7 +327,9 @@ def test_mskf_catalog_is_the_forecast_loader_request(tmp_path):
     spec = importlib.util.spec_from_file_location('build_unit_pack', tool)
     module = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(module)
-    assert module.FAMILIES['mskf'][1] == (('mskf', ()), ('mskf', (('GPUWM_MSKF_NO_AEROSOL', 1),)))
+    none, closed = ('GPUWM_MSKF_NO_AEROSOL', 1), ('KF_CLOSED_HEAT', 1)
+    assert module.FAMILIES['mskf'][1] == (
+        ('mskf', ()), ('mskf', (none,)), ('mskf', (closed,)), ('mskf', (none, closed)))
     out = tmp_path / 'mskf.json.xz'
     env = dict(os.environ, GPUWM_NUMERICS='fast', GPUWM_WRF_EXACT='0')
     subprocess.run([sys.executable, str(tool), '--work', str(tmp_path), '--catalog', str(out),
@@ -335,14 +337,16 @@ def test_mskf_catalog_is_the_forecast_loader_request(tmp_path):
     from gpuwm.kernel_pack import read
     from gpuwm.kernel_aot import compiler_identity, recipe
     rows = [recipe(entry) for entry in read(out, compiler_identity())]
-    assert len(rows) == 2 and all(r['compile_request']['filename'] == 'mskf.cu' for r in rows)
+    assert len(rows) == 4 and all(r['compile_request']['filename'] == 'mskf.cu' for r in rows)
     off = [r for r in rows if r['source'].startswith('#define GPUWM_MSKF_NO_AEROSOL 1\n')]
     on = [r for r in rows if r not in off]
-    assert len(off) == 1 and len(on) == 1
+    assert len(off) == 2 and len(on) == 2
+    # A plain run's request, and the one kf_closed_heat = 0 makes.
+    assert all(sum('#define KF_CLOSED_HEAT 1\n' in r['source'] for r in half) == 1 for half in (off, on))
     assert all('GPUWM_MSKF_FAST' in r['source'] for r in rows)
     # Native operation order protects aerosol numbers only (gpuwm/core/kernels/no_ftz.py).
-    assert '-DGPUWM_MSKF_OPERATION_ORDER=1' in on[0]['options']
-    assert '-DGPUWM_MSKF_OPERATION_ORDER=1' not in off[0]['options']
+    assert all('-DGPUWM_MSKF_OPERATION_ORDER=1' in r['options'] for r in on)
+    assert all('-DGPUWM_MSKF_OPERATION_ORDER=1' not in r['options'] for r in off)
 
 
 def test_shipped_unit_packs_hold_every_current_loader_request(tmp_path):

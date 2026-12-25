@@ -1369,7 +1369,7 @@ def domain_id(text: str) -> str:
 
 def register_cli(subparsers):
     parser = subparsers.add_parser("verify-visuals", help="score and render finished hours against arrived observations")
-    parser.add_argument("run_dir", type=Path)
+    parser.add_argument("run_dir", type=Path, help="the run folder to score")
     parser.add_argument("--manifest", type=Path, help="JSON list of native per-hour requests, or {hours: [...]} object")
     parser.add_argument("--cycle", help="UTC cycle, YYYY-MM-DDTHH[:MM:SS]Z")
     parser.add_argument("--reference", default="hrrr", help="reference row in the native renderer table")
@@ -1378,7 +1378,8 @@ def register_cli(subparsers):
                         help="on a run folder, score this domain only, by number or frame name "
                              "(1 and d01 are the same; default: every domain); "
                              "with packaged arms, the domain they belong to (default d01)")
-    parser.add_argument("--point-arm", action="append", default=[], metavar="LABEL=DIR")
+    parser.add_argument("--point-arm", action="append", default=[], metavar="LABEL=DIR",
+                        help="a packaged arm's point extracts, LABEL=DIR; repeatable")
     parser.add_argument("--field-arm", action="append", default=[], metavar="LABEL=TEMPLATE",
                         help="NPZ path template, for example LABEL=fields/run-f{hour:02d}.npz")
     parser.add_argument("--grid", type=Path, help="native lat/lon NPZ for archived field arrays")
@@ -1390,7 +1391,8 @@ def register_cli(subparsers):
     parser.add_argument("--last-hour", type=int, default=None,
                         help="last forecast hour to score (default: 48 for packaged arms, every "
                              "finished hour of a run folder)")
-    parser.add_argument("--station-mode", choices=("observed", "error"), default="observed")
+    parser.add_argument("--station-mode", choices=("observed", "error"), default="observed",
+                        help="station dots show the observed value (default) or the forecast error")
     parser.add_argument("--timeout", type=int, default=120, help="seconds allowed for each public-source command")
     parser.add_argument("--refresh", action="store_true", help="refetch observations and regenerate receipts")
     parser.add_argument("--list-pending", action="store_true", help="print the durable verification state without fetching")

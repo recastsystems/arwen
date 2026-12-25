@@ -22,6 +22,8 @@ import pytest
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
+from _release_export import skip_if_export_drops  # noqa: E402
+
 from tools.ftz_receipt import claim_census as cc  # noqa: E402
 from tools.ftz_receipt import probe  # noqa: E402
 
@@ -40,6 +42,24 @@ def receipt() -> dict:
     return json.loads(RECEIPT.read_text(encoding="utf-8"))
 
 
+
+
+@pytest.mark.parametrize("name, claim", [
+    ("tools/firstrun_doors.json", False),
+    ("tools/cuda_rounding_baseline.json", False),
+    ("tools/other_doors.json", True),
+    ("docs/firstrun_doors.json", True),
+])
+def test_the_lists_of_compiler_options_a_tool_writes_are_no_claims(tmp_path, name, claim):
+    """A longer recording adds one option line per kernel to its list. That stood as an unregistered claim."""
+    root = _tiny_tree(tmp_path)
+    document = cc.build_census(root)
+    path = root / name
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(f'"-{"f" + "tz"}=true",\n', encoding="utf-8")
+    _git_add(root)
+    faults = cc.check_census(root, document)
+    assert (len(faults) == 1 and faults[0].startswith(f"unregistered claim {name}:")) if claim else faults == [], faults
 
 
 

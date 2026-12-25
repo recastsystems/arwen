@@ -20,7 +20,8 @@
 #      an older rustc without rustup stops with the version it needs;
 #   3. creates .venv if absent on free-threaded CPython 3.14t (see
 #      "Interpreter" below), installs the checkout's gpuwm-data,
-#      gpuwm-kernels and gpuwm-kernels-startup companions, then
+#      gpuwm-kernels, gpuwm-kernels-startup and gpuwm-native
+#      companions, then
 #      installs -e ".[gpu-cuNN,render]" into it,
 #      where NN is the CUDA major this box's driver reports (CuPy
 #      ships one wheel per major and the wrong one dies at its first
@@ -632,14 +633,14 @@ function Install-PythonPackages {
             & $venvPython -m pip uninstall -y @cupyHave
         }
     }
-    # The engine pins its three companions (gpuwm-data, gpuwm-kernels,
-    # gpuwm-kernels-startup) to its own exact version, which PyPI does not
-    # carry before that version is published: all three come from this
+    # The engine pins its four companions (gpuwm-data, gpuwm-kernels,
+    # gpuwm-kernels-startup, gpuwm-native) to exact versions, which PyPI does
+    # not carry before that version is published: all four come from this
     # checkout, as ci.yml installs them, or an unpublished checkout cannot
     # install at all (2.9.12 R11: the kernel companions resolved from PyPI).
-    Say 'installing the matching gpuwm-data, gpuwm-kernels and gpuwm-kernels-startup companions from this checkout (editable)'
-    Invoke-Step 'pip install gpuwm-data gpuwm-kernels gpuwm-kernels-startup' {
-        & $venvPython -m pip install @preferBinary -e gpuwm-data -e gpuwm-kernels -e gpuwm-kernels-startup
+    Say 'installing the matching gpuwm-data, gpuwm-kernels, gpuwm-kernels-startup and gpuwm-native companions from this checkout (editable)'
+    Invoke-Step 'pip install gpuwm-data gpuwm-kernels gpuwm-kernels-startup gpuwm-native' {
+        & $venvPython -m pip install @preferBinary -e gpuwm-data -e gpuwm-kernels -e gpuwm-kernels-startup -e gpuwm-native
     }
     Say "installing gpuwm with the [$gpuExtra,render] extras (editable)"
     Invoke-Step 'pip install' {

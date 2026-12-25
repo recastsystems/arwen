@@ -52,6 +52,7 @@ Both spellings use the same handlers, token rules and saved documents.
     POST /api/queue/RUN/up|down|remove     reorder or remove one queued forecast
     POST /api/runs/RUN/start               launch a ready run's plan.json
     POST /api/runs/RUN/stop                stop a running run (on whichever machine runs it)
+    POST /api/runs/RUN/continue            carry a stopped run on from its newest checkpoint, in a run of its own
     POST /api/runs/RUN/render              draw a run on a machine; pictures stream back
     POST /api/runs/RUN/follow              follow a machine's run or drawing again after its follower ended
     GET  /api/runs/RUN/downscale           what a finished run offers a finer forecast inside it, and why not
@@ -96,8 +97,9 @@ from typing import Any, Iterator
 from urllib.parse import quote, unquote
 import uuid
 
-from . import downscale, frames, posting, runs
+from . import downscale, frames, posting, resume, runs
 from .wiki import RUN_LINK, Wiki, recipe_of, recipe_row
+from .cards import OFFERED as CARDS, card_of, read_card
 from .machines import LOCAL, MachineError, Registry, check_row
 from .files import (COPY_DIR, SERVER_DIR, PathRefused, plain_message, read_json, require_name, safe_file, scrub,
                     utc_text, write_json)
@@ -105,14 +107,17 @@ from .jobs import (Refused, Runner, card_taken_words, display, engine_argv, hold
                    plain_log, record_stop, started_text)
 
 PLAN_SCHEMA = "gpuwm.run-plan.v1"
-#: The card classes New forecast sizes for, smallest first.  A row here is all a new class needs: the engine takes
-#: any size spelled NNgb.
-CARDS = ("8gb", "12gb", "16gb", "24gb", "32gb")
 CACHE_S = 600.0
 #: Engine answers also kept under the runs folder, so a restarted page server answers its first page from the
 #: last one while it asks the engine again: the source list and the physics sets, which only a new engine changes.
 SAVED_KEYS = ("sources", "profiles")
-DX_MIN_KM = 0.5
+#: The outer grid spacings New forecast takes, km: the command line's own (``gpuwm domain --root-dx``), which the card
+#: check then prices.  Kept here because reading them there loads the whole wizard into the first request; a test
+#: holds the two equal.
+DX_MIN_KM, DX_MAX_KM = 0.05, 200.0
+#: The smallest box side New forecast takes, km.  A 50 m grid over 50 km is a million columns, so the smallest box
+#: is a small one, and the card check says what fits.
+BOX_MIN_KM = 5.0
 #: The physics composer's checked choice for a run started from New forecast, beside its plan.
 PHYSICS_CHOICE = "gui-physics.json"
 SYSTEM_CACHE_S = 60.0
@@ -170,15 +175,21 @@ def run_url(run_id: str) -> str:
     return quote(run_id, safe="")
 
 
-def refuse_without_geography(runner: Runner, root: str | Path | None = None) -> None:
-    """Refuse a forecast on this computer, before anything is written, when its geography data is not set up.
+def refuse_without_geography(runner: Runner, root: str | Path | None = None, *, route: str = "prepared") -> None:
+    """Refuse a forecast on this computer, before anything is written, when it cannot get its geography data.
 
-    Every forecast builds its grids' terrain, land use and soil from that tree.  Without it the start
-    buttons used to write the run folder and launch a run that failed at once, and the page then showed
-    "fix the plan document" with the folder's path taken out.  ``root`` is the tree a plan names for itself;
-    None is the one ``gpuwm fetch-geog`` stages into.
+    Every forecast builds its grids' terrain, land use and soil from geography data.  A run fetches the part
+    under its own domains itself (gpuwm.geog_area), so a computer without any starts one all the same.
+    Two starts still fail at once and are refused here: a plan whose own folder (``root``) is not there, and
+    a ``route`` whose configuration declares its input folders ([case_data], some ERA5 starts), which reads
+    the tree exactly as named.
     """
 
+    from gpuwm.runplan import ROUTES
+
+    declares = route in ROUTES and ROUTES[route].needs_case_data
+    if not declares and (root is None or Path(root).is_dir()):
+        return
     missing = runner.missing_geography(root)
     if missing is None:
         return
@@ -383,7 +394,37 @@ class RunsMixin:
         if isinstance(render, dict):
             render = {key: value for key, value in render.items() if key != "fed"}
         row["render_job"] = render
+        row["continue"] = resume.offer(rundir, row["status"])
         return row
+
+    def continue_run(self, run_id: str, rundir: Path, dry: bool) -> Reply:
+        """Start a new run that goes on from this one's newest whole checkpoint."""
+
+        info = runs.status(rundir)
+        if info["state"] not in resume.STATES:
+            raise ApiError(409, f"This run is {info['state']}, so there is nothing to continue.", "")
+        if isinstance(read_json(rundir / runs.REMOTE, default=None), dict):
+            raise ApiError(409, "This forecast ran on another machine, and its checkpoints are there.",
+                           "Start it again on that machine as a new forecast.")
+        name = resume.continued_name(rundir.name, lambda n: (self.root / n).exists())
+        output = self.root / name
+        try:
+            plan, checkpoint = resume.plan(rundir, output)
+        except resume.CannotContinue as error:
+            raise ApiError(409, plain_message(str(error)), plain_message(error.fix) or "") from error
+        argv = engine_argv("run-plan", str(output / runs.PLAN))
+        if dry:
+            return _dry(argv, run=name, plan=plan)
+        reserve_run(output)
+        with releasing_on_failure(output):
+            link = read_json(rundir / RUN_LINK, default=None)
+            if isinstance(link, dict):
+                write_json(output / RUN_LINK, {**link, "title": f"{run_title(rundir, run_id)}, continued"})
+            write_json(output / runs.PLAN, plan)
+        reply = self._launch_new(name, output, argv)
+        reply.body["message"] = (f"Going on from the last checkpoint of {run_title(rundir, run_id)}. The maps up to "
+                                 "there stay with it.")
+        return reply
 
     def start_ready(self, run_id: str, rundir: Path, payload: dict[str, Any], dry: bool) -> Reply:
         if not (rundir / runs.PLAN).is_file():
@@ -401,7 +442,9 @@ class RunsMixin:
             raise ApiError(409, f"This run is {info['state']}, so it cannot be started again.",
                            "Make a new run on the Create page.")
         # Refused while it is still Ready, so it can be started once the geography is set up.
-        refuse_without_geography(self.runner, plan_geography(read_json(rundir / runs.PLAN, default=None), rundir))
+        plan = read_json(rundir / runs.PLAN, default=None)
+        refuse_without_geography(self.runner, plan_geography(plan, rundir),
+                                 route=str(plan.get("route")) if isinstance(plan, dict) else "prepared")
         argv = engine_argv("run-plan", str(rundir / runs.PLAN))
         if dry:
             return _dry(argv, run=run_id)
@@ -646,13 +689,14 @@ def fit_grid(fit: dict[str, Any] | None) -> dict[str, Any] | None:
 def draft_finest_dx_m(draft: dict[str, Any]) -> float | None:
     """The finest grid a New forecast draft asks for, in metres.
 
-    Its grid spacing (the wizard's own root when none is set) refined by
+    Its grid spacing (the wizard's own for its source when none is set) refined by
     its nest chain, or its nest ladder's finest grid.  For a ladder of
     ``auto``, whose depth the fit chooses for the card, the finest grid of
     that fit (:func:`fitted_grid`), and ``None`` before the fit answered.
     """
 
-    from gpuwm.domain_wizard import LADDER_RATIOS, ROOT_DX_M, finest_spacing_m
+    from gpuwm.domain_wizard import (LADDER_RATIOS, ROOT_DX_M,
+                                     default_root_dx_m, finest_spacing_m)
 
     ladder = draft.get("ladder")
     if ladder == "auto":
@@ -660,8 +704,10 @@ def draft_finest_dx_m(draft: dict[str, Any]) -> float | None:
         return float(fitted["finest_dx_km"]) * 1000.0 if fitted else None
     if ladder:
         return finest_spacing_m(ROOT_DX_M, LADDER_RATIOS[ladder])
-    root_m = ROOT_DX_M if draft.get("dx_km") is None else float(draft["dx_km"]) * 1000.0
     ratios = tuple(int(value) for value in str(draft.get("chain") or "").split(",") if value)
+    unstated = (default_root_dx_m(str(draft["source"]))
+                if draft.get("source") and not ratios else ROOT_DX_M)
+    root_m = unstated if draft.get("dx_km") is None else float(draft["dx_km"]) * 1000.0
     return finest_spacing_m(root_m, ratios)
 
 
@@ -777,9 +823,10 @@ class CreateMixin:
         cycle = str(payload.get("cycle") or "").strip() or default_cycle()
         if not _CYCLE.match(cycle):
             raise ApiError(400, "The start time must look like 2026-09-24T12.", "")
-        card = str(payload.get("card") or "").strip().lower()
-        if card not in CARDS:
-            raise ApiError(400, "Pick the card memory the run is sized for.", f"One of {', '.join(CARDS)}.")
+        card = read_card(payload.get("card"))
+        if card is None:
+            raise ApiError(400, "Pick the card memory the run is sized for.",
+                           f"One of {', '.join(CARDS)}, or another size written the same way, such as 40gb.")
         whole_cycle = payload.get("whole_cycle")
         if whole_cycle is not None and not isinstance(whole_cycle, bool):
             raise ApiError(400, "whole_cycle must be true or false.", "")
@@ -790,10 +837,10 @@ class CreateMixin:
             "cycle": cycle,
             "lat": _number(payload, "lat", -85.0, 85.0),
             "lon": _number(payload, "lon", -180.0, 180.0),
-            "width_km": _number(payload, "width_km", 50.0, 8000.0, default=600.0),
-            "height_km": _number(payload, "height_km", 50.0, 8000.0, default=600.0),
+            "width_km": _number(payload, "width_km", BOX_MIN_KM, 8000.0, default=600.0),
+            "height_km": _number(payload, "height_km", BOX_MIN_KM, 8000.0, default=600.0),
             "hours": _number(payload, "hours", 1, 384, default=6, integral=True),
-            "dx_km": _number(payload, "dx_km", DX_MIN_KM, 50.0),
+            "dx_km": _number(payload, "dx_km", DX_MIN_KM, DX_MAX_KM),
             # Vertical levels: None is the engine's own default ladder; a number is handed to the wizard's --nz,
             # which resamples that ladder and prices the fit at that count.
             "nz": _number(payload, "nz", 1, 1000, integral=True),
@@ -1036,7 +1083,7 @@ class CreateMixin:
         options.update(source=draft["source"], cycle=draft["cycle"], hours=int(draft["hours"]), card=draft["card"])
         if "nest_budget_gib" in layout:
             # A layout that grows its nest grows it to the card it runs on; a fixed-size one keeps its size.
-            options["nest_budget_gib"] = int(draft["card"].removesuffix("gb"))
+            options["nest_budget_gib"] = int(float(draft["card"].removesuffix("gb")))
         if draft.get("start_hour"):
             options["start_hour"] = int(draft["start_hour"])
         # --flag=value, not two words: a southern storm's "-29.50,-41.00" read as a flag of its own.
@@ -1318,7 +1365,7 @@ class CreateMixin:
         if rundir.exists():
             raise ApiError(409, f"A run called {draft['name']} already exists.",
                            "Give this forecast another name.")
-        refuse_without_geography(self.runner)
+        refuse_without_geography(self.runner, route=_draft_route(draft))
         region_polygon(draft["lat"], draft["lon"], draft["width_km"], draft["height_km"])
         self.bind_auto_grid(payload, draft)
         physics = self.composed_physics(payload, draft)
@@ -1639,8 +1686,10 @@ def plain_refusal(text: str, draft: dict[str, Any], memory: dict[str, Any] | Non
     if _OUTSIDE.search(text):
         return (f"The box reaches outside the area {source_name} covers.",
                 "Move the box inside that area, or pick a source that covers the whole globe.")
-    if "took longer than" in text:
-        return ("The engine took too long to answer.", "Check again.")
+    took = re.search(r"took longer than (\d+) s", text)
+    if took:
+        return (f"The engine took longer than {took.group(1)} s to size this box and was stopped. This computer "
+                "may be too busy just now.", "Check again in a minute.")
     if "does not have the key(s)" in text and "'nz'" in text:
         # an engine older than the level choice: it refuses the key rather than running its default under it
         return ("The engine this page runs on is older than the level choice and cannot set the number of levels.",
@@ -1792,7 +1841,7 @@ class SimulateMixin:
             raise ApiError(422, f"This layout is for a {row['card_gb']} GB card and this computer's card has "
                                 f"{own:.1f} GiB, so it would run out of card memory.",
                            "Pick the layout for your card size or a smaller one.")
-        refuse_without_geography(self.runner)
+        refuse_without_geography(self.runner, route=str(offered[source]["route"]))
         free = disk_free_gib(self.root)
         need = row.get("disk_gib")
         # A run that fills the disk stops partway with nothing usable and can stop other work on that disk.
@@ -1958,6 +2007,12 @@ class SystemMixin:
                     raise ApiError(400, str(error), bad_request_fix,
                                    argv=argv, command=display(argv)) from error
                 print(f"gpuwm gui: the engine did not answer: {display(argv)}\n{error}", file=sys.stderr, flush=True)
+                if error.timed_out_s is not None:
+                    # Stopped at the limit, not broken: say so, and that waiting is the remedy.
+                    raise ApiError(502, f"The engine did not answer within {int(error.timed_out_s)} s and was "
+                                   "stopped. This computer may be too busy just now.",
+                                   "Try again in a minute. If it happens again, run gpuwm doctor in a terminal.",
+                                   argv=argv, command=display(argv)) from error
                 raise ApiError(502, "The engine did not answer. The full reason is in the page server's log.",
                                "Run gpuwm doctor in a terminal to see what is missing.",
                                argv=argv, command=display(argv)) from error
@@ -2183,10 +2238,8 @@ class SystemMixin:
                             "memory_total_gib": None if total is None else round(total / 2**30, 1),
                             "memory_free_gib": None if device.get("memory_free_bytes") is None
                             else round(device["memory_free_bytes"] / 2**30, 1)})
-        card = None
-        if devices and devices[0]["memory_total_gib"]:
-            fitting = [c for c in CARDS if int(c[:-2]) <= devices[0]["memory_total_gib"] + 0.6]
-            card = fitting[-1] if fitting else CARDS[0]
+        # the card's own size, so a 96 GB card is sized as one
+        card = card_of(devices[0]["memory_total_gib"]) if devices else None
         return {"devices": devices, "card": card, "version": document.get("gpuwm_version"),
                 "card_gb": None if card is None else int(card[:-2]),
                 # the card itself, which is not the layout size: a 10 GB card runs the 8 GB layout
@@ -2391,8 +2444,8 @@ class MachinesMixin:
                 wheelhouse = str(payload.get("wheelhouse") or os.environ.get("GPUWM_WHEELHOUSE") or "")
                 if not wheelhouse:
                     raise ApiError(400, "Name the folder that holds the wheels.",
-                                   "Type the folder that holds this version's gpuwm and gpuwm_data wheels "
-                                   "in the Install box, and say which machine it is on.")
+                                   "Type the folder that holds this version's gpuwm wheel, its gpuwm_native Linux wheel "
+                                   "and its gpuwm_data wheel in the Install box, and say which machine it is on.")
                 return Reply(200, install(self.machines, name, wheelhouse=wheelhouse,
                                           from_machine=payload.get("from_machine") or None, dry=dry))
             if action in ("start", "stop", "terminate"):
@@ -2749,12 +2802,12 @@ class DownscaleMixin:
             output_seconds = float(downscale.minutes_text(row["interval_s"])) * 60.0
         else:
             output_seconds = None
-        card = str(payload.get("card") or "").strip().lower() or None
-        if card in ("auto", "measure"):
-            card = None
-        if card is not None and card not in CARDS:
+        asked = str(payload.get("card") or "").strip().lower()
+        card = None if asked in ("", "auto", "measure") else read_card(asked)
+        if card is None and asked not in ("", "auto", "measure"):
             raise ApiError(400, "Pick the card the finer forecast is sized for, or leave it to measure this "
-                                "computer's card.", f"One of {', '.join(CARDS)}.")
+                                "computer's card.",
+                           f"One of {', '.join(CARDS)}, or another size written the same way, such as 40gb.")
         products = str(payload.get("products") or "").strip() or downscale.DEFAULT_PRODUCTS
         if products not in ("all", "none") and not downscale.PRODUCTS_RE.match(products):
             raise ApiError(400, "Pictures must be all, none, or product names separated by commas.", "")
@@ -3086,6 +3139,8 @@ class Api(RunsMixin, PicturesMixin, CreateMixin, SimulateMixin, SystemMixin, Phy
                 return self.start_ready(run_id, rundir, payload, dry)
             if action == "stop":
                 return self.stop(run_id, rundir, payload, dry)
+            if action == "continue":
+                return self.continue_run(run_id, rundir, dry)
             if action == "render":
                 return self.render_run(run_id, rundir, payload, dry)
             if action == "follow":

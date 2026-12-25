@@ -55,7 +55,8 @@ ATTRIBUTION = re.compile("|".join(("cl" "aude", "anth" "ropic", "cop" "ilot", "c
 #: "attribution" (the page's own text carries words the packet's attribution scan refuses in a built asset; a
 #: reader reaches it on the public repository), "draft" (a draft of an outward text, worked on in the repository,
 #: where the claim-backing gate and the resolved-scale receipt read it; a PyPI asset is permanent, so MANIFEST.in
-#: excludes it), "removed" (the page is gone from the tree; only an older
+#: excludes it, and RELEASE-EXCLUDE.txt keeps it off the public repository, where an unsent announcement was
+#: readable at v3.0.19), "removed" (the page is gone from the tree; only an older
 #: CHANGELOG section names it, and the public export unlinks a missing page), "private" (RELEASE-EXCLUDE.txt
 #: keeps the page out of the public tree; only a verification harness or a repository-only gate names it,
 #: never a refusal, a help line or a finding), "internal" (the page is a working record of a port: it names
@@ -87,8 +88,6 @@ OLDER_PAGE_GAPS: frozenset[tuple[str, str]] = frozenset({
     ("docs/native-20crv3-source-adapter-spec.md", "docs/public/DATA.md"),
     ("docs/native-mapped-source-status.md", "docs/native_source_adapters.md"),
     ("docs/native_wrf_hierarchy_export.md", "docs/native_source_adapters.md"),
-    ("docs/nest-relocation-identity-decision.md", "docs/manual/04-gpu-numerics.md"),
-    ("docs/prepared-followers.md", "docs/run-plan.md"),
     ("docs/ruc-mosaic-and-clm-lake.md", "docs/public/CONFIGURATION.md"),
     ("docs/superpowers/receipts/grayzone/P4-CAMPAIGN-20260804.md", "docs/public/GRAYZONE-NEST.md"),
     ("docs/superpowers/receipts/grayzone/P4-INTERFACE-REGISTRATION-20260804.md", "docs/public/GRAYZONE-NEST.md"),
@@ -315,10 +314,17 @@ def test_each_page_left_out_is_left_out_for_its_stated_reason(monkeypatch: pytes
             if not (page.is_file() and ATTRIBUTION.search(page.read_text(encoding="utf-8", errors="replace"))):
                 wrong.append(f"{path}: carries no attribution words; ship it")
         elif reason == "draft":
+            if not (REPO_ROOT / "RELEASE-EXCLUDE.txt").is_file():
+                # A public snapshot: the export kept the draft out, so it must be absent.
+                if page.exists():
+                    wrong.append(f"{path}: an unsent draft is in this public tree")
+                continue
             if not page.is_file():
                 wrong.append(f"{path}: a draft is gone from the tree; drop it from NOT_SHIPPED")
             if f"exclude {path}" not in (REPO_ROOT / "MANIFEST.in").read_text(encoding="utf-8").splitlines():
                 wrong.append(f"{path}: MANIFEST.in does not exclude the draft")
+            if not _released_away(path):
+                wrong.append(f"{path}: RELEASE-EXCLUDE.txt does not keep the draft off the public repository")
         elif reason == "removed":
             if page.exists():
                 wrong.append(f"{path}: is in the tree; ship it")

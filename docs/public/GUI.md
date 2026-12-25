@@ -26,10 +26,12 @@ browser tab, never stops a forecast.
 
 ## A first forecast
 
-Every forecast builds its grids' terrain, land use and soil from the geography
-data, set up once per computer with `gpuwm fetch-geog --datasets wrf`. Until it
-is, **Start** and **Run the best simulation for this event** refuse with that command and write
-nothing.
+Every forecast builds its grids' terrain, land use and soil from geography
+data. A run downloads the part under its own grids before it starts, some tens
+of megabytes, and keeps it. A start from ERA5 that declares its own input
+folders reads the whole set, `gpuwm fetch-geog --datasets wrf`: until it is
+there, **Start** and **Run the best simulation for this event** refuse with
+that command and write nothing.
 
 1. `gpuwm gui`. The page opens on its main page; **New forecast** is in the
    sidebar under the forecasts group.
@@ -48,8 +50,8 @@ nothing.
    forecast** opens the forecast's map while it runs. When the card is busy the
    buttons read **Start now** and **Queue it**; see [The queue](#the-queue).
 
-The computer needs the static geography tree first (`gpuwm fetch-geog`); without
-it the run stops at the prepare stage and the page says so.
+If the geography cannot be downloaded, the run stops at the prepare stage and
+the page says so.
 
 ## The pages
 
@@ -109,7 +111,7 @@ assistant.
   newest run. A start more than a day old needs no check and is answered at
   once from each archive's bounds, with no data server asked. ERA5 holds every hour
   from 1940 and needs no account key. How fine checks each grid, and each choice
-  of vertical levels, against the card size you pick (8, 12, 16, 24 or 32 GB) with
+  of vertical levels, against the card size you pick (8 to 96 GB, and this computer's own size) with
   `gpuwm run-plan PLAN.json --resolve` and draws the fitted grid over the box.
   Each choice and the Review step show the card memory the grid needs against
   the card's budget, for example `Fits: needs 5.9 of 14.5 GiB usable`, from
@@ -265,9 +267,9 @@ doing.
 - **Check again** repeats that check. **Remove** drops the row and touches
   nothing on the machine. **Install this version** installs this computer's
   gpuwm version there: it asks for the folder that holds that version's
-  gpuwm Linux wheel and its gpuwm_data wheel, and which machine the folder
-  is on (this computer by default). **Find the wheels** names the two it
-  found without copying anything; **Install** copies them and starts the
+  gpuwm wheel, its gpuwm_native Linux wheel and its gpuwm_data wheel, and
+  which machine the folder is on (this computer by default). **Find the
+  wheels** names the three it found without copying anything; **Install** copies them and starts the
   install, and the machine's row shows the result. While the install is still
   putting in gpuwm's requirements, or when one of them is missing, the row says
   so and the machine takes no draw or forecast until they are all in; a
@@ -423,6 +425,16 @@ says which way it did it:
 - on Windows it ends the run's process tree (`taskkill /F /T`), because a detached
   process there has no console a Ctrl+C could reach. The run folder keeps
   everything written up to then; the run shows as Stopped.
+
+## Continue
+
+A forecast that was stopped, failed or lost its computer shows **Continue** on its
+map when it saved a whole checkpoint, with the forecast time it goes on from. The
+rest of the forecast is a new entry in My forecasts, named after the first with
+`-continued`; the first keeps its own maps and files, and the new one reads its
+prepared inputs, so keep both folders until it ends. In a terminal the same thing is
+`gpuwm resume CONFIG --outdir RUN_DIR`, and `gpuwm go` prints that line when a
+forecast ends early.
 
 ## Pictures
 

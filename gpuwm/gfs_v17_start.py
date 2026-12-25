@@ -1026,6 +1026,8 @@ def build_start(init, sfcanl, ozone_met, out, month, *, precision="double", tabl
         lat = np.asarray(ds["latCell"][:], dtype=np.float64)
         lon = np.asarray(ds["lonCell"][:], dtype=np.float64)
         landmask = np.asarray(ds["landmask"][:]).astype(np.int32)
+        # the mesh's own surface height (m above sea level)
+        surface_height = np.asarray(ds["ter"][:], dtype=np.float64) if "ter" in ds.variables else None
         nlev = int(ds["rho"].shape[2])
     n = lat.size
     times["read_mesh_s"] = time.perf_counter() - t0
@@ -1147,6 +1149,11 @@ def build_start(init, sfcanl, ozone_met, out, month, *, precision="double", tabl
     times["remap_surface_gpu_s"] = time.perf_counter() - t0
 
     # surface-type consistency: fields of a surface the cell does not have take GFS's values for absence
+    # The height the drag's blocking layer is measured from is the mesh's own surface.  THE BREAKAGE THIS PREVENTS:
+    # it was the analysis's 13 km terrain at the cell centre, which differs from the mean surface of a 120 km cell by
+    # 386 m rms over mountains, so the top of the cell's terrain (gfs_elvmax) stood that much too high or too low.
+    if surface_height is not None:
+        out_fields["gfs_orog"] = surface_height
     out_fields["gfs_fice"] = fice
     out_fields["gfs_slmsk"] = slmsk.astype(np.float64)
     out_fields["gfs_landfrac"] = is_land.astype(np.float64)
@@ -1275,6 +1282,8 @@ def build_start(init, sfcanl, ozone_met, out, month, *, precision="double", tabl
     noahmp_about = "Noah-MP cold start, ccpp-physics GFS_phys_time_vary noahmp_init (9.99e20 off land)"
     for name, data in out_fields.items():
         src = next((r[1] for r in SURFACE_ROWS + CATEGORICAL_ROWS if r[0] == name), None)
+        if name == "gfs_orog" and surface_height is not None:
+            src = None
         new.append((name, ("nCells",), "f8", data,
                     {"units": units.get(src, "") if src else "1",
                      "long_name": f"GFS v17 start: {src} of the GFS surface analysis on the MPAS mesh" if src

@@ -29,6 +29,19 @@ def _foreground_cap_out_of_the_way(request, monkeypatch):
         monkeypatch.setattr(visuals, "FINISH_FOREGROUND_SECONDS", 30.0)
 
 
+@pytest.fixture(autouse=True)
+def _verification_switch_from_the_test_not_the_host(monkeypatch):
+    """The CPU check runs unless a test turns it off itself.
+
+    A host may set ``GPUWM_VERIFY_VISUALS=0`` for its own forecasts (the
+    rented test machines do, so no forecast there starts a verification
+    worker).  finish_run then returns None before queueing anything, and
+    eleven tests here failed on that machine alone, reading keys of a job
+    that was never queued.
+    """
+    monkeypatch.delenv("GPUWM_VERIFY_VISUALS", raising=False)
+
+
 @pytest.fixture
 def hour_request(tmp_path):
     field = tmp_path / "forecast.nc"
@@ -839,6 +852,13 @@ def test_empty_active_job_revisits_newly_declared_coverage(tmp_path, native, mon
             return None
 
     monkeypatch.setattr(visuals.subprocess, "Popen", lambda *a, **k: Process())
+    # The worker below scores, and the scoring engine names its git commit
+    # (provenance runs git through subprocess.Popen, the stand-in above).
+    # Run alone, or first on an xdist worker, nothing had cached that name
+    # yet and the worker failed on the stand-in; it is fixed here as in the
+    # other tests that stand in for Popen.
+    monkeypatch.setattr(visuals, "_verifier_engine_identity", lambda: visuals._identity_summary(
+        {"identity_source": "git", "git_commit": "c" * 40, "git_status_short": []}, origin="scorer"))
 
     def prepare(request, **kwargs):
         compact = root / "retained.npz"

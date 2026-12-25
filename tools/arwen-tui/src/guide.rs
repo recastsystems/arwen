@@ -11,10 +11,11 @@ use std::path::{Path, PathBuf};
 /// paragraph carries that as a contract sentence, and the two are
 /// changed together.
 ///
-/// `all` is every NAMED product the run's frames can draw: the renderer
+/// `standard` is about thirty maps a forecaster opens first, without the
+/// ones that would be empty. `all` is every NAMED product the run's frames can draw: the renderer
 /// leaves out the stored variables (asked for as `variables`) and every
 /// window the run's last frame does not close.
-pub const DEFAULT_RENDER_PRODUCTS: &str = "all";
+pub const DEFAULT_RENDER_PRODUCTS: &str = "standard";
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum Kind {

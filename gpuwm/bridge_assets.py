@@ -1,14 +1,14 @@
 """``gpuwm fetch-bridges``: stage the prebuilt Rust artifacts.
 
-A PLATFORM wheel now ships the compiled Rust itself: the artifacts below
-are staged into ``gpuwm/libexec/bridges`` by
-``tools/stage_wheel_bridges.py`` before the wheel is built, so on a
-platform a bundle exists for, ``pip install gpuwm`` carries every declared
-artifact but the on-demand observation-stream doors (:func:`on_demand_artifacts`),
+The compiled Rust ships in ``gpuwm-native`` (:mod:`gpuwm.native_package`),
+which gpuwm pins: the artifacts below are staged into its wheel by
+``tools/stage_wheel_bridges.py`` before that wheel is built, so on a
+platform a bundle exists for, ``pip install gpuwm`` brings every declared
+artifact but the on-demand ones (:func:`on_demand_artifacts`),
 which the first door that needs them stages from the bundle by itself.  This
-command remains the route for everyone else: the ``py3-none-any`` fallback
-wheel, which pip resolves wherever no platform bundle is published,
-carries no binaries at all.  Before either existed, the only way to get
+command remains the route for everyone else: gpuwm-native's
+``py3-none-any`` wheel, which pip resolves wherever no platform bundle is
+published, carries no binaries at all.  Before either existed, the only way to get
 the GRIB decoders, the CPU preprocessing library, the fetch backbone,
 the batch renderer, the two radar front doors, the MRMS, Stage-IV,
 surface, GOES and European-composite front doors, the NetCDF decoder,
@@ -231,7 +231,7 @@ class BundledArtifact:
     bytes and names the ABI this release speaks, on top of the size and
     SHA-256 every artifact is pinned by.
 
-    ``on_demand`` says the platform wheel does not carry the artifact.  It
+    ``on_demand`` says the gpuwm-native wheel does not carry the artifact.  It
     stays in this roster, in each platform bundle and in its pins, so every
     proof of the bundle still covers it; the first door that needs it stages
     it by itself (:func:`gpuwm.bridges.fetch_on_demand`, the pinned ZIP
@@ -527,8 +527,8 @@ BUNDLED_ARTIFACTS: tuple[BundledArtifact, ...] = (
         "rw_ice_verify", "executable", bridges.RUSTWX_CRATE_RELATIVE,
         "GPUWM_ICE_VERIFY", "freezing-rain and ice observation binding",
         on_demand=True),
-    # The NCEP suite doors (experimental, opt-in; 3.0.10): gpuwm.ncep_suite.hiresw drives the first two,
-    # rw_href writes the HREF v3-style and SREF grid 212 products. Not in the platform wheel; staged on first use.
+    # The NCEP suite doors (experimental, opt-in; 3.0.10): `gpuwm hiresw` drives the first two and
+    # `gpuwm href` and `gpuwm sref` the third, which writes the HREF v3-style and SREF grid 212 products. Not in gpuwm-native; staged on first use.
     BundledArtifact(
         "rw_rrfs_upp", "executable", bridges.RUSTWX_CRATE_RELATIVE,
         "GPUWM_RW_RRFS_UPP",
@@ -536,11 +536,11 @@ BUNDLED_ARTIFACTS: tuple[BundledArtifact, ...] = (
         on_demand=True),
     BundledArtifact(
         "rw_ncep_products", "executable", bridges.RUSTWX_CRATE_RELATIVE,
-        "GPUWM_RW_NCEP_PRODUCTS", "NOAA-shaped HiresW ARW product files (python -m gpuwm.ncep_suite.hiresw)",
+        "GPUWM_RW_NCEP_PRODUCTS", "NOAA-shaped HiresW ARW product files (gpuwm hiresw)",
         on_demand=True),
     BundledArtifact(
         "rw_href", "executable", bridges.RUSTWX_CRATE_RELATIVE,
-        "GPUWM_RW_HREF", "HREF v3-style and SREF grid 212 ensemble products",
+        "GPUWM_RW_HREF", "HREF v3-style and SREF grid 212 ensemble products (gpuwm href, gpuwm sref)",
         on_demand=True),
     BundledArtifact(
         "rw_hail", "executable", bridges.RUSTWX_CRATE_RELATIVE,
@@ -1026,7 +1026,7 @@ LIBRARY_ABI: dict[str, tuple[str, int]] = {
     # Matches gpuwm.obs_regrid_bridge.OBSREGRID_ABI; a test
     # binds them.
     "obs_regrid": ("gpuwm_obsregrid_abi_version", 1),
-    "obs_score": ("gpuwm_obsscore_abi_version", 1),
+    "obs_score": ("gpuwm_obsscore_abi_version", 2),
     # Matches gpuwm.isobaric_bridge.ISOBARIC_ABI; a test binds them.
     "rw_isobaric": ("gpuwm_isobaric_abi_version", 1),
     # Matches gpuwm.core.tempo_rust.ABI_VERSION.
@@ -1034,17 +1034,17 @@ LIBRARY_ABI: dict[str, tuple[str, int]] = {
     "rw_p3": ("gpuwm_p3_abi_version", 1),
     "rw_cu99_launch": ("gpuwm_cu99_launch_abi_version", 2),
     # Matches gpuwm.obs.superob_bridge.SUPEROB_ABI; a test binds them.
-    "rw_superob": ("gpuwm_superob_abi_version", 1),
+    "rw_superob": ("gpuwm_superob_abi_version", 2),
     # Exported by crates/projected-intermediate/src/lib.rs.
     "rw_projected_intermediate": ("gpuwm_projected_intermediate_abi_version", 1),
 }
 
 
 def wheel_artifacts() -> tuple[BundledArtifact, ...]:
-    """The artifacts a platform wheel carries, in roster order.
+    """The artifacts a gpuwm-native wheel carries, in roster order.
 
-    Every declared artifact except the on-demand ones.  Staging into the
-    package, the packaged ``BUNDLE.json`` and every check of an installed
+    Every declared artifact except the on-demand ones.  Staging into that
+    package, its ``BUNDLE.json`` and every check of an installed
     or built wheel's native inventory read this, so the set is decided
     once.  The bundle and the pins are not narrowed by it: they carry
     :data:`BUNDLED_ARTIFACTS` whole.
@@ -1053,7 +1053,7 @@ def wheel_artifacts() -> tuple[BundledArtifact, ...]:
 
 
 def on_demand_artifacts() -> tuple[BundledArtifact, ...]:
-    """The artifacts the bundle carries and the platform wheel does not."""
+    """The artifacts the bundle carries and the gpuwm-native wheel does not."""
     return tuple(artifact for artifact in BUNDLED_ARTIFACTS if artifact.on_demand)
 
 
@@ -1362,7 +1362,7 @@ def local_bundle_archive(bundle: BundlePin) -> Path | None:
 
     ``GPUWM_BRIDGE_ASSET_URL_BASE`` may name a local folder (a path, or a
     ``file://`` URL) holding this release's bundle archive, or the archive
-    itself.  Breakage it closes: the tools a platform wheel fetches on
+    itself.  Breakage it closes: the tools an install fetches on
     demand (``rw_soundings`` and the other renderer launchers) are read by
     HTTP byte range from the release, so an offline site, and every site
     before the release's assets are published, wrote no column store

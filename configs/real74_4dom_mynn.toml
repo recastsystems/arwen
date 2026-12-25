@@ -1,7 +1,7 @@
 # The four-domain reference case with the MYNN 5/5 suite substituted for
 # YSU + revised-MM5.  It differs from configs/real74_4dom.toml in EXACTLY the
 # two selectors the registry template
-# `wsm6-mynn-mynn-noah-no-radiation-implemented-unverified-v1` differs from
+# `wsm6-mynn-mynn-noah-no-radiation-v1` differs from
 # `wsm6-ysu-mm5-noah-no-radiation-v1` by -- bl_pbl_physics 1 -> 5 and
 # sf_sfclay_physics 91 -> 5 -- plus the forecast length, so a side-by-side
 # run isolates the PBL / surface-layer change from the microphysics,

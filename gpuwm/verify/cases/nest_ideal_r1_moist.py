@@ -14,13 +14,13 @@ from pathlib import Path
 import argparse
 import tomllib
 
+from gpuwm import own_folders
 from gpuwm.config import RunConfig
 from gpuwm.experiment import (DomainConfig, ExperimentConfig,
                               ProjectionConfig, VerticalConfig)
 
 
-DEFAULT_CONFIG = (Path(__file__).resolve().parents[3]
-                  / "configs" / "scaffolds" / "wk82_identity_r1.toml")
+DEFAULT_CONFIG = own_folders.path("configs/scaffolds/wk82_identity_r1.toml")
 
 GATE_METRIC = "identity_nest_r1_moist_wk82"
 

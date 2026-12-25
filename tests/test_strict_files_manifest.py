@@ -153,7 +153,7 @@ def judge():
 
 
 def test_the_judge_refuses_a_strict_host_whose_processes_were_not_strict(judge):
-    start = "start 2026-12-18T00:00:00Z host node-4 revision " + "e" * 40 + "\n"
+    start = "start 2026-12-18T00:00:00Z host test-host revision " + "e" * 40 + "\n"
     strict = start + "leg strict manifest tools/battery/strict_files.txt marker not slow and not network\n"
     default = start + "leg default manifest tools/battery/gpu_shard_files.txt marker gpu and not slow and not network\n"
     assert judge.leg_problem(strict + judge.STRICT_PROBE + "\n", "strict") is None

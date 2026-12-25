@@ -43,7 +43,19 @@ SCHEMA = "gpuwm-kernel-pack-sources-v1"
 #: The process settings a source is composed under.  ``door`` is a forecast started by ``gpuwm go`` or ``gpuwm run``.
 MODES = {
     "door": {"GPUWM_WRF_EXACT": "0", "GPUWM_NUMERICS": "fast", "GPUWM_FAST_DEFAULTS": "1"},
+    # the same door once a forecast has taken ArWen+ (gpuwm.core.arwen_plus.on): the units with its fused bodies
+    "door-plus": {"GPUWM_WRF_EXACT": "0", "GPUWM_NUMERICS": "fast", "GPUWM_FAST_DEFAULTS": "1", "ARWEN_PLUS": "1",
+                  "GPUWM_FWD_SPEED_ALL": "1"},
+    # the same door with GPUWM_BINARY32=0: every other fast part on, the kernels in their binary64 words
+    "door-binary64": {"GPUWM_WRF_EXACT": "0", "GPUWM_NUMERICS": "fast", "GPUWM_FAST_DEFAULTS": "1", "GPUWM_BINARY32": "0"},
     "fast": {"GPUWM_WRF_EXACT": "0", "GPUWM_NUMERICS": "fast"},
+    # the forward units of a run with an attached adjoint, which leaves out Noah's freezing-rain limit (gpuwm.core.noah_rain.applies)
+    # and its other fixes of the same lines (gpuwm.core.noah_precip_heat, noah_ice_snow)
+    "adjoint": {"GPUWM_WRF_EXACT": "0", "GPUWM_NUMERICS": "fast", "GPUWM_NOAH_RAIN_LIMIT": "0", "GPUWM_NOAH_PRECIP_HEAT": "0",
+                "GPUWM_NOAH_ICE_SNOW": "0"},
+    # a plain door with a window attached (gpuwm.ad.torch.check): binary64 words and WRF's own saturation fits
+    "door-adjoint": {"GPUWM_WRF_EXACT": "0", "GPUWM_NUMERICS": "fast", "GPUWM_FAST_DEFAULTS": "1", "GPUWM_BINARY32": "0",
+                     "GPUWM_COLD_SATURATION": "0"},
     "strict": {"GPUWM_WRF_EXACT": "1", "GPUWM_NUMERICS": "strict", "GPUWM_WRF_GLIBC": "2.39"},
     "strict-2.43": {"GPUWM_WRF_EXACT": "1", "GPUWM_NUMERICS": "strict", "GPUWM_WRF_GLIBC": "2.43"},
 }
@@ -59,8 +71,9 @@ def digest(text) -> str:
 class _Request(BaseException):
     """Carries the source out of a loader at the moment it asks the compiler."""
 
-    def __init__(self, source):
+    def __init__(self, source, options=()):
         self.source = source.decode("utf-8") if isinstance(source, bytes) else source
+        self.options = tuple(options or ())
 
 
 def _record_compiler_requests():
@@ -84,10 +97,10 @@ def _record_compiler_requests():
             return False
 
     def raw_module(code=None, *_args, **keywords):
-        raise _Request(code if code is not None else keywords.get("code"))
+        raise _Request(code if code is not None else keywords.get("code"), keywords.get("options", ()))
 
-    def compile_source(source, *_args, **_keywords):
-        raise _Request(source)
+    def compile_source(source, options=(), *_args, **_keywords):
+        raise _Request(source, options if isinstance(options, (tuple, list)) else ())
 
     cupy.cuda.Device, cupy.cuda.runtime.getDevice = Device, lambda: 0
     cupy.RawModule, cupy.RawKernel = raw_module, raw_module
@@ -179,7 +192,14 @@ def _factory(module, function, *arguments):
         target = target.__wrapped__
     KernelText.built = None
     result = target(*(tuple(item) if isinstance(item, list) else item for item in arguments))
-    return KernelText.built or result
+    # A factory that keeps its kernel builds none the second time: the text of its first call is the answer.
+    key = json.dumps([module, function, *arguments])
+    if KernelText.built:
+        _BUILT[key] = KernelText.built
+    return _BUILT.get(key, result)
+
+
+_BUILT: dict = {}
 
 
 _CHECK_UNITS: dict = {}
@@ -212,6 +232,24 @@ def _literal_kernel(file, name):
     raise KeyError(f"{file} writes out no elementwise kernel {name}")
 
 
+def _spec(module, name):
+    """The elementwise kernel an ``_Elementwise`` of ``module`` makes at its first call (gpuwm.core.pbl_budget)."""
+    return ElementwiseText(*getattr(importlib.import_module("gpuwm." + module), name)._spec)
+
+
+def _adjoint_units(nz, held):
+    import types
+    from gpuwm.ad.regional import warm
+    return dict(warm.units(types.SimpleNamespace(nz=nz), tuple(held)))
+
+
+def _adjoint(precision, nz, held, name):
+    """The derivative unit ``name`` of the regional adjoint (gpuwm.ad.regional.warm.units) in ``precision``."""
+    from gpuwm.ad.regional.precision import use
+    with use(precision):
+        return _adjoint_units(nz, held)[name]()
+
+
 #: name in the ledger -> the loader or assembler it runs.  ``call`` is for a factory or assembler of its own module,
 #: ``composed`` for a unit tools/cuda_rounding_check.py assembles as its launcher does.
 COMPOSERS = {
@@ -228,8 +266,14 @@ COMPOSERS = {
     "noahmp": lambda unit, preamble: _core("noahmp_kernel_sources").translation_unit_source(unit, preamble=preamble),
     "call": _factory,
     "composed": lambda key: _rounding_check()["composed"][key],
+    "adjoint": _adjoint,
     "literal": _literal,
     "literal_kernel": _literal_kernel,
+    "spec": _spec,
+    "fast": lambda unit, defines: _core("physics_fast").unit_source(unit, _pairs(defines)),
+    # a source a module holds as text, and a unit's file as it stands (the ensemble's product kernels read both)
+    "constant": lambda module, name: getattr(importlib.import_module("gpuwm." + module), name),
+    "file": lambda unit: (_core("kernels")._KDIR / f"{unit}.cu").read_text(encoding="utf-8"),
 }
 
 
@@ -246,17 +290,31 @@ def compose(call):
 
 def _compose(call):
     """The source text ``call`` hands NVRTC; for a CuPy kernel object, its name and our code (:class:`KernelText`)."""
+    return _as_compiled(*_written(call))
+
+
+def _as_compiled(source, options=()):
+    """``source`` as this mode's process compiles it: its binary32 form where that is on (:mod:`gpuwm.fp32`), which every
+    compile route of the engine takes last, after the loader has composed the unit.  ``options`` None: a CuPy kernel's
+    code of ours, which is not a whole text."""
+    from gpuwm.fp32 import source_for
+    return source if options is None else source_for(source, options)
+
+
+def _written(call) -> tuple:
+    """``(source, options)`` as the loader or assembler of ``call`` composes it."""
     composer, *arguments = call
     try:
         result = COMPOSERS[composer](*arguments)
     except _Request as request:
-        return request.source
+        return request.source, request.options
     if isinstance(result, tuple):
         result = result[0]
-    result = getattr(result, "text", result)
+    if isinstance(result, KernelText):
+        return result.text, None
     if not isinstance(result, str):
         raise TypeError(f"{composer} gave {type(result).__name__}, not a source")
-    return result
+    return result, ()
 
 
 def evaluate(calls) -> list:
@@ -440,7 +498,9 @@ def prune(stale, whole=()) -> dict:
 
 #: (nz, ny, nx) of the domains the packs' images were specialised to: recorded first runs, examples and start columns.
 GRIDS = ((49, 160, 200), (49, 380, 518), (49, 150, 150), (49, 16, 16), (49, 48, 60), (49, 64, 64), (49, 316, 424),
-         (34, 60, 73), (34, 16, 16), (20, 24, 24), (28, 61, 74), (50, 151, 151), (50, 150, 150), (39, 48, 48))
+         (49, 128, 160), (49, 112, 140),
+         (49, 168, 210), (35, 32, 32), (34, 60, 73), (34, 16, 16), (20, 24, 24), (28, 61, 74), (50, 151, 151), (50, 150, 150), (39, 48, 48),
+         (49, 256, 320), (49, 176, 208))     # a domain split into tiles of 160 x 128, and one tile with its halo
 
 
 def candidates():
@@ -464,11 +524,12 @@ def candidates():
             yield ["diffusion", unit, defines]
 
     one = lambda *names: tuple((name, 1) for name in names)
-    advection = [(), *(((("GPUWM_HORDER", order),)) for order in (2, 3, 4, 6)), one("GPUWM_WENO_MOM"), one("GPUWM_NO_HADV"),
+    advection = [(), *(((("GPUWM_HORDER", order),)) for order in (2, 3, 4, 6)), one("GPUWM_WENO_MOM"), one("GPUWM_WENO_SCALAR"),
+                 one("GPUWM_NO_HADV"),
                  one("GPUWM_NO_HADV", "GPUWM_THETA_OFFSET"), one("GPUWM_ADVECTION_RECIPROCAL"),
                  tuple(_core("advection").TIME_REVERSED_TIER)]
     mynn = [()]
-    for name in ("MYNN_GSD41", "MYNN_FAST_MATH", "MYNN_BOULAC_DOWN_SIGN", "MYNN_COLUMN_MASS", "MYNN_FILL_HEAT_ONCE"):
+    for name in ("MYNN_GSD41", "MYNN_FAST_MATH", "ARWEN_PLUS_MYNN", "MYNN_BOULAC_DOWN_SIGN", "MYNN_COLUMN_MASS", "MYNN_FILL_HEAT_ONCE"):
         mynn += [held + one(name) for held in mynn]
     bases = {"advection": [a + b for a in advection for b in (advection if a else [()]) if a != b or not a],
              "acoustic": [(), (("WPHI_MAX_LEV", 256),), (("WPHI_MAX_LEV", 512),)],
@@ -506,8 +567,25 @@ def candidates():
             for extra in ((), surface, one("WDM_HAIL"), one("WDM_HAIL", "WDM7_POSITIVE_RAIN_TRANSPORT")):
                 yield from tier(unit, ((name, count),) + extra)
     yield from tier("sfclay", one("SFCLAY_DX2D"))
+    from gpuwm.ingest.vert import WRF_VERT_INTERP_LEVEL_TIERS
+    for count in WRF_VERT_INTERP_LEVEL_TIERS:
+        yield from tier("vert_interp", (("WRF_VI_MAX_LEVELS", int(count)), ("WRF_VI_GROUND_FLOOR", 1)))
+    yield from tier("noah", (("NOAH_WRF_SCALAR_RCT", 0),))
+    for count in sorted({_core("ieva").level_tier(nz) for nz, _, _ in GRIDS}):
+        yield from tier("ieva", (("IEVA_KMAX", count),))
+    for count in sorted({*levels, 62, 63}):     # 49 levels under a top of 50 hPa: RRTMGP adds its own above them
+        yield from tier("rrtmgp_rte", (("RRTMGP_MAX_LAYERS", count),))
+        yield ["fast", "rrtmgp_rte", [["RRTMGP_MAX_LAYERS", count], ["RRTMGP_FAST_MATH", 1]]]
+    yield ["fast", "rrtmgp_mcica", [["RRTMGP_FAST_MATH", 1]]]
+    for deep, surface in itertools.product((*levels, None), (False, True)):
+        yield ["fast", "wsm6", [*([["WSM6_KMAX", deep]] if deep else []), ["WSM6_FAST_F32", 1], ["WSM6_MIN_BLOCKS", 5],
+                                *([["WSM6_PLM_SURFACE", 1]] if surface else [])]]
+    yield from tier("nssl2_nucond", one("NSSL2_GRAUPEL_INTERCEPT"))
+    for trigger, closed in itertools.product((1, 2, 3), (False, True)):
+        yield ["call", "core.kf", "_kf_module", 0, trigger, None, closed]
     for unit in ("mskf", "mskf_aerosol_replay"):
-        for defines in ([], [["GPUWM_MSKF_NO_AEROSOL", 1]]):
+        for defines in ([], [["GPUWM_MSKF_NO_AEROSOL", 1]], [["KF_CLOSED_HEAT", 1]],
+                        [["GPUWM_MSKF_NO_AEROSOL", 1], ["KF_CLOSED_HEAT", 1]]):
             yield ["no_ftz", unit, defines]
     for flags in itertools.product((True, False), repeat=3):
         yield ["joined_acoustic", *flags]
@@ -516,6 +594,7 @@ def candidates():
     for path in sorted(kernels._KDIR.glob("thompson_aerosol_*.cu")):
         yield ["thompson_aerosol_f32", path.stem]
         yield from tier(path.stem, one("THOMPSON_AA_WRF39"))
+        yield from tier(path.stem, one("THOMPSON_AA_WRF39", "THOMPSON_AA_GRAPH_STEP"))
     units = _rounding_check()
     for key in units["composed"]:
         yield ["composed", key]
@@ -531,12 +610,36 @@ def candidates():
         yield ["call", "core.udm", "module_source", count]
     for unit in ("UNIT", "F32_UNIT"):
         yield ["call", "core.thompson_fast_pow", "unit_source", getattr(_core("thompson_fast_pow"), unit)]
+    yield ["call", "core.gfl_873b414", "cuda_source", True]
+    yield ["call", "table_kernels", "source"]
     for module, function in (("core.gfl_873b414", "cuda_source"), ("core.p3_device", "p3_module"),
                              ("core.p3_device", "p3_source"), ("core.p3_device", "p3_reflectivity_source"),
                              ("core.rrtmg_lw", "_gpu_source"), ("core.rrtmg_lw", "_gpu_module"),
                              ("core.cumulus_clock", "_advance_kernel"), ("core.cumulus_clock", "_clear_kernel"),
-                             ("core.ishmael", "module")):
+                             ("core.ishmael", "module"), ("core.arwen_plus_rk3_slow", "_module"),
+                             ("core.arwen_plus_mixing", "_diff6_module"),
+                             ("core.arwen_plus_acoustic", "acoustic_source"), ("ensemble.severe", "source"),
+                             ("ensemble.gust", "source")):
         yield ["call", module, function]
+    for flag in (False, True):
+        yield ["call", "core.arwen_plus_mixing", "_smag_module", flag]
+    yield ["call", "core.arwen_plus_advection", "_kernels", 0]
+    yield ["call", "core.arwen_plus_acoustic", "get_sumflux_kernel", "copy_sumflux_vec4"]
+    yield ["call", "core.arwen_plus_acoustic", "get_hail_f32_kernel", "nwp_hail"]
+    yield ["call", "core.hail_fast", "_kernel", "hailcast_active"]
+    for count in _core("rrtmg_lw").LEGACY_LONGWAVE_LAYER_TIERS:
+        yield ["call", "core.rrtmg_lw", "_gpu_module_fast", count]
+    yield ["call", "core.noahmp_slab_libm", "_module"]
+    for held in ([], ["pbl_top", "cloud_top_mixing"], ["pbl_top", "cloud_top_mixing", "limiters"]):
+        for precision, name in itertools.product(("f32", "f64"), _adjoint_units(35, held)):
+            yield ["adjoint", precision, 35, held, name]
+    for path in sorted((ROOT / "gpuwm" / "ensemble").glob("*.py")):
+        for name in sorted(set(re.findall(r"RawModule\(code=([A-Z_]+)\b", path.read_text(encoding="utf-8")))):
+            yield ["constant", f"ensemble.{path.stem}", name]
+    for unit in ("ice_accretion", "precip_type"):
+        yield ["file", unit]
+    for kind in ("ad", "tl"):
+        yield ["call", "ad.regional.families.lbc_outflow.handlers", "_module", kind]
     strict = importlib.import_module("gpuwm.numerics").is_strict()
     for module, function, arguments in (("hydro.troute_mc", "_module", (0, strict)),
                                         ("hydro.routed_init", "replay_source", (strict,)),
@@ -551,16 +654,44 @@ def candidates():
             yield ["call", "core.ruc_gpu", "_validation_scan_kernel", count]
 
 
+_ASKED: dict = {}
+
+
+def _asked(call, texts) -> bool:
+    """Whether some recorded text carries every define of ``call``: a tier no recording asked for is not composed (the
+    MYNN tiers times the column counts are some 40,000 texts, each a fifth of a second in binary32)."""
+    defines = [item for argument in call[1:] if isinstance(argument, (list, tuple)) for item in argument
+               if isinstance(item, (list, tuple)) and len(item) == 2]
+    holders = None
+    for name, value in defines:
+        line = f"#define {name} {value}\n"
+        if line not in _ASKED:
+            _ASKED[line] = {index for index, text in enumerate(texts) if line in text}
+        holders = _ASKED[line] if holders is None else holders & _ASKED[line]
+    return holders is None or bool(holders)
+
+
 def search(targets) -> dict:
     """``{source digest: call}`` for the ``targets`` this process's mode composes, and what each elementwise kernel is."""
     _record_compiler_requests()
     _load_everything()
-    found, wanted = {}, set(targets["sources"])
-    for call in candidates():
+    found, wanted, tried = {}, set(targets["sources"]), set()
+    whole, own = bool(targets.get("whole")), targets.get("own", ())
+    for place, call in enumerate(itertools.chain(own, targets.get("known", ()), candidates())):
         if not wanted - set(found):
             break
+        # The calls the ledger holds for this mode are tried whatever was recorded. Breakage: MSKF without aerosol stands
+        # in a pack of its own that no recording asks for, so ``--write`` left its proof out, and the next ``--prune``
+        # would have dropped its rows from the wheel.
+        if place >= len(own) and not whole and not _asked(call, targets["texts"].values()):
+            continue
         try:
-            source = digest(_compose(call))
+            written, options = _written(call)
+            given = digest(written)
+            if given in tried:      # several loaders hand over one text
+                continue
+            tried.add(given)
+            source = digest(_as_compiled(written, options))
         except Exception:  # noqa: BLE001 - not a variant this unit has
             continue
         if source in wanted:
@@ -578,9 +709,12 @@ def elementwise_kernels():
     """``(call, KernelText)`` of the elementwise and reduction kernels a forecast builds."""
     choices = lambda count: [list(flags) for flags in itertools.product((False, True), repeat=count)]
     factories = {("core.dycore", "_omega_column_kernel"): choices(1), ("core.dycore", "_couple_momentum_kernel"): choices(2),
+                 ("core.dycore", "_couple_momentum_faces_kernel"): list(itertools.product((False, True), "xy", (False, True))),
+                 ("core.physics", "_phy_prep_heights_kernel"): choices(1),
+                 ("core.physics", "_phy_prep_destagger_uv_kernel"): [[]],
                  ("core.moist", "_update_scalar_kernel"): choices(4), ("core.moist", "_pd_fold_kernel"): [[1], [2], [3]],
                  ("core.microphysics", "_mp_zero_out_kernel"): [["floor_zero"], ["floor_zero_wrf"], ["zero_below"]],
-                 ("core.physics", "_phy_prep_mass_kernel"): [[["qv", "qc", "qr", "qi", "qs", "qg"]]],
+                 ("core.physics", "_phy_prep_mass_kernel"): [[["qv", "qc", "qr", "qi", "qs", "qg", "qh"][:count]] for count in (1, 3, 5, 6, 7)],
                  ("core.physics", "_phy_prep_column_kernel"): [[]], ("core.mynn_pbl_gpu", "_nonpositive"): [[]],
                  ("core.mynn_pbl_gpu", "_nonfinite"): [[]], ("core.mynn_pbl_gpu", "_nonzero"): [[]]}
     for (module, function), arguments in factories.items():
@@ -588,6 +722,10 @@ def elementwise_kernels():
             kernel = _factory(module, function, *given)
             if isinstance(kernel, KernelText):
                 yield ["call", module, function, *given], kernel
+    budget = _core("pbl_budget")
+    for name, value in vars(budget).items():
+        if isinstance(value, budget._Elementwise):
+            yield ["spec", "core.pbl_budget", name], _spec("core.pbl_budget", name)
     for site in _rounding_check()["sites"]:
         if site.get("elementwise"):
             name = site["elementwise"]["name"]
@@ -609,7 +747,7 @@ def recorded_texts(recordings, wanted) -> dict:
     return texts
 
 
-def write_ledger(recordings):
+def write_ledger(recordings, whole=False):
     from concurrent.futures import ThreadPoolExecutor
     held, sources = {path: read_rows(path)[1] for path in shipped_packs()}, {}
     for path, rows in held.items():
@@ -617,10 +755,15 @@ def write_ledger(recordings):
             sources.setdefault(row["source_sha256"], path.name)
     own = cupy_own([row for rows in held.values() for row in rows], image_holders(held))
     wanted = set(sources) - own
+    ledger = list(json.loads(LEDGER.read_text(encoding="utf-8"))["sources"].values())
+    known = [proof["call"] for proof in ledger]
+
+    def ask(mode):
+        return in_mode(mode, "--search", {"sources": sorted(wanted), "texts": texts, "known": known, "whole": whole,
+                                          "own": [proof["call"] for proof in ledger if proof["mode"] == mode]})
     texts, proofs = recorded_texts(recordings, wanted), {}
     with ThreadPoolExecutor(len(MODES)) as pool:
-        for mode, found in zip(MODES, pool.map(lambda mode: in_mode(mode, "--search", {"sources": sorted(wanted),
-                                                                                      "texts": texts}), MODES)):
+        for mode, found in zip(MODES, pool.map(ask, MODES)):
             for source, proof in found.items():
                 proofs.setdefault(source, {"mode": mode, **proof})
     save_ledger(proofs)
@@ -637,6 +780,8 @@ def main(argv=None) -> int:
                                   "prune": "rewrite the shipped packs, and the ledger, without the stale rows",
                                   "write": "find each shipped source's call and write the ledger"}[name])
     parser.add_argument("--recordings", nargs="*", default=[], help="GPUWM_AOT_RECORD catalogs (with --write)")
+    parser.add_argument("--whole", action="store_true",
+                        help="--write also tries the define tiers no recording asked for (for a source with no recording)")
     parser.add_argument("--pack", type=Path, nargs="*", default=[],
                         help="the release's whole first-run packs: --prune takes the same sources out of them, and both "
                              "look for rows whose image no pack loaded beside them holds")
@@ -647,7 +792,7 @@ def main(argv=None) -> int:
         return 0
     sys.path.insert(0, str(ROOT))
     if args.write:
-        print(json.dumps(write_ledger(args.recordings), indent=1))
+        print(json.dumps(write_ledger(args.recordings, args.whole), indent=1))
         return 0
     stale, changed = stale_rows()
     print("\n".join([*changed, *describe(stale)]) or "every shipped kernel row is composed by this tree")

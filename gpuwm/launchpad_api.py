@@ -47,7 +47,7 @@ def inspect_text(text, path=None):
 
 def catalog():
     from gpuwm.source_adapters import source_adapters
-    from gpuwm.domain_wizard import DEFAULT_WIZARD_SOURCE, source_has_fetch_front_door
+    from gpuwm.domain_wizard import DEFAULT_WIZARD_FALLBACK_SOURCE, source_has_fetch_front_door
     from gpuwm.physics_menu import shipped_profiles, profile_facts, default_profile_for
     from gpuwm.physics_registry import physics_registry
     from gpuwm.experiment import _DOMAIN_KEYS
@@ -59,7 +59,8 @@ def catalog():
     profiles = [profile_facts(p) for p in shipped_profiles()]
     components = physics_registry().get("components", {})
     return {"sources": sources, "profiles": profiles, "components": components, "domain_keys": sorted(_DOMAIN_KEYS),
-            "default_source": DEFAULT_WIZARD_SOURCE,
+            # The page offers today's cycle, which ERA5 does not hold.
+            "default_source": DEFAULT_WIZARD_FALLBACK_SOURCE,
             "cycle": datetime.now(timezone.utc).replace(hour=(datetime.now(timezone.utc).hour // 6)*6,
                          minute=0, second=0, microsecond=0).strftime("%Y-%m-%dT%H"),
             "version": "2.7", "engine": "ArWen native WPS / Rust preprocessing"}

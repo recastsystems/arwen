@@ -59,7 +59,8 @@ def test_incomplete_or_wrong_public_inventory_refuses(document):
 
 
 PACKET_FILES = ("gpuwm-9.0.whl", "gpuwm_data-9.0.whl", "gpuwm_kernels-9.0-py3-none-any.whl",
-                "gpuwm_kernels-9.0.tar.gz", "gpuwm_kernels_startup-9.0-py3-none-any.whl", "gpuwm_kernels_startup-9.0.tar.gz")
+                "gpuwm_kernels-9.0.tar.gz", "gpuwm_kernels_startup-9.0-py3-none-any.whl", "gpuwm_kernels_startup-9.0.tar.gz",
+                "gpuwm_native-9.0-py3-none-any.whl", "gpuwm_native-9.0-py3-none-win_amd64.whl")
 
 
 def sealed(tmp_path, names=PACKET_FILES):
@@ -76,6 +77,7 @@ def new_projects(recorded):
     # The 2.9.12 shape: the kernel companions are not on PyPI yet, so their inventory is the 404's empty one.
     recorded["gpuwm-kernels"] = capacity.empty_project("gpuwm-kernels")
     recorded["gpuwm-kernels-startup"] = capacity.empty_project("gpuwm-kernels-startup")
+    recorded["gpuwm-native"] = capacity.empty_project("gpuwm-native")
     return recorded
 
 
@@ -139,12 +141,13 @@ def test_headroom_prices_the_next_release_by_the_newest_and_warns_a_cycle_ahead(
 def test_kernel_companion_packet_files_map_to_their_projects_and_a_404_project_is_empty(tmp_path, recorded):
     # 2.9.12 R14: "unexpected PyPI packet filename gpuwm_kernels-2.9.12-py3-none-any.whl" refused the sealed packet
     # because only gpuwm and gpuwm-data were known. The distribution name decides the project.
-    assert capacity.PROJECTS == ("gpuwm", "gpuwm-data", "gpuwm-kernels", "gpuwm-kernels-startup")
+    assert capacity.PROJECTS == ("gpuwm", "gpuwm-native", "gpuwm-data", "gpuwm-kernels", "gpuwm-kernels-startup")
     assert capacity.packet_project("gpuwm_kernels-2.9.12-py3-none-any.whl") == "gpuwm-kernels"
     assert capacity.packet_project("gpuwm_kernels-2.9.12.tar.gz") == "gpuwm-kernels"
     assert capacity.packet_project("gpuwm_kernels_startup-2.9.12-py3-none-any.whl") == "gpuwm-kernels-startup"
     assert capacity.packet_project("gpuwm_kernels_startup-2.9.12.tar.gz") == "gpuwm-kernels-startup"
     assert capacity.packet_project("gpuwm-2.9.12-py3-none-win_amd64.whl") == "gpuwm"
+    assert capacity.packet_project("gpuwm_native-3.0.20-py3-none-win_amd64.whl") == "gpuwm-native"
     assert capacity.packet_project("gpuwm_data-2.9.12.tar.gz") == "gpuwm-data"
     for name in ("gpuwm_bridges-2.9.12.zip", "other-1.0.whl", "sub/gpuwm-1.0.whl", "gpuwm"):
         with pytest.raises(capacity.CapacityError, match="unexpected PyPI packet filename"):
@@ -155,7 +158,8 @@ def test_kernel_companion_packet_files_map_to_their_projects_and_a_404_project_i
     assert {project: [r["filename"] for r in rows] for project, rows in plan.items()} == {
         "gpuwm": ["gpuwm-9.0.whl"], "gpuwm-data": ["gpuwm_data-9.0.whl"],
         "gpuwm-kernels": ["gpuwm_kernels-9.0-py3-none-any.whl", "gpuwm_kernels-9.0.tar.gz"],
-        "gpuwm-kernels-startup": ["gpuwm_kernels_startup-9.0-py3-none-any.whl", "gpuwm_kernels_startup-9.0.tar.gz"]}
+        "gpuwm-kernels-startup": ["gpuwm_kernels_startup-9.0-py3-none-any.whl", "gpuwm_kernels_startup-9.0.tar.gz"],
+        "gpuwm-native": ["gpuwm_native-9.0-py3-none-any.whl", "gpuwm_native-9.0-py3-none-win_amd64.whl"]}
 
     # A project PyPI does not have yet (HTTP 404) is an empty inventory, not an unreadable one.
     empty = capacity.empty_project("gpuwm-kernels")
@@ -193,7 +197,7 @@ def test_fetch_treats_404_as_empty_and_other_http_errors_refuse(monkeypatch):
 
 def test_packet_missing_a_project_refuses_and_names_it(tmp_path):
     sealed(tmp_path, ("gpuwm-9.0.whl", "gpuwm_data-9.0.whl"))
-    with pytest.raises(capacity.CapacityError, match="missing gpuwm-kernels, gpuwm-kernels-startup"):
+    with pytest.raises(capacity.CapacityError, match="missing gpuwm-native, gpuwm-kernels, gpuwm-kernels-startup"):
         capacity.packet_plan(tmp_path)
     with pytest.raises(capacity.CapacityError, match="unknown project gpuwm-bridges"):
         capacity.check_plan({"gpuwm-bridges": []}, fetch=lambda p: pytest.fail("network was attempted"),

@@ -50,6 +50,7 @@ from typing import Any, Iterable
 
 from .files import utc_now as _utc
 from .files import NAME_RE, long_path
+from .cards import card_of
 
 CONFIG_ENV = "GPUWM_MACHINES_FILE"
 LOCAL = "this-computer"
@@ -62,7 +63,6 @@ DEFAULT_WORKSPACE = "~/gpuwm-machine"
 AGENT_SOURCE = Path(__file__).resolve().parent.parent / "machine_agent.py"
 HOST_RE = re.compile(r"^[A-Za-z0-9_][A-Za-z0-9_.@:\[\]-]{0,254}$")
 ENV_KEY_RE = re.compile(r"^[A-Z_][A-Z0-9_]{0,63}$")
-CARDS = ("12gb", "16gb", "24gb", "32gb")
 PROBE_CACHE_S = 5.0
 CALL_TIMEOUT_S = 90.0
 FOLLOW_TICK_S = 5.0
@@ -101,6 +101,17 @@ def local_version() -> str:
         return str(__version__)
     except Exception:  # noqa: BLE001
         return "unknown"
+
+
+def local_data_version() -> str:
+    """The gpuwm-data version this gpuwm pins: the data keeps its version while its files stay the same."""
+
+    try:
+        from gpuwm import data_assets
+
+        return data_assets._required_companion_version()
+    except Exception:  # noqa: BLE001
+        return local_version()
 
 
 # ------------------------------------------------------------------ the table
@@ -562,11 +573,9 @@ class Registry:
 
 
 def card_class(total_mib: int | None) -> str | None:
-    if not total_mib:
-        return None
-    gib = total_mib / 1024
-    fitting = [c for c in CARDS if int(c[:-2]) <= gib + 0.6]
-    return fitting[-1] if fitting else CARDS[0]
+    """The card size a plan for this machine is sized for: the card's own (:func:`gpuwm.gui.cards.card_of`)."""
+
+    return card_of(total_mib / 1024) if total_mib else None
 
 
 def check(machine: Machine) -> dict[str, Any]:
@@ -702,24 +711,31 @@ def wheel_name(path: str) -> str:
     return re.split(r"[\\/]", str(path))[-1]
 
 
-def find_wheels(folder: Iterable[str], version: str) -> list[str]:
-    """The gpuwm Linux wheel and its gpuwm-data companion of exactly ``version``.
+def find_wheels(folder: Iterable[str], version: str, data_version: str | None = None) -> list[str]:
+    """The gpuwm wheel of exactly ``version``, its Linux programs and the gpuwm-data wheel it pins.
+
+    ``data_version`` is that pin, ``version`` itself when it is not given.
 
     Names are matched on each path's file name; the full paths come back,
     since those are what the copy reads.
     """
 
     names = list(folder)
-    main = [n for n in names if re.match(rf"^gpuwm-{re.escape(version)}-.*linux.*x86_64\.whl$", wheel_name(n))]
-    data = [n for n in names if re.match(rf"^gpuwm_data-{re.escape(version)}-py3-none-any\.whl$", wheel_name(n))]
+    data_version = data_version or version
+    main = [n for n in names if re.match(rf"^gpuwm-{re.escape(version)}-py3-none-any\.whl$", wheel_name(n))]
+    native = [n for n in names if re.match(rf"^gpuwm_native-{re.escape(version)}-.*linux.*x86_64\.whl$", wheel_name(n))]
+    data = [n for n in names if re.match(rf"^gpuwm_data-{re.escape(data_version)}-py3-none-any\.whl$", wheel_name(n))]
     if not main:
-        raise MachineError(f"No gpuwm {version} Linux wheel is in that folder.",
-                           f"Build or download gpuwm-{version} for Linux; the versions must match, or a "
+        raise MachineError(f"No gpuwm {version} wheel is in that folder.",
+                           f"Build or download gpuwm-{version}; the versions must match, or a "
                            "plan made here would be read by different code there.")
+    if not native:
+        raise MachineError(f"No gpuwm_native {version} Linux wheel is in that folder.",
+                           f"It holds the programs gpuwm {version} runs on Linux, and it ships beside the gpuwm wheel.")
     if not data:
-        raise MachineError(f"No gpuwm_data {version} wheel is in that folder.",
-                           "It ships beside the gpuwm wheel; the engine refuses a mismatched pair.")
-    return [max(main, key=wheel_name), max(data, key=wheel_name)]
+        raise MachineError(f"No gpuwm_data {data_version} wheel is in that folder.",
+                           f"gpuwm {version} needs exactly that version; it ships beside the gpuwm wheel.")
+    return [max(main, key=wheel_name), max(native, key=wheel_name), max(data, key=wheel_name)]
 
 
 def install(registry: Registry, name: str, *, wheelhouse: str, from_machine: str | None = None,
@@ -745,7 +761,7 @@ def install(registry: Registry, name: str, *, wheelhouse: str, from_machine: str
             raise ssh_failure(source, done.stderr, done.returncode)
         # One path per line: a folder whose name has a space is one path, not two.
         listing = [line for line in done.stdout.decode("utf-8", "replace").splitlines() if line.strip()]
-    wheels = find_wheels(listing, version)
+    wheels = find_wheels(listing, version, local_data_version())
     dest = f"{machine.workspace.rstrip('/')}/install/wheels"
     if source.name == machine.name:
         remote_wheels = list(wheels)
@@ -756,7 +772,7 @@ def install(registry: Registry, name: str, *, wheelhouse: str, from_machine: str
             "from": source.name}
     if dry:
         return {"ok": True, "dry_run": True, **plan,
-                "message": "Nothing ran. This copies the two wheels and installs them into the machine's own venv."}
+                "message": "Nothing ran. This copies the three wheels and installs them into the machine's own venv."}
     began = time.monotonic()
     moved = 0
     if source.name != machine.name:
@@ -1076,4 +1092,4 @@ def extract(stream: Any, dest: Path) -> int:
 
 __all__ = ["CONFIG_ENV", "LOCAL", "MACHINE", "Machine", "MachineError", "RENDER", "Registry",
            "card_class", "check", "check_row", "config_path", "extract", "find_wheels", "install",
-           "load_rows", "local_version", "not_ready", "relay", "require_ready", "save_rows", "wheel_name"]
+           "load_rows", "local_data_version", "local_version", "not_ready", "relay", "require_ready", "save_rows", "wheel_name"]

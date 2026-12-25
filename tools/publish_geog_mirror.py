@@ -9,7 +9,9 @@ covers both hosts.  A row that does not list ``hf`` carries the reason
 (``licence_hold`` or ``mirror_hold``).  With ``--mesh-table`` it also
 republishes the MPAS-Atmosphere mesh archives pinned in gpuwm-hex's
 ``global-runs.v1.json`` (under ``mpas_meshes/``), which `gpuwm-hex global`
-reads from the mirror when NCAR cannot serve them.
+reads from the mirror when NCAR cannot serve them, and the ready terrain
+files that table pins on the mirror (under ``mpas_static/``: a mesh's
+finished MPAS static file, so a first global run need not build it).
 
 A pinned archive with no row here is exactly how the mirror lagged the pin
 table by a full archive for nine days in 2026-08; ``prepare`` refuses the
@@ -82,6 +84,12 @@ TABLE_FILES = tuple(pin for pin in mirror_pins()
 MANIFEST_NAME = "MANIFEST.sha256"
 README_NAME = "README.md"
 MESH_DIR = "mpas_meshes"
+STATIC_DIR = "mpas_static"
+#: The datasets a ready terrain file is made of (rw_mpas_static --native-init --native-gwd-static), as rows of
+#: _PROVENANCE.  None of them is held off the mirror: soil texture is SoilGrids250m's (CC BY 4.0), not the FAO-UNESCO
+#: or BNU tiles', and the deep-soil temperature is ERA5's, not ISLSCP-I's.
+STATIC_SOURCES = ("topo_gmted2010_30s", "modis_landuse_20class_30s", "landuse_30s", "soilgrids", "soiltemp_era5_1deg",
+                  "greenfrac_fpar_modis", "albedo_modis", "maxsnowalb_modis")
 
 #: Soil provenance shared by the table rows and the notices (gpuwm NOTICE,
 #: docs/public/DATA.md).  SoilGrids is CC BY 4.0 and needs its credit on
@@ -309,7 +317,7 @@ SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
 
 
 class MeshPin(NamedTuple):
-    """One MPAS mesh archive pinned in gpuwm-hex's global table."""
+    """One MPAS mesh archive, or ready terrain file, pinned in gpuwm-hex's global table."""
 
     name: str
     filename: str          # path in the repository, under MESH_DIR
@@ -318,10 +326,12 @@ class MeshPin(NamedTuple):
     archive_sha256: str
     cells: int
     nominal_dx_m: float
+    static: bool = False   # a ready terrain file (under STATIC_DIR), not a mesh archive
 
 
 def mesh_pins(table: Path | None) -> tuple[MeshPin, ...]:
-    """The ``meshes`` rows of a gpuwm-hex ``global-runs.v1.json``."""
+    """The ``meshes`` rows of a gpuwm-hex ``global-runs.v1.json``, then the ready terrain files those rows name on
+    the mirror."""
 
     if table is None:
         return ()
@@ -332,7 +342,15 @@ def mesh_pins(table: Path | None) -> tuple[MeshPin, ...]:
         pins.append(MeshPin(name, f"{MESH_DIR}/{base}", row["url"],
                             int(row["archive_bytes"]), row["archive_sha256"],
                             int(row["cells"]), float(row["nominal_dx_m"])))
-    return tuple(pins)
+    statics = []
+    for name, row in sorted(rows.items(), key=lambda item: item[1]["cells"]):
+        ready = row.get("static") or {}
+        at = f"/{HF_MIRROR_REPO}/resolve/main/{STATIC_DIR}/"
+        if at not in ready.get("url", ""):
+            continue
+        statics.append(MeshPin(name, f"{STATIC_DIR}/{ready['url'].split(at, 1)[1]}", ready["url"], int(ready["bytes"]),
+                               ready["sha256"], int(row["cells"]), float(row["nominal_dx_m"]), True))
+    return tuple(pins + statics)
 
 
 #: Pins whose licence keeps them off the mirror (FAO-UNESCO soil tiles,
@@ -344,14 +362,15 @@ HELD_ARCHIVES = tuple(a for a in _ALL_ARCHIVES
 
 def _readme_text(archives=None, meshes=(), tables=None) -> str:
     archives = GEOG_ARCHIVES if archives is None else tuple(archives)
-    meshes = tuple(meshes)
+    statics = tuple(m for m in meshes if m.static)
+    meshes = tuple(m for m in meshes if not m.static)
     tables = TABLE_FILES if tables is None else tuple(tables)
     rows = "\n".join(
         f"| `{a.filename}` | {a.archive_bytes:,} | `{a.archive_sha256}` |"
         for a in archives)
     rows += "".join(
         f"\n| `{m.filename}` | {m.archive_bytes:,} | `{m.archive_sha256}` |"
-        for m in meshes)
+        for m in meshes + statics)
     rows += "".join(
         f"\n| `{f.path}` | {f.archive_bytes:,} | `{f.archive_sha256}` |"
         for f in tables)
@@ -429,6 +448,38 @@ reads it.
 {_MPAS_NOTICE.rstrip()}
 ```
 """
+    static_section = ""
+    if statics:
+        static_rows = "\n".join(f"| `{m.filename}` | {m.cells:,} | {m.nominal_dx_m / 1000:g} km |" for m in statics)
+        source_rows = "\n".join(f"| {_PROVENANCE[d][0]} | {_PROVENANCE[d][1]} |" for d in STATIC_SOURCES)
+        static_section = f"""
+## Ready terrain files for the MPAS meshes
+
+These files are not NCAR's.  ArWen made them: `gpuwm-hex global`'s own static
+builder (`rw_mpas_static`) read the sources below onto the cells of each mesh,
+and a first global run fetches the finished file instead of building it.  The
+SHA-256 pins above are the ones gpuwm-hex enforces.
+
+| file | cells | nominal spacing |
+|---|---|---|
+{static_rows}
+
+What they are made of.  Every source was changed: sampled or averaged onto the
+mesh's cells.
+
+| contents | source and terms |
+|---|---|
+{source_rows}
+
+The soil texture and composition in them are redistributed under CC BY 4.0
+(<https://creativecommons.org/licenses/by/4.0/>) with this credit: *Soil data:
+SoilGrids250m, ISRIC -- World Soil Information (Hengl T. et al. 2017, PLOS ONE
+12(2): e0169748, doi:10.1371/journal.pone.0169748); changed: put onto the
+cells of the mesh.*  The deep-soil temperature contains modified Copernicus
+Climate Change Service information (ERA5, Hersbach et al. 2020,
+doi:10.1002/qj.3803; 1990-2019 climatology of WeatherBench 2); neither the
+European Commission nor ECMWF is responsible for any use of this information.
+"""
     return f"""\
 ---
 pretty_name: WPS_GEOG static geography mirror (ArWen)
@@ -451,10 +502,10 @@ dataset tarballs that [ArWen](https://github.com/recastsystems/arwen)'s
 static builders read, including the SoilGrids-derived `soilgrids`
 archive{' and the MPAS-Atmosphere mesh archives `gpuwm-hex` reads' if meshes else ''}
 -- republished here for CDN bandwidth and for when the upstream server
-is unreachable.  The authoritative source is NCAR/UCAR's WPS
+is unreachable.{" The files under `mpas_static/` are ArWen's own products of these datasets (described below)." if statics else ""}  The authoritative source is NCAR/UCAR's WPS
 geographical data distribution:
 <{NCAR_BASE_URL.rsplit('/', 2)[0]}/users/download/get_sources_wps_geog.html>
-(tarballs under `{NCAR_BASE_URL}/`).  Nothing is modified: each file
+(tarballs under `{NCAR_BASE_URL}/`).  Nothing is modified: each {"other " if statics else ""}file
 here is the NCAR file whose SHA-256 gpuwm (gpuwm-hex, for the meshes)
 pinned from a TLS download from UCAR (2026-07-29 for the first archives,
 later dates for the others), and the pins below are enforced by `gpuwm
@@ -522,7 +573,7 @@ Asensio H., Martin E. and Faroux S. (2012), "Global gridded dataset of
 lake coverage and lake depth for use in numerical weather prediction and
 climate modelling", Tellus A 64, 15640, doi:10.3402/tellusa.v64i0.15640;
 WPS tiles distributed by NCAR; not modified.*
-{mesh_section}{table_section}
+{mesh_section}{static_section}{table_section}
 ## Update policy
 
 This mirror tracks the pins packaged in `gpuwm.geog_assets` (and, for the
@@ -620,6 +671,7 @@ def upload(archives: Path, repo: str, private: bool, meshes=()) -> int:
                        "pinned in gpuwm.geog_assets"
                        + (" and the MPAS meshes pinned in gpuwm-hex"
                           if meshes else "")
+                       + (", with their ready terrain files" if any(m.static for m in meshes) else "")
                        + (", and the table files gpuwm's rows read from it"
                           if TABLE_FILES else "")
                        + ", NCAR bytes verified by prepare")
@@ -772,10 +824,12 @@ def main(argv=None) -> int:
             p.add_argument("--archives", type=Path, required=True,
                            metavar="DIR",
                            help="directory holding the pinned tarballs "
-                                f"(meshes under {MESH_DIR}/)")
+                                f"(meshes under {MESH_DIR}/, ready "
+                                f"terrain files under {STATIC_DIR}/)")
         p.add_argument("--mesh-table", type=Path, metavar="JSON",
                        help="gpuwm-hex's hexcore/data/global-runs.v1.json: "
-                            "also carry the MPAS mesh archives it pins")
+                            "also carry the MPAS mesh archives and ready "
+                            "terrain files it pins")
         if name in ("upload", "prune"):
             p.add_argument("--repo", default=HF_MIRROR_REPO,
                            help=f"dataset repo id (default {HF_MIRROR_REPO})")

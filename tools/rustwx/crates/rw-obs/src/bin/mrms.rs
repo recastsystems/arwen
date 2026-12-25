@@ -1926,8 +1926,8 @@ mod tests {
         let lons = vec![-160.5525, -161.5525, -162.5525, -162.5525];
         let field = || SelectedField2D::new(
             spec.selector.unwrap(), "dBZ",
-            LatLonGrid {shape: GridShape {nx: 4, ny: 1}, lat_deg: lats.clone(),
-                        lon_deg: lons.clone()},
+            LatLonGrid {shape: GridShape {nx: 4, ny: 1}, lat_deg: lats.clone().into(),
+                        lon_deg: lons.clone().into()},
             vec![-99.0, -99.0, -99.0, -999.0],
         ).unwrap();
         let range = RadarRange::wsr88d(230.0).unwrap();
@@ -1952,7 +1952,7 @@ mod tests {
         let qpe = decode_spec("MultiSensor_QPE_01H_Pass2_00.00").unwrap();
         let rain = SelectedField2D::new(
             qpe.selector.unwrap(), "mm",
-            LatLonGrid {shape: GridShape {nx: 1, ny: 1}, lat_deg: vec![20.0], lon_deg: vec![-157.0]},
+            LatLonGrid {shape: GridShape {nx: 1, ny: 1}, lat_deg: vec![20.0].into(), lon_deg: vec![-157.0].into()},
             vec![0.0],
         ).unwrap();
         let refused = canonical_field(rain, None, DEFAULT_NO_ECHO_DBZ, &qpe, Some(&range));
@@ -1965,7 +1965,7 @@ mod tests {
         let spec = decode_spec("MultiSensor_QPE_01H_Pass2_00.00").unwrap();
         let field = |units| SelectedField2D::new(
             spec.selector.unwrap(), units,
-            LatLonGrid {shape: GridShape {nx: 2, ny: 1}, lat_deg: vec![35.0; 2], lon_deg: vec![-100.0,-99.0]},
+            LatLonGrid {shape: GridShape {nx: 2, ny: 1}, lat_deg: vec![35.0; 2].into(), lon_deg: vec![-100.0,-99.0].into()},
             vec![0.0, 5.0],
         ).unwrap();
         let decoded = canonical_field(field("kg/m^2"), None, DEFAULT_NO_ECHO_DBZ, &spec, None).unwrap();
@@ -2026,7 +2026,7 @@ mod tests {
         let spec = decode_spec("PrecipRate_00.00").unwrap();
         let field = DecodedField {
             units: "mm/hr".to_string(),
-            grid: LatLonGrid {shape: GridShape {nx: 3, ny: 1}, lat_deg: vec![35.0; 3], lon_deg: vec![-100.0, -99.0, -98.0]},
+            grid: LatLonGrid {shape: GridShape {nx: 3, ny: 1}, lat_deg: vec![35.0; 3].into(), lon_deg: vec![-100.0, -99.0, -98.0].into()},
             values: vec![0.0, 12.0, -3.0],
             native_coordinates: None,
         };

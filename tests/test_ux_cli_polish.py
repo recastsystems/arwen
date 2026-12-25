@@ -579,7 +579,7 @@ def test_the_alias_lines_collapse_to_one(monkeypatch):
         doctor.Check("gpuwm[gpu-cu13]", "info", "alias",
                      group="pip extra aliases"),
     ]
-    brief = doctor.format_brief(checks)
-
-    assert brief.count("pip extra aliases") == 1, brief
-    assert "pip extra aliases (3)" in brief, brief
+    # The fold itself: the short report now counts such lines instead of printing them.
+    folded = [(check.group, count) for check, count in doctor._fold(checks)]
+    assert folded.count(("pip extra aliases", 3)) == 1, folded
+    assert "alias" not in doctor.format_brief(checks)

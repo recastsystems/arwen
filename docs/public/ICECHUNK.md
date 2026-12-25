@@ -91,7 +91,7 @@ finished = xr.open_zarr(repo.readonly_session(tag=final_tag).store,
 
 ## Installation and capability
 
-The platform wheel stages `rw_icechunk` beside the other Rust bridges. `gpuwm doctor` checks its contract. The installed interpreter can report the table and writer availability:
+`gpuwm-native` holds `rw_icechunk` beside the other Rust bridges. `gpuwm doctor` checks its contract. The installed interpreter can report the table and writer availability:
 
 ```python
 from gpuwm.output_formats import capabilities

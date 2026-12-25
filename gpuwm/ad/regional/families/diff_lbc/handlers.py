@@ -53,9 +53,12 @@ def _load_mod(filename: str) -> cp.RawModule:
     # and 13.4.92, sm_120, 2026-11-26).
     from gpuwm.cuda_subnormals import MARKER, install
     install()
-    src = MARKER + (_HERE / filename).read_text(encoding="utf-8")
+    from gpuwm.numerics import is_strict
+    # The forward unit's correction of the relaxed vertical wind (gpuwm.core.kernels._FAST_FIX_DEFINES["lbc_state"]).
+    fix = "" if is_strict() else "#define LBC_W_OVER_MAP 1\n"
+    src = MARKER + fix + (_HERE / filename).read_text(encoding="utf-8")
     opts = ("-std=c++17", "--ftz=false", "--prec-div=true", "--prec-sqrt=true", "--fmad=false", "-DGPUWM_AD_NO_CONTRACTION=1")
-    return load_unit(_MODS, filename, src, opts, f"gpuwm.ad.regional:{filename}")
+    return load_unit(_MODS, (filename, bool(fix)), src, opts, f"gpuwm.ad.regional:{filename}")
 
 
 def _diff6_lbc_fn(name: str):

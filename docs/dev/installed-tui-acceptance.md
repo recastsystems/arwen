@@ -36,9 +36,10 @@ if ($LASTEXITCODE -ne 0 -or -not (Test-Path -LiteralPath "Ana's terminal preview
 ```
 
 Every command must exit zero. The TUI override binds this subprocess to the
-freshly verified bundle. With a platform wheel, repeat in another new venv using
-`gpuwm-2.7.0-py3-none-win_amd64.whl`, remove `Env:GPUWM_TUI_BIN`, and run the same
-snapshot command to exercise the executable inside `site-packages/gpuwm/libexec`.
+freshly verified bundle. Repeat in another new venv with the
+`gpuwm_native-X.Y.Z-py3-none-win_amd64.whl` of the release beside the engine wheel,
+remove `Env:GPUWM_TUI_BIN`, and run the same snapshot command to exercise the
+executable inside `site-packages/gpuwm_native/bridges`.
 
 ## Linux shell
 
@@ -64,9 +65,9 @@ export GPUWM_TUI_BIN="$candidate_acceptance/verified-native/arwen-tui"
 test -s "Ana's terminal preview.html"
 ```
 
-With a Linux platform wheel, repeat in another new venv using
-`gpuwm-2.7.0-py3-none-manylinux_2_28_x86_64.whl`, unset `GPUWM_TUI_BIN`, and run
-the same snapshot command to exercise the installed native payload. Acceptance
+Repeat in another new venv with the
+`gpuwm_native-X.Y.Z-py3-none-manylinux_2_28_x86_64.whl` of the release beside the
+engine wheel, unset `GPUWM_TUI_BIN`, and run the same snapshot command to exercise the installed native payload. Acceptance
 on one Linux host establishes that host's compatibility; the wheel tag alone
 does not prove execution on older glibc versions.
 

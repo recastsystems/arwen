@@ -1052,7 +1052,7 @@ class ProductionBackend:
     def gpu_allocation(self, plan: StreamPlan):
         """Use the supervisor's UUID lock namespace and explicit CUDA mask."""
         from gpuwm.supervisor import (
-            GPUFileLock, default_lock_path, preflight_exclusive_gpu,
+            card_lock, default_lock_path, lock_admission_reservation, preflight_exclusive_gpu,
             priced_reservation_bytes, select_gpu,
         )
 
@@ -1069,12 +1069,13 @@ class ProductionBackend:
         # hydrometeors ride the root's boundary.
         reservation_bytes = priced_reservation_bytes(plan.experiment,
                                                      source=_STREAM_SOURCE)
-        with GPUFileLock(gpu.uuid, path=lock_path, run_id=run_id):
+        with card_lock(gpu.uuid, path=lock_path, run_id=run_id,
+                       reservation_bytes=reservation_bytes) as held:
             # Decided ONCE, here, before the first stage command exists.
             preflight_exclusive_gpu(
                 gpu.uuid, approved_pids={os.getpid()},
                 allow_shared_gpu=plan.allow_shared_gpu,
-                reservation_bytes=reservation_bytes)
+                reservation_bytes=lock_admission_reservation(held, reservation_bytes))
             env = os.environ.copy()
             env.update({
                 "CUDA_VISIBLE_DEVICES": gpu.uuid,

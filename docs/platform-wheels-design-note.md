@@ -1,5 +1,9 @@
 # Design note: platform wheels that carry the Rust artifacts
 
+> Since 3.1 the Rust artifacts are in `gpuwm-native`, a package of their own that
+> gpuwm pins, and gpuwm is one wheel for every system (`docs/dev/prepared-publication.md`).
+> This note records the first design, which 2.5.0 to 3.0.19 used.
+
 **Status: a design, not an implementation.**  Nothing described here is
 built.  `gpuwm fetch-bridges` (shipped) closes the same gap with one
 command after `pip install`; this note is about closing it with *no*

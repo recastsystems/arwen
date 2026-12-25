@@ -96,7 +96,7 @@ def test_namelist_import_full_mp40_pair(tmp_path):
 #: 502e26f2c4 (morrison.py); 3.0.12 pinned them as hashes because a public
 #: checkout does not carry those commits, and the git read failed there.
 MP10_SOURCE_SHA256 = {
-    "gpuwm/core/kernels/morrison.cu": "3fd84d25ccae3b3616be2f99e5f4ddc594256c2ecbb457aa0381f724db481054",
+    "gpuwm/core/kernels/morrison.cu": "8012dea1283096e4f97540100cc993d3a8a0b1e126a0fcbde3ce943234038e9e",
     "gpuwm/core/morrison.py": "eae0afa75f2a153fc31ebf6f215c7e3a44c753ddc0221fa797cee85fce8dfa19",
     "gpuwm/core/kernels/refl.cu": "1e2c45699a721b4b042769f9f868d85d8a6eb4960fc547ce9affb59b69f43f66",
 }

@@ -6703,7 +6703,7 @@ mod tests {
             assert!(text.contains("SSH host must be"), "{text}");
             assert_eq!(app.nodes.store.selected().unwrap().host, "test-host");
             app.node_intent(node_ui::Intent::Select(None));
-            assert_eq!(app.plot_spec().unwrap().split(',').count(), 26);
+            assert_eq!(app.plot_spec().unwrap().split(',').count(), 27);
             assert_eq!(fs::read_to_string(&local).unwrap(), original);
             fs::remove_file(&app.nodes.path).unwrap();
             fs::remove_file(&local).unwrap();
@@ -6723,7 +6723,7 @@ mod tests {
             let screen = render_at(&mut app, width, height);
             capture_screen("plots-presets", width, height, &mut app);
             assert!(
-                screen.contains("General (26 plots)") && screen.contains("Customize"),
+                screen.contains("General (27 plots)") && screen.contains("Customize"),
                 "{screen}"
             );
             for index in 0..plotsettings::presets().len() {
@@ -6826,7 +6826,7 @@ mod tests {
         let mut app = loaded_app("name='argv only'\n");
         app.prepared = app.cwd.join("prepared input with spaces");
         let default = app.plot_spec().unwrap();
-        assert_eq!(default.split(',').count(), 26);
+        assert_eq!(default.split(',').count(), 27);
         assert_eq!(App::new().unwrap().plot_spec().unwrap(), default);
         let config = app.editor.as_ref().unwrap().path.clone();
         for wanted in [

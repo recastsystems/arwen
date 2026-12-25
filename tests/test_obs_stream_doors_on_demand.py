@@ -193,8 +193,10 @@ def test_doctor_reports_each_stream_door(pip_install):
     checks = doctor._obs_stream_door_checks()
     assert [c.name.split()[3] for c in checks] == list(STREAM_DOORS)
     for check in checks:
-        assert check.status == "missing"
-        assert check.severity == doctor.SEVERITY_OPT_IN
+        # An info line under "programs that download themselves" since
+        # 6b8373e296: no gap and nothing to do until a fetch needs it.
+        assert check.status == "info"
+        assert check.group == doctor._GROUP_ON_DEMAND
         assert check.blocking is False
         assert "fetched on demand" in check.detail
     for name in STREAM_DOORS:

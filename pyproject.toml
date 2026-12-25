@@ -9,7 +9,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "gpuwm"
-version = "3.0.19"
+version = "3.1.0"
 description = "Native WRF preprocessing and GPU-native limited-area weather modeling"
 readme = "README.md"
 # The SPDX expression (PEP 639), not `{ file = "LICENSE" }`: the file
@@ -141,14 +141,23 @@ requires-python = ">=3.11"
 # radiation with another release's k-distribution and produce numbers
 # instead of an error.  gpuwm.data_assets refuses a mismatch by name at
 # runtime as well, because pip is not the only thing that edits a venv.
-# The literal is restated here rather than computed because
-# `[project].version` must stay a static string (gpuwm.provenance reads it
-# straight out of this file for the code-version receipt);
-# tests/test_companion_distribution.py fails if the two ever disagree.
+# The data has a version of its own: it moves only when the files in
+# gpuwm-data/ do, and a release whose tables did not change pins the data
+# that is already published (two releases of it differed in nothing but the
+# number, at 0.18 GiB each of the 10 GiB PyPI gives a project).
+# tools/release/bump_version.py moves this pin and gpuwm_data/VERSION with
+# the content; tests/test_companion_distribution.py and
+# tests/test_release_bump_version.py fail if they ever disagree.
 dependencies = ["numpy>=2.0", "netCDF4>=1.6", "matplotlib>=3.8",
                 "jsonschema>=4.0", "threadpoolctl>=3.1",
                 "scipy>=1.11", "pyshp>=2.3", "cdsapi>=0.7.7", "psutil>=5.9",
-                "gpuwm-data==3.0.19", "gpuwm-kernels==3.0.19", "gpuwm-kernels-startup==3.0.19"]
+                "gpuwm-data==3.0.19", "gpuwm-kernels==3.1.0", "gpuwm-kernels-startup==3.1.0",
+                # The prebuilt native programs, one wheel for each platform and
+                # one without programs for every other system, so this line needs
+                # no environment marker: with one, pip on a system the marker
+                # names and no wheel fits (musl, an old glibc) installs the last
+                # release that did not ask, in silence.
+                "gpuwm-native==3.1.0"]
 keywords = ["WRF", "WPS", "GRIB", "NetCDF", "weather", "CUDA"]
 # No `License ::` classifier: PEP 639 deprecates them outright and
 # setuptools >=77 refuses to combine one with the SPDX expression above.
@@ -161,9 +170,9 @@ Changelog = "https://github.com/recastsystems/arwen/blob/main/CHANGELOG.md"
 [project.optional-dependencies]
 # CuPy ships ONE wheel per CUDA major.  A driver runs its own CUDA major
 # and every older one, so the wheel's major must not be newer than the
-# driver's.  Before the [ctk] extras below, cupy-cuda12x on a CUDA-13-only
+# driver's.  Before the toolkit packages below, cupy-cuda12x on a CUDA-13-only
 # box imported cleanly, compiled kernels, and then died at the first cuBLAS
-# load (a rented CUDA 13.2 node, 2026-08-05).  With them, cupy-cuda12x[ctk]
+# load (a rented CUDA 13.2 node, 2026-08-05).  With them, cupy-cuda12x
 # passes cuBLAS and kernel checks on a CUDA 13.3 driver (RTX 5090,
 # 2026-09-27).
 #
@@ -186,7 +195,7 @@ Changelog = "https://github.com/recastsystems/arwen/blob/main/CHANGELOG.md"
 # of an older major is left alone, and only an extra newer than the driver
 # is told which one runs instead.
 #
-# `[ctk]`: THE CUDA TOOLKIT, WHICH THE WHEEL ALONE DOES NOT CARRY.
+# THE CUDA TOOLKIT, WHICH THE WHEEL ALONE DOES NOT CARRY.
 #
 # A CuPy wheel ships NVRTC -- the compiler -- and no CUDA headers, and
 # CuPy's own kernels include the CUDA runtime headers.  So on a box with
@@ -202,9 +211,9 @@ Changelog = "https://github.com/recastsystems/arwen/blob/main/CHANGELOG.md"
 #                                     "Failed to find CUDA headers"
 #   pip install 'cupy-cuda13x[ctk]'   1867 MiB venv; all three ok
 #
-# The delta is ~1.6 GiB and it buys the difference between a GPU box
+# The delta buys the difference between a GPU box
 # that runs and one that cannot execute a single kernel, so the extras
-# carry it.  "Fixed" means a bare default run stops showing the defect,
+# carry what a kernel needs of it.  "Fixed" means a bare default run stops showing the defect,
 # and the bare default run here is the quickstart's own pip line; an
 # opt-in second command would have been a workaround, and the workaround
 # is what 2.4.1 already had (`gpuwm doctor` printing an install line).
@@ -216,26 +225,28 @@ Changelog = "https://github.com/recastsystems/arwen/blob/main/CHANGELOG.md"
 #
 # which is documented in docs/install.md.  It is the smaller install,
 # not the safer one: CuPy resolves the wheels ahead of a system toolkit,
-# so the [ctk] set is also the self-consistent one.
+# so the toolkit packages are also the self-consistent set.
 #
-# The floor moves to 14.0 BECAUSE of `[ctk]`: CuPy added that extra in
-# 14.0, and pip only WARNS when a resolved version does not provide a
-# requested extra.  Kept at >=13.0/>=13.6, a box already holding CuPy
-# 13.x would resolve, print a warning nobody reads, install no toolkit,
-# and sit in exactly the broken state this line closes.
+# The floor is CuPy 14.0, the first release that finds these packages by itself.
 # No upper bound on CuPy.  3.0.17 capped it below 14.3: CuPy 14.3.0 (PyPI, 17 Dec 2026) removed the private
 # cupy.cuda.compiler._get_cupy_cache_key and keys each kernel by the header groups it includes.  gpuwm now reads
 # CuPy's header key where each release keeps it (gpuwm.kernel_aot.cupy_cache_key), serves 14.3's requests at the
 # final NVRTC request, and binds its shipped kernel images to the NVRTC build rather than the CuPy release, so
 # one pack holds the first-run images of both (tests/test_kernel_pack_fresh_resolve.py lists both releases).
-gpu-cu12 = ["cupy-cuda12x[ctk]>=14.0"]
+# The toolkit is named here instead of through CuPy's `[ctk]`, without cuSPARSE, cuSOLVER and cuRAND: 773 MB of a
+# 2.4 GB install that no forecast loads, a default one or one with every option on (read from the processes of running
+# forecasts, 21 Dec 2026).  What gpuwm computes needs none of the three (tests/test_gpu_libraries.py lists every call).
+# nvJitLink is named because gpuwm links PTX with it.  All of CuPy's own functions:
+# pip install "cuda-toolkit[cusolver,cusparse,curand]".
+gpu-cu12 = ["cupy-cuda12x>=14.0", "cuda-toolkit[cublas,cudart,cufft,nvjitlink,nvrtc]==12.*"]
 # NVRTC stays below 13.5: 13.5.37 reached PyPI on 2026-11-04 and no kernel ULP row, prebuilt image or strict
 # receipt is recorded for it (the 2.9.13 GPU gate refused it: tests/_toolchain_rows.py "no row for NVRTC 13.5
 # on sm_120"); gpuwm-hex 0.4.13 holds the same cap.  Lift it when a 13.5 row and pack are recorded.
 # nvJitLink with it: cuda-toolkit 13.4.3 pins every component but nvjitlink (>=13.4.92,<14), so without this line
 # a fresh install took nvJitLink 13.5.37 beside NVRTC 13.4.92 and the batch kernels refused the mixed compilers
 # (2.9.13 pass1fix2 R6: "no installed nvJitLink matches NVRTC").
-gpu-cu13 = ["cupy-cuda13x[ctk]>=14.0", "nvidia-cuda-nvrtc>=13.0,<13.5", "nvidia-nvjitlink>=13.0,<13.5"]
+gpu-cu13 = ["cupy-cuda13x>=14.0", "cuda-toolkit[cublas,cudart,cufft,nvjitlink,nvrtc]==13.*", "nvidia-cuda-nvrtc>=13.0,<13.5",
+            "nvidia-nvjitlink>=13.0,<13.5"]
 # Experimental AMD backend; ROCm 7.0 wheel, see docs/amd-backend.md.
 rocm = ['cupy-rocm-7-0==14.2.0; sys_platform == "linux" and platform_machine == "x86_64"']
 gpu = ["gpuwm[gpu-cu12]"]
@@ -252,7 +263,11 @@ gpu = ["gpuwm[gpu-cu12]"]
 # nvJitLink float (>=13.2.86,<14), so gpu-cu13's <13.5 resolved nvJitLink 13.4.92 beside NVRTC 13.2.86 and the
 # ensemble's batched mixing refused the pair ("no installed nvJitLink matches NVRTC", 3.0.8).  <13.3 resolves
 # 13.2.86 with it; a PyTorch that pins a newer NVRTC resolves an older PyTorch until this line moves with it.
-torch = ["gpuwm[gpu-cu13]", "torch>=2.11", "nvidia-nvjitlink<13.3"]
+# <2.16: torch 2.16.0 pins nvidia-cublas 13.4.3.11 beside cuda-toolkit 13.2.2, whose cuBLAS part (gpu-cu13 asks for
+# it) is 13.4.1.3.  pip cannot hold both, and backtracking from torch 2.16.0 ran into source builds of old cftime
+# releases and stopped ("metadata-generation-failed", Python 3.14, 21 Dec 2026): `pip install "gpuwm[torch]"` did
+# not install.  gpuwm-hex's tools/check_extra_pairs.py resolves the pairs at release; move this line with it.
+torch = ["gpuwm[gpu-cu13]", "torch>=2.11,<2.16", "nvidia-nvjitlink<13.3"]
 torch-cu12 = ["gpuwm[gpu-cu12]", "torch>=2.4"]
 # WeatherNext 2 frames through the PyTorch front (gpuwm.ad.torch.weathernext, experimental): the front's PyTorch
 # and the Transformers release that carries WeatherNext2ForWeatherForecasting (5.26).  The map itself needs only
@@ -455,7 +470,7 @@ hydro-conus = ["py7zr>=1.0"]
 
 [project.scripts]
 # Offline carried-physics review; no forecast runtime or GPU imports.
-gpuwm-carried-channel = "tools.carried_physics_channel:main"
+gpuwm-carried-channel = "gpuwm.own_program:carried_channel"
 gpuwm = "gpuwm.cli:main"
 gpuwm-wrf-init = "gpuwm.source_cli:main"
 rw-wps = "gpuwm.source_cli:main"
@@ -589,7 +604,7 @@ include = ["gpuwm", "gpuwm.*", "tools", "tilestream*", "configs*", "docs", "mpas
 # form, and a partial copy is worse than either whole answer: see the
 # measurement above and MANIFEST.in, which prunes the same directory out
 # of the sdist for the same reason.
-exclude = ["tilestream.rescued-tools*", "tilestream.skeptic*", "gpuwm-data*", "gpuwm-kernels*"]
+exclude = ["tilestream.rescued-tools*", "tilestream.skeptic*", "gpuwm-data*", "gpuwm-kernels*", "gpuwm-native*"]
 
 # Recursive globs, never an enumeration of filenames. The previous per-directory
 # enumeration had drifted 52 files behind the tree -- including parameter tables
@@ -618,19 +633,21 @@ exclude = ["tilestream.rescued-tools*", "tilestream.skeptic*", "gpuwm-data*", "g
 # gpuwm.ad.regional: the hand-written and generated derivative kernels of the
 # regional adjoint (CUDA source, compiled by NVRTC at use; no binary), and
 # PROVEN.json, the card architectures they were proven on.
-"gpuwm.ad.regional" = ["PROVEN.json"]
+"gpuwm.ad.regional" = ["PROVEN.json", "real_cases/*.toml"]
 "gpuwm.ad.regional.families.dycore_core" = ["*.cu"]
 "gpuwm.ad.regional.families.diff_lbc" = ["*.cu"]
 "gpuwm.ad.regional.families.rrtmgp_rad" = ["*.cu"]
 "gpuwm.ad.regional.families.thompson_mp" = ["*.cuh", "generated/*.cu", "generated/*.json"]
 "gpuwm.ad.regional.families.pbl_sfclay_noah" = ["*.cu", "*.cuh", "generated/*.cu", "generated/*.json"]
 "gpuwm.ad.regional.families.les" = ["*.cu", "generated/*.cu", "generated/*.json"]
+"gpuwm.ad.regional.families.lbc_outflow" = ["*.cu", "generated/*.cu", "generated/*.json"]
 "gpuwm.fddaobs" = ["*.cu", "WRF-NOTICE.txt"]
 "gpuwm.spectral_nudging" = ["*.cu", "*.json", "WRF-NOTICE.txt"]
 "gpuwm.ocean.waves" = ["*.cu", "*.json", "*.md", "backends/*.cu", "backends/*.md", "native/*.rs", "native/*.sh", "native/NETCDF-COPYRIGHT", "examples/*.json"]
 "gpuwm.ocean.waves.data" = ["*.json", "*.md"]
 "gpuwm.ocean.waves.validation" = ["*.json", "*.md"]
-"gpuwm.ocean.surge" = ["kernels/*.cu", "examples/*.json", "examples/*.py", "*.md", "tests/*.c"]
+"gpuwm.table_kernels" = ["*.cu", "*.cuh"]
+"gpuwm.ocean.surge" = ["kernels/*.cu", "examples/*.json", "examples/*.py", "*.md"]
 "gpuwm.ocean.seaice" = ["*.cu", "README.md"]
 # The hurricane line (3.0, opt-in): its method notes ship beside the code.
 "gpuwm.tc" = ["*.md"]
@@ -664,22 +681,6 @@ gpuwm = [
     "gui/providers.json",
     # The assistant's table of models, server builds and endpoints.
     "gui/assistant/*.json",
-    # The prebuilt Rust artifacts a PLATFORM wheel carries, staged by
-    # tools/stage_wheel_bridges.py between `cargo build --release` and
-    # `python -m build`.  Absent from a source checkout and from the
-    # py3-none-any fallback wheel, which is why the glob is written to
-    # match nothing rather than to fail: setup.py tags the wheel from
-    # whether this directory exists, so "no artifacts" is a valid build
-    # that produces the universal wheel, not an error.
-    #
-    # Shipping them is what makes `pip install gpuwm` a COMPLETE install:
-    # through 2.3.3 the wheel deliberately carried no Rust and every
-    # decoder, the fetch backbone, the renderer and the radar front door
-    # arrived only if `gpuwm setup` later succeeded -- which made a
-    # post-install network step the failure surface on the first command
-    # anyone runs, and left the Rust decode paths unreachable on a bare
-    # install.
-    "libexec/bridges/*",
 ]
 # LICENSE-third-party.txt is not documentation, it is the notice the Arm
 # (MIT) and Sun (FDLIBM) grants require to travel with the code, and it is
@@ -789,26 +790,18 @@ docs = ["mpas-seam.md"]
 # read, stay here).  One entry per tree, in VERIFY_ORACLE_TREES order;
 # tests/test_package_data_coverage.py pins the two lists equal.  fnmatch's `*`
 # crosses `/`, so each entry covers its whole tree.  MANIFEST.in keeps them in
-# the sdist (this table would otherwise drop them there too).
+# the sdist (this table would otherwise drop them there too).  3.0.20 brought the
+# nine largest trees back into this wheel (gpuwm/data_assets.py says why).
 gpuwm = [
     "data/fogdes/oracle/*",
-    "data/gbmpbl/oracle/*",
     "data/gecros/oracle/*",
-    "data/gfs_pbl/oracle/*",
-    "data/keps/oracle/*",
-    "data/keps/wrf471/*",
     "data/lake/oracle/*",
-    "data/mrf/oracle/*",
-    "data/mynn/oracle/*",
-    "data/mynn471/images/*",
-    "data/mynn480/images/*",
     "data/noah/oracle/*",
     "data/noah/seaice_oracle/*",
     "data/noah/ua_oracle/*",
     "data/nssl2/driver-oracle/*",
     "data/nssl2/fused-gs-oracle/*",
     "data/nssl2/oracle/*",
-    "data/pxlsm/oracle/*",
     "data/pxsfclay/oracle/*",
     "data/ruc/oracle_fork/*",
     "data/ruc/spp_oracle/*",

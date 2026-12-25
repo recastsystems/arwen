@@ -309,9 +309,9 @@ async function render(body, args, page) {
   const name = h("input", { class: "input", value: draft.name, spellcheck: "false" });
   const lat = h("input", { class: "input num", type: "number", step: "0.01", min: "-85", max: "85" });
   const lon = h("input", { class: "input num", type: "number", step: "0.01", min: "-180", max: "180" });
-  const width = h("input", { class: "input num", type: "number", min: "50", max: "8000", step: "10" });
-  const height = h("input", { class: "input num", type: "number", min: "50", max: "8000", step: "10" });
-  const dx = h("input", { class: "input num", type: "number", min: "0.5", max: "50", step: "0.25", placeholder: "" });
+  const width = h("input", { class: "input num", type: "number", min: "5", max: "8000", step: "any" });
+  const height = h("input", { class: "input num", type: "number", min: "5", max: "8000", step: "any" });
+  const dx = h("input", { class: "input num", type: "number", min: "0.05", max: "200", step: "any", placeholder: "" });
   const profile = h("select", { class: "input" });
   const products = h("select", { class: "input" },
     h("option", { value: "" }, w.products_standard), h("option", { value: "all" }, w.products_all),
@@ -1011,7 +1011,10 @@ async function render(body, args, page) {
 
   function cardChoices() {
     const found = device && device.memory_total_gib ? device : null;
-    return h("div", { class: "choices" }, cards.map((c) => choiceButton(cardWords(c),
+    // This computer's own size, and one a link or an event chose, are shown beside the listed sizes.
+    const own = page.system && page.system.card;
+    const sizes = [...new Set([...cards, own, draft.card].filter(Boolean))].sort((a, b) => parseFloat(a) - parseFloat(b));
+    return h("div", { class: "choices" }, sizes.map((c) => choiceButton(cardWords(c),
       found && page.system && page.system.card === c ? fill(w.this_computer, { own: ownGb(found.memory_total_gib) }) : null,
       c === draft.card,
       () => { draft.card = c; draft.cardTouched = true; paintStep(); })));
@@ -1296,7 +1299,7 @@ async function render(body, args, page) {
     }
     if ("profile" in f) { draft.picks = {}; draft.profile = f.profile || ""; }
     if ("products" in f) {
-      draft.products = f.products || "";
+      draft.products = f.products === "standard" ? "" : f.products || "";
       draft.productsNamed = !["", "all", "none"].includes(draft.products);
     }
     if ("render_section" in f) draft.render_section = f.render_section || "";

@@ -59,16 +59,33 @@ def test_whole_window_checks_interior_boundaries():
 
 def test_go_dry_run_refuses_missing_archive_boundary_before_planning(tmp_path, monkeypatch, capsys):
     from gpuwm import cli, go_cli
-    import json
     config = tmp_path / "archive.toml"
     config.write_text('[fetch]\nsource="gfs"\ncycle="2017-09-18T12"\n'
                       'hours=12\ncadence=3\ntransport="gdex"\n')
     monkeypatch.setattr(fetch, "_head_answer", lambda url: ".f006." not in url)
     args = cli.build_parser().parse_args(["go", str(config), "--dry-run"])
     assert go_cli.go_main(args) == readiness.REFUSED_EXIT
-    document = json.loads(capsys.readouterr().out)
-    assert document["state"] == "refused"
-    assert len(document["leads"]) == 5
+    said = capsys.readouterr()
+    assert "schema" not in said.out + said.err, "a dry run answers a person: --readiness prints the document"
+    line = next(row for row in said.err.splitlines() if row.startswith("go: this forecast cannot fetch its inputs"))
+    assert "gfs 2017-09-18T12, f000 to f012" in line and "f006" in line
+
+
+@pytest.mark.parametrize("document, words", [
+    ({"state": "ready"}, "the inputs of this forecast are posted (gfs 2024-05-21T00, f000 to f003)"),
+    ({"state": "waiting", "expected_ready_at": "2024-05-21T03:31:22Z",
+      "start_needs": [{"lead": 0, "answer": "posted"}, {"lead": 3, "answer": "not_posted"}]},
+     "not every input of this forecast is posted yet (gfs 2024-05-21T00, f000 to f003; missing f003); "
+     "expected by 2024-05-21T03:31:22Z"),
+    ({"state": "unprobeable"}, "whether the inputs of this forecast are posted (gfs 2024-05-21T00, f000 to f003) "
+                               "is not known before the download"),
+])
+def test_a_dry_run_says_the_answer_in_one_line(document, words):
+    """The README's first dry run opened with 60 lines of JSON for programs before the plan."""
+    from gpuwm import go_cli
+
+    assert go_cli._archive_dry_line({"source": "gfs", "cycle": "2024-05-21T00",
+                                     "window": {"start_lead": 0, "final_lead": 3}, **document}) == words
 
 
 @pytest.mark.parametrize("route", ["case_data", "prepared_root", "restart", "wps_namelist"])
@@ -104,7 +121,7 @@ def test_archive_rename_preserves_verified_publication(tmp_path, monkeypatch, mu
                "grib2_messages": 7, "wall_seconds": 1.0, "source": "gdex",
                "mode": "full-file", "mode_reason": "archive"}
     if mutate:
-        landed.write_bytes(b"changed transfer test")
+        landed.write_bytes(b"a changed transfer test")  # another length: two writes can share one clock tick
     monkeypatch.setattr(rustwx_fetch, "run_fetch",
                         lambda *a, **kw: {"files": [receipt]})
     kwargs = dict(binary=tmp_path / "rw_fetch", cycle=datetime(2017, 9, 18, 12),

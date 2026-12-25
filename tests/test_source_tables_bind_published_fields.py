@@ -40,22 +40,19 @@ PROVIDED = frozenset((
     "published_by_companion_pressure_level_source_not_borrowed_here",
     "read_from_the_member_file_not_from_this_land_file",
     "read_from_the_member_file_not_from_this_sea_ice_file",
-    # The depth is made from the bound snow water at real.exe's 200 kg m-3.
+    # The depth is made from the bound snow water at real.exe's 200 kg m-3, or the water from the bound depth.
+    "from_snow_depth_at_wrf_density",
     "explicit_zero_with_adapter_validation",
     "not_selected",
 ))
 
 #: Published fields a table does not read, each with the reason the start is still right or says what it lacks.
 NOT_READ = {
-    ("rw-wps-earth2-gdas-donor", "snow_depth"): "the snow water is bound and the depth is made from it",
-    ("rw-wps-era5-plev-surface-donor", "snow_depth"): "the snow water is bound and the depth is made from it",
-    ("rw-wps-20crv3-member-grib2", "snow_water_equivalent"): "the start says that the ground begins bare",
-    ("rw-wps-20crv3-member-grib2", "snow_depth"): "the start says that the ground begins bare",
 }
 
 #: Sources whose start has no snow field, and no sea ice.
-BARE_GROUND = {"20crv3"}
-OPEN_SEA = {"icon-eu", "narr"}
+BARE_GROUND = set()
+OPEN_SEA = {"narr"}
 
 
 def _tables():
@@ -83,6 +80,8 @@ def test_a_table_reads_the_snow_and_ice_its_files_publish(path):
     for field in FIELDS:
         if field in table["fields"]:
             continue
+        if field == "snow_depth" and {"snow_water_equivalent", "snow_density"} <= set(table["fields"]):
+            continue  # the depth is made from these two
         policy = policies.get(field)
         if (name, field) in NOT_READ:
             continue

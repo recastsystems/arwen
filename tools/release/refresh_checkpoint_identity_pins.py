@@ -52,6 +52,9 @@ def main():
     args = parser.parse_args()
     assert os.environ.get("GPUWM_NO_LOCAL_GPU") == "1"
     assert os.environ.get("GPUWM_WRF_EXACT") == "0"
+    # As the test that reads this runs (tests/conftest.py): a plain process is in fast numerics.
+    if not os.environ.get("GPUWM_NUMERICS", "").strip():
+        os.environ["GPUWM_NUMERICS"] = "strict"
     if args.capture_tree:
         args.capture_out.mkdir()
         result = capture(args.capture_tree.resolve(), args.capture_out)

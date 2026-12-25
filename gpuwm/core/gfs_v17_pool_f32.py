@@ -164,17 +164,16 @@ extern "C" __global__ void gfs_tend_unpack_f32(
     dtheta[idx] = ((t1[idx] - t0[idx]) / ex_mpas[idx]) * rdt;
     du[idx] = (u1[idx] - u0[idx]) * rdt;
     dv[idx] = (v1[idx] - v0[idx]) * rdt;
-    float qv1 = q1[idx];
-    float qv0 = q0[idx];
-    float inv1 = 1.0f / (1.0f - qv1);
-    float inv0 = 1.0f / (1.0f - qv0);
+    // GFS keeps the layer mass M = dp/g of the step start, so the dry mass the dynamics carries is M (1 - qv0) and
+    // every fraction change is divided by the STEP-START dry share (GfsV17Host.phase_one gives the derivation)
+    float inv0 = 1.0f / (1.0f - q0[idx]);
     float* outs[10] = {dq0, dq1, dq2, dq3, dq4, dq5, dq6, dq7, dq8, dq9};
     for (int n = 0; n < 10; ++n) {
         long long tidx = (long long)n * plane + idx;
         if (n == 8) {
             outs[n][idx] = (q1[tidx] - q0[tidx]) * rdt;
         } else {
-            outs[n][idx] = (q1[tidx] * inv1 - q0[tidx] * inv0) * rdt;
+            outs[n][idx] = ((q1[tidx] - q0[tidx]) * inv0) * rdt;
         }
     }
 }
@@ -427,17 +426,16 @@ extern "C" __global__ void gfs_tend_unpack_box_f32(
     dtheta[idx] = ((t1[idx] - t0[idx]) / ex_mpas[idx]) * rdt;
     du[idx] = (u1[idx] - u0[idx]) * rdt;
     dv[idx] = (v1[idx] - v0[idx]) * rdt;
-    float qv1 = q1[idx];
-    float qv0 = q0[idx];
-    float inv1 = 1.0f / (1.0f - qv1);
-    float inv0 = 1.0f / (1.0f - qv0);
+    // GFS keeps the layer mass M = dp/g of the step start, so the dry mass the dynamics carries is M (1 - qv0) and
+    // every fraction change is divided by the STEP-START dry share (GfsV17Host.phase_one gives the derivation)
+    float inv0 = 1.0f / (1.0f - q0[idx]);
     float* outs[10] = {dq0, dq1, dq2, dq3, dq4, dq5, dq6, dq7, dq8, dq9};
     for (int n = 0; n < 10; ++n) {
         long long tidx = (long long)n * plane + idx;
         if (n == 8) {
             outs[n][idx] = (q1[tidx] - q0[tidx]) * rdt;
         } else {
-            outs[n][idx] = (q1[tidx] * inv1 - q0[tidx] * inv0) * rdt;
+            outs[n][idx] = ((q1[tidx] - q0[tidx]) * inv0) * rdt;
         }
     }
 }
@@ -1399,9 +1397,11 @@ class GfsV17BindingsF32:
             pmb = ak[: self.nlev] + settings0.pref * bk[: self.nlev]
             zu = -7000.0 * np.log(pmb / settings0.pref)
             from gpuwm.core import gfs_v17_whole_mesh     # the resolution row from the whole mesh's cells
-            area = gfs_v17_whole_mesh.cell_area(cp.asnumpy(_bind.need(f, "cell_area", s)))
+            own_area = cp.asnumpy(_bind.need(f, "cell_area", s))
+            area = gfs_v17_whole_mesh.cell_area(own_area)
             settings = U.GfsV17DragSettings.for_mesh(float(np.sqrt(area.mean())), **self.drag_overrides)
-            drag = U.GfsV17Drag(zu, settings, precision="single")
+            rows = U.column_rows(own_area, area, self.drag_overrides)   # a variable mesh: each cell's own row
+            drag = U.GfsV17Drag(zu, settings, precision="single", rows=rows)
             mnt = _bind.get(f, "statistical_measures_of_subgrid_orography_collection_array")
             hprime = _bind.get(f, "standard_deviation_of_subgrid_orography")
             statics = {
@@ -2482,11 +2482,10 @@ class GfsV17HostF32:
             from gpuwm.core import gfs_radiation_fast as _grf
             _use_fast_rad = _grf.fast_float_enabled(self.numerics)
             _RadCls = _grf.GfsRadiationFast if _use_fast_rad else GfsRadiation
-            from gpuwm.core import gfs_v17_lid   # GPUWM_GFS_V17_RAD_LID_LAYERS (experimental; off: _RadCls as is)
-            if _use_fast_rad:
-                gfs_v17_lid.refuse_on_fast_float(self.numerics)
-            self._rad = gfs_v17_lid.build(_RadCls, self.nlev, numerics=self.numerics, precision="single",
-                                          data_dir=rad_dir)
+            from gpuwm.core import gfs_v17_lid   # clear layers that close the column above a low model top
+            _build = gfs_v17_lid.build_v2 if _use_fast_rad else gfs_v17_lid.build
+            self._rad = _build(_RadCls, self.nlev, numerics=self.numerics, precision="single", data_dir=rad_dir,
+                               top_pa=1.0e5 * float(f["sigma_pressure_hybrid_vertical_coordinate"][-1]))
             if self.nlev > 64 and getattr(self._rad, "chunk", 4096) > 2048:
                 self._rad.chunk = 2048
             self._rad_inputs = GfsRadiationInputs(self._lat_rad_host, self._lon_rad_host,
@@ -2687,7 +2686,7 @@ class GfsV17HostF32:
     def restore_state(self, payload: dict) -> None:
         """Restore a checkpointed pool in place: validates all shapes/dtypes and drains pending graph
         replays BEFORE mutating live state so no race or partial overwrite can occur."""
-        _host._ocean_refuse_resume(payload)
+        ocean_state = _host._ocean_of_checkpoint(payload)
         cp = self.cp
         schema = payload.get("schema") if isinstance(payload, dict) else type(payload).__name__
         if schema != STATE_SCHEMA:
@@ -2825,6 +2824,7 @@ class GfsV17HostF32:
                 self._rebuild_extra_reset_gpu()
             self.binder.invalidate_fast_caches(f)
         self.invalidate_masks("restore_state")
+        _host._ocean_resume(self, ocean_state)
 
 
 #: checkpoint payload of the binary32 pool (the binary64 host writes gpuwm.gfs_v17_host/v1)

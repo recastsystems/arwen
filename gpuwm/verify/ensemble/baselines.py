@@ -104,6 +104,26 @@ def hour_path(cache_dir: Path, lattice_key: str, source, cycle: datetime, member
     return cache_dir / f"{source}-{cycle:%Y%m%d%H}-{member or 0}-v{valid:%Y%m%d%H}-{key}.npz"
 
 
+def fetch_terrain(lattice, source, cycle, member, valids, cache_dir: Path, lattice_key: str):
+    """The source model's own ground (m) on the lattice [ny * nx], or None where it posts none. Read once and kept."""
+    kept = hour_path(Path(cache_dir), lattice_key, source, cycle, member, cycle, ["hgt"])
+    if kept.exists():
+        with np.load(kept, allow_pickle=False) as z:
+            return z["hgt"]
+    for valid in valids:
+        lead = int(round((valid - cycle).total_seconds() / 3600.0))
+        msgs = grib.fetch(_url(source, cycle, lead, member), {"hgt": ":HGT:surface:"}) if lead >= 0 else {}
+        if msgs:
+            (v, meta), = grib.decode_many([msgs["hgt"]])
+            if (int(meta["nx"]), int(meta["ny"])) != (1799, 1059):
+                raise RuntimeError(f"{source} terrain: grid {meta['nx']}x{meta['ny']} is not the 3 km CONUS grid")
+            idx = lattice.index_map("lambert3km", LAMBERT_3KM)
+            ground = np.where(idx >= 0, v[np.clip(idx, 0, None)], np.nan).astype(np.float32)
+            save_npz(kept, hgt=ground)
+            return ground
+    return None
+
+
 def fetch_member(lattice, source, cycle, member, valids, stations_upper, threads=8, want_psfc=False,
                  cache_dir: Path | None = None, lattice_key: str | None = None):
     """Surface cubes {var: [nlead, ny, nx]} and upper values {(var, lead_index, station): value} on the lattice.

@@ -34,10 +34,13 @@ def _default_bill() -> tuple[float, float]:
 
 def test_the_geography_size_is_one_number_in_both_pages() -> None:
     download, unpacked = _default_bill()
-    readme = (REPO_ROOT / "README.md").read_text(encoding="utf-8")
-    setup = (REPO_ROOT / "docs/public/SETUP.md").read_text(encoding="utf-8")
+    # A page's lines are re-wrapped as it is edited: the sentence is read with its line breaks as spaces.
+    readme = " ".join((REPO_ROOT / "README.md").read_text(encoding="utf-8").split())
+    setup = " ".join((REPO_ROOT / "docs/public/SETUP.md").read_text(encoding="utf-8").split())
     said = []
-    m = re.search(r"downloads about ([\d.]+) GB and\s+takes about ([\d.]+) GB of disk once unpacked", readme)
+    # The README is wrapped by hand: any run of whitespace may stand between the words.
+    m = re.search(r"downloads\s+about\s+([\d.]+)\s+GB\s+and\s+takes\s+about\s+([\d.]+)\s+GB\s+of\s+disk\s+once\s+unpacked",
+                  readme)
     assert m, "README no longer states the geography download"
     said.append(("README.md", float(m.group(1)), float(m.group(2))))
     m = re.search(r"default geography set is about ([\d.]+) GB to download and ([\d.]+) GB unpacked", setup)

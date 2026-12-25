@@ -33,14 +33,15 @@ def _fetch_hint(fetch, folder: Path, *, cycle=None, hours=None,
     """The `gpuwm fetch` line that writes a row's supplement into ``folder``."""
     from gpuwm import fetch_routes
 
-    parts = [f"gpuwm fetch --source {fetch['source']}",
+    from gpuwm.source_adapters import written_source_name
+    parts = [f"gpuwm fetch --source {written_source_name(fetch['source'])}",
              f"--cycle {cycle.strftime('%Y-%m-%dT%H') if cycle else 'CYCLE'}",
              f"--hours {hours if hours is not None else 'HOURS'}"]
     if cadence is not None:
         parts.append(f"--cadence {cadence}")
     parts.append("--area AREA")
     if fetch_routes.supplement_fetch_retrieves(fetch):
-        parts.append("--retrieve")
+        parts.append("--era5-provider cds --retrieve")
     parts.append(f"--out {folder}")
     return " ".join(parts)
 

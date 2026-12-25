@@ -52,26 +52,6 @@ def _card_terms(gib):
 
 
 @pytest.fixture
-def staged_wif(monkeypatch, tmp_path):
-    """WRF's monthly aerosol climatology where the WIF search sees it, as the test's decision.
-
-    The New forecast plans are HRRR-suite mp_physics=28 domains with specified boundaries, so resolving one
-    asks whether QNWFA_QNIFA_SIGMA_MONTHLY.dat is on this machine; conftest keeps its download offline. A
-    machine that had staged it passed these tests and a clean checkout (the public CI's cpu job) refused
-    every ERA5 plan below with the WIF precondition. The stub is the smallest structurally valid WPS
-    intermediate file, as test_companion_physics.stage_wif stages it; memory pricing never reads it.
-    """
-    from gpuwm.ingest import wif_climatology
-    from wif_intermediate_stub import write_minimal_wif_intermediate
-
-    dataset = tmp_path / "staged-wif" / wif_climatology.WIF_CLIMATOLOGY_FILE
-    dataset.parent.mkdir()
-    write_minimal_wif_intermediate(dataset)
-    monkeypatch.setenv(wif_climatology.WIF_CLIMATOLOGY_PATH_ENV, str(dataset))
-    return dataset
-
-
-@pytest.fixture
 def isolated_mynn(monkeypatch):
     """Keep runtime choices and their published widths private to each fit regression."""
     import sys
@@ -510,8 +490,9 @@ def test_the_record_is_read_in_bytes_and_shown_in_gib():
 
 
 @pytest.mark.parametrize("source, route, cycle, words", [
+    # HRRR's preparation priced on its own door's price.
+    ("hrrr", "prepared", "2026-09-24T12", "is the memory-binding phase at"),
     # Preprocessing not priced for the source: the wording the page could not read.
-    ("hrrr", "prepared", "2026-09-24T12", "is NOT PRICED here"),
     ("rap", "prepared", "2026-09-24T12", "is NOT PRICED here"),
     ("ecmwf-open-data", "prepared", "2026-09-24T12", "is NOT PRICED here"),
     # Preprocessing priced: the wording it could.
@@ -547,7 +528,7 @@ def test_estimate_refuses_a_too_big_draft_with_the_same_figures(tmp_path, capsys
 
     # The price of a plan resolves it first, so a draft too big for its card is refused there, and the
     # figures reach the machine channel of --estimate as they reach that of --resolve.
-    plan = _gui_plan(tmp_path, source="hrrr", route="prepared", cycle="2026-09-24T12", **_TOO_BIG)
+    plan = _gui_plan(tmp_path, source="rap", route="prepared", cycle="2026-09-24T12", **_TOO_BIG)
     assert main(["run-plan", str(plan), "--estimate"]) == 2
     out, err = capsys.readouterr()
     assert "run plan 'config.intent' does not fit" in err and "is NOT PRICED here" in err
@@ -578,11 +559,26 @@ def test_new_forecast_says_how_big_a_too_big_hrrr_draft_is(tmp_path, monkeypatch
     monkeypatch.setattr("gpuwm.source_availability.quick_head", lambda url: True)
     server = build_server(tmp_path / "runs", port=0, runner=Runner(tmp_path / "jobs"), token="t" * 43)
     serve_in_thread(server)
+    # The answer comes back in well under the page's 180 s engine limit on a busy machine: a stand-in load
+    # of four spinning processes runs beside the request.  It used to take about 125 s on a test host at a load of
+    # 86, and the four-card machine timed it out (502): `run-plan --physics-profiles` parsed the physics
+    # registry 5,253 times and the review parsed the request-default table about 15,000 times.
+    import os
+    import subprocess
+    import sys
+    import time
+    load = [subprocess.Popen([sys.executable, "-c", "while True: pass"])
+            for _ in range(min(4, os.cpu_count() or 1))]
     try:
+        started = time.monotonic()
         response, body = request(server, "POST", "/api/create/fit", timeout=600, body={
             "source": "hrrr", "cycle": "2026-09-24T12", "lat": 35.3, "lon": -97.6, "hours": 6,
             "width_km": 2000, "height_km": 2000, "dx_km": 1, "nz": 100, "card": "8gb"})
+        elapsed = time.monotonic() - started
     finally:
+        for spinner in load:
+            spinner.kill()
+            spinner.wait()
         server.shutdown()
         server.server_close()
     assert response.status == 422, body
@@ -595,10 +591,21 @@ def test_new_forecast_says_how_big_a_too_big_hrrr_draft_is(tmp_path, monkeypatch
     # cd2d67020 (to 416.6).  development branch gave the one-card
     # road the A13 pool residue bound this HRRR suite carries on the
     # ranked road (2.25 GiB in place of the ratio's 13 per cent of the
-    # subtotal), to 377.2.
-    assert memory["fits"] is False and memory["budget_gib"] == 6.75 and 365 < memory["need_gib"] < 390, memory
+    # subtotal), to 377.2.  The engine's own draft, resolved by each commit
+    # on a test host (21 Dec 2026): 379.88 from 0f9a73ca60 to the HRRR suite
+    # running as HRRR (fix/arwen-physics-fold, merged in c343037307):
+    # terrain drag 3d6a2c0f10 to 383.87, aerosol 73203da65b to 384.13, lakes
+    # f3ba230248 to 393.95, blended land and soil types 51506d734b to 394.74;
+    # then a new 1 km file's implicit vertical advection (80872e4f19) to
+    # 398.21, and one zero backing for the cumulus stack of a domain without
+    # convection (3d86c11e03, merged in d9b26b2020) to 391.45.
+    assert memory["fits"] is False and memory["budget_gib"] == 6.75 and 379 < memory["need_gib"] < 404, memory
     assert body["message"] == (f"Too big for the 8 GB card: this grid needs about {memory['need_gib']:.1f} GiB "
                                "and 6.8 GiB is usable."), body
+    # A machine asked for more than its processors gives every program a share of one: the limit grows with it.
+    share = os.getloadavg()[0] / (os.cpu_count() or 1) if hasattr(os, "getloadavg") else 1.0
+    limit = 120 * max(1.0, share)
+    assert elapsed < limit, f"the fit page took {elapsed:.0f} s to say the draft is too big; the limit was {limit:.0f}"
 
 
 @pytest.mark.parametrize("failure,status", [
@@ -625,5 +632,20 @@ def test_fit_page_preserves_runner_failure_contract(tmp_path, monkeypatch, failu
     try:
         reply = api.handle("GET", "/api/failure", {}, b"")
         assert reply.status == status and reply.body["ok"] is False
+        if failure == "timeout":
+            # A stop at the limit says so, in plain words, and that waiting is the remedy.
+            assert reply.body["message"] == ("The engine did not answer within 180 s and was stopped. This "
+                                             "computer may be too busy just now."), reply.body
+            assert reply.body["fix"].startswith("Try again in a minute."), reply.body
     finally:
         api.close()
+
+
+def test_a_fit_stopped_at_the_limit_says_so():
+    from gpuwm.gui.api import plain_refusal
+
+    message, fix = plain_refusal("The command took longer than 180 s and was stopped.", {"card": "8gb"}, None,
+                                 "HRRR")
+    assert message == ("The engine took longer than 180 s to size this box and was stopped. This computer may be "
+                       "too busy just now.")
+    assert fix == "Check again in a minute."

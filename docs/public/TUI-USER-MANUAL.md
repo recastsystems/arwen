@@ -185,7 +185,7 @@ An archived-parent method needs real archived history. A recipe requiring an exi
 
 Creating a research configuration checks packaged diagnostic capability metadata and does not require launching the renderer. Actual plotting still requires the renderer and suitable saved fields and time windows. Catalog membership and configuration admission do not establish forecast skill or validate the proposed research question.
 
-The current ArWen history route does not provide gust magnitude, visibility distance, precipitation-type categories, DCAPE, or several derived near-surface comfort/moisture quantities. Context plots are labelled as context. The two lapse-rate alternatives use **plain temperature**, not virtual temperature. Read Further analysis rather than treating a related field as the requested quantity. See the [CLI diagnostic guidance](CLI-USER-MANUAL.md#11-render-existing-forecast-output).
+The renderer draws gusts, visibility, precipitation type, heat index, wet bulb and vapour-pressure deficit from a forecast file as well as the stored fields; it does not draw DCAPE, dewpoint depression, equivalent potential temperature or wind chill on its own. Context plots are labelled as context. The two lapse-rate alternatives use **plain temperature**, not virtual temperature. Read Further analysis rather than treating a related field as the requested quantity. See the [CLI diagnostic guidance](CLI-USER-MANUAL.md#11-render-existing-forecast-output).
 
 ## 8. Open a historical-case catalog
 

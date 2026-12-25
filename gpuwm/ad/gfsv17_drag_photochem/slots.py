@@ -195,7 +195,8 @@ def _binary64(drag):
     import cupy as cp
     d = copy.copy(drag)
     d.precision, d.dtype, d._scratch, d.calls = "double", np.float64, None, 0
-    d._dev = {name: cp.asarray(np.asarray(getattr(drag.tables, name), dtype=np.float64)) for name in drag._dev}
+    d._dev = {name: cp.asarray(np.asarray(getattr(drag.tables, name), dtype=np.float64)) for name in drag._dev
+              if hasattr(drag.tables, name)}      # the per-cell rows stay on the copy as ``rows`` (drag.by_rows)
     return d
 
 

@@ -46,7 +46,8 @@ export async function openDownscale({ map, stage, runId, words, onclose }) {
     placeholder: facts.window_hours ? fill(W.hours_all, { hours: facts.window_hours }) : "" });
   const cardPick = h("select", { class: "input" }, h("option", { value: "" }, W.card_measure),
     (facts.cards || []).map((c) => h("option", { value: c }, fill(W.card_option, { gb: parseInt(c, 10) }))));
-  const picturesPick = h("select", { class: "input" }, h("option", { value: "all" }, W.pictures_all),
+  const picturesPick = h("select", { class: "input" }, h("option", { value: "standard" }, W.pictures_standard),
+    h("option", { value: "all" }, W.pictures_all),
     h("option", { value: "none" }, W.pictures_none));
   const nameIn = h("input", { class: "input", spellcheck: "false", autocomplete: "off", value: facts.name || "" });
 

@@ -13,8 +13,9 @@ takes it; the 2.8.9 intake recorded the project holding 10.69 GB, above
 10,000,000,000, before its upload was refused. A granted increase is entered in
 pypi_limits.json.
 
-Four projects: gpuwm, gpuwm-data and, from 2.9.12, the kernel companions
-gpuwm-kernels and gpuwm-kernels-startup. A project PyPI does not have yet
+Five projects: gpuwm, gpuwm-data, from 2.9.12 the kernel companions
+gpuwm-kernels and gpuwm-kernels-startup, and from 3.0.20 gpuwm-native, which
+holds the native programs. A project PyPI does not have yet
 answers 404 to the public JSON; that is an empty inventory, not an unreadable
 one (the 2.9.12 R14 preflight refused the sealed packet on the first kernels
 wheel because only two projects were known).
@@ -34,7 +35,7 @@ import re
 import urllib.error
 import urllib.request
 
-PROJECTS = ("gpuwm", "gpuwm-data", "gpuwm-kernels", "gpuwm-kernels-startup")
+PROJECTS = ("gpuwm", "gpuwm-native", "gpuwm-data", "gpuwm-kernels", "gpuwm-kernels-startup")
 LIMITS = Path(__file__).with_name("pypi_limits.json")
 
 

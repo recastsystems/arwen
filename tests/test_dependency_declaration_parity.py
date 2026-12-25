@@ -91,6 +91,8 @@ _FIRST_PARTY = frozenset({"gpuwm", "tools", "tilestream",
 #: the scanner without a row here fails the test rather than passing quietly:
 #: the point is that adding an import forces a decision about who ships it.
 _PROVIDERS: dict[str, tuple[str, ...]] = {
+    # tools/condensate_weight.py, a measurement program -- see _OPTIONAL_BY_DESIGN.
+    "eccodes": ("eccodes",),
     "h5py": ("h5py",),
     "rustmatrix": ("rustmatrix",),
     "PIL": ("pillow",),
@@ -126,6 +128,7 @@ _PROVIDERS: dict[str, tuple[str, ...]] = {
     # its default packs through them.
     "gpuwm_kernels": ("gpuwm-kernels",),
     "gpuwm_kernels_startup": ("gpuwm-kernels-startup",),
+    "gpuwm_native": ("gpuwm-native",),
     # NO public distribution provides this: the site's storm-tracker hook,
     # imported only under WOOF_TC_TRACKER -- see _OPTIONAL_BY_DESIGN.
     "woof_tools_tc_tracker": (),
@@ -208,9 +211,14 @@ _GUARANTORS: dict[str, tuple[str, str]] = {
 _CONSTRAINTS: dict[str, tuple[str, str]] = {
     "nvidia-cuda-nvrtc": (
         "cupy-cuda13x",
-        "cupy-cuda13x[ctk] installs NVRTC through cuda-toolkit; [gpu-cu13] keeps it below 13.5 because no "
+        "cuda-toolkit installs NVRTC for CuPy; [gpu-cu13] keeps it below 13.5 because no "
         "kernel ULP row, frame recording or startup image is recorded for NVRTC 13.5 (2.9.13 GPU gate, "
         "tests/_toolchain_rows.py: no row for NVRTC 13.5 on sm_120).",
+    ),
+    "cuda-toolkit": (
+        "cupy-cuda13x",
+        "CuPy loads the toolkit's libraries by name and compiles with its headers and NVRTC, so nothing imports the "
+        "package itself; without it a box with only a driver cannot compile one kernel.",
     ),
     "nvidia-nvjitlink": (
         "cupy-cuda13x",
@@ -233,6 +241,12 @@ _GENERATED_SOURCE_CONSUMERS: dict[str, tuple[str, str, str]] = {
         "ancestry to find the cmd.exe shim Popen returned, because the "
         "executable path is a .cmd. The import is inside the generated "
         "source, so no walk of the test file's own AST can see it.",
+    ),
+    "gpuwm_native": (
+        "gpuwm/native_package.py",
+        'NATIVE_PACKAGE = "gpuwm_native"',
+        "gpuwm.native_package finds the package with find_spec and reads its "
+        "directory and VERSION; nothing in it is imported.",
     ),
     "gpuwm_data": (
         "gpuwm/data_assets.py",
@@ -272,6 +286,11 @@ _EARTH2_INTERPRETER = (
 )
 
 _OPTIONAL_BY_DESIGN: dict[str, str] = {
+    "eccodes": (
+        "tools/condensate_weight.py (3.0.20) is the program that measured which sources hold the weight of their "
+        "cloud in the published pressure (docs/public/SOURCES.md); it is run by hand from a source checkout, says "
+        "what it needs, and no forecast, preparation or map door imports it."
+    ),
     "compression": (
         "gpuwm/parent_strip.py imports compression.zstd, the standard library from Python 3.14, inside a "
         "try/ImportError: on 3.14 a parent strip is written zstd, before it the built-in deflate codec is "
@@ -618,7 +637,7 @@ def _top_level_imports(path: Path):
 #: the import it excuses.
 _TEST_TREE_IMPORT_SITES: dict[str, tuple[str, ...]] = {
     "tools/recapture_card_pins.py": ("_card_pins",),
-    "tools/recapture_phase2_pin.py": ("_phase2_pin",),
+    "tools/recapture_phase2_pin.py": ("_card_pins", "_phase2_pin"),
     # The legacy RRTMG speed lane's node-side prep check (668fa4c56): it
     # drives tests/test_rrtmg_legacy_prep_device.py through pytest, and its
     # --timing arm imports that suite's synthetic-input and bit-compare

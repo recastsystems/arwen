@@ -1,0 +1,47 @@
+# The native programs of gpuwm: the GRIB and NetCDF readers, the download
+# backbone, the renderer, the writers and the libraries the physics calls,
+# built from the Rust workspaces under tools/.  Root pyproject.toml pins this
+# distribution `==`, so `pip install gpuwm` brings it.
+#
+# Through 3.0.19 the gpuwm platform wheels carried these files, and every
+# release uploaded the whole engine three times.  PyPI gives a project
+# 10 GiB; gpuwm is one wheel now and this project holds what differs by
+# platform.
+#
+# Built from the repository alone, after tools/stage_wheel_bridges.py has
+# put one platform's programs in gpuwm_native/bridges:
+#     python tools/stage_wheel_bridges.py --platform linux-x86_64
+#     python -m build --wheel gpuwm-native
+# With nothing staged the same command builds the wheel for every other
+# system (py3-none-any).  It holds no program and keeps `pip install gpuwm`
+# the same line there.
+
+[build-system]
+requires = ["setuptools>=77"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "gpuwm-native"
+description = "Prebuilt native programs for gpuwm: GRIB and NetCDF readers, the download backbone, the map renderer and the physics libraries"
+readme = "README.md"
+license = "Apache-2.0"
+# Copied from the repository root by setup.py at build time, so the terms
+# that travel with the programs are the repository's own and cannot drift.
+license-files = ["LICENSE", "NOTICE", "licenses/**/*"]
+requires-python = ">=3.11"
+dependencies = []
+keywords = ["WRF", "GRIB", "NetCDF", "weather", "gpuwm"]
+dynamic = ["version"]
+
+[project.urls]
+Homepage = "https://github.com/recastsystems/arwen"
+Repository = "https://github.com/recastsystems/arwen"
+
+[tool.setuptools.dynamic]
+version = { file = ["gpuwm_native/VERSION"] }
+
+[tool.setuptools.packages.find]
+include = ["gpuwm_native"]
+
+[tool.setuptools.package-data]
+gpuwm_native = ["VERSION", "bridges/*"]

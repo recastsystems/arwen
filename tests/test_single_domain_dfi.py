@@ -23,6 +23,7 @@ from __future__ import annotations
 import ast
 import dataclasses
 from dataclasses import replace
+from fractions import Fraction
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -99,9 +100,10 @@ ACTED_ON_IN_SHARED_CODE = {
     "dfi_write_filtered_input": ("gpuwm/core/dfi_output.py", "DfiOutput.initialized, reached through initialize_tree"),
     "history_begin_s": ("gpuwm/core/clock.py", "_history_window_ticks"),
     "history_end_s": ("gpuwm/core/clock.py", "_history_window_ticks"),
+    "nwp_diagnostics": ("gpuwm/core/model.py", "impose_history_window(*clock.history_window()): the maxima restart at the frame times"),
+    "afwa_diag_opt": ("gpuwm/core/model.py", "impose_history_window(*clock.history_window()): the maxima restart at the frame times"),
     "obs_nudge_opt": ("gpuwm/core/physics.py", "initialize_physics attaches observation nudging; the tree runner's read adds its receipt to report.json"),
     "opt_alb": ("gpuwm/core/noahmp_radiation.py", "Noah-MP albedo; the tree runner's read adds the snow papers' identity to report.json"),
-    "thompson_version": ("gpuwm/core/microphysics.py", "the microphysics generation; the tree runner's read is a launch check of classic Thompson tables"),
     "o3input": ("gpuwm/core/radiation_composition.py", "radiation ozone input; runtime's read builds a nest's radiation adapter"),
     "ra_sw_physics": ("gpuwm/core/physics.py", "radiation selector; runtime's read is the case-data physics set-up"),
     "sf_surface_mosaic": ("gpuwm/core/physics.py", "land mosaic; runtime's read is the case-data physics set-up"),
@@ -110,6 +112,7 @@ ACTED_ON_IN_SHARED_CODE = {
     "constant_glw_wm2": ("gpuwm/ingest/case_store.py", "the single route asks gpuwm.runtime.declared_constant_glw, which reads it"),
     "map_proj": ("gpuwm/ingest/hrrr_target.py", "projection is fixed by the preparation; runtime's reads are its static build and config report"),
     "physics_mode": ("gpuwm/experiment.py", "resolved into the governed keys when the experiment loads; the tree runner's read is its receipt"),
+    "flag_sm_adj": ("gpuwm/gfs_direct.py", "RUC's soil start (gpuwm/ingest/ruc_soil.py), written by each source's preparation; runtime's read is the case-data start"),
     "terrain_clock": ("gpuwm/terrain_clock.py", "the single route reads the seal's physics_receipt['terrain_clock']"),
 }
 # Options with no meaning on a one-domain run: nests, their birth, motion,
@@ -376,7 +379,8 @@ def test_a_filter_launch_lays_its_history_from_the_filtered_start():
     from gpuwm import prepared_single_domain_forecast as psdf
 
     exp = SimpleNamespace(start_time=datetime(2026, 12, 8, 6), run_seconds=10800.0,
-                          root=SimpleNamespace(run=SimpleNamespace(
+                          dt_exact=lambda grid_id: Fraction(12),
+                          root=SimpleNamespace(grid_id=1, run=SimpleNamespace(
                               history_interval2_s=0.0, history_interval_change_s=0.0)))
     plain = psdf._root_output_schedule(
         exp, 300.0, clock=SimpleNamespace(dfi_start_ticks=0, tick_den=2),

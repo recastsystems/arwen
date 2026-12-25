@@ -131,3 +131,22 @@ they should be changed to follow at the next cut.
   the map library has to move the row with it. Asserting the same set where the
   manifest is built turns a missing payload into a build defect instead of a
   refusal the user meets.
+
+## Building the desktop application on a newer engine
+
+The last published packages (1.0.10) carry ArWen 2.9.0, and the README no longer links them: the launcher's
+`RUNTIME_PROBE` stops unless the installed `gpuwm` has exactly the version in `ENGINE-PYTHON.json`, and the Windows setup
+installs that version (`resources/BOOTSTRAP-RELEASE.json`). A package on the current engine needs:
+
+1. **The launcher.** `RUNTIME_PROBE` compares `engine_version` with `!=` and every engine file with a digest. It has to
+   take any engine at or above a floor, and keep the digests for the files the package itself carries.
+2. **The application.** `arwen-companion` and `arwen-weather` are built from the desktop source, which is not in this
+   repository; `tools/release/cut/drivers/assemble_windows.py` takes that build as `--gui-build` and its source as
+   `--desktop-source`. The build of 1.0.10 has not been run against an engine newer than 2.9.0, so its calls into `gpuwm`
+   have to be checked against the current command line first.
+3. **The wheels.** `assemble_windows.py` takes an engine, a data and a native wheel. Since 3.0.19 the native programs are
+   the package `gpuwm-native`, and the prebuilt kernels are two more packages; the setup has to install the four
+   companions the current `gpuwm` asks for.
+4. **The archives.** `assemble_windows.py` for Windows and `linux-drivers/package_archive.py` for Linux, then the README's
+   two download rows with the engine version in them.
+5. **A run of each.** Setup from the archive on a computer with nothing on it, one forecast, one map, on Windows and Linux.

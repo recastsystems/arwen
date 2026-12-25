@@ -50,6 +50,9 @@ bl_pbl_physics = 1
 ra_physics = 4
 cu_physics = 1
 radt = 12.0
+# An exact acceptance case keeps WRF's radiation phase: a file that names none
+# now computes radiation on the step that ends each interval (gpuwm.radiation_phase).
+ra_call_offset = 0
 cudt_minutes = 5.0
 bldt = 0.0
 

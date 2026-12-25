@@ -64,9 +64,12 @@ class Refused(Exception):
     exit code.
     """
 
-    def __init__(self, message: str = "", document: dict[str, Any] | None = None) -> None:
+    def __init__(self, message: str = "", document: dict[str, Any] | None = None, *,
+                 timed_out_s: float | None = None) -> None:
         super().__init__(message)
         self.document = document
+        #: The limit in seconds when the command was stopped for taking too long, else None.
+        self.timed_out_s = timed_out_s
 
 
 def _json_object(text: str) -> dict[str, Any] | None:
@@ -280,7 +283,8 @@ class Runner:
                                   timeout=timeout, stdin=subprocess.DEVNULL, creationflags=flags,
                                   env={**os.environ, **engine_env()})
         except subprocess.TimeoutExpired as error:
-            raise Refused(f"The command took longer than {int(timeout)} s and was stopped.") from error
+            raise Refused(f"The command took longer than {int(timeout)} s and was stopped.",
+                          timed_out_s=float(timeout)) from error
         return done.returncode, done.stdout.decode("utf-8", "replace"), done.stderr.decode("utf-8", "replace")
 
     def check(self, argv: list[str], *, cwd: Path | None = None, timeout: float = REVIEW_TIMEOUT_S) -> str:

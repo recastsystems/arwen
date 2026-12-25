@@ -194,9 +194,9 @@ def test_every_start_hour_the_guidance_offers_is_one_the_fetchs_lead_resolver_ta
 
 
 def test_a_source_outside_the_route_table_downloads_on_its_own_spacing():
-    # GFS has its own transport; `gpuwm domain` still asks it for 3-hourly files, so a 1-hour run downloads hour 3.
+    # GFS has its own transport; `gpuwm domain` asks it for hourly files, so a 1-hour run downloads hours 0 and 1.
     now = datetime(2026, 9, 26, 20, 28)
-    assert (availability("gfs", 3, now=now)["last_hour"], availability("gfs", 1, now=now)["last_hour"]) == (3, 3)
+    assert (availability("gfs", 3, now=now)["last_hour"], availability("gfs", 1, now=now)["last_hour"]) == (3, 1)
     assert availability("gfs", 3, now=now)["spacing_limit"] is None
 
 

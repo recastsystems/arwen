@@ -65,11 +65,23 @@ def _internal() -> dict:
     return json.loads(INTERNAL_RECEIPT.read_text(encoding="utf-8"))
 
 
+def _placed(occurrences):
+    """An occurrence without its line number: what it says and where.
+
+    The README grows above its scale sentence with nearly every release
+    (line 221 at 997d680260, then 154, 155 and 172 on 21 Dec 2026), and a
+    moved line is not a changed claim; the path, the sentence and its
+    negation are.
+    """
+    return [{key: value for key, value in row.items() if key != "line"}
+            for row in occurrences]
+
+
 def test_public_receipt_negation_verdict_still_describes_the_tree():
     recorded = _public()["negation_invariant"]["post_edit"]
     live = check(REPO_ROOT)
     assert recorded["verdict"] == live["verdict"]
-    assert recorded["occurrences"] == live["occurrences"]
+    assert _placed(recorded["occurrences"]) == _placed(live["occurrences"])
 
 
 def test_public_receipt_records_the_three_mutants_as_discriminating():
@@ -87,7 +99,7 @@ def test_published_items_still_carry_the_authorized_prose():
     assert receipt["figure_variant_authorized"] == "pinned"
 
     # The README links the scale note at this release's own tag (bump_version moves it every release).
-    version = (REPO_ROOT / "gpuwm-data/gpuwm_data/VERSION").read_text().strip()
+    version = (REPO_ROOT / "gpuwm-kernels/gpuwm_kernels/VERSION").read_text().strip()
     assert (f"[scale note](https://github.com/recastsystems/arwen/blob/v{version}/docs/public/RESOLVED-SCALE.md)"
             in (REPO_ROOT / "README.md").read_text())
     readme = find_item(REPO_ROOT / SCALE_PAGE, "- **Resolved scale.**")

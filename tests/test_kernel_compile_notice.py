@@ -98,7 +98,10 @@ def _real_head(name: str) -> bytes:
     return prefix + bytes.fromhex(header)
 
 
-def test_missing_cache_directory_is_cold_and_speaks(tmp_path):
+def test_missing_cache_directory_is_cold_and_speaks(tmp_path, monkeypatch):
+    # No prebuilt images: with the whole first-run pack on the machine the line says that the kernels load from it
+    # (tests/test_kernel_images.py), so this answer must not hang on what the machine has fetched.
+    monkeypatch.setattr("gpuwm.kernel_compile_notice._whole_first_run_pack", lambda card=None: None)
     absent = tmp_path / "never-created"
     assert kernel_cache_is_cold(absent)
     notice = kernel_compile_notice(absent)

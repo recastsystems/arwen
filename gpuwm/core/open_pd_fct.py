@@ -13,7 +13,8 @@ edge cells included, pays only what it holds (kernels/open_pd_fct.cu): the speci
 the flux through the open edges and nothing is floored unless a folded source was itself negative.
 
 It changes the forecast everywhere an open domain limits a scalar.  Not read by specified, nested or
-periodic domains, by the TKE or chemistry rows, by a species without the final floor (``tr17``, the
+periodic domains, by a run with ``moist_adv_opt``, ``scalar_adv_opt`` or ``tracer_adv_opt`` 2, 3 or 4
+(those take WRF's own open-edge terms), by the TKE or chemistry rows, by a species without the final floor (``tr17``, the
 lightning scalars), by an implicit vertical advection stage, or for the vapour under
 ``cu_physics = 16`` (its closure reads the tendency this route never forms).  Strict numerics and the
 member-batched executor refuse it by name.

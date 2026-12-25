@@ -43,7 +43,7 @@ DEFAULT_RATIO = 3
 RATIO_RANGE = (2, 99)
 #: What the finished child is drawn as when the page names nothing: the engine's own default
 #: (``gpuwm.first_products.DEFAULT_RENDER_PRODUCTS``), the one the terminal's plot selection starts from.
-DEFAULT_PRODUCTS = "all"
+DEFAULT_PRODUCTS = "standard"
 #: The panel's streaming choice: stream in tiles when the child does not fit the card resident.
 TILES = "auto"
 #: Every key the page may send; any other is refused rather than dropped, as the controller refuses one, so a

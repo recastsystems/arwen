@@ -2,14 +2,24 @@
 
 THE BREAKAGE THIS PREVENTS: the release number is declared in four files
 that nothing ties together at edit time: ``pyproject.toml`` (the project
-version and the ``gpuwm-data==`` pin), ``gpuwm-data/gpuwm_data/VERSION``
-(the data package, which the engine requires at exactly its own version),
-and the terminal crate's ``Cargo.toml`` and ``Cargo.lock``. Opening 2.7.4
+version and the pins on its companions), the companions' own ``VERSION``
+files, and the terminal crate's ``Cargo.toml`` and ``Cargo.lock``. Opening 2.7.4
 by hand moved the first two and missed the terminal, so the release contract
 set failed on ``test_terminal_and_python_release_versions_agree`` and the
 candidate was not cuttable until a second commit. This tool rewrites all four
 together, opens the changelog section for the new number, and ``--check``
 reports any file that disagrees with ``pyproject.toml``.
+
+``gpuwm-data`` keeps a version of its own (3.0.20 on). Its wheel and source
+archive are 188 MiB of tables, 3.0.18's and 3.0.19's differ in nothing but the
+version, and each copy took 2 percent of the project's room at PyPI, of which
+0.155 GiB was left after 3.0.19. ``tools/release/gpuwm_data_version.json``
+records the version and a digest of the content that carries it. A bump moves
+the data (its ``VERSION`` and the engine's ``gpuwm-data==`` pin) only when the
+content differs from that digest; otherwise the engine goes on pinning the
+version that is published. ``--check`` refuses content that changed under an
+unchanged version, which PyPI would refuse at the upload: one version, two
+different files.
 
 It also regenerates the two binary licence notices, which pin the digests of
 the terminal crate's ``Cargo.toml`` and ``Cargo.lock``. Opening 2.8.0 moved
@@ -60,9 +70,11 @@ from __future__ import annotations
 
 import argparse
 import hashlib
+import json
 import re
 import subprocess
 import sys
+import tomllib
 from pathlib import Path
 
 VERSION = re.compile(r"^\d+\.\d+\.\d+$")
@@ -70,15 +82,24 @@ VERSION = re.compile(r"^\d+\.\d+\.\d+$")
 #: Relative path, the pattern whose group 1 is the version, how many matches the file must carry.
 DECLARATIONS = (
     ("pyproject.toml", re.compile(r'^version = "(\d+\.\d+\.\d+)"$', re.M), 1),
-    ("pyproject.toml", re.compile(r'"gpuwm-data==(\d+\.\d+\.\d+)"'), 1),
     ("pyproject.toml", re.compile(r'"gpuwm-kernels==(\d+\.\d+\.\d+)"'), 1),
     ("pyproject.toml", re.compile(r'"gpuwm-kernels-startup==(\d+\.\d+\.\d+)"'), 1),
+    ("pyproject.toml", re.compile(r'"gpuwm-native==(\d+\.\d+\.\d+)"'), 1),
+    ("gpuwm-native/gpuwm_native/VERSION", re.compile(r"^(\d+\.\d+\.\d+)\s*$"), 1),
     ("gpuwm-kernels-startup/gpuwm_kernels_startup/VERSION", re.compile(r"^(\d+\.\d+\.\d+)\s*$"), 1),
     ("gpuwm-kernels/gpuwm_kernels/VERSION", re.compile(r"^(\d+\.\d+\.\d+)\s*$"), 1),
-    ("gpuwm-data/gpuwm_data/VERSION", re.compile(r"^(\d+\.\d+\.\d+)\s*$"), 1),
     ("tools/arwen-tui/Cargo.toml", re.compile(r'^version = "(\d+\.\d+\.\d+)"$', re.M), 1),
     ("tools/arwen-tui/Cargo.lock", re.compile(r'name = "arwen-tui"\nversion = "(\d+\.\d+\.\d+)"'), 1),
 )
+
+#: The data package's own two declarations: they agree with each other and with DATA_RECORD, and they move only
+#: when the data did.
+DATA_DECLARATIONS = (
+    ("gpuwm-data/gpuwm_data/VERSION", re.compile(r"^(\d+\.\d+\.\d+)\s*$"), 1),
+    ("pyproject.toml", re.compile(r'"gpuwm-data==(\d+\.\d+\.\d+)"'), 1),
+)
+DATA_PROJECT = "gpuwm-data"
+DATA_RECORD = "tools/release/gpuwm_data_version.json"
 
 CHANGELOG = "CHANGELOG.md"
 
@@ -138,6 +159,71 @@ def declared(root: Path) -> list[tuple[str, str]]:
             raise SystemExit(f"bump_version: {relative} carries {len(matches)} version declarations, expected {count}")
         found.extend((relative, m) for m in matches)
     return found
+
+
+def data_content(root: Path) -> str:
+    """The digest of everything ``gpuwm-data`` ships, its ``VERSION`` left out.
+
+    Every file of the project directory by path and bytes: the tables, and the
+    readme, licences and project file that go into the same two archives. Build
+    output beside them (egg-info, build, dist, bytecode) is not content, and
+    neither are the two large tables the project file keeps out of the package,
+    which a working tree may hold.
+    """
+    project = root / DATA_PROJECT
+    config = tomllib.loads((project / "pyproject.toml").read_text(encoding="utf-8"))
+    kept_out = {f"gpuwm_data/{name}" for name in
+                config["tool"]["setuptools"].get("exclude-package-data", {}).get("gpuwm_data", [])}
+    digest = hashlib.sha256()
+    for path in sorted(project.rglob("*"), key=lambda p: p.relative_to(project).as_posix()):
+        relative = path.relative_to(project)
+        if (not path.is_file() or relative.as_posix() in {"gpuwm_data/VERSION", *kept_out}
+                or path.suffix == ".pyc" or relative.parts[0] in ("build", "dist")
+                or any(part == "__pycache__" or part.endswith(".egg-info") for part in relative.parts)):
+            continue
+        with path.open("rb") as stream:
+            member = hashlib.file_digest(stream, "sha256").hexdigest()
+        digest.update(f"{member}  {relative.as_posix()}\n".encode("utf-8"))
+    return digest.hexdigest()
+
+
+def data_record(root: Path) -> dict:
+    return json.loads((root / DATA_RECORD).read_text(encoding="utf-8"))
+
+
+def data_versions(root: Path) -> list[tuple[str, str]]:
+    """Every (file, version) that states the data package's version."""
+    found = []
+    for relative, pattern, count in DATA_DECLARATIONS:
+        matches = pattern.findall((root / relative).read_text(encoding="utf-8"))
+        if len(matches) != count:
+            raise SystemExit(f"bump_version: {relative} carries {len(matches)} gpuwm-data versions, expected {count}")
+        found.extend((relative, m) for m in matches)
+    return found
+
+
+def data_disagreements(root: Path) -> list[str]:
+    record = data_record(root)
+    wrong = [f"{relative} says gpuwm-data {version}, {DATA_RECORD} says {record['version']}"
+             for relative, version in data_versions(root) if version != record["version"]]
+    if data_content(root) != record["content_sha256"]:
+        lead = declared(root)[0][1]
+        wrong.append(f"{DATA_PROJECT} holds other files than gpuwm-data {record['version']} was recorded with; "
+                     f"bump_version.py --to {lead} gives the changed data a version of its own")
+    return wrong
+
+
+def move_data(root: Path, to: str) -> list[str]:
+    """Give changed data the version ``to``; unchanged data keeps the version it has."""
+    record = data_record(root)
+    content = data_content(root)
+    if content == record["content_sha256"]:
+        return []
+    for relative, pattern, _ in DATA_DECLARATIONS:
+        _rewrite(root / relative, pattern, to)
+    (root / DATA_RECORD).write_bytes((json.dumps({**record, "version": to, "content_sha256": content}, indent=2)
+                                      + "\n").encode("utf-8"))
+    return [*(relative for relative, _, _ in DATA_DECLARATIONS), DATA_RECORD]
 
 
 def tag_links(root: Path) -> list[tuple[str, int, str]]:
@@ -217,6 +303,7 @@ def disagreements(root: Path) -> list[str]:
     found = declared(root)
     lead = found[0][1]
     wrong = [f"{relative} says {version}, pyproject.toml says {lead}" for relative, version in found if version != lead]
+    wrong.extend(data_disagreements(root))
     wrong.extend(f"{relative}:{number} links the v{version} tree, pyproject.toml says {lead}"
                  for relative, number, version in tag_links(root) if version != lead)
     wrong.extend(f"{relative}:{number}: {what} names {version}, pyproject.toml says {lead}"
@@ -263,6 +350,7 @@ def bump(root: Path, to: str) -> list[str]:
         _rewrite(root / relative, pattern, to)
         if relative not in touched:
             touched.append(relative)
+    touched.extend(r for r in move_data(root, to) if r not in touched)
     for relative in TAG_LINK_FILES:
         path = root / relative
         if path.is_file() and any(version != to for r, _, version in tag_links(root) if r == relative):
@@ -335,11 +423,13 @@ def main(argv=None) -> int:
             print("bump_version: " + line, file=sys.stderr)
         if wrong:
             return 1
-        print(f"bump_version: every declaration says {declared(root)[0][1]}")
+        print(f"bump_version: every declaration says {declared(root)[0][1]}; "
+              f"gpuwm-data is {data_record(root)['version']}")
         return 0
     touched = bump(root, args.to)
     for relative in touched:
         print(f"bump_version: {relative} -> {args.to}")
+    print(f"bump_version: gpuwm-data is {data_record(root)['version']}")
     return 1 if disagreements(root) else 0
 
 

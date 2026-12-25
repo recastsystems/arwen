@@ -27,10 +27,11 @@ from __future__ import annotations
 from typing import Mapping
 
 import numpy as np
-import cupy as cp
 
 from gpuwm.core.kernels import get_kernel
-from gpuwm.core.state import DTYPE
+# CuPy, or None on a machine without it (gpuwm.core.state): planning a physics selection imports this module and
+# touches no card, so CuPy is needed only where the card is used.
+from gpuwm.core.state import DTYPE, cp
 from gpuwm.core.ysu import _launch_output_validation
 from gpuwm.physics_vertical_contract import (
     outside_vertical_bounds, refuse_vertical_levels)

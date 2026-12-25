@@ -1,4 +1,4 @@
-"""Every publication phase uses one exact eight-file distribution contract."""
+"""Every publication phase uses one exact distribution contract: ten files on PyPI, the source archive on GitHub."""
 from __future__ import annotations
 
 from copy import deepcopy
@@ -32,8 +32,9 @@ def row(name):
 
 @pytest.fixture
 def manifest():
-    names = [f"gpuwm-{VERSION}-py3-none-any.whl", f"gpuwm-{VERSION}-py3-none-manylinux_2_28_x86_64.whl",
-             f"gpuwm-{VERSION}-py3-none-win_amd64.whl", f"gpuwm-{VERSION}.tar.gz",
+    names = [f"gpuwm-{VERSION}-py3-none-any.whl", f"gpuwm_native-{VERSION}-py3-none-any.whl",
+             f"gpuwm_native-{VERSION}-py3-none-manylinux_2_28_x86_64.whl",
+             f"gpuwm_native-{VERSION}-py3-none-win_amd64.whl",
              f"gpuwm_data-{VERSION}-py3-none-any.whl", f"gpuwm_data-{VERSION}.tar.gz",
              f"gpuwm_kernels-{VERSION}-py3-none-any.whl", f"gpuwm_kernels-{VERSION}.tar.gz",
              f"gpuwm_kernels_startup-{VERSION}-py3-none-any.whl", f"gpuwm_kernels_startup-{VERSION}.tar.gz"]
@@ -45,17 +46,62 @@ def manifest():
                                 "release": carried[0], "verification": carried[1]},
             "github": {"repository": REPOSITORY, "target_version": TAG, "assets": [
                 row(f"gpuwm-bridges-{TAG}-linux-x86_64.zip"), row(f"gpuwm-bridges-{TAG}-win-x86_64.zip"),
-                row("bridge-bundle-manifest.json"), *carried]}, "pypi": {"artifacts": [row(name) for name in names]}}
+                row("bridge-bundle-manifest.json"), row(f"gpuwm-{VERSION}.tar.gz"), *carried]}, "pypi": {"artifacts": [row(name) for name in names]}}
 
 
-def test_one_manifest_defines_the_engine_four_and_companion_pair(publication, manifest):
+def test_one_manifest_defines_the_engine_wheel_the_native_wheels_and_companion_pairs(publication, manifest):
     plan = publication.load_manifest(manifest, TAG, COMMIT, REPOSITORY)
-    assert len(plan["pypi"]["gpuwm"]) == 4
+    assert len(plan["pypi"]["gpuwm"]) == 1
+    assert len(plan["pypi"]["gpuwm-native"]) == 3
     assert len(plan["pypi"]["gpuwm-data"]) == 2
     assert len(plan["pypi"]["gpuwm-kernels"]) == 2
     assert len(plan["pypi"]["gpuwm-kernels-startup"]) == 2
     assert {row["filename"] for rows in plan["pypi"].values() for row in rows} == {
         row["filename"] for row in manifest["pypi"]["artifacts"]}
+
+
+def test_the_source_archive_is_a_github_asset_and_never_an_upload(publication, manifest):
+    """76 MiB a release of the 10 GiB PyPI gives gpuwm, which had 0.320 GiB left after 3.0.19 and a release took 0.316.
+    The GitHub release carries it with its sum; a packet that left it out altogether would ship no source archive."""
+    archive = f"gpuwm-{VERSION}.tar.gz"
+    plan = publication.load_manifest(manifest, TAG, COMMIT, REPOSITORY)
+    assert plan["source_archive"] == row(archive) and archive in plan["expected_names"]
+    assert archive not in {item["filename"] for rows in plan["pypi"].values() for item in rows}
+    absent = deepcopy(manifest)
+    absent["github"]["assets"] = [item for item in absent["github"]["assets"] if item["filename"] != archive]
+    with pytest.raises(publication.PublicationError, match="missing the engine's source archive"):
+        publication.load_manifest(absent, TAG, COMMIT, REPOSITORY)
+    manifest["pypi"]["artifacts"].append(row(archive))
+    with pytest.raises(publication.PublicationError, match="exactly"):
+        publication.load_manifest(manifest, TAG, COMMIT, REPOSITORY)
+
+
+def _with_data(manifest, version):
+    for item in manifest["pypi"]["artifacts"]:
+        if item["filename"].startswith("gpuwm_data-"):
+            item.update(row(item["filename"].replace(VERSION, version)))
+    return manifest
+
+
+def test_the_data_pair_names_its_own_version(publication, manifest):
+    """3.0.20 on: a release whose tables did not change carries the data that is already published."""
+    plan = publication.load_manifest(manifest, TAG, COMMIT, REPOSITORY)
+    assert set(plan["versions"].values()) == {VERSION}
+    plan = publication.load_manifest(_with_data(manifest, "9.8.5"), TAG, COMMIT, REPOSITORY)
+    assert plan["versions"] == {"gpuwm": VERSION, "gpuwm-data": "9.8.5", "gpuwm-kernels": VERSION,
+                                "gpuwm-kernels-startup": VERSION, "gpuwm-native": VERSION}
+    assert [item["filename"] for item in plan["pypi"]["gpuwm-data"]] == [
+        "gpuwm_data-9.8.5-py3-none-any.whl", "gpuwm_data-9.8.5.tar.gz"]
+
+
+def test_data_newer_than_the_release_or_of_two_versions_is_refused(publication, manifest):
+    mixed = deepcopy(manifest)
+    next(item for item in mixed["pypi"]["artifacts"] if item["filename"] == f"gpuwm_data-{VERSION}.tar.gz").update(
+        row("gpuwm_data-9.8.5.tar.gz"))
+    with pytest.raises(publication.PublicationError, match="one gpuwm-data version"):
+        publication.load_manifest(mixed, TAG, COMMIT, REPOSITORY)
+    with pytest.raises(publication.PublicationError, match="newer than the release"):
+        publication.load_manifest(_with_data(manifest, "9.9.0"), TAG, COMMIT, REPOSITORY)
 
 
 @pytest.mark.parametrize("missing", range(10))
@@ -65,7 +111,9 @@ def test_every_distribution_is_required_at_capture(publication, manifest, missin
         publication.load_manifest(manifest, TAG, COMMIT, REPOSITORY)
 
 
-@pytest.mark.parametrize("filename", ["gpuwm-9.8.7-py3-none-linux_x86_64.whl", "gpuwm-9.8.7-py3-none-manylinux_2_28_aarch64.whl",
+@pytest.mark.parametrize("filename", ["gpuwm_native-9.8.7-py3-none-linux_x86_64.whl", "gpuwm_native-9.8.7.tar.gz",
+                                      "gpuwm_native-9.8.7-py3-none-manylinux_2_28_aarch64.whl",
+                                      "gpuwm-9.8.7-py3-none-manylinux_2_28_x86_64.whl",
                                       "gpuwm-9.8.8-py3-none-any.whl", "gpuwm-data-9.8.7.tar.gz"])
 def test_an_extra_or_substituted_platform_is_not_silently_published(publication, manifest, filename):
     manifest["pypi"]["artifacts"].append(row(filename))
@@ -73,23 +121,23 @@ def test_an_extra_or_substituted_platform_is_not_silently_published(publication,
         publication.load_manifest(manifest, TAG, COMMIT, REPOSITORY)
 
 
-def test_native_and_universal_phases_are_disjoint_and_cover_the_engine(publication, manifest):
+def test_platform_and_universal_phases_are_disjoint_and_cover_the_native_package(publication, manifest):
     plan = publication.load_manifest(manifest, TAG, COMMIT, REPOSITORY)
-    rows = plan["pypi"]["gpuwm"]
-    native = {row["filename"] for row in publication.phase_rows(rows, "gpuwm", "native")}
-    pure = {row["filename"] for row in publication.phase_rows(rows, "gpuwm", "pure")}
-    assert native == {f"gpuwm-{VERSION}-py3-none-manylinux_2_28_x86_64.whl", f"gpuwm-{VERSION}-py3-none-win_amd64.whl"}
-    assert pure == {f"gpuwm-{VERSION}-py3-none-any.whl", f"gpuwm-{VERSION}.tar.gz"}
-    assert not native & pure
+    rows = plan["pypi"]["gpuwm-native"]
+    native = {row["filename"] for row in publication.phase_rows(rows, "gpuwm-native", "native")}
+    pure = {row["filename"] for row in publication.phase_rows(rows, "gpuwm-native", "pure")}
+    assert native == {f"gpuwm_native-{VERSION}-py3-none-manylinux_2_28_x86_64.whl",
+                      f"gpuwm_native-{VERSION}-py3-none-win_amd64.whl"}
+    assert pure == {f"gpuwm_native-{VERSION}-py3-none-any.whl"}
     assert native | pure == {row["filename"] for row in rows}
-    assert publication.phase_rows(rows, "gpuwm", "all") == rows
+    assert publication.phase_rows(rows, "gpuwm-native", "all") == rows
 
 
 @pytest.mark.parametrize("phase", ["native", "pure"])
-@pytest.mark.parametrize("project", ["gpuwm-data", "gpuwm-kernels", "gpuwm-kernels-startup"])
-def test_companion_pair_cannot_use_an_engine_phase(publication, manifest, phase, project):
+@pytest.mark.parametrize("project", ["gpuwm", "gpuwm-data", "gpuwm-kernels", "gpuwm-kernels-startup"])
+def test_no_other_project_has_an_upload_phase(publication, manifest, phase, project):
     plan = publication.load_manifest(manifest, TAG, COMMIT, REPOSITORY)
-    with pytest.raises(publication.PublicationError, match="only engine"):
+    with pytest.raises(publication.PublicationError, match="only gpuwm-native"):
         publication.phase_rows(plan["pypi"][project], project, phase)
 
 
@@ -108,19 +156,22 @@ def command(steps, operation, project, phase):
     return matches[0]
 
 
-def test_index_visibility_gates_companion_then_native_then_universal_uploads():
+def test_index_visibility_gates_every_companion_and_the_native_wheels_before_the_engine():
     workflow = yaml.safe_load((ROOT / ".github/workflows/publish.yml").read_text(encoding="utf-8"))
     jobs = workflow["jobs"]
     # gpuwm-kernels-startup publishes from publish_startup (environment pypi-startup)
-    # in parallel with publish_companions (gpuwm-data + gpuwm-kernels, environment pypi);
-    # publish needs both so every companion is indexed before the first engine wheel uploads.
+    # and gpuwm-native from publish_native (environment pypi-native), in parallel with
+    # publish_companions (gpuwm-data + gpuwm-kernels, environment pypi); publish needs all
+    # three, so everything the engine wheel pins is indexed before it uploads.
     needs = jobs["publish"]["needs"]
     publish_needs = [needs] if isinstance(needs, str) else needs
     assert "publish_startup" in publish_needs
     assert "publish_companions" in publish_needs
+    assert "publish_native" in publish_needs
     for job, phases in (("publish_startup", [("startup", "gpuwm-kernels-startup", "all", "all")]),
                         ("publish_companions", [("data", "gpuwm-data", "all", "all"), ("kernels", "gpuwm-kernels", "all", "all")]),
-                        ("publish", [("native", "gpuwm", "native", "native"), ("pure", "gpuwm", "pure", "all")])):
+                        ("publish_native", [("native", "gpuwm-native", "native", "native"), ("pure", "gpuwm-native", "pure", "all")]),
+                        ("publish", [("engine", "gpuwm", "all", "all")])):
         steps = jobs[job]["steps"]
         previous_wait = -1
         for identifier, project, stage_phase, wait_phase in phases:
@@ -140,15 +191,15 @@ def test_index_visibility_gates_companion_then_native_then_universal_uploads():
 
 def test_native_index_gate_allows_missing_universal_files_but_rejects_foreign_bytes(publication, manifest):
     plan = publication.load_manifest(manifest, TAG, COMMIT, REPOSITORY)
-    rows = plan["pypi"]["gpuwm"]
-    native = publication.phase_rows(rows, "gpuwm", "native")
-    payload = {"info": {"name": "gpuwm", "version": VERSION}, "urls": [
+    rows = plan["pypi"]["gpuwm-native"]
+    native = publication.phase_rows(rows, "gpuwm-native", "native")
+    payload = {"info": {"name": "gpuwm-native", "version": VERSION}, "urls": [
         {"filename": row["filename"], "size": row["bytes"], "digests": {"sha256": row["sha256"]}}
         for row in native]}
-    result = publication.wait_for_index("gpuwm", VERSION, rows, lambda *args: (200, deepcopy(payload)),
+    result = publication.wait_for_index("gpuwm-native", VERSION, rows, lambda *args: (200, deepcopy(payload)),
                                         clock=lambda: 0, timeout=5, required=native)
     assert result["status"] == "PASS" and result["files"] == 2 and result["attempts"] == 1
-    payload["urls"].append({"filename": f"gpuwm-{VERSION}-py3-none-any.whl", "size": 1, "digests": {"sha256": "f" * 64}})
+    payload["urls"].append({"filename": f"gpuwm_native-{VERSION}-py3-none-any.whl", "size": 1, "digests": {"sha256": "f" * 64}})
     with pytest.raises(publication.PublicationError, match="differs"):
-        publication.wait_for_index("gpuwm", VERSION, rows, lambda *args: (200, payload), clock=lambda: 0,
+        publication.wait_for_index("gpuwm-native", VERSION, rows, lambda *args: (200, payload), clock=lambda: 0,
                                     timeout=5, required=native)

@@ -280,7 +280,8 @@ def test_an_archived_operational_cycle_is_read_from_the_archive_not_the_rolling_
 
 
 @pytest.mark.parametrize("intent, asked, drawn", [
-    ({"source": "era5"}, None, "all"),
+    # The standard maps are the default since 3.0.20 (f592e31e34).
+    ({"source": "era5"}, None, "standard"),
     ({"source": "era5"}, "none", None),
     (None, None, None),
 ])
@@ -297,7 +298,9 @@ def test_an_intent_on_the_config_driven_route_draws_its_pictures_unless_told_not
     observer = SimpleNamespace(arm_first_products=lambda render_plan: None)
     plan = SimpleNamespace(run_dir=tmp_path, config_intent=intent,
                            run_options={} if asked is None else {"render_products": asked})
-    runplan._execute_experiment_route(plan, exp=None, data=None, config_path=None, observer=observer)
+    config = tmp_path / "case.toml"
+    config.write_text('[fetch]\nsource = "era5"\n', encoding="utf-8")
+    runplan._execute_experiment_route(plan, exp=None, data=None, config_path=config, observer=observer)
     assert [row["render_products"] for row in finished] == ([] if drawn is None else [drawn])
 
 

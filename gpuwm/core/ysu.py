@@ -20,7 +20,6 @@ import threading
 from typing import Mapping
 
 import numpy as np
-import cupy as cp
 
 from gpuwm.core.kernels import get_kernel, get_kernel_int_defines
 # The workspace constants and the pricing function live in the
@@ -32,7 +31,9 @@ from gpuwm.core.kernels import get_kernel, get_kernel_int_defines
 from gpuwm.core.physics_inventory import (YSUWS_SLOTS, YSU_BLOCK,
                                           YSU_TILE_BLOCKS_PER_SM,
                                           ysu_workspace_floats)
-from gpuwm.core.state import DTYPE
+# CuPy, or None on a machine without it (gpuwm.core.state): planning a physics selection imports this module and
+# touches no card, so CuPy is needed only where the card is used.
+from gpuwm.core.state import DTYPE, cp
 from gpuwm.ysu_generations import YSU_DEFAULT_GENERATION, ysu_generation, ysu_kernel_selection
 from gpuwm.physics_vertical_contract import (
     outside_vertical_bounds, refuse_vertical_levels)

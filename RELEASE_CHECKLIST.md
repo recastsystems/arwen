@@ -159,14 +159,15 @@ reproduce them, not because their proofs are optional:
       stable-only refusal was added on 2026-08-01 with no ruling behind it,
       and it blocked a motion that had always worked.
 
-      Two more spellings of that same version must agree, and
-      `tests/test_companion_distribution.py` is what enforces it:
-      `gpuwm-data/gpuwm_data/VERSION`, and the `gpuwm-data==X.Y.Z` pin in
-      `[project].dependencies`.  Bump all three together.  They are
-      restatements rather than one dynamic lookup because
-      `[project].version` has to stay a static literal --
-      `gpuwm.provenance` reads it straight out of the file for the
-      code-version receipt.
+      `tools/release/bump_version.py --to X.Y.Z` moves every spelling of
+      it, and `--check` names one that was missed.  `gpuwm-data` has a
+      version of its own: `gpuwm-data/gpuwm_data/VERSION` and the
+      `gpuwm-data==` pin in `[project].dependencies` agree with each other
+      and with `tools/release/gpuwm_data_version.json`, which records the
+      content that carries that version.  They move, with the same tool,
+      only when the files in `gpuwm-data/` changed; a release whose tables
+      did not change pins the data that is already published and uploads
+      nothing for it.
 - [ ] The selected workflow ref and the tag name each other, and **exactly
       one** GitHub release carries that tag, in the state the ingress implies
       (a draft for a dispatch, an already-public release for the release
@@ -256,18 +257,22 @@ reproduce them, not because their proofs are optional:
       builds from) or `git archive HEAD` into an empty directory both
       satisfy this; check the wheel's size against the last release's
       before uploading anything.
-- [ ] **TWO distributions, one commit.**  `gpuwm-data` is built from the
-      same tree, at the same version, and uploaded in the same act:
+- [ ] **One commit, several distributions.**  `gpuwm-data`, `gpuwm-native`
+      and the kernel companions are built from the same tree and uploaded in
+      the same act (`gpuwm-data` keeps its own version while its files stay
+      the same):
 
-          python -m build --wheel            # gpuwm, per-platform
-          python -m build --wheel gpuwm-data # the companion, py3-none-any
+          python -m build                      # gpuwm, one wheel for every system
+          python -m build --wheel gpuwm-data   # the companion, py3-none-any
+          python -m build --wheel gpuwm-native # once per platform, staged, and
+                                               # once unstaged for every other system
 
       The companion is pure data, so ONE `py3-none-any` wheel serves every
       platform and it is built once per cut, not once per platform.  Build
       it after `rm -rf gpuwm-data/build` for exactly the reason above.
 
       Neither may be uploaded without the other, and the order is
-      companion first.  `gpuwm` pins `gpuwm-data==<this version>`, so a
+      companion first.  `gpuwm` pins `gpuwm-data==` one exact version, so a
       `gpuwm` on PyPI whose companion is not there yet is an install that
       resolves to nothing -- every `pip install gpuwm` in the window fails
       at resolution, including the quickstart.  The reverse gap is
@@ -345,8 +350,8 @@ reproduce them, not because their proofs are optional:
       Publishing, and any filename/size/SHA-256 mismatch refuses. Prove the
       final PyPI version contains exactly those two artifacts before making
       the GitHub draft public; this makes a one-file partial upload retryable.
-      Reconcile the `gpuwm-data` project at the same version the same way,
-      and prove it public FIRST -- `gpuwm`'s `==` pin makes the companion a
+      Reconcile the `gpuwm-data` project at the version the engine pins
+      the same way, and prove it public FIRST -- `gpuwm`'s `==` pin makes the companion a
       precondition of every install, not a follow-up.
 - [ ] After the release is public, one live smoke against the published
       URL: `GPUWM_NETWORK_TESTS=1 python -m pytest -q -m network

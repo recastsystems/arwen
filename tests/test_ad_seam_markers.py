@@ -14,7 +14,7 @@ import importlib
 
 #: The modules that mark seams (every ``from gpuwm.core.ad_seams import seam`` in gpuwm).
 SEAM_MODULES = ("gpuwm.core.state", "gpuwm.core.microphysics", "gpuwm.core.surface_humidity", "gpuwm.core.dycore",
-                "gpuwm.core.rrtmgp", "gpuwm.core.moist", "gpuwm.ingest.lateral_bc")
+                "gpuwm.core.rrtmgp", "gpuwm.core.moist", "gpuwm.ingest.lateral_bc", "gpuwm.ingest.lateral_outflow")
 
 
 def test_every_seam_marks_the_function_its_name_says():

@@ -20,7 +20,7 @@ use static_fields::projection::wps32::{
     sampling_surface, twin_for, LambertTwin, MercatorTwin, PolarTwin,
 };
 use static_fields::projection::{
-    GridSpec, ProjectedGrid, Wps32Twin, DEG32, RAD32,
+    GridSpec, ProjectedGrid, ProjectionKind, Wps32Twin, DEG32, RAD32,
 };
 use static_fields::types::{Field, FieldSet, Grid2, Stack3, Stagger};
 
@@ -175,6 +175,17 @@ impl Goldens {
     }
 }
 
+/// Whether Python turns the library's angle before it stores it
+/// (`ProjectedGrid.turns_from_the_south`). The library returns geogrid's
+/// SINALPHA, which leaves the hemisphere out; on a southern Lambert or polar
+/// grid the angle that turns the winds has the other sign, and Python takes
+/// it from the library's array, so the comparison with arrays the running
+/// Python wrote does the same. The arrays kept in the tree are geogrid's own.
+fn turns_from_the_south(spec: &GridSpec) -> bool {
+    spec.truelat1 < 0.0
+        && matches!(spec.kind, ProjectionKind::Lambert | ProjectionKind::Polar)
+}
+
 fn assert_f64_bits(observed: &[f64], expected: &[f64], what: &str) {
     assert_eq!(observed.len(), expected.len(), "{what}: length");
     for (i, (o, e)) in observed.iter().zip(expected).enumerate() {
@@ -288,7 +299,12 @@ fn check_grid_case(g: &Goldens, case: &str, grid: &ProjectedGrid,
         assert_f64_bits(&e.data, &expected_e, &format!("{case}.coriolis_e"));
         for (label, stagger) in [("m", Stagger::Mass), ("u", Stagger::U),
                                  ("v", Stagger::V)] {
-            let (sin, cos) = grid.rotation_arrays(stagger);
+            let (mut sin, cos) = grid.rotation_arrays(stagger);
+            if g.native_authority && turns_from_the_south(&grid.spec) {
+                for value in &mut sin.data {
+                    *value = -*value;
+                }
+            }
             let (_, expected_sin) = g.f64s(case, &format!("sinalpha_{label}"));
             let (_, expected_cos) = g.f64s(case, &format!("cosalpha_{label}"));
             assert_f64_bits(&sin.data, &expected_sin,

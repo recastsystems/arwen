@@ -81,7 +81,8 @@ def test_inspection_returns_shared_projected_footprints_and_exact_clock(tmp_path
 def test_each_visible_scientific_control_uses_real_schema(tmp_path):
     import copy
     from gpuwm.experiment import build_experiment_from_config_tables, _DOMAIN_KEYS
-    result=api.create_draft(values(tmp_path))
+    result=api.create_draft({**values(tmp_path),
+                             "profile":"morrison-mp10-ysu-mm5-noah-kf-rte-rrtmgp-v1"})
     raw=result["inspection"]["document"]
     raw["shared"]["wrf_rrtmg_compatibility"]="none"
     # Each value is independently validated by the exact file-backed loader's

@@ -176,8 +176,8 @@ def test_the_door_manifest_is_the_kernel_source_of_this_tree(monkeypatch):
     held.  A kernel edit in a door unit re-records the doors and rebuilds the packs in the same change.
     """
     import json
-    from gpuwm.core.kernels import module_source
     from gpuwm.kernel_aot import source_hash
+    from tools.build_firstrun_pack import unit_forms
     for name in ("GPUWM_WRF_EXACT", "GPUWM_NUMERICS", "GPUWM_WRF_GLIBC"):
         monkeypatch.delenv(name, raising=False)
     # What a door sets (regional_speed.arwen_door_scope).  Without it a fix that only doors compile
@@ -193,7 +193,7 @@ def test_the_door_manifest_is_the_kernel_source_of_this_tree(monkeypatch):
             if unit is None:
                 continue
             units.setdefault(compiler, set()).add(unit)
-            if request["module_key"].rsplit(".", 1)[1] != source_hash(module_source(unit)):
+            if request["module_key"].rsplit(".", 1)[1] not in map(source_hash, unit_forms(unit, request["options"])):
                 stale.append(f"{compiler[:16]} {unit}: {request['module_key']}")
     # The default 3 km doors run HAILCAST on every compiler; the manifest must name it to guard it.
     assert set(units) == set(manifest["compilers"]) and all("hail" in held for held in units.values()), units

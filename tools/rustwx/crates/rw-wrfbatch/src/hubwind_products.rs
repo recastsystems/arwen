@@ -165,16 +165,16 @@ fn utc(t: i64) -> String {
 /// ([`hub_rows`]). A caller that wrote those rows onto the pictures itself
 /// (the WOOF worker's caption step) reads it and leaves the pictures alone.
 pub const HUB_HEADER: &str = "catalog-rows-v1";
-/// "11/15 00Z", or "11/13 21:30Z" off the hour: the catalog's own clock.
+/// "15 Nov 00Z", or "13 Nov 21:30Z" off the hour: the clock of the catalog's `Init` token.
 fn clock(t: i64) -> String {
     let d = DateTime::<Utc>::from_timestamp(t, 0).unwrap();
-    d.format(if t % 3600 == 0 { "%m/%d %HZ" } else { "%m/%d %H:%MZ" })
+    d.format(if t % 3600 == 0 { "%-d %b %HZ" } else { "%-d %b %H:%MZ" })
         .to_string()
 }
-/// The valid time an unthemed hub-height map shows at its right: the catalog's clock ("12/12 06Z"), as every
-/// other header writes it. It was the receipts' RFC 3339 stamp ("2026-12-12T06:00:00+00:00").
+/// The valid time an unthemed hub-height map shows at its right ("Sat 12 Dec 2026 06Z"), as every other header
+/// writes it. It was the receipts' RFC 3339 stamp ("2026-12-12T06:00:00+00:00").
 fn hub_map_valid(t: i64) -> String {
-    clock(t)
+    rustwx_products::shared_context::header_valid_unix(t).unwrap_or_else(|| clock(t))
 }
 /// "F024", or "+003:30" when the lead is not whole hours.
 fn lead_label(init: i64, valid: i64) -> String {
@@ -206,13 +206,13 @@ fn hub_model_name(labels: &[Option<String>]) -> String {
 /// valid time sat in the right-hand slot a run's theme fills with its source
 /// label -- and showed the turbine row's id as "iec_class_2 | ideal 2.000 MW
 /// | AGL" (WOOF-NAM the recorded run, 2026-11-14).
-/// A statistics window in the catalog's own clock: "12/12 06Z to 09Z", the end's date written only when it is another
-/// day's ("12/12 18Z to 12/13 06Z").
+/// A statistics window in the catalog's own clock: "12 Dec 06Z to 09Z", the end's date written only when it is another
+/// day's ("12 Dec 18Z to 13 Dec 06Z").
 /// THE BREAKAGE THIS PREVENTS (12 Dec 2026): a hub-height map's header read "2026-12-12T06:00:00+00:00 to
 /// 2026-12-12T09:00:00+00:00 | 3600 s ramp", machine timestamps and seconds on a customer's map.
 fn window_words(start: i64, end: i64) -> String {
     let (from, to) = (clock(start), clock(end));
-    match (from.split_once(' '), to.split_once(' ')) {
+    match (from.rsplit_once(' '), to.rsplit_once(' ')) {
         (Some((day_from, _)), Some((day_to, hour_to))) if day_from == day_to => format!("{from} to {hour_to}"),
         _ => format!("{from} to {to}"),
     }
@@ -389,6 +389,20 @@ fn similarity_sigma_u(u: f64, h: f64, inv_l: f64, z: f64) -> f64 {
     }
 }
 
+/// Mass-level heights above the ground (m). The geopotential of the model is 9.81 z, terrain included, so that of the ground
+/// is taken off before the division: standard gravity against HGT put every level 0.034 % of its height
+/// above the sea too high (0.7 m over 2 km ground, 0.5 % less power density at 80 m).
+fn heights_above_ground(ph: &[f64], phb: &[f64], n: usize, nz: usize) -> Vec<f64> {
+    const G: f64 = 9.81;
+    (0..n * nz)
+        .into_par_iter()
+        .map(|i| {
+            let ground = ph[i % n] + phb[i % n];
+            ((ph[i] + phb[i] + ph[i + n] + phb[i + n]) * 0.5 - ground) / G
+        })
+        .collect()
+}
+
 fn planes(
     file: &WrfFile,
     t: usize,
@@ -420,10 +434,7 @@ fn planes(
     {
         return Err("hubwind geopotential, terrain or staggered wind dimensions differ".into());
     }
-    let z: Vec<_> = (0..n * nz)
-        .into_par_iter()
-        .map(|i| (ph[i] + phb[i] + ph[i + n] + phb[i + n]) * 0.5 / 9.80665 - terrain[i % n])
-        .collect();
+    let z = heights_above_ground(&ph, &phb, n, nz);
     let u: Vec<_> = (0..n * nz)
         .into_par_iter()
         .map(|i| {
@@ -1060,7 +1071,7 @@ fn run(r: Request) -> Result<(), String> {
         // with "variable not found in WRF file: XLAT", 3.0.11).
         let shape = GridShape::new(file.nx, file.ny).map_err(err)?;
         let (horizontal, projection) = wrf_horizontal_grid(&file, path, *t, shape)?;
-        let (lat, lon) = (horizontal.lat_deg, horizontal.lon_deg);
+        let (lat, lon) = (horizontal.lat_deg.to_vec(), horizontal.lon_deg.to_vec());
         if let Some(g) = &grid {
             if g.nx != file.nx
                 || g.ny != file.ny
@@ -1502,8 +1513,8 @@ mod tests {
     #[test]
     fn an_unthemed_hub_maps_valid_time_is_written_as_the_other_headers_write_it() {
         let six = DateTime::parse_from_rfc3339("2026-12-12T06:00:00Z").unwrap().timestamp();
-        assert_eq!(hub_map_valid(six), "12/12 06Z");
-        assert_eq!(hub_map_valid(six + 1800), "12/12 06:30Z");
+        assert_eq!(hub_map_valid(six), "Sat 12 Dec 2026 06Z");
+        assert_eq!(hub_map_valid(six + 1800), "Sat 12 Dec 2026 06:30Z");
         assert_ne!(hub_map_valid(six), utc(six), "the receipts keep RFC 3339; the map does not");
     }
     #[test]
@@ -1538,6 +1549,16 @@ mod tests {
         assert!((middle.0.hypot(middle.1) - 2.).abs() < 1e-6);
         assert!(model_vector(&frames, 0, 0, 1800, 5400.).is_none());
         assert!(model_vector(&frames, 0, 0, 5400, 1800.).is_none());
+    }
+    #[test]
+    fn heights_above_ground_are_the_models_own_over_high_terrain() {
+        // Two columns, ground at 0 and 3000 m; interfaces at 0, 40, 120 m above it; WRF stores 9.81 z.
+        let (ground, edges) = ([0.0, 3000.0], [0.0, 40.0, 120.0]);
+        let phb: Vec<f64> = edges.iter().flat_map(|e| ground.iter().map(move |g| 9.81 * (g + e))).collect();
+        let z = heights_above_ground(&vec![0.0; 6], &phb, 2, 2);
+        for (a, b) in z.iter().zip([20.0, 20.0, 80.0, 80.0]) {
+            assert!((a - b).abs() < 1e-9, "{a} for {b} m");
+        }
     }
     #[test]
     fn similarity_sigma_u_follows_the_named_forms() {
@@ -1593,16 +1614,16 @@ mod tests {
         // 2026-11-14 00Z start, valid 2026-11-15 00Z
         let (init, valid) = (1_763_078_400, 1_763_164_800);
         let (top, second) = hub_rows("Hub wind speed", "100m", Some(init), valid, "WOOF-NAM", "");
-        assert_eq!(top, "Hub wind speed | 100 m above ground | Valid 11/15 00Z | F024");
-        assert_eq!(second, "Init 11/14 00Z | F024 | WOOF-NAM");
+        assert_eq!(top, "Hub wind speed | 100 m above ground | Valid 15 Nov 00Z | F024");
+        assert_eq!(second, "Init 14 Nov 00Z | F024 | WOOF-NAM");
         let curve: Vec<Turbine> = serde_json::from_str(CURVES).unwrap();
         let words = turbine_words(curve.iter().find(|c| c.id == "iec_class_2").unwrap(), 2.0);
         assert_eq!(words, "IEC class 2 turbine, 2 MW, ideal power curve");
         let (_, second) = hub_rows("Ideal single turbine power", "100m", Some(init + 1800), valid + 1800, "WOOF-NAM", &words);
-        assert_eq!(second, "Init 11/14 00:30Z | F024 | WOOF-NAM \u{b7} IEC class 2 turbine, 2 MW, ideal power curve");
+        assert_eq!(second, "Init 14 Nov 00:30Z | F024 | WOOF-NAM \u{b7} IEC class 2 turbine, 2 MW, ideal power curve");
         assert!(!second.contains("iec_class") && !second.contains("AGL"));
         let (top, _) = hub_rows("Hub wind speed", "80m", Some(init), init + 3 * 3600 + 1800, "WRF", "");
-        assert!(top.ends_with("Valid 11/14 03:30Z | +003:30"), "{top}");
+        assert!(top.ends_with("Valid 14 Nov 03:30Z | +003:30"), "{top}");
     }
 }
 
@@ -1621,8 +1642,8 @@ mod header_words_tests {
     #[test]
     fn the_window_and_the_ramp_are_written_in_the_catalogs_words() {
         let six = DateTime::parse_from_rfc3339("2026-12-12T06:00:00Z").unwrap().timestamp();
-        assert_eq!(window_words(six, six + 3 * 3600), "12/12 06Z to 09Z");
-        assert_eq!(window_words(six + 12 * 3600, six + 24 * 3600), "12/12 18Z to 12/13 06Z");
+        assert_eq!(window_words(six, six + 3 * 3600), "12 Dec 06Z to 09Z");
+        assert_eq!(window_words(six + 12 * 3600, six + 24 * 3600), "12 Dec 18Z to 13 Dec 06Z");
         assert_eq!(duration_words(3600.0), "1 h");
         assert_eq!(duration_words(1800.0), "30 min");
         assert_eq!(duration_words(45.0), "45 s");

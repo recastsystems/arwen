@@ -176,6 +176,7 @@ def resolve_wrfinput_engine(engine: str | None = None) -> str:
 def _require_rust_writer() -> None:
     """Refuse, rather than downgrade, when the Rust writer is not here."""
 
+    from gpuwm import native_package
     from gpuwm.io import nc_writer_bridge
 
     reason = nc_writer_bridge.unavailable_reason()
@@ -190,7 +191,8 @@ def _require_rust_writer() -> None:
         "state and quietly un-test the default, so it is refused instead. "
         "Remedies: build the library from a checkout (cd tools/rustwx; "
         "cargo build --release --locked --offline -p netcdf-writer; "
-        "cd ../..), or run `gpuwm fetch-bridges` on an installed wheel; "
+        "cd ../..), or run "
+        f"`{native_package.stage_command('netcdf_writer')}` on an installed wheel; "
         f"or set {WRFINPUT_WRITER_ENV}=python to select the netCDF4 "
         "writer as an explicit workaround.")
 
@@ -300,6 +302,11 @@ def _direct_export_soil_geometry(
             np.asarray(depths, dtype=np.float64),
             np.asarray(thicknesses, dtype=np.float64),
         )
+    if scheme == 7:
+        from gpuwm.ingest.ruc_soil import PX_SOIL_GEOMETRY as px
+        if count != len(px["depths_m"]):
+            raise ValueError(f"Pleim-Xiu direct export requires two soil layers, got {count}")
+        return np.asarray(px["depths_m"], np.float64), np.asarray(px["thickness_m"], np.float64)
     from gpuwm.physics_registry import column_surface_contract
     ingest = (column_surface_contract(scheme) or {}).get("soil_ingest")
     if ingest is not None:
@@ -310,7 +317,7 @@ def _direct_export_soil_geometry(
     raise ValueError(
         f"sf_surface_physics={scheme} has no source-driven direct-export "
         "soil geometry; gpuwm/ingest/ruc_soil.py:"
-        "preprocess_land_surface_soil implements selectors 0, 1, 2, 3, and 4")
+        "preprocess_land_surface_soil implements selectors 0, 1, 2, 3, 4, 7 and 8")
 
 
 @dataclass(frozen=True)
@@ -1928,10 +1935,11 @@ def _wrfinput_fields(cache: PreparedCache, static: Mapping[str, np.ndarray],
         # WRF's selected prognostic record. At 0 this equals dry T; theta_m
         # above still enters the equation of state, as it does in WRF.
         "THM": prognostic_perturbation,
-        # T_INIT is not trajectory-active after input.  The prepared cache
-        # retains the final dry-theta state but not real.exe's pre-adjustment
-        # diagnostic, so bind it to the final dry theta explicitly.
-        "T_INIT": dry_theta_perturbation,
+        # WRF's T_INIT is the base state's potential temperature minus t0:
+        # wrf.exe takes T minus T_INIT as the departure from the base state,
+        # and damp_opt 1 and 2, the diffusion of the perturbation and km_opt
+        # 1 read it.  It carried the start's own dry theta until 23 Dec 2026.
+        "T_INIT": np.asarray(cache.array("base/thb"), dtype=np.float32) - np.float32(_THETA_OFFSET_K),
         "MU": cache.array("state/mup"),
         "MUB": cache.array("base/mub"),
         "P": pressure_perturbation,

@@ -97,6 +97,7 @@ impl Selection {
     pub fn summary(&self) -> String {
         match self.spec.as_str() {
             "all" => "All available plots".into(),
+            "standard" => "The standard set".into(),
             "none" => "No plots".into(),
             _ => format!("{} · {} selected", self.label, product_terms(&self.spec).len()),
         }
@@ -441,7 +442,8 @@ mod tests {
         // which a wrfout does carry, in place of the total
         // (gpuwm/data/tui/plot-presets.json).  26 since lane/cap-ivt added
         // ivt, iwv, freezing_level and ar_outline, which a wrfout draws.
-        assert_eq!(load(&config).unwrap().spec.split(',').count(), 26);
+        // 27 with the gust map, which the renderer derives from hour 0.
+        assert_eq!(load(&config).unwrap().spec.split(',').count(), 27);
         assert!(!sidecar(&config).exists());
         let selection = Selection {
             label: "Custom".into(),
@@ -1028,6 +1030,7 @@ pub fn product_label(name: &str) -> String {
         "var:SNOWH" => "Snow depth (stored SNOWH)".into(),
         "var:SNOW" => "Snow water equivalent (stored SNOW)".into(),
         "all" => "All available plots".into(),
+        "standard" => "The standard set".into(),
         "none" => "No plots".into(),
         _ => {
             let text = name.replace('_', " ");

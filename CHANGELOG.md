@@ -1,5 +1,219 @@
 # Changelog
 
+## 3.1.0 (2026-12-24)
+
+The first release after 3.0.19. docs/public/RELEASE-3.1.0.md holds every change, with its measurements and switches.
+Repairs are on in a plain run; new abilities are off until a file or a command asks for them. `GPUWM_WRF_EXACT=1` and strict
+numerics keep WRF's words where this list says that a rule departs from them.
+
+**Prepare again:** a start prepared by 3.0.19 or older is refused, because the settings it was made with are described anew.
+`gpuwm go CONFIG.toml --prepare-only` makes it. A stopped forecast of one domain goes on from its checkpoint; one with nests is
+refused, so finish it under 3.0.19. docs/public/PREPARED-RESTART.md, "After an upgrade".
+
+Changed, speed and defaults:
+- **A forecast with nothing set runs with ArWen+ and every fast part on**, its kernels in single precision where that was
+  measured to give the same fields. `GPUWM_FAST_DEFAULTS=0` brings the old path, `ARWEN_PLUS=0` or `GPUWM_BINARY32=0` one part
+  of it. On 21 December 2026 a 6 h 3 km forecast (300 x 300 x 49, HRRR start, 16 GB card) took a median 97 ms between steps
+  against 163 ms with 3.0.19, with station and radar scores within a few hundredths. docs/regional-fast.md, docs/arwen-plus.md.
+- **A first forecast downloads the land data under its own domains, not the whole world:** 73 MB instead of 2.2 GB for the
+  README's. Cards of compute capability 7.5, 8.0 and 8.6, and Windows, get ready-made kernels.
+- **New files at 4 km and finer take longer steps**, up to 36 s at 3 km and 12 s at 1 km, with WRF's implicit vertical advection:
+  40 to 46 % fewer steps on three storm days with `terrain_clock = "pinned"`, wind errors up to 0.11 m/s larger. `--clock fixed`
+  and existing files keep their step. Strong wind at crest height takes less. A 3 km start from HRRR keeps to the 24 s 3.0.19
+  allowed there. Steps with 3.0.19 and now, with the file `gpuwm domain` writes: 1,093 and 677 in 6 h over Iowa (33 s at most),
+  926 and 914 in 6 h on 15 March 2025 in the South (slope 0.16, 48 m/s), 610 and 610 in 4 h over Washington's Cascades (slope
+  0.42, 45 m/s). From other sources the measured clock caps the step: slopes to 0.35 under crests to 4.5 km keep 24 to 36 s
+  where it reads winds to 30 m/s. A strong jet shortens the longer step from every source: on 13 January 2024 (|u| + |v| to
+  129 m/s) new 3 km files over the Midwest and the mid-Atlantic coast step 29 to 32 s. docs/public/CONFIGURATION.md.
+- **The model top is open by default, as in WRF and HRRR.** A file that states `top_lid = true` keeps its lid.
+- **`gpuwm domain` chooses convection by each grid's own spacing:** Grell-Freitas at 4 km and coarser, none finer.
+- **The HRRR suite runs what NOAA's HRRR runs, from every start:** aerosol optics, albedo that follows the sun, HRRR's cloud
+  sizes over land and sea, terrain drag, the lake model, blended land types, HRRR's land settings. A hand-written file with
+  that suite's schemes takes the suite's switches it leaves out, and one line lists them. An imported WRF namelist keeps WRF's.
+- **The suite for 4 to 15 km grids** (`cu_physics` Grell-Freitas) runs RAP's own radiation interval (20 minutes), vertical-velocity
+  damping and off-centring.
+- **Default history files leave out eleven 3-D fields a scheme keeps for itself**, as WRF's do; `[output] preset = "full"` writes
+  them. Nine physics suites have plain names; the old names are still accepted. docs/public/PHYSICS.md.
+- `--cycle latest` with no source runs from HRRR inside its area and GFS elsewhere. New files take hourly edges from GFS (to
+  hour 120) and ERA5; a file made with 3.0 keeps its three-hourly ones, and `gpuwm domain --cadence 3` writes a new one so.
+- **GFS files downloaded with 3.0 are fetched again**: they lack the cloud, the leaves' water and the ice's thickness 3.1 reads.
+  The old folder stays as it is and the new files land beside it, so a saved GFS case needs the network once.
+- Outside the United States maps are in C, millimetres and centimetres; `--units us` or `metric` chooses.
+- HAILCAST is 3 to 4 times faster on compute capability 12.0, and its stones, measured by themselves, take a sixth of the time
+  again. Morrison runs a step in 47 ms against 99 (12 km, 340 x 260 x 49). A 3-1 km nest (500 x 450 with
+  900 x 840) runs 1.6 times faster on two 96 GB cards than on one; small nests run slower on two.
+
+Changed, starts:
+- **Runs from GFS, GDAS, ECMWF, ERA5, RAP, RRFS, GEFS, NARR, ICON-EU and ICON start with the cloud, rain and snow the source
+  publishes**, also through the edges. `[ingest] cloud_fields = "wrf"` gives WRF's clear start back.
+- **The air near the ground is the source's.** GFS, ECMWF and ERA5 give the air at 2 m and then at a level 17 to 50 hPa up, and
+  the line between the two, as in real.exe, made the lowest 400 m too warm and moist by day, too cold by night and its wind too
+  slow. Held against HRRR's own columns, the daytime error with ECMWF's levels falls from 0.67 to 0.10 K and the
+  night's rms from 1.46 to 0.88 K. From an ECMWF start on a July night over the southern Plains the 2 m error after 3 h was
+  1.02 K against 1.22 (one night, 165 airports).
+- **The US snow analysis is carried from 06Z to the hour of the start**: what melted since is gone, what fell is there. A start in
+  Michigan's thaw of 22 December 2026 was 2.3 F too cold after two hours at 41 stations, not 10.3.
+- **Sea ice starts at the source's own thickness and snow**, not 1 m and bare. HRRR publishes its ice as yes or no; such a start
+  takes the share and thickness of GFS's analysis inside HRRR's ice edge.
+- **Small frozen lakes start as ice**, from the daily observed analysis; HRRR and RRFS keep their own ice and ask the analysis
+  only for lakes they hold below freezing without ice. A lake under a cold skin runs as water in the surface layer too.
+- **Snow on a frozen lake starts at the source's temperature**, not at the 250 K of WRF's lake model, which cooled the air over
+  four lakes of southern Alaska by 5 to 10 K in the first hour of a forecast from HRRR (22 December 2026).
+- **Soil water of 0.25 degree ECMWF files is read against all the soils round each point**, not one, so there are fewer false wet
+  and dry patches at soil borders; ERA5's is read against ERA5's own soil map. ECMWF's soil water reaches Noah and Noah-MP as
+  published. Over dry ground, RUC starts from GFS, ECMWF and ERA5 no longer begin with a surface twice too wet.
+- Leaves start with the source's own water. Snow has its source's own depth, and GFS's snow on sea ice no longer has twice the
+  water. A glacier's ice no longer spreads over the land round it. HRRR starts take HRRR's own soil types.
+- **Southern Lambert and polar grids turn their winds the right way**; up to 21.8 degrees off at Buenos Aires.
+
+Changed, the forecast:
+- **Thompson (`mp_physics` 8, 28, 38) loses no rain on its way down** (0.05 to 0.59 % a step before) and no longer makes 24 % too
+  much graupel just below 0 C. **Snow and graupel melt by the vapour density of the air** in Thompson, RCON, TEMPO and
+  Milbrandt-Yau; WRF weighs a mixing ratio, and in dry air at 500 hPa ice stayed frozen that should melt.
+- **TEMPO's graupel keeps its density where it dries** and no longer turns into dense hail: 10 to 12 % lighter in a March squall
+  line, with 517 cells over 50 dBZ after 6 h where there were 626 (radar: 129).
+- **Cloud schemes keep their water, heat and rain**: a column gives the ground what it loses to 0.1 %. WDM5, WDM6 and WDM7 made
+  almost no rain from warm cloud; Kessler rained 21 % too little; rain fell through the wrong layers in Morrison, P3, Ishmael
+  and Milbrandt-Yau.
+- **MYNN's fair-weather clouds are as buoyant as their cloud makes them.** On a March afternoon the plumes reached 7 % higher, with
+  6 % less low cloud water where no rain fell.
+- **Clouds reach the radiation in the size its tables take**, from the first call on. Against GOES-16, sunshine under ice cloud was
+  85 W/m2 too strong and is now 45. The top of a storm's anvil is cloud to the radiation with MYNN too.
+- **Calm, clear nights are no longer too warm with RUC**: plants insulate the soil, 85 % of grass, crops and forest, half of
+  shrubs, none of towns and bare ground. Its plants transpire by their leaf area, its ground evaporates 4 to 6 % more on a
+  moist noon, dew gives the skin all its heat, and dry sand makes no water.
+- **High ground gets its whole surface heat flux** (5 % short at 840 hPa, 14 % at 590 hPa, as in WRF), and the air gets the water
+  the ground evaporates.
+- **Convection rains what it takes from the air, and stops in time.** Kain-Fritsch rain was 8 % too much at 12 km and 33 % at 4 km,
+  over real columns from the whole globe held fixed for three hours. Grell 3D lost 3 to 4 % of its rain's water. The Kain-Fritsch schemes go on in very hot, humid air.
+- **Where air leaves the domain the model's own air passes out** (`lbc_outflow = "model"`), with no false line of storms, and the
+  outermost row stays within 1 K of the driving data and the model.
+- Over terrain the sixth-order filter smooths temperature itself, as WRF's does; through 3.0.19 it was up to 2.7 K/h different at
+  places on a 12 km start. `diff_opt = 1` mixes from the base state.
+- A nest that moves keeps its turbulence, soil and running totals. The ocean options keep the heat and salt they are given.
+- `gfs_v17` hands back exactly the water its schemes moved; dry-season savanna is no longer too hot.
+- **On cards of compute capability 7.5 to 9.0 the columns that run side by side stay in step.** Earlier versions could be affected
+  there: no crash is known in a published one, a rare wrong value cannot be ruled out.
+
+New:
+- **WENO transport for moisture and scalars** (experimental, off by default): `moist_adv_opt` and `scalar_adv_opt` take WRF's 3
+  (fifth-order WENO) and 4 (the same with the positive-definite limiter), beside `momentum_adv_opt = 3`; so do `chem_adv_opt`,
+  `tracer_adv_opt` and, for prognostic TKE, `tke_adv_opt`. It is for storms and other fields with sharp edges: a block of 1 g/kg of cloud
+  carried 600 steps by a storm's wind overshot to 1.03 g/kg with 4 and to 1.24 with the default. In Python (`RunConfig`), a TOML or a WRF namelist. A dynamics step took 44.1 ms with
+  momentum 3 and moisture and scalars 4, against 44.0 with 3 and 1 (300 x 300 x 49, one 32 GB card of compute capability 12.0).
+  The output files and the run's report name the transport. docs/dynamics-options.md, "Fifth-order WENO everywhere".
+- WRF's monotonic transport (2) and, experimental, its diffusive damping layer (`damp_opt = 1`) run.
+- **Any root time step runs with hourly or three-hourly edges**, and output intervals need not be whole numbers of steps.
+- **`gpuwm resume CONFIG --hours N`** runs a finished forecast longer; `--outdir RUN` continues a stopped ensemble. **`gpuwm go
+  CONFIG`** goes on where a late source stopped it, and **`gpuwm branch`** runs a forecast on with changed settings. Every run
+  keeps its newest checkpoint (`--keep-checkpoints N`). docs/public/RESTARTS.md.
+- **`gpuwm run --analysis` starts runs with nests.** A nested run from RRFS or RAP starts.
+- `gpuwm fire-danger RUN` (docs/public/FIRE-DANGER.md), `gpuwm surge`, `gpuwm hydro demo`, and `gpuwm sensitivity`, which maps what
+  a place's rain, temperature, wind or reflectivity depends on.
+- `gpuwm href`, `gpuwm hiresw` and `gpuwm sref` (experimental).
+- New suites: Noah-MP with Thompson under YSU or MYNN, the single-layer city scheme, and RRFS v2's set.
+- **`gpuwm import-namelist --source hrrr` (or `gpuwm go CONFIG --source hrrr`) writes where the weather comes from**, for the
+  namelist's own start, length and area, so an imported file runs. The import also takes moving nests, field lists, history streams, columns beyond `max_dom` and `cldovrlp` 1, 3, 4, 5.
+- `--source hrrr` runs with the CAM radiation and with MAD-WRF's cloud scheme.
+- `gpuwm go` refuses a prepared start that cannot run before it asks for a card, and its dry run says so.
+- Off by default: `flag_sm_adj = 1`, `mp28_aerosol_source = "analysis"`, `GPUWM_RUC_HEAT_BOOKS=1`, `GPUWM_FROZEN_SOIL=repaired`,
+  `GPUWM_START_AIR=on`, `diff_6th_form = "wrf_461_whole_step"`.
+
+Ensembles:
+- **One failed member no longer costs the others their maps.** They say "9 of 10 members", the run ends as finished, and `gpuwm
+  resume` runs the lost member again. A storm-scale set, which runs as several runs, does the same and prints the commands. A set
+  whose nest follows a storm goes on after a stop.
+- An ensemble may have any whole number of hours; a length such as 4 or 7 hours stopped with a file not found.
+- **Every ensemble draws gusts, severe-storm fields, pressure and height with their spread, snow, sleet, precipitation types,
+  heavy rain and the chance of an event nearby**, also from a start that is not on a full hour. docs/public/ENSEMBLE.md.
+- **Humidity maps show the chance of 15, 20 and 30 % or less.** They counted "or more".
+- **The matched mean draws no storm where no member has one**, and is right where members cover different areas.
+- **A storm that one member alone has is on the chance map**, each class has the colour its key shows, and limits are in the map's
+  units. Spaghetti maps draw the members' lines; an empty map says why it is empty.
+- `--family-weights` changes the run's own maps, which then say "weighted"; weighted percentiles no longer depend on the order of
+  the members. The combined file names its fields and times.
+- Echo spread no longer depends on how a cloud scheme writes "no echo". Sea-level pressure is smoothed over hills as on single
+  maps. Nothing is counted as snow or sleet at 3 C or more, hail included. Hail maps cover the whole hour, rotation maps name their period.
+- Members draw their own random numbers, new every cycle. A member in tiles starts from its own spread.
+- The 36-member recipe keeps each member's surface fields, not its 3-D files; `--keep-member-files` keeps them.
+
+Maps and scores:
+- **The 10 m gust is one formula in every product and scheme**, the lower of a turbulence gust and a surface-layer gust. Over 14
+  forecasts of 2024 to 2026 its error at airports was within 0.02 m/s of the better of the two.
+- **One map of rain, freezing rain, ice pellets, mix and snow, darker where it falls harder.** Isobars are smooth over hills. CAPE
+  and CIN are one parcel on maps, soundings and GRIB2.
+- A sounding is drawn once, on the model's own levels. Barbs and streamlines point the right way near map edges and the poles.
+- A radar map of a dry day says "No echo of 10 dBZ or more". The first half inch of snow is pale blue. The drawn 2 m dew point is
+  never above the temperature. Maps of regional domains leave out the rows the edge holds.
+- Storm scores: an hour without a storm in forecast and radar has no score. `rw_madis` keeps aircraft that measure moisture and
+  stations that send humidity. Buoy wind is brought to 10 m in ensemble scores.
+
+Fixed:
+- **A run no longer waits for ever for a kernel compile.** Under Python 3.12.1 to 3.12.7 (Ubuntu 24.04 brings 3.12.3) and 3.13.0, a run whose
+  compile process ran out of memory or crashed stood still without a word; a finished run, or one ended with Ctrl-C, could
+  stay open while a large kernel was still compiling. The kernel is compiled once more and the run goes on, or ends. 3.0.19
+  has the fault.
+- Betts-Miller-Janjic convection (`cu_physics = 2`) starts with `GPUWM_BINARY32=0`; it stopped before the first step.
+- `gpuwm downscale --follow target` ends with an error when one of its frame readers is killed; it waited for ever.
+- **A WRF namelist with `gwd_opt = 1` runs.** `gpuwm go` stopped with "no GEOGRID.TBL.ARW orographic row for ['ELVMAX']", and
+  from HRRR it refused its own prepared start at the first step.
+- A forecast gone unstable ends within minutes and says so; with Thompson 28 it could hold the card without end. A nested run taken
+  back to its checkpoint goes on.
+- Restarts that were refused work: an HRRR run whose hours were still arriving, a two-way run, storm-following and late nests,
+  an adaptive step between checkpoints.
+- With the adaptive clock, a run no longer stops for stale radiation after its step was halved, on one card, in tiles or on
+  several cards.
+- **A two-way nest whose parent is split over cards (`[devices]`) gives one card's forecast.** The parent went on with its own
+  terrain under the nest: on a 3-1 km pair up to 150 Pa off after one step, 2 m temperature 2.6 K at single cells after 3 h.
+- A split run's seams count the cell its positive-definite limiter reads, missed since 3.0.12: last digits beside the seams.
+- GFS, RRFS and 13 km RAP files that an earlier version left in a folder lack the clouds and rain that 3.1 starts with. A run
+  leaves them there and fetches its own into a folder beside them.
+- A dropped download of the GFS v17 radiation tables or a river start is asked for again; two first starts at once share one.
+- KF-CuP, TEMF on thin layers, WSM3 beside Tiedtke, and Goddard's 4ICE beside RTE+RRTMGP no longer stop a run.
+- `T_INIT` in a `wrfinput` we write holds the base state, which wrf.exe reads. A child made from a finished run starts with that
+  run's ice thickness.
+- Wind farms, rivers and lakes (`gpuwm hydro`), smoke and fire, storm surge and gridded radar keep what they are given.
+- A setting given twice in a configuration is refused with the file, both lines and its name. A WRF-input run too large for the
+  card streams through host memory.
+- A domain too large for card or host is refused with the memory it needs. `go`, `run`, `run-plan` and `downscale` exit 69, not 0,
+  when a run asked for maps and drew none.
+
+For gpuwm-hex 0.8, in the programs that make its starts and static files:
+- Repairs a job names (`--corrections`; `--capabilities` lists them; NOAA's and NCAR's form otherwise, and gpuwm-hex 0.8 names all):
+  the ground pressure, humidity and 2 m air of sources with few low levels, the first updraught over hills, ice on frozen
+  lakes, graupel and ice crystal numbers.
+- A blank satellite pixel no longer counts as bare ground: towns held 18 % of plants where the known pixels say 47.
+  `rw_mpas_static albedo-place` mends land cells that began with an albedo of 8 % on meshes finer than about 2 km.
+- Echo and rotation maps of a mesh take each cell's own value. Starts from the Alaska HRRR and the NAM reach 1 hPa, with GFS's
+  air above 50 hPa.
+
+Derivatives (docs/adjoint.md):
+- `gpuwm sensitivity` holds over longer windows of moist convection with Thompson, 15 minutes in a young storm and 30 on one 3 km
+  domain, and checks each gradient against the forecast. It prices card, host memory and time apart.
+- TEMPO's derivative to rain, ice, snow and graupel in clear air has the forecast's sign and size down to -20 C.
+- `gpuwm adjoint-test` finds a derivative that loses inputs in a window. The regional adjoint refuses WENO and the monotonic
+  transport by name.
+
+Known limits:
+- RUC is too dry on summer afternoons: on the two July days measured, 2 m dew points at 18Z are 2.3 C too low in Michigan and
+  1.4 to 1.9 C too low in Georgia.
+- GFS's and ECMWF's own 2 m air is too moist in places (1.7 and 2.0 F at 13 stations on the Gulf coast), and a start keeps it.
+- Frozen soil of HRRR, RRFS and RAP is 4 to 6 C too cold at stations, and a start keeps it.
+- The WENO options and `damp_opt = 1` have no derivative and are not in 4D-Var; `damp_opt = 1` is not in the ideal cases.
+- Snow maps count the rain that falls earlier in an hour that ends as snow as snow too. In ten members on 22 December 2026 the area
+  with 2 inches or more was 30 % too large.
+- The kernels for compute capability 7.5 and 8.0 have not been run on such a card.
+- CAPE is the common sounding program's (SHARPpy) and reads high: mixed-layer CAPE is 12 to 23 % above exact lifting on the
+  Weisman-Klemp sounding with 14 to 11 g/kg near the ground, and further above where CAPE is small.
+
+Packaging:
+- **The native programs are in a package of their own, `gpuwm-native`**, which `pip install gpuwm` brings at the same version
+  (x86-64 Linux and Windows). An offline folder needs its wheel too.
+- The source archive is on the GitHub release page and no longer at PyPI. docs/public/SETUP.md.
+- `gpuwm-data` stays at 3.0.19. The GPU extras install 773 MB less.
+- Beside 3.1 use recast-woof-nam 0.3.4, recast-woof-ocean 0.1.3 and gpuwm-global 0.5.4; their earlier versions ask for gpuwm
+  below 3.1.
+
 ## 3.0.19 (2026-12-20)
 
 New:
@@ -2236,7 +2450,7 @@ New:
 
 Changed:
 - Runs of 48 h or longer no longer switch on the 3-D PWP mixed-layer ocean by themselves: an omitted `sf_ocean_physics` is 0 (WRF's default) at every length, and options 1 and 2 are chosen by setting them. The plan, dry run, run log and `report.json` say which ocean a run has, with a one-line offer of option 2 for long surface-coupled runs. A 48 h or longer run without the key therefore differs from 3.0.1 from the first hour, and a 3.0.1 checkpoint taken with PWP running resumes only with `sf_ocean_physics = 2` set.
-- Lakes: an `auto` (or `glsea`) lake request whose newest day is not posted yet takes the day before, inside the source's maximum age, so more runs start from the analysis. Every run prints one `lake state:` line, and the plan, dry run and `report.json` name the lake source. A resumed run takes its lakes from the checkpoint, fetches no lake analysis, and says so.
+- Lakes: an `auto` (or `glsea`) lake request whose newest day is not posted yet takes the day before, inside the source's maximum age, so more runs start from the analysis. Every run prints one `lake state:` line, and the plan, dry run and `report.json` name the lake source. A resumed run takes its lakes from the checkpoint, fetches no lake analysis.
 - The GFS route fetches the IMS lake-ice analysis only for a domain with lake cells; a lake-free GFS domain downloads no IMS file. Nested and lake-free prepared GFS caches miss once.
 - RCON (`mp_physics = 29`) is no longer refused for its speed. 3.0.0 and 3.0.1 refused it at run start (the microphysics stage costs 1.885x MP28), although plan review called every RCON plan launchable. It is an explicit option, never a default, and its registry row states the cost. It runs only on an install that holds its initialized table stream (`rcon-wrf471-tables.bin`, 381 MB: the scheme's lookup tables as a native WRF 4.7.1 build holds them after initialization). 3.0.2 does not ship that file and no shipped tool builds it. Without it the run refuses by name before any step, `gpuwm go` and `gpuwm run-plan` refuse before they fetch or prepare anything, `gpuwm check` says it, and plan review names the same file and the places it looked; `gpuwm fetch-tables --schemes rcon --from DIR` verifies a copy and installs it.
 - Boundary hydrometeors: the default feeds the same bytes as 3.0.1. The run record, and now the ensemble receipts per member, state the envelope and the share of the source's condensate the ring was fed. The stock-WRF `wrfbdy_d01` export carries the hydrometeor tables the ring is fed instead of zeros, and says which envelope the cache was prepared with; stock WRF reads them only with `have_bcs_moist = .true.`.
@@ -4208,7 +4422,7 @@ Fixed:
 
 - A 2.6.5 checkpoint cannot be resumed by 2.7.0. The restart identity compares the run configuration key by key and 2.7.0 added thirteen fields (eta_levels and the twelve adaptive-time-step controls), and the member inventory now requires fields/ustm on every MM5 surface-layer run and held/gf_rthblten plus held/gf_rqvblten on every Grell-Freitas and New Tiedtke run. 2.7.0 writes restart format 6. Format-5 checkpoints, including earlier 2.7.0 previews, are refused with a compatibility explanation. Start a fresh run from the original configuration and inputs; checkpoint migration is not included in this release.
 - Preparation rebuilds a prepared cache written by 2.6.5 for a native-HRRR or other condensate-carrying source, because this release prepares those sources differently; the superseded output is preserved.
-- A namelist that omits input_from_file, or gives it a short per-domain column, keeps WRF's Registry default of .true. for the omitted entries on import-namelist, run --wrfinput and run --met-em. Explicit values retain their normal validation.
+- A namelist that omits input_from_file, or gives it a short per-domain column, starts every domain from its own file on import-namelist, run --wrfinput and run --met-em. (WRF's Registry default is .false., a nest started from its parent; the import says so.) Explicit values retain their normal validation.
 - use_theta_m = 1 in an imported namelist is no longer refused on the met_em and wrfinput doors. 2.7.0 to 2.9.11 emitted it as 0, because those doors constructed the dry-theta state themselves, and the import report named this as a reasoned substitution, without claiming equivalence to WRF's moist-theta integration. 2.9.12 and later keep the 1 and carry moist theta.
 
 ## 2.6.5 (2026-09-02)

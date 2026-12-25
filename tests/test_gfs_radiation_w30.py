@@ -50,6 +50,29 @@ def test_off_by_default_and_the_diffs_still_fit(monkeypatch):
         form.enabled()
 
 
+def test_the_standard_radiation_takes_the_form_too(monkeypatch):
+    """The breakage: only the binary32 route composed it; the standard radiation radiated NOAA's cloud with the switch
+    set."""
+    from gpuwm.core import gfs_radiation_w30 as form, gfs_v17_lid
+    monkeypatch.delenv(gfs_v17_lid.ENV, raising=False)
+    monkeypatch.setenv("GPUWM_ICE_SIZE", "0")               # its own form of the same unit (tests/test_ice_size_gfs_v17.py)
+    built = []
+    monkeypatch.setattr(form, "attach", lambda rad: built.append(rad.nlay))
+
+    class Radiation:
+        def __init__(self, nlay):
+            self.nlay = nlay
+
+    monkeypatch.setattr(form, "enabled", lambda: True)
+    gfs_v17_lid.build(Radiation, 55, numerics="fast", top_pa=1143.0)
+    gfs_v17_lid.build(Radiation, 127, numerics="fast", top_pa=1.0)
+    assert built == [59, 127]
+    gfs_v17_lid.build(Radiation, 55, numerics="strict", top_pa=1143.0)
+    monkeypatch.setattr(form, "enabled", lambda: False)
+    gfs_v17_lid.build(Radiation, 55, numerics="fast", top_pa=1143.0)
+    assert built == [59, 127]
+
+
 def _coverage(unit, w30, fraction, overlap, ngpt=128, columns=32768, layers=4):
     import cupy as cp
     module = cp.RawModule(code=_text(unit, w30), options=OPTIONS)

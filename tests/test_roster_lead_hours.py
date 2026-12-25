@@ -106,7 +106,7 @@ def test_a_row_without_a_lead_is_written_as_before(config):
 
 
 @pytest.mark.parametrize("start,field", [
-    ({"leadHours": 13}, "leadHours"), ({"leadHours": -1}, "leadHours"), ({"leadHours": 1.5}, "leadHours"),
+    ({"leadHours": -1}, "leadHours"), ({"leadHours": 1.5}, "leadHours"),
     ({"leadHours": True}, "leadHours"), ({"leadHours": 6, "cycleLagHours": 6}, "leadHours"),
     ({"leadHours": 6, "analysis": "a.nc"}, "leadHours")])
 def test_a_lead_the_door_cannot_run_is_refused_by_name(start, field):
@@ -114,6 +114,20 @@ def test_a_lead_the_door_cannot_run_is_refused_by_name(start, field):
     row["start"] = {"initialSource": "hrrr-native", "cycle": "2026-12-15T10", **start}
     with pytest.raises(R.RosterError, match=field):
         R.validate(_document(row))
+
+
+def test_a_start_may_read_any_lead_its_run_publishes(config):
+    """THE BREAKAGE THIS PREVENTS (20 Dec 2026 list): a fixed 12 h limit refused HRRR's f018 and f036, which its main runs
+    publish. The source's own ladder answers for a lead it does not."""
+    row = _older()
+    row["start"] = {"initialSource": "hrrr-native", "cycle": "2026-12-14T00", "leadHours": 40}
+    (_, fetch), _ = _fetches(config, row)
+    assert fetch["initial_lead_hours"] == 40
+    assert R.validate(_document({**row, "start": {"source": "rrfs", "cycle": "2026-12-14T00", "cycleLagHours": 54}}))
+    row["start"] = {"initialSource": "hrrr-native", "cycle": "2026-12-13T22", "leadHours": 42}
+    (_, fetch), _ = _fetches(config, row)
+    with pytest.raises(ValueError, match="publishes no f042"):
+        initial_fetch_request(fetch)
 
 
 def test_the_second_engines_rows_carry_a_lead_through_the_shared_schema():
@@ -169,10 +183,11 @@ def test_a_paired_start_on_the_edge_sources_hours_keeps_its_base():
     assert recipe.base.cycle == datetime(2026, 12, 15, 18, tzinfo=timezone.utc)
 
 
-def test_an_unpaired_start_off_the_sources_hours_is_still_refused():
-    from gpuwm.ensemble.recipe_door import RecipeRefusal
-    with pytest.raises(RecipeRefusal, match="does not declare the selected initialization hour"):
-        _member_plan(16)
+def test_a_roster_off_the_configs_source_hours_runs_its_own_list():
+    """No member of a roster takes the config's own run, so its hours refuse nothing; each listed run is checked."""
+    recipe = _member_plan(16)
+    assert recipe.start == datetime(2026, 12, 15, 16, tzinfo=timezone.utc)
+    assert {(m.trajectory.source, m.trajectory.cycle.hour) for m in recipe.members} == {("gfs-pressure", 12), ("ecmwf-open-data", 12)}
 
 
 def test_the_lead_is_part_of_a_members_own_request():

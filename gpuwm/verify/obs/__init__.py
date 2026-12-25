@@ -37,9 +37,7 @@ The modules, by mechanism:
 :mod:`~gpuwm.verify.obs.battery`
     the scoring pass and the score file it writes.
 :mod:`~gpuwm.verify.obs.nowcast`
-    the nowcast registration: the same FSS engine over 15 to 60 minute
-    leads, with the radar-persistence baseline every first-hour number
-    needs beside it.
+    the MRMS composite fetched on demand into a case's own cache.
 :mod:`~gpuwm.verify.obs.controls`
     the instrument-qualification controls.
 :mod:`~gpuwm.verify.obs.promotion`

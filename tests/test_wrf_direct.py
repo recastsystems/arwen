@@ -997,6 +997,12 @@ def test_a_replaced_start_state_exports_a_pair_the_wrf_door_accepts(tmp_path):
     np.testing.assert_array_equal(
         np.asarray(restored.raw["T"], np.float32).view(np.uint32),
         theta.view(np.uint32))
+    # T_INIT is the base state, not the start: with the start in it wrf.exe
+    # sees no departure from the base state anywhere (T - T_INIT = 0).
+    np.testing.assert_array_equal(
+        np.asarray(restored.raw["T_INIT"], np.float32),
+        np.asarray(cache.array("base/thb"), np.float32) - np.float32(300.0))
+    assert np.abs(np.asarray(cache.array("state/thp"))).max() > 0
 
     # The first interval ends on the prepared boundary, and the second
     # starts there: the replaced start changes the first record only.

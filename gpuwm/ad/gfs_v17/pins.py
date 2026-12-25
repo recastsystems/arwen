@@ -128,7 +128,8 @@ def write(twins) -> dict:
     pins = load()
     for t in twins:
         pins[t.slot] = {item: digest(item) for item in t.forward}
-    PINS.write_text(json.dumps(pins, indent=1, sort_keys=True) + "\n")
+    # Bytes, not text: written on Windows as text, every line ended in CRLF and the whole file moved.
+    PINS.write_bytes((json.dumps(pins, indent=1, sort_keys=True) + "\n").encode("utf-8"))
     return pins
 
 

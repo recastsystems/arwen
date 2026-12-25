@@ -193,13 +193,14 @@ def register_cli(subparsers: argparse._SubParsersAction) -> None:
     setup.add_argument("--model", help="a model id from the table (default: picked by your card's memory)")
     setup.add_argument("--yes", action="store_true", help="download without asking")
     say = whats.add_parser("say", help="one message to the assistant")
-    say.add_argument("words", nargs="+")
+    say.add_argument("words", nargs="+", help="the message, as words; they are joined with spaces")
     say.add_argument("--conversation", help="continue this conversation")
     say.add_argument("--json", action="store_true", help="print the whole turn as JSON")
     endpoint = whats.add_parser("use-endpoint", help="use a model server you already run (LM Studio, Ollama, llama.cpp)")
     endpoint.add_argument("url", help="its chat-completions address (the /v1 API that LM Studio, Ollama and llama.cpp serve), like http://127.0.0.1:1234/v1")
     endpoint.add_argument("--model", help="the model's name on that server")
-    endpoint.add_argument("--kind", choices=["ollama", "lm-studio", "llama-server", "other"], default="other")
+    endpoint.add_argument("--kind", choices=["ollama", "lm-studio", "llama-server", "other"], default="other",
+                          help="the kind of server: ollama, lm-studio, llama-server or other (default)")
     whats.add_parser("unload", help="take the model off the card")
     command.set_defaults(func=main)
 

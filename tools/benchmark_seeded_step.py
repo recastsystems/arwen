@@ -201,9 +201,10 @@ def _source_identity() -> dict[str, object]:
     and ``installed_wheel`` carries the identity pip actually installed.
     """
 
+    import gpuwm
     from gpuwm import runtime_manifest
 
-    identity = runtime_manifest.provenance(Path(__file__).resolve().parents[1])
+    identity = runtime_manifest.provenance(Path(gpuwm.__file__).resolve().parents[1])
     return {"commit": identity.get("git_commit"), **identity}
 
 

@@ -6,7 +6,8 @@ the time step (fixed; tests/test_dfi_backward_advection.py).  Every
 configuration door loads through config.validate_run_config, and the WRF
 namelist importer reads &dfi_control; both now carry 2 and 3.  What stays
 refused, by name: moist_adv_dfi_opt 2 with a backward filter, the monotonic
-transport, which no moisture transport of this port runs.  1, the
+transport, which this port runs forward in time only (moist_adv_opt = 2
+since 3.0.20).  1, the
 positive-definite transport, carries the sign since 3.0.19.  The
 commands are driven as a user types them, past a stand-in for the card check,
 with --dry-run.  No card, no network, no source data.
@@ -31,7 +32,7 @@ def _says_the_vapour_transport_is_refused(text, selector, moist):
     text = " ".join(str(text).split())
     assert (f"moist_adv_dfi_opt = {moist} with dfi_opt = {selector} ({NAMES[selector]}) "
             "is not supported") in text
-    assert "which this port's moisture transport does not run" in text
+    assert "which this port runs forward in time only" in text
     assert "Set moist_adv_dfi_opt = 0" in text
 
 
@@ -120,9 +121,12 @@ def test_each_command_accepts_a_backward_filter(tmp_path, monkeypatch, capsys, c
 @pytest.mark.parametrize("command", [["go", "--dry-run"], ["run"], ["check"]], ids=lambda c: " ".join(c))
 def test_each_command_refuses_the_vapour_transports_before_it_fetches_or_writes(
         tmp_path, monkeypatch, capsys, command, selector):
-    from gpuwm import cli, forecast_gpu
+    from gpuwm import capabilities, cli, forecast_gpu
 
     monkeypatch.setattr(forecast_gpu, "forecast_gpu_gap", lambda *a, **k: None)
+    # `run` asks for CuPy at its front door (capabilities.COMMAND_REQUIREMENTS) before it reads the namelist, so on an
+    # install without CuPy (the public CPU job) that door answered instead of this one.
+    monkeypatch.setattr(capabilities, "require_for_command", lambda command: None)
     monkeypatch.setenv("GPUWM_FETCH_STORE", "off")
     monkeypatch.chdir(tmp_path)
     config, out, data = _config(tmp_path, selector, 2), tmp_path / "out", tmp_path / "data"

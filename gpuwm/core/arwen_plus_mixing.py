@@ -19,11 +19,11 @@ _MOD_CACHE: dict = {}
 
 def smag_enabled(cfg) -> bool:
     return (int(getattr(cfg, "diff_opt", 0)) == 2 and int(getattr(cfg, "km_opt", 0)) == 4
-            and arwen_plus.on(PART))
+            and arwen_plus.on(PART, cfg))
 
 
 def diff6_enabled(cfg) -> bool:
-    return int(getattr(cfg, "diff_6th_opt", 0)) > 0 and arwen_plus.on(PART)
+    return int(getattr(cfg, "diff_6th_opt", 0)) > 0 and arwen_plus.on(PART, cfg)
 
 
 def _smag_module(index32: bool):

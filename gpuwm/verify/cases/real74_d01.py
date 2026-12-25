@@ -407,7 +407,9 @@ def _rust_snapshots():
     era5 = BUNDLE / "era5_grib"
     snapshots = cached_era5_snapshots(
         era5 / "era5_19740403.grb", era5 / "Vtable.ERA5_CDO")
-    return {snapshot.valid_time: snapshot for snapshot in snapshots}
+    # The comparison is with a WRF start, which lays this snow at 200 kg/m3.
+    from gpuwm.ingest.snow_placement import era5_snow_depth
+    return {snapshot.valid_time: era5_snow_depth(snapshot, "wrf") for snapshot in snapshots}
 
 
 def _rust_snapshot(valid_time: datetime):

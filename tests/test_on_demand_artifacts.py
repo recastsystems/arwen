@@ -13,7 +13,7 @@ import zipfile
 import pytest
 
 from _release_export import private_input
-from gpuwm import bridge_assets, bridges
+from gpuwm import bridge_assets, bridges, native_package
 
 stage_wheel_bridges = pytest.importorskip("tools.stage_wheel_bridges")
 
@@ -61,6 +61,7 @@ STREAM_DOORS = {"rw_igra2", "rw_amv", "rw_ndbc", "rw_gnssro", "rw_wis2", "rw_pre
 PLATFORMS = ("linux-x86_64", "win-x86_64")
 REVISION = "a" * 40
 FETCH = "gpuwm fetch-bridges"
+INSTALL = "pip install gpuwm-native==9.9.9"
 
 
 # ---------------------------------------------------------------------------
@@ -108,7 +109,7 @@ def _fake_build_tree(root: Path, platform: str) -> None:
 
 def _packaged(tmp_path, monkeypatch) -> Path:
     """Point the in-package directory at a scratch one, as a wheel build sees it."""
-    packaged = tmp_path / "package" / "gpuwm" / "libexec" / "bridges"
+    packaged = tmp_path / "gpuwm-native" / "gpuwm_native" / "bridges"
     monkeypatch.setattr(stage_wheel_bridges, "_REPO_ROOT", tmp_path)
     monkeypatch.setattr(bridges, "packaged_bridge_dir", lambda: packaged)
     return packaged
@@ -292,7 +293,7 @@ def test_the_release_verifier_still_holds_the_bundle_to_the_whole_roster():
 def pip_install(tmp_path, monkeypatch):
     from gpuwm import rustwx
 
-    platform = "linux-x86_64"
+    platform = bridge_assets.host_platform() or "linux-x86_64"
     binaries = tuple(
         bridge_assets.BinaryPin(a.name, bridge_assets.artifact_filename(a, platform), 8,
                                 hashlib.sha256(a.name.encode()).hexdigest())
@@ -303,6 +304,11 @@ def pip_install(tmp_path, monkeypatch):
     monkeypatch.setattr(bridge_assets, "load_pins", lambda path=None: pins)
     monkeypatch.setattr(bridge_assets, "host_platform", lambda: platform)
     monkeypatch.setattr(bridges, "_package_parent", lambda: tmp_path / "site-packages")
+    # The native package is missing from it, which is how a carried program goes missing.
+    monkeypatch.setattr(native_package, "_is_checkout", lambda root: False)
+    monkeypatch.setattr(native_package, "installed", lambda: native_package.NativePackage(
+        tmp_path / "gpuwm_native-9.9.9" / "bridges", "9.9.9", None, "gpuwm-native is not installed"))
+    monkeypatch.setattr(native_package, "_pip_has_programs_for_this_system", lambda: True)
     # A local install.sh build must not satisfy this simulated pip install.
     monkeypatch.setattr(rustwx, "crate_dir",
                         lambda: tmp_path / "site-packages" / bridges.RUSTWX_CRATE_RELATIVE)
@@ -335,21 +341,23 @@ def test_an_absent_on_demand_door_names_its_partial_fetch(pip_install, artifact)
 
 
 @pytest.mark.parametrize("artifact", sorted(RESTORED))
-def test_missing_restored_artifact_still_has_the_fetch_remedy(pip_install, artifact):
+def test_a_missing_carried_program_names_the_package_that_holds_it(pip_install, artifact):
     remedy = bridges.artifact_remedy(
-        env_var="GPUWM_X", filename=artifact, subject="the thing",
+        env_var="GPUWM_X", filename=bridges.executable_name(artifact), subject="the thing",
         crate_relative=bridges.RUSTWX_CRATE_RELATIVE, artifact=artifact)
-    assert _first_command(remedy) == FETCH
+    assert _first_command(remedy) == INSTALL
+    assert "gpuwm-native is not installed" in remedy
+    assert f"#   {FETCH}\n" in remedy, "the bundle is the other way, as a comment"
     assert "fetched on demand" not in remedy
     for line in remedy.splitlines():
-        assert line.lstrip().startswith("#") or line.strip() == FETCH, line
+        assert line.lstrip().startswith("#") or line.strip() == INSTALL, line
 
 
-def test_the_remedy_for_any_other_artifact_is_unchanged(pip_install):
+def test_the_remedy_for_any_other_carried_program_is_the_same(pip_install):
     remedy = bridges.artifact_remedy(
-        env_var="GPUWM_RW_NEXRAD", filename="rw_nexrad", subject="the radar front door",
+        env_var="GPUWM_RW_NEXRAD", filename=bridges.executable_name("rw_nexrad"), subject="the radar front door",
         crate_relative=bridges.RUSTWX_CRATE_RELATIVE, artifact="rw_nexrad")
-    assert _first_command(remedy) == FETCH
+    assert _first_command(remedy) == INSTALL
     assert "fetched on demand" not in remedy
 
 
@@ -372,16 +380,16 @@ def test_doctor_reports_the_absent_doors_as_on_demand_and_the_packer_as_degraded
     from gpuwm import doctor
 
     for name, check in _absent_checks(monkeypatch).items():
-        assert check.status == "missing", name
-        assert check.blocking is False, name
         assert not doctor.blocking_gaps([check]), name
         if name in RESTORED:
+            assert check.status == "missing" and check.blocking is False, name
             assert check.severity == doctor.SEVERITY_DEGRADED, (name, check.severity)
             assert check.action == FETCH, (name, check.action)
-            assert _first_command(check.remedy) == FETCH, name
+            assert _first_command(check.remedy) == INSTALL, name
             assert "fetched on demand" not in check.detail, (name, check.detail)
         else:
-            assert check.severity == doctor.SEVERITY_OPT_IN, (name, check.severity)
+            # 3.0.19 printed one MISSING line for each on a good install.
+            assert check.status == "info" and check.group == doctor._GROUP_ON_DEMAND, (name, check.status)
             assert check.action == f"{FETCH} --partial --artifact {name}", (name, check.action)
             assert "fetched on demand" in check.detail, (name, check.detail)
     # Doctor inspects; it never stages.

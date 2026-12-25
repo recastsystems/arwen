@@ -7,23 +7,22 @@ wheel, which leaves :mod:`gpuwm.resume` (the locator of checkpoints, and the ret
 from __future__ import annotations
 
 #: How many complete checkpoint sets a run keeps in its output directory.
-#: Read by every checkpoint writer after it publishes a new set.  Unset
-#: keeps every set: ``gpuwm run`` on a configuration, whose older sets a
-#: branch or a downscale may name.  ``gpuwm run-plan`` -- the door the page
-#: and the recipes start runs through -- sets it from
-#: ``run_options.keep_checkpoints``, and ``gpuwm go`` from
-#: ``--keep-checkpoints`` on every route, the GFS chain that builds no run
-#: plan included; both default to :data:`DEFAULT_KEEP_CHECKPOINTS`, as a
-#: prepared forecast does (``gpuwm sim`` and the two runners it starts,
-#: :func:`gpuwm.resume.newest_set_by_default`).  0 keeps every set; on those doors that
-#: is ``--keep-checkpoints 0``.  A downscaled child reads it too, and keeps
+#: Read by every checkpoint writer after it publishes a new set.  Every
+#: command sets it from its own ``--keep-checkpoints`` and otherwise keeps
+#: :data:`DEFAULT_KEEP_CHECKPOINTS`: ``gpuwm run``, ``resume`` and ``branch``
+#: (:func:`gpuwm.resume.choose_retention`), ``gpuwm go`` and ``ensemble`` on
+#: every route, ``gpuwm run-plan`` (``run_options.keep_checkpoints``), and
+#: ``gpuwm sim`` with the two runners it starts
+#: (:func:`gpuwm.resume.newest_set_by_default`).  0 keeps every set, and so
+#: does a library call that reaches a writer with the variable unset.  A
+#: downscaled child reads it too, and keeps
 #: :data:`DEFAULT_KEEP_CHECKPOINTS` when it is unset
 #: (:func:`gpuwm.offline_child_run.child_checkpoint_retention`): ``gpuwm
 #: downscale --restart latest`` and the next downscale both read its newest
 #: set.
 KEEP_CHECKPOINTS_ENV = "GPUWM_KEEP_CHECKPOINTS"
 
-#: The sets a run-plan, go, sim or downscale run keeps unless told otherwise.  One is
+#: The sets a run keeps unless told otherwise.  One is
 #: enough to resume: a new set is published whole before an older one is
 #: removed, so there is always one complete set on disk.  Keeping every
 #: hourly set was the breakage: about 187 bytes per grid cell per hour,
@@ -46,7 +45,7 @@ def checkpoint_sets_argument(text: str) -> int:
 
 
 def add_retention_argument(parser) -> None:
-    """``--keep-checkpoints`` on ``gpuwm sim`` and the two prepared runners."""
+    """``--keep-checkpoints`` on ``gpuwm run``, ``resume``, ``branch`` and ``sim``, and the two prepared runners."""
     parser.add_argument(
         "--keep-checkpoints", type=checkpoint_sets_argument, default=None,
         dest="keep_checkpoints", metavar="N",

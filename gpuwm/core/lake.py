@@ -11,6 +11,8 @@ from __future__ import annotations
 from dataclasses import dataclass
 from typing import Any
 
+from gpuwm.numerics import strict_promised
+from gpuwm.wrf_exact import ENABLED as WRF_EXACT
 from gpuwm.core.lake_schema import (
     LAKE_DEFAULT_DEPTH,
     LAKE_DEFAULT_USE_DEPTH,
@@ -22,6 +24,9 @@ from gpuwm.core.lake_schema import (
     LAKE_STATIC_LAYOUT,
     LAKE_STATIC_WORDS,
 )
+
+#: Snow layers a lake column can hold, the first of the 15 levels of its snow and soil arrays (WRF nlevsnow).
+LAKE_SNOW_LAYERS = 5
 
 LAKE_RESTART_FIELDS = ("lake_columns", "lake_static", "lake_latitude")
 
@@ -317,6 +322,23 @@ class LakeModel:
                     "its state and fluxes were not committed")
 
 
+def runs_as_ice(fields, indices, share, threshold):
+    """The lake cells the land model would run as ice, which the lake columns take over.
+
+    lakeini reads the ice share alone.  NOAA's start (``seaice_threshold =
+    271.4``) also gives the ice class to a lake whose input skin is colder than
+    that and whose share is 0: 50 of 577 lake cells of a 3 km New York start
+    from HRRR (3 February 2026) and 31 of 6,113 from GFS, most of them the
+    Finger Lakes and Lake Champlain.  Their lake columns held open water while
+    the surface layer had ice under it and the lake took the sun by the ice's
+    albedo.  ``GPUWM_WRF_EXACT=1`` keeps lakeini's own test.
+    """
+    frozen = share > share.dtype.type(threshold)
+    if WRF_EXACT or "xland" not in fields:
+        return frozen
+    return frozen | (fields["xland"].reshape(-1)[indices] < 1.5)
+
+
 def hand_frozen_lakes_to_water(fields, indices, frozen, iswater) -> None:
     """lakeini:5040-5046: a frozen lake cell leaves the sea-ice branch for the lake columns."""
     import cupy as cp
@@ -325,6 +347,27 @@ def hand_frozen_lakes_to_water(fields, indices, frozen, iswater) -> None:
         if name in fields:
             target = fields[name].reshape(-1)
             target[indices] = cp.where(frozen, value, target[indices])
+
+
+def snow_from_the_start(columns, tsk, xp) -> None:
+    """Give the snow on a lake the start's own temperature, in place.
+
+    lakeini (WRF:5354) starts every snow layer on a lake at 250 K. HRRR does not meet that: its lakes carry on from
+    hour to hour. A cold start does: on 22 December 2026 the lakes of southern Alaska began at 269 to 271 K, and Iliamna
+    Lake's 2 m air was 6 K colder after one hour and 7.7 K colder than the land beside it after three. The layers take
+    the straight line from the source's skin to the top of the lake's ice, neither above freezing. Strict numerics and
+    ``GPUWM_WRF_EXACT=1`` keep the 250 K.
+    """
+    at = _layout_offsets(LAKE_STATE_LAYOUT)
+    first, dz = at["t_soisno3d"][0], at["dz3d"][0]
+    held = xp.arange(LAKE_SNOW_LAYERS)[:, None] >= LAKE_SNOW_LAYERS + columns[at["snl2d"][0]][None]
+    thick = xp.where(held, columns[dz:dz + LAKE_SNOW_LAYERS], 0.0)
+    below = xp.cumsum(thick, axis=0)
+    share = (below - 0.5 * thick) / xp.maximum(below[-1:], 1e-6)
+    freezing = 273.15
+    top, base = xp.minimum(tsk, freezing), xp.minimum(columns[at["t_lake3d"][0]], freezing)
+    snow = columns[first:first + LAKE_SNOW_LAYERS]
+    columns[first:first + LAKE_SNOW_LAYERS] = xp.where(held, top + (base - top) * share, snow).astype(columns.dtype)
 
 
 def initialize_lake(
@@ -457,6 +500,8 @@ def initialize_lake(
                 raise ValueError("lake source equivalent ice thickness exceeds model bathymetry; binding would discard ice volume")
             get_kernel("lake", "lake_bind_source_columns")(
                 ((n+127)//128,), (128,), (n, supplied, owner.columns, owner.static))
+        if not strict_promised():
+            snow_from_the_start(owner.columns, seed[2], cp)
         fields["lake_columns"].reshape(LAKE_STATE_WORDS, -1)[:, indices] = owner.columns
         fields["lake_static"].reshape(LAKE_STATIC_WORDS, -1)[:, indices] = owner.static
         # WRF lakeini:5040-5046 converts frozen masked lake points from the
@@ -465,5 +510,5 @@ def initialize_lake(
         # makes the same handover at :1452-1461, ``xice > xice_threshold``),
         # so under fractional_seaice = 1 a lake cell above 0.02 leaves the
         # sea-ice seam exactly as the lake kernel above saw it leave.
-        hand_frozen_lakes_to_water(fields, indices, seed[4] > cp.float32(threshold), iswater)
+        hand_frozen_lakes_to_water(fields, indices, runs_as_ice(fields, indices, seed[4], threshold), iswater)
     return owner

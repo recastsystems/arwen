@@ -3,14 +3,14 @@ import hashlib
 import json
 from pathlib import Path
 
-SOURCE_EXTENSION_SHA = '09e34da3b74407399595da2a9f364f3e3b79ce8cbfdfbd0f6bae7ce8c8e67900'
-DIFFUSION_CACHE_EXTENSION_SHA = "071484224b066b7ed3084585a1db2adc25043c9c09797bf85ed1b71c8e4f736c"
+SOURCE_EXTENSION_SHA = '6ce4501643502e2ae28db66e98f5ffd313ef4beef89caab964a919ccbe0acd5c'
+DIFFUSION_CACHE_EXTENSION_SHA = "2fc371e924a1eec1199f9d6e511fd2ca1e6e9e6870fc8ebabfad8c97a28f8225"
 
 PROOF_SHAS = {
     # Recaptured for the 3.0.0 fix batch after a comment-only glibc_flt32.cuh edit moved smag2d's
     # assembled source: tools/wrf_diffopt1_oracle/capture.py --mode km2 --revert-deformation-donor,
     # then tools/coordinate_donor_negative_control.py; all 216 control fields equal the sealed proof.
-    "coordinate-negative-theta-m-source.json": "bb855c5e16f7c02feafe1afaaffbed9336d485b567fc50f4b725a3a676b66821",
+    "coordinate-negative-theta-m-source.json": "46262adade9a52e07f6ae37e69cb4660f3929ecbc0584e27da9d76d82d729dd3",
     "acoustic-published.json": "a87236d1940de34920102e86cbfc57ddafb0cabb103c4d891923385cf9c2e1e9",
     "coordinate-native.json": "e444d6d4eed8a6c875a1970d0ac8d97f255357df6874ef5c915b1c0cfcefc070",
     "coordinate-negative.json": "b27d2342e986363910c29a38baff9a7adf1b7d8d4652f60d5404670ef13a49ba",
@@ -295,7 +295,31 @@ def _source_extension(root, name, before, after, schema=None):
         # use_theta_m: base b333ab0387 (the tip of the previous seal) against cdd00f176d, compute 12.0 card, NVRTC 13.4,
         # GPUWM_NUMERICS=strict, zero differing words in all three families; dycore.py re-earned as a moved source; no pin
         # changes. Previously 55ceebf568.
-        assert replay["base"] == "b333ab0387aff0013b2ff71d107b15be634e1139"
+        # Re-measured for 3.0.20 after the replayed Thompson graph, the pressure-level ground floor, Noah's freezing-rain
+        # cap and the emissions rows moved the loader, ArWen+ on nests (3675f4c653) moved acoustic.py, the binary32
+        # fast default (56e6908606) moved nvrtc_ptx_cache.py, and ten commits (ArWen+, adaptive-step nudging,
+        # damp_opt = 1 and others) moved dycore.py: base cdd00f176d (the tip of the
+        # previous seal) against 5cf0ad8ca3 (lane/3020-next c95083b59a plus test-only commits), RTX 5090 (compute 12.0),
+        # CuPy 14.3.0, NVRTC 13.4, GPUWM_NUMERICS=strict, zero differing words in all three families (the two arms
+        # write the same coordinate archive, the same 2,618 driver arrays and the same 132 acoustic arrays); the three
+        # re-earned as moved sources; no pin changes. Both arms are native-exact against WRF 4.7.1 on all 178,128
+        # coordinate words, and both differ from the frozen prior GPU archive in the same 25,435 km2/deform words (the
+        # same base on a test host's RTX 5070 Ti, CuPy 14.2.0, NVRTC 13.5: 25,435 strict, 25,327 without), so the replay's own
+        # prior-GPU check depends on the machine, not on the tree. Previously b333ab0387.
+        # Re-measured for 3.0.20 after strict numerics took WRF's own rule for the hourly reflectivity (70550733087, one
+        # line pair in dycore.py): base 5cf0ad8ca3 (the tip of the previous seal) against 6d6c161971, RTX 5090
+        # (compute 12.0), CuPy 14.3.0, NVRTC 13.4, GPUWM_NUMERICS=strict, zero differing words in all three families;
+        # the base arm's proofs are byte for byte the previous seal's tip proofs; dycore.py re-earned as a moved source;
+        # no pin changes. Previously cdd00f176d.
+        # Re-measured for 3.0.20's last text: the loader (the land and boundary-layer books, RCON, UDM and Deng), dycore.py
+        # and smag2d.cu (6a7d3d4a48, the slope factor of the mixing cap): base 61290cab82 (3.0.19) against 049369044d
+        # (wrf_exact.py moved too: its searches have one way out), RTX PRO 6000 Blackwell (compute 12.0), CuPy 14.3.0,
+        # NVRTC 13.4, GPUWM_NUMERICS=strict, zero differing words in all three families.  Previously 5cf0ad8ca3.
+        # Re-measured for 3.1.0 (the loader's WENO tiers, the exact quotients of strict numerics and the physics folds; dycore.py):
+        # base 049369044d (the tip of the previous seal) against 1e534bcd47, RTX 5090 (compute 12.0), CuPy 14.3.0, NVRTC
+        # 13.4, GPUWM_NUMERICS=strict, zero differing words in all three families; dycore.py re-earned as a moved source;
+        # no pin changes.  Previously 61290cab82.
+        assert replay["base"] == "049369044d1527c9bf12c9c2f403d6bf42b4ff98"
         assert replay["measurements"] == measured["measurements"]
         assert replay["numerics"] == "strict"
         assert replay["generator"] == "tools/assembled_legacy_replay.py"

@@ -14,6 +14,7 @@ names the job and the breakage it keeps out:
 """
 from __future__ import annotations
 
+import json
 import os
 import pathlib
 import re
@@ -162,6 +163,10 @@ def test_the_cpu_job_uses_the_complete_release_list_and_platform_worker_counts(c
         "ubuntu-24.04": 4, "windows-2025": 4}  # four on both since 3.0.14 (stage1_by_test_files.txt)
     assert {item["os"]: item["platform"] for item in job["strategy"]["matrix"]["include"]} == {
         "ubuntu-24.04": "linux", "windows-2025": "windows"}
+    # Each system runs the selection as shards K/N that together are all of it (run_stage1.shard_files).
+    assert "--minimum 389 --shard ${{ matrix.shard }} --" in _runs(job)
+    shards = job["strategy"]["matrix"]["shard"]
+    assert shards == [f"{part}/{len(shards)}" for part in range(1, len(shards) + 1)]
     files = run_stage1.selected_files(ROOT, platform="linux")
     assert set(run_stage1.listed_files(ROOT)) <= set(files)
     assert set(run_stage1.publication_files(ROOT)) <= set(files)
@@ -215,6 +220,40 @@ def test_stage1_runner_passes_the_full_union_without_shell_translation(tmp_path,
     assert run_stage1.main(["--root", str(root), "--minimum", "1", "--", *arguments]) == 0
     assert calls == [([sys.executable, "-m", "pytest", *arguments, "tests/test_release.py",
                       "tests/test_publication.py", *run_stage1.CONTRACT_FILES], {"cwd": root})]
+
+
+def test_the_shards_deal_every_selected_file_to_exactly_one_part():
+    """THE BREAKAGE THIS PREVENTS: a file in no shard is coverage that left the public cpu job unseen, and a
+    file in two is run twice; the parts must also come out the same on every runner, or the jobs disagree."""
+    seconds = run_stage1.recorded_seconds(ROOT)
+    assert seconds, run_stage1.SECONDS + " records no seconds, so the shards are dealt blind"
+    for platform in ("linux", "windows"):
+        files = run_stage1.selected_files(ROOT, platform=platform)
+        parts = [run_stage1.shard_files(files, part, 3, seconds) for part in (1, 2, 3)]
+        assert sorted(name for part in parts for name in part) == sorted(files), platform
+        assert all(parts) and parts == [run_stage1.shard_files(list(files), part, 3, dict(seconds))
+                                        for part in (1, 2, 3)], platform
+    assert run_stage1.shard_files(["tests/a.py", "tests/b.py"], 1, 1, {}) == ["tests/a.py", "tests/b.py"]
+
+
+def test_stage1_runner_runs_only_its_shard_and_the_shards_cover_the_selection(tmp_path, monkeypatch, capsys):
+    names = [f"tests/test_s{index}.py" for index in range(5)]
+    root = _stage1_root(tmp_path, "".join(name + "\n" for name in names))
+    for name in names:
+        (root / name).write_text("def test_x(): pass\n", encoding="utf-8")
+    (root / run_stage1.SECONDS).write_text(json.dumps({"seconds": {
+        "tests/test_s0.py": 100.0, "tests/test_s1.py": 60.0, "tests/test_s2.py": 50.0}}), encoding="utf-8")
+    monkeypatch.setattr(run_stage1, "publication_files", lambda root: [])
+    seen = []
+    monkeypatch.setattr(run_stage1.subprocess, "call", lambda command, **kwargs: seen.append(command) or 0)
+    for part in ("1/2", "2/2"):
+        assert run_stage1.main(["--root", str(root), "--minimum", "1", "--shard", part, "--", "-q"]) == 0
+    first, second = ([item for item in command if item.endswith(".py")] for command in seen)
+    assert sorted(first + second) == sorted([*names, *run_stage1.CONTRACT_FILES])
+    assert not set(first) & set(second) and "tests/test_s0.py" in first
+    assert "shard 2 of 2: 4 of the 8 selected files" in capsys.readouterr().out
+    for wrong in ("0/2", "3/2", "2", "a/b"):
+        assert run_stage1.main(["--root", str(root), "--minimum", "1", "--shard", wrong]) == 2
 
 
 def test_stage1_runner_hands_a_long_list_to_pytest_by_folder(tmp_path, monkeypatch):
@@ -449,6 +488,26 @@ def test_the_windows_known_failure_list_reads_and_names_a_reason_for_each_test()
     rows = stage1_select.known_failures(ROOT / run_stage1.KNOWN_WINDOWS)
     assert all(nodeid.startswith(("tests/", "tilestream/")) and "::" in nodeid for nodeid in rows)
     assert all(reason for reason in rows.values())
+    # Each named test is in the tree. Breakage this prevents: five tests renamed for 3.0.20 stayed on the list, and the
+    # Windows job stopped at collection, after every build of the cut. These contract tests run in the cut's battery.
+    gone = []
+    for nodeid in rows:
+        path, *_, name = nodeid.partition("[")[0].split("::")
+        file = ROOT / path
+        if not file.is_file() or f"def {name}(" not in file.read_text(encoding="utf-8"):
+            gone.append(nodeid)
+    assert not gone, "renamed or removed; follow it in " + run_stage1.KNOWN_WINDOWS + ": " + ", ".join(gone)
+
+
+def test_every_battery_list_names_files_that_are_there():
+    """A list entry whose file is gone stops the leg that reads it, or drops its coverage without a word."""
+    gone = []
+    for listing in sorted((ROOT / "tools/battery").glob("*_files.txt")):
+        for line in listing.read_text(encoding="utf-8").splitlines():
+            name = line.partition("#")[0].partition("|")[0].strip().split(" ")[0].partition("::")[0]
+            if name.endswith(".py") and not (ROOT / name).is_file():
+                gone.append(f"{listing.name}: {name}")
+    assert not gone, gone
 
 
 def test_stage1_runner_holds_the_declared_minimum(tmp_path, monkeypatch, capsys):
@@ -568,7 +627,8 @@ def test_the_windows_partition_emulation_names_only_the_fetcher_the_job_builds(t
 
 def test_the_windows_partition_emulation_names_every_in_tree_native_directory(tmp_path):
     from tools.battery import emulate_windows_cpu_partition as emulation
-    built = ["tools/rustwx/target", "tools/rw_wps/crates/target", "libexec/bridges", "gpuwm/libexec/bridges"]
+    built = ["tools/rustwx/target", "tools/rw_wps/crates/target", "libexec/bridges",
+             "gpuwm-native/gpuwm_native/bridges"]
     assert emulation.reachable_native_directories(tmp_path) == []
     for name in built:
         (tmp_path / name).mkdir(parents=True)
@@ -616,8 +676,8 @@ def test_numeric_hosted_jobs_pin_the_measured_platform_numpy_profiles(ci, job):
     strategy = ci["jobs"][job]["strategy"]["matrix"]
     assert {item["os"]: item["numpy"] for item in strategy["include"]} == {
         "ubuntu-24.04": "2.4.6", "windows-2025": "2.2.6"}
-    # Both kernel companions are pinned at the engine's own version, so the numeric jobs install them too.
-    assert ('python -m pip install -e ./gpuwm-data -e ./gpuwm-kernels -e ./gpuwm-kernels-startup -e ".[dev]" '
+    # The kernel companions and gpuwm-native are pinned at the engine's own version, so the numeric jobs install them too.
+    assert ('python -m pip install -e ./gpuwm-data -e ./gpuwm-kernels -e ./gpuwm-kernels-startup -e ./gpuwm-native -e ".[dev]" '
             'numpy==${{ matrix.numpy }}') in _runs(ci["jobs"][job])
 
 

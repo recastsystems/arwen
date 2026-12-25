@@ -7,9 +7,9 @@ including build-time packages. It is not a claim that every resolved
 package is linked into both binaries. The first-party reader uses the
 repository Apache-2.0 licence; dependencies retain the grants below.
 
-Cargo.lock sha256 57268c88b7c15f964cd20af6d1f6eb2ef292808bdcdda38f17783762809d4aed
-x86_64-unknown-linux-gnu: 236 resolved packages
-x86_64-pc-windows-msvc: 237 resolved packages
+Cargo.lock sha256 6e5c625ca00e799c1c0897516136041ea941431128e45e41d70150d325f8bad9
+x86_64-unknown-linux-gnu: 237 resolved packages
+x86_64-pc-windows-msvc: 238 resolved packages
 
 Supplemental upstream notices omitted from Cargo package archives:
 https://raw.githubusercontent.com/Blosc/c-blosc/v1.21.6/LICENSE.txt sha256 22623131a9b9f6a86a4dc6b9bccbb1d2aeb390df86bca00fc727af24735c2fae
@@ -168,47 +168,49 @@ itoa 1.0.18 | MIT OR Apache-2.0 | [ZARR-009,ZARR-003]
 jobserver 0.1.35 | MIT OR Apache-2.0 | [ZARR-008,ZARR-025]
   Authors as declared: Alex Crichton <alex@alexcrichton.com>
 libc 0.2.189 | MIT OR Apache-2.0 | [ZARR-009,ZARR-074]
-libz-sys 1.1.29 | MIT OR Apache-2.0 | [ZARR-008,ZARR-075,ZARR-076,ZARR-077,ZARR-078,ZARR-079]
+libm 0.2.16 | MIT | [ZARR-075]
+  Authors as declared: Alex Crichton <alex@alexcrichton.com>; Amanieu d'Antras <amanieu@gmail.com>; Jorge Aparicio <japaricious@gmail.com>; Trevor Gross <tg@trevorgross.com>
+libz-sys 1.1.29 | MIT OR Apache-2.0 | [ZARR-008,ZARR-076,ZARR-077,ZARR-078,ZARR-079,ZARR-080]
   Authors as declared: Alex Crichton <alex@alexcrichton.com>; Josh Triplett <josh@joshtriplett.org>; Sebastian Thiel <sebastian.thiel@icloud.com>
 link-cplusplus 1.0.12 | MIT OR Apache-2.0 | [ZARR-009,ZARR-003]
   Authors as declared: David Tolnay <dtolnay@gmail.com>
 litemap 0.8.3 | Unicode-3.0 | [ZARR-068]
   Authors as declared: The ICU4X Project Developers
-lock_api 0.4.14 | MIT OR Apache-2.0 | [ZARR-008,ZARR-080]
+lock_api 0.4.14 | MIT OR Apache-2.0 | [ZARR-008,ZARR-081]
   Authors as declared: Amanieu d'Antras <amanieu@gmail.com>
 log 0.4.34 | MIT OR Apache-2.0 | [ZARR-008,ZARR-015]
   Authors as declared: The Rust Project Developers
-lru 0.16.4 | MIT | [ZARR-081]
+lru 0.16.4 | MIT | [ZARR-082]
   Authors as declared: Jerome Froelich <jeromefroelic@hotmail.com>
-lz4-sys 1.11.1+lz4-1.10.0 | MIT | [ZARR-082,ZARR-083,ZARR-084,ZARR-085,ZARR-086,ZARR-087]
+lz4-sys 1.11.1+lz4-1.10.0 | MIT | [ZARR-083,ZARR-084,ZARR-085,ZARR-086,ZARR-087,ZARR-088]
   Authors as declared: Jens Heyens <jens.heyens@ewetel.net>; Artem V. Navrotskiy <bozaro@buzzsoft.ru>; Patrick Marks <pmarks@gmail.com>
-lz4_flex 0.11.6 | MIT | [ZARR-088]
+lz4_flex 0.11.6 | MIT | [ZARR-089]
   Authors as declared: Pascal Seitz <pascal.seitz@gmail.com>; Arthur Silva <arthurprs@gmail.com>; ticki <Ticki@users.noreply.github.com>
-mapped-engine 0.1.0 | MIT | [ZARR-089]
-matrixmultiply 0.3.11 | MIT/Apache-2.0 | [ZARR-008,ZARR-090]
+mapped-engine 0.1.0 | MIT | [ZARR-090]
+matrixmultiply 0.3.11 | MIT/Apache-2.0 | [ZARR-008,ZARR-091]
   Authors as declared: bluss; R. Janis Goldschmidt
 memchr 2.8.3 | Unlicense OR MIT | [ZARR-004,ZARR-005]
   Authors as declared: Andrew Gallant <jamslam@gmail.com>; bluss
-memmap2 0.9.11 | MIT OR Apache-2.0 | [ZARR-091,ZARR-092]
+memmap2 0.9.11 | MIT OR Apache-2.0 | [ZARR-092,ZARR-093]
   Authors as declared: Dan Burkert <dan@danburkert.com>; Yevhenii Reizner <razrfalcon@gmail.com>; The Contributors
-mime 0.3.17 | MIT OR Apache-2.0 | [ZARR-008,ZARR-093]
+mime 0.3.17 | MIT OR Apache-2.0 | [ZARR-008,ZARR-094]
   Authors as declared: Sean McArthur <sean@seanmonstar.com>
-miniz_oxide 0.9.1 | MIT OR Zlib OR Apache-2.0 | [ZARR-094,ZARR-095,ZARR-096,ZARR-097]
+miniz_oxide 0.9.1 | MIT OR Zlib OR Apache-2.0 | [ZARR-095,ZARR-096,ZARR-097,ZARR-098]
   Authors as declared: Frommi <daniil.liferenko@gmail.com>; oyvindln <oyvindln@users.noreply.github.com>; Rich Geldreich richgel99@gmail.com
-mio 1.2.3 | MIT | [ZARR-098]
+mio 1.2.3 | MIT | [ZARR-099]
   Authors as declared: Carl Lerche <me@carllerche.com>; Thomas de Zeeuw <thomasdezeeuw@gmail.com>; Tokio Contributors <team@tokio.rs>
-moka 0.12.16 | (MIT OR Apache-2.0) AND Apache-2.0 | [ZARR-099,ZARR-100,ZARR-101]
+moka 0.12.16 | (MIT OR Apache-2.0) AND Apache-2.0 | [ZARR-100,ZARR-101,ZARR-102]
 monostate 1.0.3 | MIT OR Apache-2.0 | [ZARR-009,ZARR-003]
   Authors as declared: David Tolnay <dtolnay@gmail.com>
 monostate-impl 1.0.3 | MIT OR Apache-2.0 | [ZARR-009,ZARR-003]
   Authors as declared: David Tolnay <dtolnay@gmail.com>
-native-tls 0.2.18 | MIT OR Apache-2.0 | [ZARR-029,ZARR-102]
+native-tls 0.2.18 | MIT OR Apache-2.0 | [ZARR-029,ZARR-103]
   Authors as declared: Steven Fackler <sfackler@gmail.com>
-ndarray 0.17.2 | MIT OR Apache-2.0 | [ZARR-008,ZARR-103]
+ndarray 0.17.2 | MIT OR Apache-2.0 | [ZARR-008,ZARR-104]
   Authors as declared: Ulrik Sverdrup "bluss"; Jim Turner
-netcdf-reader 0.3.0 | MIT OR Apache-2.0 | [ZARR-104,ZARR-105,ZARR-058]
+netcdf-reader 0.3.0 | MIT OR Apache-2.0 | [ZARR-105,ZARR-106,ZARR-058]
 netcdf-writer 0.1.0 | MIT | [ZARR-053]
-netcrust 0.1.0 | MIT OR Apache-2.0 | [ZARR-104,ZARR-105]
+netcrust 0.1.0 | MIT OR Apache-2.0 | [ZARR-105,ZARR-106]
 num 0.4.3 | MIT OR Apache-2.0 | [ZARR-008,ZARR-015]
   Authors as declared: The Rust Project Developers
 num-bigint 0.4.8 | MIT OR Apache-2.0 | [ZARR-008,ZARR-015]
@@ -225,36 +227,36 @@ num-traits 0.2.19 | MIT OR Apache-2.0 | [ZARR-008,ZARR-015]
   Authors as declared: The Rust Project Developers
 once_cell 1.21.4 | MIT OR Apache-2.0 | [ZARR-008,ZARR-003]
   Authors as declared: Aleksey Kladov <aleksey.kladov@gmail.com>
-openjp2 0.6.1 | BSD-2-Clause | [ZARR-106]
+openjp2 0.6.1 | BSD-2-Clause | [ZARR-107]
   Authors as declared: Robert G. Jakabosky <rjakabosky+neopallium@neoawareness.com>
-openssl 0.10.81 | Apache-2.0 | [ZARR-107,ZARR-029]
+openssl 0.10.81 | Apache-2.0 | [ZARR-108,ZARR-029]
   Authors as declared: Steven Fackler <sfackler@gmail.com>
-openssl-macros 0.1.1 | MIT/Apache-2.0 | [ZARR-029,ZARR-108]
+openssl-macros 0.1.1 | MIT/Apache-2.0 | [ZARR-029,ZARR-109]
 openssl-probe 0.2.1 | MIT OR Apache-2.0 | [ZARR-008,ZARR-025]
   Authors as declared: Alex Crichton <alex@alexcrichton.com>
-openssl-src 300.6.1+3.6.3 | MIT/Apache-2.0 | [ZARR-008,ZARR-025,ZARR-109,ZARR-110,ZARR-111]
+openssl-src 300.6.1+3.6.3 | MIT/Apache-2.0 | [ZARR-008,ZARR-025,ZARR-110,ZARR-111,ZARR-112]
   Authors as declared: Alex Crichton <alex@alexcrichton.com>
 openssl-sys 0.9.117 | MIT | [ZARR-025]
   Authors as declared: Alex Crichton <alex@alexcrichton.com>; Steven Fackler <sfackler@gmail.com>
-page_size 0.6.0 | MIT/Apache-2.0 | [ZARR-112,ZARR-113]
+page_size 0.6.0 | MIT/Apache-2.0 | [ZARR-113,ZARR-114]
   Authors as declared: Philip Woods <elzairthesorcerer@gmail.com>
-parking 2.2.1 | Apache-2.0 OR MIT | [ZARR-008,ZARR-003,ZARR-114]
+parking 2.2.1 | Apache-2.0 OR MIT | [ZARR-008,ZARR-003,ZARR-115]
   Authors as declared: Stjepan Glavina <stjepang@gmail.com>; The Rust Project Developers
-parking_lot 0.12.5 | MIT OR Apache-2.0 | [ZARR-008,ZARR-080]
+parking_lot 0.12.5 | MIT OR Apache-2.0 | [ZARR-008,ZARR-081]
   Authors as declared: Amanieu d'Antras <amanieu@gmail.com>
-parking_lot_core 0.9.12 | MIT OR Apache-2.0 | [ZARR-008,ZARR-080]
+parking_lot_core 0.9.12 | MIT OR Apache-2.0 | [ZARR-008,ZARR-081]
   Authors as declared: Amanieu d'Antras <amanieu@gmail.com>
 paste 1.0.15 | MIT OR Apache-2.0 | [ZARR-009,ZARR-003]
   Authors as declared: David Tolnay <dtolnay@gmail.com>
-pathdiff 0.2.3 | MIT/Apache-2.0 | [ZARR-115,ZARR-003]
+pathdiff 0.2.3 | MIT/Apache-2.0 | [ZARR-116,ZARR-003]
   Authors as declared: Manish Goregaokar <manishsmail@gmail.com>
 percent-encoding 2.3.2 | MIT OR Apache-2.0 | [ZARR-008,ZARR-069]
   Authors as declared: The rust-url developers
-pin-project-lite 0.2.17 | Apache-2.0 OR MIT | [ZARR-095,ZARR-003]
+pin-project-lite 0.2.17 | Apache-2.0 OR MIT | [ZARR-096,ZARR-003]
 pkg-config 0.3.34 | MIT OR Apache-2.0 | [ZARR-008,ZARR-025]
   Authors as declared: Alex Crichton <alex@alexcrichton.com>
-portable-atomic 1.15.0 | Apache-2.0 OR MIT | [ZARR-095,ZARR-003]
-positioned-io 0.3.5 | MIT | [ZARR-116]
+portable-atomic 1.15.0 | Apache-2.0 OR MIT | [ZARR-096,ZARR-003]
+positioned-io 0.3.5 | MIT | [ZARR-117]
   Authors as declared: Dave Vasilevsky <dave@vasilevsky.ca>; Niklas Fiekas <niklas.fiekas@backscattering.de>
 potential_utf 0.1.6 | Unicode-3.0 | [ZARR-068]
   Authors as declared: The ICU4X Project Developers
@@ -264,31 +266,31 @@ quote 1.0.47 | MIT OR Apache-2.0 | [ZARR-009,ZARR-003]
   Authors as declared: David Tolnay <dtolnay@gmail.com>
 rawpointer 0.2.1 | MIT/Apache-2.0 | [ZARR-008,ZARR-036]
   Authors as declared: bluss
-rayon 1.12.0 | MIT OR Apache-2.0 | [ZARR-008,ZARR-117]
-rayon-core 1.13.0 | MIT OR Apache-2.0 | [ZARR-008,ZARR-117]
+rayon 1.12.0 | MIT OR Apache-2.0 | [ZARR-008,ZARR-118]
+rayon-core 1.13.0 | MIT OR Apache-2.0 | [ZARR-008,ZARR-118]
 rayon_iter_concurrent_limit 0.2.0 | MIT OR Apache-2.0 | [ZARR-009,ZARR-056]
   Authors as declared: Lachlan Deakin <ljdgit@gmail.com>
 regex 1.13.1 | MIT OR Apache-2.0 | [ZARR-008,ZARR-015]
   Authors as declared: The Rust Project Developers; Andrew Gallant <jamslam@gmail.com>
 regex-automata 0.4.18 | MIT OR Apache-2.0 | [ZARR-008,ZARR-015]
   Authors as declared: The Rust Project Developers; Andrew Gallant <jamslam@gmail.com>
-regex-syntax 0.8.11 | MIT OR Apache-2.0 | [ZARR-008,ZARR-015,ZARR-118]
+regex-syntax 0.8.11 | MIT OR Apache-2.0 | [ZARR-008,ZARR-015,ZARR-119]
   Authors as declared: The Rust Project Developers; Andrew Gallant <jamslam@gmail.com>
-reqwest 0.12.28 | MIT OR Apache-2.0 | [ZARR-119,ZARR-120]
+reqwest 0.12.28 | MIT OR Apache-2.0 | [ZARR-120,ZARR-121]
   Authors as declared: Sean McArthur <sean@seanmonstar.com>
-ring 0.17.14 | Apache-2.0 AND ISC | [ZARR-121,ZARR-122,ZARR-123,ZARR-008,ZARR-124,ZARR-125]
-rustc_version 0.4.1 | MIT OR Apache-2.0 | [ZARR-008,ZARR-080]
+ring 0.17.14 | Apache-2.0 AND ISC | [ZARR-122,ZARR-123,ZARR-124,ZARR-008,ZARR-125,ZARR-126]
+rustc_version 0.4.1 | MIT OR Apache-2.0 | [ZARR-008,ZARR-081]
 rustls 0.23.43 | Apache-2.0 OR ISC OR MIT | [ZARR-008,ZARR-064,ZARR-065]
-rustls-pki-types 1.15.1 | MIT OR Apache-2.0 | [ZARR-126,ZARR-127]
-rustls-webpki 0.103.15 | ISC | [ZARR-128]
+rustls-pki-types 1.15.1 | MIT OR Apache-2.0 | [ZARR-127,ZARR-128]
+rustls-webpki 0.103.15 | ISC | [ZARR-129]
 rw-zarr 0.1.0 | Apache-2.0 | [ZARR-018,ZARR-058,ZARR-056]
-ryu 1.0.23 | Apache-2.0 OR BSL-1.0 | [ZARR-009,ZARR-129]
+ryu 1.0.23 | Apache-2.0 OR BSL-1.0 | [ZARR-009,ZARR-130]
   Authors as declared: David Tolnay <dtolnay@gmail.com>
-same-file 1.0.6 | Unlicense/MIT | [ZARR-004,ZARR-130]
+same-file 1.0.6 | Unlicense/MIT | [ZARR-004,ZARR-131]
   Authors as declared: Andrew Gallant <jamslam@gmail.com>
-schannel 0.1.29 | MIT | [ZARR-131]
+schannel 0.1.29 | MIT | [ZARR-132]
   Authors as declared: Steven Fackler <sfackler@gmail.com>; Steffen Butzer <steffen.butzer@outlook.com>
-scopeguard 1.2.0 | MIT OR Apache-2.0 | [ZARR-008,ZARR-132]
+scopeguard 1.2.0 | MIT OR Apache-2.0 | [ZARR-008,ZARR-133]
   Authors as declared: bluss
 semver 1.0.28 | MIT OR Apache-2.0 | [ZARR-009,ZARR-003]
   Authors as declared: David Tolnay <dtolnay@gmail.com>
@@ -302,106 +304,106 @@ serde_json 1.0.151 | MIT OR Apache-2.0 | [ZARR-009,ZARR-003]
   Authors as declared: Erick Tryzelaar <erick.tryzelaar@gmail.com>; David Tolnay <dtolnay@gmail.com>
 serde_repr 0.1.21 | MIT OR Apache-2.0 | [ZARR-009,ZARR-003]
   Authors as declared: David Tolnay <dtolnay@gmail.com>
-serde_urlencoded 0.7.1 | MIT/Apache-2.0 | [ZARR-009,ZARR-133]
+serde_urlencoded 0.7.1 | MIT/Apache-2.0 | [ZARR-009,ZARR-134]
   Authors as declared: Anthony Ramine <n.oxyde@gmail.com>
-sha2 0.10.9 | MIT OR Apache-2.0 | [ZARR-016,ZARR-134]
+sha2 0.10.9 | MIT OR Apache-2.0 | [ZARR-016,ZARR-135]
   Authors as declared: RustCrypto Developers
-shlex 2.0.1 | MIT OR Apache-2.0 | [ZARR-135,ZARR-136]
+shlex 2.0.1 | MIT OR Apache-2.0 | [ZARR-136,ZARR-137]
   Authors as declared: comex <comexk@gmail.com>; Fenhl <fenhl@fenhl.net>; Adrian Taylor <adetaylor@chromium.org>; Alex Touchet <alextouchet@outlook.com>; Daniel Parks <dp+git@oxidized.org>; Garrett Berg <googberg@gmail.com>
-simd-adler32 0.3.10 | MIT | [ZARR-137]
+simd-adler32 0.3.10 | MIT | [ZARR-138]
   Authors as declared: Marvin Countryman <me@maar.vin>
-slab 0.4.12 | MIT | [ZARR-138]
+slab 0.4.12 | MIT | [ZARR-139]
   Authors as declared: Carl Lerche <me@carllerche.com>
-smallvec 1.16.0 | MIT OR Apache-2.0 | [ZARR-008,ZARR-139]
+smallvec 1.16.0 | MIT OR Apache-2.0 | [ZARR-008,ZARR-140]
   Authors as declared: The Servo Project Developers
-snappy_src 0.2.5+snappy.1.2.2 | MIT OR Apache-2.0 | [ZARR-009,ZARR-056,ZARR-140]
+snappy_src 0.2.5+snappy.1.2.2 | MIT OR Apache-2.0 | [ZARR-009,ZARR-056,ZARR-141]
   Authors as declared: Lachlan Deakin <ljdgit@gmail.com>
 socket2 0.6.5 | MIT OR Apache-2.0 | [ZARR-008,ZARR-025]
   Authors as declared: Alex Crichton <alex@alexcrichton.com>; Thomas de Zeeuw <thomasdezeeuw@gmail.com>
-sprintf 0.1.4 | MIT | [ZARR-141]
+sprintf 0.1.4 | MIT | [ZARR-142]
   Authors as declared: Thomas Jollans <tjol@tjol.eu>
-stable_deref_trait 1.2.1 | MIT OR Apache-2.0 | [ZARR-008,ZARR-142]
+stable_deref_trait 1.2.1 | MIT OR Apache-2.0 | [ZARR-008,ZARR-143]
   Authors as declared: Robert Grosse <n210241048576@gmail.com>
-subtle 2.6.1 | BSD-3-Clause | [ZARR-143]
+subtle 2.6.1 | BSD-3-Clause | [ZARR-144]
   Authors as declared: Isis Lovecruft <isis@patternsinthevoid.net>; Henry de Valence <hdevalence@hdevalence.ca>
 syn 2.0.119 | MIT OR Apache-2.0 | [ZARR-009,ZARR-003]
   Authors as declared: David Tolnay <dtolnay@gmail.com>
 syn 3.0.5 | MIT OR Apache-2.0 | [ZARR-009,ZARR-003]
   Authors as declared: David Tolnay <dtolnay@gmail.com>
-sync_wrapper 1.0.2 | Apache-2.0 | [ZARR-095]
+sync_wrapper 1.0.2 | Apache-2.0 | [ZARR-096]
   Authors as declared: Actyx AG <developer@actyx.io>
-synstructure 0.13.2 | MIT | [ZARR-144]
+synstructure 0.13.2 | MIT | [ZARR-145]
   Authors as declared: Nika Layzell <nika@thelayzells.com>
-tagptr 0.2.0 | MIT/Apache-2.0 | [ZARR-145,ZARR-146]
+tagptr 0.2.0 | MIT/Apache-2.0 | [ZARR-146,ZARR-147]
   Authors as declared: Oliver Giersch
 thiserror 2.0.20 | MIT OR Apache-2.0 | [ZARR-009,ZARR-003]
   Authors as declared: David Tolnay <dtolnay@gmail.com>
 thiserror-impl 2.0.20 | MIT OR Apache-2.0 | [ZARR-009,ZARR-003]
   Authors as declared: David Tolnay <dtolnay@gmail.com>
-thread_local 1.1.10 | MIT OR Apache-2.0 | [ZARR-008,ZARR-080]
+thread_local 1.1.10 | MIT OR Apache-2.0 | [ZARR-008,ZARR-081]
   Authors as declared: Amanieu d'Antras <amanieu@gmail.com>
 tinystr 0.8.4 | Unicode-3.0 | [ZARR-068]
   Authors as declared: The ICU4X Project Developers
-tinyvec 1.13.2 | Zlib OR Apache-2.0 OR MIT | [ZARR-038,ZARR-147,ZARR-021]
+tinyvec 1.13.2 | Zlib OR Apache-2.0 OR MIT | [ZARR-038,ZARR-148,ZARR-021]
   Authors as declared: Lokathor <zefria@gmail.com>
-tinyvec_macros 0.1.1 | MIT OR Apache-2.0 OR Zlib | [ZARR-148,ZARR-149,ZARR-150]
+tinyvec_macros 0.1.1 | MIT OR Apache-2.0 OR Zlib | [ZARR-149,ZARR-150,ZARR-151]
   Authors as declared: Soveu <marx.tomasz@gmail.com>
-tokio 1.53.1 | MIT | [ZARR-151]
+tokio 1.53.1 | MIT | [ZARR-152]
   Authors as declared: Tokio Contributors <team@tokio.rs>
-tokio-native-tls 0.3.1 | MIT | [ZARR-152]
+tokio-native-tls 0.3.1 | MIT | [ZARR-153]
   Authors as declared: Tokio Contributors <team@tokio.rs>
-tokio-rustls 0.26.5 | MIT OR Apache-2.0 | [ZARR-153,ZARR-154]
-tokio-util 0.7.19 | MIT | [ZARR-151]
+tokio-rustls 0.26.5 | MIT OR Apache-2.0 | [ZARR-154,ZARR-155]
+tokio-util 0.7.19 | MIT | [ZARR-152]
   Authors as declared: Tokio Contributors <team@tokio.rs>
-tower 0.5.3 | MIT | [ZARR-155]
+tower 0.5.3 | MIT | [ZARR-156]
   Authors as declared: Tower Maintainers <team@tower-rs.com>
-tower-http 0.6.11 | MIT | [ZARR-156]
+tower-http 0.6.11 | MIT | [ZARR-157]
   Authors as declared: Tower Maintainers <team@tower-rs.com>
-tower-layer 0.3.3 | MIT | [ZARR-155]
+tower-layer 0.3.3 | MIT | [ZARR-156]
   Authors as declared: Tower Maintainers <team@tower-rs.com>
-tower-service 0.3.3 | MIT | [ZARR-155]
+tower-service 0.3.3 | MIT | [ZARR-156]
   Authors as declared: Tower Maintainers <team@tower-rs.com>
-tracing 0.1.44 | MIT | [ZARR-152]
+tracing 0.1.44 | MIT | [ZARR-153]
   Authors as declared: Eliza Weisman <eliza@buoyant.io>; Tokio Contributors <team@tokio.rs>
-tracing-core 0.1.36 | MIT | [ZARR-152,ZARR-157]
+tracing-core 0.1.36 | MIT | [ZARR-153,ZARR-158]
   Authors as declared: Tokio Contributors <team@tokio.rs>
-try-lock 0.2.5 | MIT | [ZARR-158]
+try-lock 0.2.5 | MIT | [ZARR-159]
   Authors as declared: Sean McArthur <sean@seanmonstar.com>
-twox-hash 2.1.4 | MIT | [ZARR-159]
+twox-hash 2.1.4 | MIT | [ZARR-160]
   Authors as declared: Jake Goulding <jake.goulding@gmail.com>
-typenum 1.20.1 | MIT OR Apache-2.0 | [ZARR-160,ZARR-161,ZARR-162]
-unicode-ident 1.0.24 | (MIT OR Apache-2.0) AND Unicode-3.0 | [ZARR-009,ZARR-003,ZARR-163]
+typenum 1.20.1 | MIT OR Apache-2.0 | [ZARR-161,ZARR-162,ZARR-163]
+unicode-ident 1.0.24 | (MIT OR Apache-2.0) AND Unicode-3.0 | [ZARR-009,ZARR-003,ZARR-164]
   Authors as declared: David Tolnay <dtolnay@gmail.com>
-unicode-segmentation 1.13.3 | MIT OR Apache-2.0 | [ZARR-164,ZARR-008,ZARR-165]
+unicode-segmentation 1.13.3 | MIT OR Apache-2.0 | [ZARR-165,ZARR-008,ZARR-166]
   Authors as declared: kwantam <kwantam@gmail.com>; Manish Goregaokar <manishsmail@gmail.com>
-unicode-xid 0.2.6 | MIT OR Apache-2.0 | [ZARR-164,ZARR-008,ZARR-165]
+unicode-xid 0.2.6 | MIT OR Apache-2.0 | [ZARR-165,ZARR-008,ZARR-166]
   Authors as declared: erick.tryzelaar <erick.tryzelaar@gmail.com>; kwantam <kwantam@gmail.com>; Manish Goregaokar <manishsmail@gmail.com>
 unsafe_cell_slice 0.2.2 | MIT OR Apache-2.0 | [ZARR-009,ZARR-056]
-untrusted 0.9.0 | ISC | [ZARR-166]
+untrusted 0.9.0 | ISC | [ZARR-167]
   Authors as declared: Brian Smith <brian@briansmith.org>
 url 2.5.8 | MIT OR Apache-2.0 | [ZARR-008,ZARR-069]
   Authors as declared: The rust-url developers
-utf8_iter 1.0.4 | Apache-2.0 OR MIT | [ZARR-167,ZARR-038,ZARR-039]
+utf8_iter 1.0.4 | Apache-2.0 OR MIT | [ZARR-168,ZARR-038,ZARR-039]
   Authors as declared: Henri Sivonen <hsivonen@hsivonen.fi>
-uuid 1.26.0 | Apache-2.0 OR MIT | [ZARR-008,ZARR-168]
+uuid 1.26.0 | Apache-2.0 OR MIT | [ZARR-008,ZARR-169]
   Authors as declared: Ashley Mannix<ashleymannix@live.com.au>; Dylan DPC<dylan.dpc@gmail.com>; Hunar Roop Kahlon<hunar.roop@gmail.com>
-vcpkg 0.2.15 | MIT/Apache-2.0 | [ZARR-169,ZARR-170]
+vcpkg 0.2.15 | MIT/Apache-2.0 | [ZARR-170,ZARR-171]
   Authors as declared: Jim McGrath <jimmc2@gmail.com>
-version_check 0.9.5 | MIT/Apache-2.0 | [ZARR-008,ZARR-171]
+version_check 0.9.5 | MIT/Apache-2.0 | [ZARR-008,ZARR-172]
   Authors as declared: Sergio Benitez <sb@sergio.bz>
 walkdir 2.5.0 | Unlicense/MIT | [ZARR-004,ZARR-005]
   Authors as declared: Andrew Gallant <jamslam@gmail.com>
-want 0.3.1 | MIT | [ZARR-172]
+want 0.3.1 | MIT | [ZARR-173]
   Authors as declared: Sean McArthur <sean@seanmonstar.com>
-winapi 0.3.9 | MIT/Apache-2.0 | [ZARR-173,ZARR-174]
+winapi 0.3.9 | MIT/Apache-2.0 | [ZARR-174,ZARR-175]
   Authors as declared: Peter Atashian <retep998@gmail.com>
-winapi-util 0.1.11 | Unlicense OR MIT | [ZARR-004,ZARR-130]
+winapi-util 0.1.11 | Unlicense OR MIT | [ZARR-004,ZARR-131]
   Authors as declared: Andrew Gallant <jamslam@gmail.com>
-windows-link 0.2.1 | MIT OR Apache-2.0 | [ZARR-175,ZARR-176]
-windows-registry 0.6.1 | MIT OR Apache-2.0 | [ZARR-175,ZARR-176]
-windows-result 0.4.1 | MIT OR Apache-2.0 | [ZARR-175,ZARR-176]
-windows-strings 0.5.1 | MIT OR Apache-2.0 | [ZARR-175,ZARR-176]
-windows-sys 0.61.2 | MIT OR Apache-2.0 | [ZARR-175,ZARR-176]
+windows-link 0.2.1 | MIT OR Apache-2.0 | [ZARR-176,ZARR-177]
+windows-registry 0.6.1 | MIT OR Apache-2.0 | [ZARR-176,ZARR-177]
+windows-result 0.4.1 | MIT OR Apache-2.0 | [ZARR-176,ZARR-177]
+windows-strings 0.5.1 | MIT OR Apache-2.0 | [ZARR-176,ZARR-177]
+windows-sys 0.61.2 | MIT OR Apache-2.0 | [ZARR-176,ZARR-177]
 writeable 0.6.4 | Unicode-3.0 | [ZARR-068]
   Authors as declared: The ICU4X Project Developers
 yoke 0.8.3 | Unicode-3.0 | [ZARR-068]
@@ -430,13 +432,13 @@ zarrs_plugin 0.4.1 | MIT OR Apache-2.0 | [ZARR-056]
   Authors as declared: Lachlan Deakin <ljdgit@gmail.com>
 zarrs_storage 0.4.5 | MIT OR Apache-2.0 | [ZARR-009,ZARR-056]
   Authors as declared: Lachlan Deakin <ljdgit@gmail.com>
-zerocopy 0.8.56 | BSD-2-Clause OR Apache-2.0 OR MIT | [ZARR-177,ZARR-178,ZARR-179]
-zerocopy-derive 0.8.56 | BSD-2-Clause OR Apache-2.0 OR MIT | [ZARR-177,ZARR-178,ZARR-179]
+zerocopy 0.8.56 | BSD-2-Clause OR Apache-2.0 OR MIT | [ZARR-178,ZARR-179,ZARR-180]
+zerocopy-derive 0.8.56 | BSD-2-Clause OR Apache-2.0 OR MIT | [ZARR-178,ZARR-179,ZARR-180]
 zerofrom 0.1.8 | Unicode-3.0 | [ZARR-068]
   Authors as declared: The ICU4X Project Developers
 zerofrom-derive 0.1.7 | Unicode-3.0 | [ZARR-068]
   Authors as declared: Manish Goregaokar <manishsmail@gmail.com>
-zeroize 1.9.0 | Apache-2.0 OR MIT | [ZARR-038,ZARR-180]
+zeroize 1.9.0 | Apache-2.0 OR MIT | [ZARR-038,ZARR-181]
   Authors as declared: The RustCrypto Project Developers
 zerotrie 0.2.5 | Unicode-3.0 | [ZARR-068]
   Authors as declared: The ICU4X Project Developers
@@ -444,14 +446,14 @@ zerovec 0.11.8 | Unicode-3.0 | [ZARR-068]
   Authors as declared: The ICU4X Project Developers
 zerovec-derive 0.11.6 | Unicode-3.0 | [ZARR-068]
   Authors as declared: Manish Goregaokar <manishsmail@gmail.com>
-zlib-rs 0.6.7 | Zlib | [ZARR-181]
+zlib-rs 0.6.7 | Zlib | [ZARR-182]
 zmij 1.0.23 | MIT | [ZARR-003]
   Authors as declared: David Tolnay <dtolnay@gmail.com>
-zstd 0.13.3 | MIT | [ZARR-182]
+zstd 0.13.3 | MIT | [ZARR-183]
   Authors as declared: Alexandre Bury <alexandre.bury@gmail.com>
-zstd-safe 7.3.0 | BSD-3-Clause | [ZARR-183]
+zstd-safe 7.3.0 | BSD-3-Clause | [ZARR-184]
   Authors as declared: Alexandre Bury <alexandre.bury@gmail.com>
-zstd-sys 2.1.0+zstd.1.5.7 | BSD-3-Clause | [ZARR-183,ZARR-184,ZARR-185,ZARR-186]
+zstd-sys 2.1.0+zstd.1.5.7 | BSD-3-Clause | [ZARR-184,ZARR-185,ZARR-186,ZARR-187]
   Authors as declared: Alexandre Bury <alexandre.bury@gmail.com>
 
 ------------------------------------------------------------------------------
@@ -5925,7 +5927,271 @@ IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER
 DEALINGS IN THE SOFTWARE.
 
 ------------------------------------------------------------------------------
-[ZARR-075] sha256 34c467b6945a22696d060b8fdd2379d464acb3408d4c599d3dc5fe4fa1b4c84f
+[ZARR-075] sha256 3823dda7cf046602f4b4e77ec8e227863dc4736037cc85bb33d9f19febe16bb7
+As carried by:
+  tools/rustwx/vendor/crates-io/libm/LICENSE.txt
+------------------------------------------------------------------------------
+rust-lang/libm as a whole is available for use under the MIT license:
+
+------------------------------------------------------------------------------
+Permission is hereby granted, free of charge, to any person obtaining a copy
+of this software and associated documentation files (the "Software"), to deal
+in the Software without restriction, including without limitation the rights
+to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+copies of the Software, and to permit persons to whom the Software is
+furnished to do so, subject to the following conditions:
+
+The above copyright notice and this permission notice shall be included in all
+copies or substantial portions of the Software.
+
+THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
+SOFTWARE.
+------------------------------------------------------------------------------
+
+As a contributor, you agree that your code can be used under either the MIT
+license or the Apache-2.0 license:
+
+------------------------------------------------------------------------------
+                                 Apache License
+                           Version 2.0, January 2004
+                        http://www.apache.org/licenses/
+
+   TERMS AND CONDITIONS FOR USE, REPRODUCTION, AND DISTRIBUTION
+
+   1. Definitions.
+
+      "License" shall mean the terms and conditions for use, reproduction,
+      and distribution as defined by Sections 1 through 9 of this document.
+
+      "Licensor" shall mean the copyright owner or entity authorized by
+      the copyright owner that is granting the License.
+
+      "Legal Entity" shall mean the union of the acting entity and all
+      other entities that control, are controlled by, or are under common
+      control with that entity. For the purposes of this definition,
+      "control" means (i) the power, direct or indirect, to cause the
+      direction or management of such entity, whether by contract or
+      otherwise, or (ii) ownership of fifty percent (50%) or more of the
+      outstanding shares, or (iii) beneficial ownership of such entity.
+
+      "You" (or "Your") shall mean an individual or Legal Entity
+      exercising permissions granted by this License.
+
+      "Source" form shall mean the preferred form for making modifications,
+      including but not limited to software source code, documentation
+      source, and configuration files.
+
+      "Object" form shall mean any form resulting from mechanical
+      transformation or translation of a Source form, including but
+      not limited to compiled object code, generated documentation,
+      and conversions to other media types.
+
+      "Work" shall mean the work of authorship, whether in Source or
+      Object form, made available under the License, as indicated by a
+      copyright notice that is included in or attached to the work
+      (an example is provided in the Appendix below).
+
+      "Derivative Works" shall mean any work, whether in Source or Object
+      form, that is based on (or derived from) the Work and for which the
+      editorial revisions, annotations, elaborations, or other modifications
+      represent, as a whole, an original work of authorship. For the purposes
+      of this License, Derivative Works shall not include works that remain
+      separable from, or merely link (or bind by name) to the interfaces of,
+      the Work and Derivative Works thereof.
+
+      "Contribution" shall mean any work of authorship, including
+      the original version of the Work and any modifications or additions
+      to that Work or Derivative Works thereof, that is intentionally
+      submitted to Licensor for inclusion in the Work by the copyright owner
+      or by an individual or Legal Entity authorized to submit on behalf of
+      the copyright owner. For the purposes of this definition, "submitted"
+      means any form of electronic, verbal, or written communication sent
+      to the Licensor or its representatives, including but not limited to
+      communication on electronic mailing lists, source code control systems,
+      and issue tracking systems that are managed by, or on behalf of, the
+      Licensor for the purpose of discussing and improving the Work, but
+      excluding communication that is conspicuously marked or otherwise
+      designated in writing by the copyright owner as "Not a Contribution."
+
+      "Contributor" shall mean Licensor and any individual or Legal Entity
+      on behalf of whom a Contribution has been received by Licensor and
+      subsequently incorporated within the Work.
+
+   2. Grant of Copyright License. Subject to the terms and conditions of
+      this License, each Contributor hereby grants to You a perpetual,
+      worldwide, non-exclusive, no-charge, royalty-free, irrevocable
+      copyright license to reproduce, prepare Derivative Works of,
+      publicly display, publicly perform, sublicense, and distribute the
+      Work and such Derivative Works in Source or Object form.
+
+   3. Grant of Patent License. Subject to the terms and conditions of
+      this License, each Contributor hereby grants to You a perpetual,
+      worldwide, non-exclusive, no-charge, royalty-free, irrevocable
+      (except as stated in this section) patent license to make, have made,
+      use, offer to sell, sell, import, and otherwise transfer the Work,
+      where such license applies only to those patent claims licensable
+      by such Contributor that are necessarily infringed by their
+      Contribution(s) alone or by combination of their Contribution(s)
+      with the Work to which such Contribution(s) was submitted. If You
+      institute patent litigation against any entity (including a
+      cross-claim or counterclaim in a lawsuit) alleging that the Work
+      or a Contribution incorporated within the Work constitutes direct
+      or contributory patent infringement, then any patent licenses
+      granted to You under this License for that Work shall terminate
+      as of the date such litigation is filed.
+
+   4. Redistribution. You may reproduce and distribute copies of the
+      Work or Derivative Works thereof in any medium, with or without
+      modifications, and in Source or Object form, provided that You
+      meet the following conditions:
+
+      (a) You must give any other recipients of the Work or
+          Derivative Works a copy of this License; and
+
+      (b) You must cause any modified files to carry prominent notices
+          stating that You changed the files; and
+
+      (c) You must retain, in the Source form of any Derivative Works
+          that You distribute, all copyright, patent, trademark, and
+          attribution notices from the Source form of the Work,
+          excluding those notices that do not pertain to any part of
+          the Derivative Works; and
+
+      (d) If the Work includes a "NOTICE" text file as part of its
+          distribution, then any Derivative Works that You distribute must
+          include a readable copy of the attribution notices contained
+          within such NOTICE file, excluding those notices that do not
+          pertain to any part of the Derivative Works, in at least one
+          of the following places: within a NOTICE text file distributed
+          as part of the Derivative Works; within the Source form or
+          documentation, if provided along with the Derivative Works; or,
+          within a display generated by the Derivative Works, if and
+          wherever such third-party notices normally appear. The contents
+          of the NOTICE file are for informational purposes only and
+          do not modify the License. You may add Your own attribution
+          notices within Derivative Works that You distribute, alongside
+          or as an addendum to the NOTICE text from the Work, provided
+          that such additional attribution notices cannot be construed
+          as modifying the License.
+
+      You may add Your own copyright statement to Your modifications and
+      may provide additional or different license terms and conditions
+      for use, reproduction, or distribution of Your modifications, or
+      for any such Derivative Works as a whole, provided Your use,
+      reproduction, and distribution of the Work otherwise complies with
+      the conditions stated in this License.
+
+   5. Submission of Contributions. Unless You explicitly state otherwise,
+      any Contribution intentionally submitted for inclusion in the Work
+      by You to the Licensor shall be under the terms and conditions of
+      this License, without any additional terms or conditions.
+      Notwithstanding the above, nothing herein shall supersede or modify
+      the terms of any separate license agreement you may have executed
+      with Licensor regarding such Contributions.
+
+   6. Trademarks. This License does not grant permission to use the trade
+      names, trademarks, service marks, or product names of the Licensor,
+      except as required for reasonable and customary use in describing the
+      origin of the Work and reproducing the content of the NOTICE file.
+
+   7. Disclaimer of Warranty. Unless required by applicable law or
+      agreed to in writing, Licensor provides the Work (and each
+      Contributor provides its Contributions) on an "AS IS" BASIS,
+      WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or
+      implied, including, without limitation, any warranties or conditions
+      of TITLE, NON-INFRINGEMENT, MERCHANTABILITY, or FITNESS FOR A
+      PARTICULAR PURPOSE. You are solely responsible for determining the
+      appropriateness of using or redistributing the Work and assume any
+      risks associated with Your exercise of permissions under this License.
+
+   8. Limitation of Liability. In no event and under no legal theory,
+      whether in tort (including negligence), contract, or otherwise,
+      unless required by applicable law (such as deliberate and grossly
+      negligent acts) or agreed to in writing, shall any Contributor be
+      liable to You for damages, including any direct, indirect, special,
+      incidental, or consequential damages of any character arising as a
+      result of this License or out of the use or inability to use the
+      Work (including but not limited to damages for loss of goodwill,
+      work stoppage, computer failure or malfunction, or any and all
+      other commercial damages or losses), even if such Contributor
+      has been advised of the possibility of such damages.
+
+   9. Accepting Warranty or Additional Liability. While redistributing
+      the Work or Derivative Works thereof, You may choose to offer,
+      and charge a fee for, acceptance of support, warranty, indemnity,
+      or other liability obligations and/or rights consistent with this
+      License. However, in accepting such obligations, You may act only
+      on Your own behalf and on Your sole responsibility, not on behalf
+      of any other Contributor, and only if You agree to indemnify,
+      defend, and hold each Contributor harmless for any liability
+      incurred by, or claims asserted against, such Contributor by reason
+      of your accepting any such warranty or additional liability.
+
+   END OF TERMS AND CONDITIONS
+
+   APPENDIX: How to apply the Apache License to your work.
+
+      To apply the Apache License to your work, attach the following
+      boilerplate notice, with the fields enclosed by brackets "[]"
+      replaced with your own identifying information. (Don't include
+      the brackets!)  The text should be enclosed in the appropriate
+      comment syntax for the file format. We also recommend that a
+      file or class name and description of purpose be included on the
+      same "printed page" as the copyright notice for easier
+      identification within third-party archives.
+
+   Licensed under the Apache License, Version 2.0 (the "License");
+   you may not use this file except in compliance with the License.
+   You may obtain a copy of the License at
+
+       http://www.apache.org/licenses/LICENSE-2.0
+
+   Unless required by applicable law or agreed to in writing, software
+   distributed under the License is distributed on an "AS IS" BASIS,
+   WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+   See the License for the specific language governing permissions and
+   limitations under the License.
+------------------------------------------------------------------------------
+
+This Rust library contains the following copyrights:
+
+    Copyright (c) 2018 Jorge Aparicio
+
+Portions of this software are derived from third-party works licensed under
+terms compatible with the above MIT license:
+
+* musl libc https://www.musl-libc.org/. This library contains the following
+  copyright:
+
+      Copyright © 2005-2020 Rich Felker, et al.
+
+* The CORE-MATH project https://core-math.gitlabpages.inria.fr/. CORE-MATH
+  routines are available under the MIT license on a per-file basis.
+
+The musl libc COPYRIGHT file also includes the following notice relevant to
+math portions of the library:
+
+------------------------------------------------------------------------------
+Much of the math library code (src/math/* and src/complex/*) is
+Copyright © 1993,2004 Sun Microsystems or
+Copyright © 2003-2011 David Schultz or
+Copyright © 2003-2009 Steven G. Kargl or
+Copyright © 2003-2009 Bruce D. Evans or
+Copyright © 2008 Stephen L. Moshier or
+Copyright © 2017-2018 Arm Limited
+and labelled as such in comments in the individual source files. All
+have been licensed under extremely permissive terms.
+------------------------------------------------------------------------------
+
+Copyright notices are retained in src/* files where relevant.
+
+------------------------------------------------------------------------------
+[ZARR-076] sha256 34c467b6945a22696d060b8fdd2379d464acb3408d4c599d3dc5fe4fa1b4c84f
 As carried by:
   tools/rustwx/vendor/crates-io/libz-sys-1.1.29/LICENSE-MIT
 ------------------------------------------------------------------------------
@@ -5957,7 +6223,7 @@ IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER
 DEALINGS IN THE SOFTWARE.
 
 ------------------------------------------------------------------------------
-[ZARR-076] sha256 36266a8fd073568394cb81cdb2b124f7fdae2c64c1a7ed09db34b4d22efa2951
+[ZARR-077] sha256 36266a8fd073568394cb81cdb2b124f7fdae2c64c1a7ed09db34b4d22efa2951
 As carried by:
   tools/rustwx/vendor/crates-io/libz-sys-1.1.29/src/zlib/contrib/dotzlib/LICENSE_1_0.txt
 ------------------------------------------------------------------------------
@@ -5986,7 +6252,7 @@ ARISING FROM, OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER
 DEALINGS IN THE SOFTWARE.
 
 ------------------------------------------------------------------------------
-[ZARR-077] sha256 fc686023047ce5ce3a18a9b8a777156f0e475929d3de06bac279f3c025d2b2ca
+[ZARR-078] sha256 fc686023047ce5ce3a18a9b8a777156f0e475929d3de06bac279f3c025d2b2ca
 As carried by:
   tools/rustwx/vendor/crates-io/libz-sys-1.1.29/src/zlib/contrib/minizip/LICENSE.Info-Zip
 ------------------------------------------------------------------------------
@@ -6050,7 +6316,7 @@ the above disclaimer and the following restrictions:
     source and binary releases.
 
 ------------------------------------------------------------------------------
-[ZARR-078] sha256 e32ff4e00d9d94930537635291da39e7e612703334bf6fde8c7f1686fe8a45a2
+[ZARR-079] sha256 e32ff4e00d9d94930537635291da39e7e612703334bf6fde8c7f1686fe8a45a2
 As carried by:
   tools/rustwx/vendor/crates-io/libz-sys-1.1.29/src/zlib/LICENSE
 ------------------------------------------------------------------------------
@@ -6078,7 +6344,7 @@ Copyright notice:
   jloup@gzip.org          madler@alumni.caltech.edu
 
 ------------------------------------------------------------------------------
-[ZARR-079] sha256 6c9f0d975b41afaa34d22f55bb8986ce69e5cb7ad327cb2b28820cd425edf5ee
+[ZARR-080] sha256 6c9f0d975b41afaa34d22f55bb8986ce69e5cb7ad327cb2b28820cd425edf5ee
 As carried by:
   tools/rustwx/vendor/crates-io/libz-sys-1.1.29/src/zlib-ng/LICENSE.md
 ------------------------------------------------------------------------------
@@ -6103,7 +6369,7 @@ freely, subject to the following restrictions:
 3. This notice may not be removed or altered from any source distribution.
 
 ------------------------------------------------------------------------------
-[ZARR-080] sha256 c9a75f18b9ab2927829a208fc6aa2cf4e63b8420887ba29cdb265d6619ae82d5
+[ZARR-081] sha256 c9a75f18b9ab2927829a208fc6aa2cf4e63b8420887ba29cdb265d6619ae82d5
 As carried by:
   tools/rustwx/vendor/crates-io/lock_api/LICENSE-MIT
   tools/rustwx/vendor/crates-io/parking_lot/LICENSE-MIT
@@ -6138,7 +6404,7 @@ IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER
 DEALINGS IN THE SOFTWARE.
 
 ------------------------------------------------------------------------------
-[ZARR-081] sha256 061dc50af2cd9340703daf61978af3200cf681b12ea67a323c33ba109a23a45e
+[ZARR-082] sha256 061dc50af2cd9340703daf61978af3200cf681b12ea67a323c33ba109a23a45e
 As carried by:
   tools/rustwx/vendor/crates-io/lru/LICENSE
 ------------------------------------------------------------------------------
@@ -6165,7 +6431,7 @@ OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 SOFTWARE.
 
 ------------------------------------------------------------------------------
-[ZARR-082] sha256 4f6ef9d0e844bf432d6a0abb2623f5a61175ae40f7f0e3665490311d89e3af87
+[ZARR-083] sha256 4f6ef9d0e844bf432d6a0abb2623f5a61175ae40f7f0e3665490311d89e3af87
 As carried by:
   tools/rustwx/vendor/crates-io/lz4-sys-1.11.1+lz4-1.10.0/liblz4/contrib/debian/copyright
 ------------------------------------------------------------------------------
@@ -6180,7 +6446,7 @@ License: GPL-2+
  The full text of license: https://github.com/lz4/lz4/blob/dev/lib/LICENSE
 
 ------------------------------------------------------------------------------
-[ZARR-083] sha256 d011d1e02cb32b71c1ce2922ab41a2e2ad30f4ecf8de22c078d53618205abc05
+[ZARR-084] sha256 d011d1e02cb32b71c1ce2922ab41a2e2ad30f4ecf8de22c078d53618205abc05
 As carried by:
   tools/rustwx/vendor/crates-io/lz4-sys-1.11.1+lz4-1.10.0/liblz4/contrib/djgpp/LICENSE
 ------------------------------------------------------------------------------
@@ -6209,7 +6475,7 @@ OR TORT (INCLUDING NEGLIGENCE OR OTHERWISE) ARISING IN ANY WAY OUT OF THE USE
 OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
 
 ------------------------------------------------------------------------------
-[ZARR-084] sha256 609b910ef05c9c855ecc1da155a36ed0f57514eac452cf93446530b5ea4b3bc3
+[ZARR-085] sha256 609b910ef05c9c855ecc1da155a36ed0f57514eac452cf93446530b5ea4b3bc3
 As carried by:
   tools/rustwx/vendor/crates-io/lz4-sys-1.11.1+lz4-1.10.0/liblz4/examples/COPYING
   tools/rustwx/vendor/crates-io/lz4-sys-1.11.1+lz4-1.10.0/liblz4/programs/COPYING
@@ -6300,7 +6566,7 @@ NO WARRANTY
 12. IN NO EVENT UNLESS REQUIRED BY APPLICABLE LAW OR AGREED TO IN WRITING WILL ANY COPYRIGHT HOLDER, OR ANY OTHER PARTY WHO MAY MODIFY AND/OR REDISTRIBUTE THE PROGRAM AS PERMITTED ABOVE, BE LIABLE TO YOU FOR DAMAGES, INCLUDING ANY GENERAL, SPECIAL, INCIDENTAL OR CONSEQUENTIAL DAMAGES ARISING OUT OF THE USE OR INABILITY TO USE THE PROGRAM (INCLUDING BUT NOT LIMITED TO LOSS OF DATA OR DATA BEING RENDERED INACCURATE OR LOSSES SUSTAINED BY YOU OR THIRD PARTIES OR A FAILURE OF THE PROGRAM TO OPERATE WITH ANY OTHER PROGRAMS), EVEN IF SUCH HOLDER OR OTHER PARTY HAS BEEN ADVISED OF THE POSSIBILITY OF SUCH DAMAGES.
 
 ------------------------------------------------------------------------------
-[ZARR-085] sha256 8b58c446121a109ccf32edc094bba3010a3d85e4ee3702950db55e4d3e87736c
+[ZARR-086] sha256 8b58c446121a109ccf32edc094bba3010a3d85e4ee3702950db55e4d3e87736c
 As carried by:
   tools/rustwx/vendor/crates-io/lz4-sys-1.11.1+lz4-1.10.0/liblz4/lib/LICENSE
 ------------------------------------------------------------------------------
@@ -6330,7 +6596,7 @@ ANY THEORY OF LIABILITY, WHETHER IN CONTRACT, STRICT LIABILITY, OR TORT
 SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
 
 ------------------------------------------------------------------------------
-[ZARR-086] sha256 4bc9c403f6b679cc076dee210e0e21c27b4e8f6d3fb43d85364c76657bfaaac5
+[ZARR-087] sha256 4bc9c403f6b679cc076dee210e0e21c27b4e8f6d3fb43d85364c76657bfaaac5
 As carried by:
   tools/rustwx/vendor/crates-io/lz4-sys-1.11.1+lz4-1.10.0/liblz4/LICENSE
 ------------------------------------------------------------------------------
@@ -6348,7 +6614,7 @@ are intended to be used "as is", as part of their intended scenarios,
 with no intention to support 3rd party integration use cases.
 
 ------------------------------------------------------------------------------
-[ZARR-087] sha256 77633124ac69bf094e06cf9f3157c54d6e51d6b58a38d4f28141947815ecadfa
+[ZARR-088] sha256 77633124ac69bf094e06cf9f3157c54d6e51d6b58a38d4f28141947815ecadfa
 As carried by:
   tools/rustwx/vendor/crates-io/lz4-sys-1.11.1+lz4-1.10.0/LICENSE
 ------------------------------------------------------------------------------
@@ -6375,7 +6641,7 @@ OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 SOFTWARE.
 
 ------------------------------------------------------------------------------
-[ZARR-088] sha256 0982c33390159842ecce8e9d6ce2e5e39961fe0e0ffbb2eec39c9ba46db6db10
+[ZARR-089] sha256 0982c33390159842ecce8e9d6ce2e5e39961fe0e0ffbb2eec39c9ba46db6db10
 As carried by:
   tools/rustwx/vendor/crates-io/lz4_flex/LICENSE
 ------------------------------------------------------------------------------
@@ -6401,7 +6667,7 @@ IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM, OUT OF OR IN
 CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
 
 ------------------------------------------------------------------------------
-[ZARR-089] sha256 c5534e416fd7e9fc1b9244ce15767776e019cfcfc30ca831437251d14120f934
+[ZARR-090] sha256 6f4ee0668902dc6ecb9591fd9c6a98aa193f12c727e35375bdd5c7b09dff8b00
 As carried by:
   licenses/THIRD-PARTY-LICENSES-bridge-binaries.txt
 ------------------------------------------------------------------------------
@@ -6409,7 +6675,7 @@ THIRD-PARTY LICENCES FOR THE ARWEN BRIDGE BUNDLE
 ==============================================================================
 
 This file is the binary-form notice for the compiled artefacts distributed
-in this bundle and staged into ArWen platform wheels: 95 Rust executables and
+in this bundle and staged into gpuwm-native wheels: 99 Rust executables and
 libraries, plus the map assets beside it and two embedded fonts.
 
 Those binaries are built from two kinds of source, and both carry third-party
@@ -6450,11 +6716,11 @@ both.
     bundle, not the map data; the map data's own provenance is in the
     README.md beside each layer and in upstream-lock.json.
 
-  * Platform wheels, which stage the same binaries into
-    gpuwm/libexec/bridges/ and do NOT carry assets/.  The copy at
+  * gpuwm-native wheels, which stage the same binaries into
+    gpuwm_native/bridges/ and do NOT carry assets/.  The copy at
     licenses/THIRD-PARTY-LICENSES-bridge-binaries.txt reaches those through
-    pyproject.toml's license-files, landing at
-    gpuwm-<version>.dist-info/licenses/licenses/.
+    gpuwm-native's license-files, landing at
+    gpuwm_native-<version>.dist-info/licenses/licenses/.
 
 The two copies are generated together and are byte-identical.
 
@@ -23949,8 +24215,8 @@ All LICENSE, LICENCE, COPYING, COPYRIGHT and NOTICE files at each
 resolved vendored package root are reproduced, deduplicated by raw SHA-256.
 The TUI itself uses the repository Apache-2.0 licence.
 
-tools/arwen-tui/Cargo.toml sha256 09232c356219ecd680b8b3c6da064c222f7169434c4bbfb51481f8b29ebf05a1
-tools/arwen-tui/Cargo.lock sha256 802e5ef577aa6fada0d1d97a0df57443dc56d61c0055993045be7516996e7f4e
+tools/arwen-tui/Cargo.toml sha256 f671d40b804a2558298a6f5069003e2987f2f16c1fc04044284c5cc751daac62
+tools/arwen-tui/Cargo.lock sha256 39524e53c10618d6a5060b959a2e9b20814488c0bfad851e2c2f9de9b1e03bfc
 x86_64-unknown-linux-gnu: 70 external packages
 x86_64-pc-windows-msvc: 67 external packages
 
@@ -28137,41 +28403,43 @@ gpu-allocator 0.28.0 | MIT OR Apache-2.0 | SOUNDING-128,SOUNDING-129
 gpu-descriptor 0.3.2 | MIT OR Apache-2.0 | SOUNDING-002
   gpu-descriptor-types: package declares MIT OR Apache-2.0; no separate notice file; authors: Zakarum <zakarumych@ya.ru>; grant text below.
 gpu-descriptor-types 0.2.0 | MIT OR Apache-2.0 | SOUNDING-002
-group 0.13.0 | MIT/Apache-2.0 | SOUNDING-130,SOUNDING-011,SOUNDING-005
+  grib-core: package declares MIT; no separate notice file; authors: ; grant text below.
+grib-core 0.1.0 | None | SOUNDING-130
+group 0.13.0 | MIT/Apache-2.0 | SOUNDING-131,SOUNDING-011,SOUNDING-005
 half 2.7.1 | MIT OR Apache-2.0 | SOUNDING-001,SOUNDING-016
-hashbrown 0.15.5 | MIT OR Apache-2.0 | SOUNDING-011,SOUNDING-131
-hashbrown 0.16.1 | MIT OR Apache-2.0 | SOUNDING-011,SOUNDING-131
-hashbrown 0.17.1 | MIT OR Apache-2.0 | SOUNDING-011,SOUNDING-131
+hashbrown 0.15.5 | MIT OR Apache-2.0 | SOUNDING-011,SOUNDING-132
+hashbrown 0.16.1 | MIT OR Apache-2.0 | SOUNDING-011,SOUNDING-132
+hashbrown 0.17.1 | MIT OR Apache-2.0 | SOUNDING-011,SOUNDING-132
   hdf5-reader: package declares MIT OR Apache-2.0; no separate notice file; authors: ; grant text below.
 hdf5-reader 0.3.0 | MIT OR Apache-2.0 | SOUNDING-002
 hermit-abi 0.5.3 | MIT OR Apache-2.0 | SOUNDING-011,SOUNDING-005
   hexf-parse: package declares CC0-1.0; no separate notice file; authors: Kang Seonghoon <public+rust@mearie.org>; grant text below.
-hexf-parse 0.2.1 | CC0-1.0 | SOUNDING-132
-hkdf 0.12.4 | MIT OR Apache-2.0 | SOUNDING-133,SOUNDING-134
+hexf-parse 0.2.1 | CC0-1.0 | SOUNDING-133
+hkdf 0.12.4 | MIT OR Apache-2.0 | SOUNDING-134,SOUNDING-135
 hmac 0.12.1 | MIT OR Apache-2.0 | SOUNDING-008,SOUNDING-079
-http 1.5.0 | MIT OR Apache-2.0 | SOUNDING-135,SOUNDING-136
-httparse 1.10.1 | MIT OR Apache-2.0 | SOUNDING-011,SOUNDING-137
-iana-time-zone 0.1.65 | MIT OR Apache-2.0 | SOUNDING-138,SOUNDING-139
-iana-time-zone-haiku 0.1.2 | MIT OR Apache-2.0 | SOUNDING-138,SOUNDING-139
-icu_collections 2.3.0 | Unicode-3.0 | SOUNDING-140
-icu_locale_core 2.3.0 | Unicode-3.0 | SOUNDING-140
-icu_normalizer 2.3.0 | Unicode-3.0 | SOUNDING-140
-icu_normalizer_data 2.3.0 | Unicode-3.0 | SOUNDING-140
-icu_properties 2.3.0 | Unicode-3.0 | SOUNDING-140
-icu_properties_data 2.3.0 | Unicode-3.0 | SOUNDING-140
-icu_provider 2.3.1 | Unicode-3.0 | SOUNDING-140
-idna 1.1.0 | MIT OR Apache-2.0 | SOUNDING-011,SOUNDING-141
-idna_adapter 1.2.2 | Apache-2.0 OR MIT | SOUNDING-011,SOUNDING-142
+http 1.5.0 | MIT OR Apache-2.0 | SOUNDING-136,SOUNDING-137
+httparse 1.10.1 | MIT OR Apache-2.0 | SOUNDING-011,SOUNDING-138
+iana-time-zone 0.1.65 | MIT OR Apache-2.0 | SOUNDING-139,SOUNDING-140
+iana-time-zone-haiku 0.1.2 | MIT OR Apache-2.0 | SOUNDING-139,SOUNDING-140
+icu_collections 2.3.0 | Unicode-3.0 | SOUNDING-141
+icu_locale_core 2.3.0 | Unicode-3.0 | SOUNDING-141
+icu_normalizer 2.3.0 | Unicode-3.0 | SOUNDING-141
+icu_normalizer_data 2.3.0 | Unicode-3.0 | SOUNDING-141
+icu_properties 2.3.0 | Unicode-3.0 | SOUNDING-141
+icu_properties_data 2.3.0 | Unicode-3.0 | SOUNDING-141
+icu_provider 2.3.1 | Unicode-3.0 | SOUNDING-141
+idna 1.1.0 | MIT OR Apache-2.0 | SOUNDING-011,SOUNDING-142
+idna_adapter 1.2.2 | Apache-2.0 OR MIT | SOUNDING-011,SOUNDING-143
 image 0.25.10 | MIT OR Apache-2.0 | SOUNDING-021,SOUNDING-099
-indexmap 2.14.2 | Apache-2.0 OR MIT | SOUNDING-011,SOUNDING-143
-inout 0.1.4 | MIT OR Apache-2.0 | SOUNDING-008,SOUNDING-144
+indexmap 2.14.2 | Apache-2.0 OR MIT | SOUNDING-011,SOUNDING-144
+inout 0.1.4 | MIT OR Apache-2.0 | SOUNDING-008,SOUNDING-145
 itoa 1.0.18 | MIT OR Apache-2.0 | SOUNDING-070,SOUNDING-005
   jni: package declares MIT OR Apache-2.0; no separate notice file; authors: jni team; grant text below.
 jni 0.22.4 | MIT OR Apache-2.0 | SOUNDING-002
   jni-macros: package declares MIT OR Apache-2.0; no separate notice file; authors: ; grant text below.
 jni-macros 0.22.4 | MIT OR Apache-2.0 | SOUNDING-002
-jni-sys 0.3.1 | MIT OR Apache-2.0 | SOUNDING-063,SOUNDING-145
-jni-sys 0.4.1 | MIT OR Apache-2.0 | SOUNDING-063,SOUNDING-145
+jni-sys 0.3.1 | MIT OR Apache-2.0 | SOUNDING-063,SOUNDING-146
+jni-sys 0.4.1 | MIT OR Apache-2.0 | SOUNDING-063,SOUNDING-146
   jni-sys-macros: package declares MIT OR Apache-2.0; no separate notice file; authors: Robert Bragg <robert@sixbynine.org>; grant text below.
 jni-sys-macros 0.4.1 | MIT OR Apache-2.0 | SOUNDING-002
 jobserver 0.1.35 | MIT OR Apache-2.0 | SOUNDING-011,SOUNDING-049
@@ -28179,28 +28447,28 @@ js-sys 0.3.103 | MIT OR Apache-2.0 | SOUNDING-011,SOUNDING-049
 khronos-egl 6.0.0 | MIT/Apache-2.0 | SOUNDING-011,SOUNDING-005
   khronos_api: package declares Apache-2.0; no separate notice file; authors: Brendan Zabarauskas <bjzaba@yahoo.com.au>, Corey Richardson, Arseny Kapoulkine, Pierre Krieger <pierre.krieger1708@gmail.com>; grant text below.
 khronos_api 3.1.0 | Apache-2.0 | SOUNDING-002
-kittest 0.4.0 | MIT OR Apache-2.0 | SOUNDING-032,SOUNDING-146
-kurbo 0.13.1 | Apache-2.0 OR MIT | SOUNDING-147,SOUNDING-100
-lazy_static 1.5.0 | MIT OR Apache-2.0 | SOUNDING-011,SOUNDING-148
-libc 0.2.189 | MIT OR Apache-2.0 | SOUNDING-070,SOUNDING-149
-libloading 0.8.9 | ISC | SOUNDING-150
-libloading 0.9.0 | ISC | SOUNDING-150
-libm 0.2.16 | MIT | SOUNDING-151
-libredox 0.1.25 | MIT | SOUNDING-152
+kittest 0.4.0 | MIT OR Apache-2.0 | SOUNDING-032,SOUNDING-147
+kurbo 0.13.1 | Apache-2.0 OR MIT | SOUNDING-148,SOUNDING-100
+lazy_static 1.5.0 | MIT OR Apache-2.0 | SOUNDING-011,SOUNDING-149
+libc 0.2.189 | MIT OR Apache-2.0 | SOUNDING-070,SOUNDING-150
+libloading 0.8.9 | ISC | SOUNDING-151
+libloading 0.9.0 | ISC | SOUNDING-151
+libm 0.2.16 | MIT | SOUNDING-152
+libredox 0.1.25 | MIT | SOUNDING-153
 linebender_resource_handle 0.1.1 | Apache-2.0 OR MIT | SOUNDING-001,SOUNDING-016
-linux-raw-sys 0.12.1 | Apache-2.0 WITH LLVM-exception OR Apache-2.0 OR MIT | SOUNDING-153,SOUNDING-011,SOUNDING-154,SOUNDING-005
-linux-raw-sys 0.4.15 | Apache-2.0 WITH LLVM-exception OR Apache-2.0 OR MIT | SOUNDING-153,SOUNDING-011,SOUNDING-154,SOUNDING-005
-litemap 0.8.3 | Unicode-3.0 | SOUNDING-140
-litrs 1.0.1 | MIT OR Apache-2.0 | SOUNDING-070,SOUNDING-155
-lock_api 0.4.14 | MIT OR Apache-2.0 | SOUNDING-011,SOUNDING-156
+linux-raw-sys 0.12.1 | Apache-2.0 WITH LLVM-exception OR Apache-2.0 OR MIT | SOUNDING-154,SOUNDING-011,SOUNDING-155,SOUNDING-005
+linux-raw-sys 0.4.15 | Apache-2.0 WITH LLVM-exception OR Apache-2.0 OR MIT | SOUNDING-154,SOUNDING-011,SOUNDING-155,SOUNDING-005
+litemap 0.8.3 | Unicode-3.0 | SOUNDING-141
+litrs 1.0.1 | MIT OR Apache-2.0 | SOUNDING-070,SOUNDING-156
+lock_api 0.4.14 | MIT OR Apache-2.0 | SOUNDING-011,SOUNDING-157
 log 0.4.33 | MIT OR Apache-2.0 | SOUNDING-011,SOUNDING-035
-lru 0.16.4 | MIT | SOUNDING-157
-lz4_flex 0.11.6 | MIT | SOUNDING-158
-matrixmultiply 0.3.11 | MIT/Apache-2.0 | SOUNDING-011,SOUNDING-159
+lru 0.16.4 | MIT | SOUNDING-158
+lz4_flex 0.11.6 | MIT | SOUNDING-159
+matrixmultiply 0.3.11 | MIT/Apache-2.0 | SOUNDING-011,SOUNDING-160
 memchr 2.8.3 | Unlicense OR MIT | SOUNDING-042,SOUNDING-043
-memmap2 0.9.11 | MIT OR Apache-2.0 | SOUNDING-160,SOUNDING-161
+memmap2 0.9.11 | MIT OR Apache-2.0 | SOUNDING-161,SOUNDING-162
   metrust: package declares MIT; no separate notice file; authors: ; grant text below.
-metrust 0.3.11 | MIT | SOUNDING-162
+metrust 0.3.11 | MIT | SOUNDING-130
   metrust: package declares MIT; no separate notice file; authors: ; grant text below.
 metrust 0.3.9 | MIT | SOUNDING-163
 miniz_oxide 0.8.9 | MIT OR Zlib OR Apache-2.0 | SOUNDING-164,SOUNDING-021,SOUNDING-165,SOUNDING-166
@@ -28219,9 +28487,9 @@ netcdf-reader 0.3.0 | MIT OR Apache-2.0 | SOUNDING-172,SOUNDING-173
   netcdf-reader: package declares MIT OR Apache-2.0; no separate notice file; authors: ; grant text below.
 netcdf-reader 0.5.0 | MIT OR Apache-2.0 | SOUNDING-002
   netcdf-writer: package declares MIT; no separate notice file; authors: ; grant text below.
-netcdf-writer 0.1.0 | MIT | SOUNDING-162
+netcdf-writer 0.1.0 | MIT | SOUNDING-130
 netcrust 0.1.0 | MIT OR Apache-2.0 | SOUNDING-172,SOUNDING-173,SOUNDING-172,SOUNDING-173
-nohash-hasher 0.2.0 | Apache-2.0 OR MIT | SOUNDING-147,SOUNDING-174
+nohash-hasher 0.2.0 | Apache-2.0 OR MIT | SOUNDING-148,SOUNDING-174
 num-bigint-dig 0.8.6 | MIT/Apache-2.0 | SOUNDING-011,SOUNDING-035
 num-complex 0.4.6 | MIT OR Apache-2.0 | SOUNDING-011,SOUNDING-035
 num-conv 0.2.2 | MIT OR Apache-2.0 | SOUNDING-021,SOUNDING-175
@@ -28280,6 +28548,10 @@ objc2-ui-kit 0.3.2 | Zlib OR Apache-2.0 OR MIT | SOUNDING-002
 objc2-uniform-type-identifiers 0.2.2 | MIT | SOUNDING-037
   objc2-user-notifications: package declares MIT; no separate notice file; authors: ; grant text below.
 objc2-user-notifications 0.2.2 | MIT | SOUNDING-037
+  obs-regrid: package declares MIT; no separate notice file; authors: ; grant text below.
+obs-regrid 0.1.0 | MIT | SOUNDING-130
+  obs-score: package declares MIT; no separate notice file; authors: ; grant text below.
+obs-score 0.1.0 | MIT | SOUNDING-130
 once_cell 1.21.4 | MIT OR Apache-2.0 | SOUNDING-011,SOUNDING-005
 opaque-debug 0.3.1 | MIT OR Apache-2.0 | SOUNDING-008,SOUNDING-180
 openjp2 0.6.1 | BSD-2-Clause | SOUNDING-181
@@ -28288,12 +28560,12 @@ ordered-float 5.5.0 | MIT | SOUNDING-183
 owned_ttf_parser 0.15.2 | Apache-2.0 | SOUNDING-184
 p256 0.13.2 | Apache-2.0 OR MIT | SOUNDING-008,SOUNDING-185
 p384 0.13.1 | Apache-2.0 OR MIT | SOUNDING-008,SOUNDING-186
-parking_lot 0.12.5 | MIT OR Apache-2.0 | SOUNDING-011,SOUNDING-156
-parking_lot_core 0.9.12 | MIT OR Apache-2.0 | SOUNDING-011,SOUNDING-156
+parking_lot 0.12.5 | MIT OR Apache-2.0 | SOUNDING-011,SOUNDING-157
+parking_lot_core 0.9.12 | MIT OR Apache-2.0 | SOUNDING-011,SOUNDING-157
 paste 1.0.15 | MIT OR Apache-2.0 | SOUNDING-070,SOUNDING-005
 pem-rfc7468 0.7.0 | Apache-2.0 OR MIT | SOUNDING-008,SOUNDING-067
 peniko 0.6.1 | Apache-2.0 OR MIT | SOUNDING-187,SOUNDING-100
-percent-encoding 2.3.2 | MIT OR Apache-2.0 | SOUNDING-011,SOUNDING-141
+percent-encoding 2.3.2 | MIT OR Apache-2.0 | SOUNDING-011,SOUNDING-142
 pin-project 1.1.13 | Apache-2.0 OR MIT | SOUNDING-021,SOUNDING-005
 pin-project-internal 1.1.13 | Apache-2.0 OR MIT | SOUNDING-021,SOUNDING-005
 pin-project-lite 0.2.17 | Apache-2.0 OR MIT | SOUNDING-021,SOUNDING-005
@@ -28307,11 +28579,11 @@ png 0.18.1 | MIT OR Apache-2.0 | SOUNDING-011,SOUNDING-190
 polling 3.11.0 | Apache-2.0 OR MIT | SOUNDING-011,SOUNDING-005
 pollster 0.4.0 | Apache-2.0/MIT | SOUNDING-011,SOUNDING-191
 poly1305 0.8.0 | Apache-2.0 OR MIT | SOUNDING-008,SOUNDING-192
-polycool 0.4.0 | MIT OR Apache-2.0 | SOUNDING-147,SOUNDING-100
+polycool 0.4.0 | MIT OR Apache-2.0 | SOUNDING-148,SOUNDING-100
 polyval 0.6.2 | Apache-2.0 OR MIT | SOUNDING-008,SOUNDING-193
 portable-atomic 1.14.0 | Apache-2.0 OR MIT | SOUNDING-021,SOUNDING-005
 portable-atomic-util 0.2.7 | Apache-2.0 OR MIT | SOUNDING-021,SOUNDING-005
-potential_utf 0.1.6 | Unicode-3.0 | SOUNDING-140
+potential_utf 0.1.6 | Unicode-3.0 | SOUNDING-141
 powerfmt 0.2.0 | MIT OR Apache-2.0 | SOUNDING-194,SOUNDING-195
 ppv-lite86 0.2.21 | MIT OR Apache-2.0 | SOUNDING-196,SOUNDING-197
 presser 0.3.1 | MIT OR Apache-2.0 | SOUNDING-032,SOUNDING-198
@@ -28332,10 +28604,10 @@ rand_core 0.10.1 | MIT OR Apache-2.0 | SOUNDING-204,SOUNDING-205,SOUNDING-206
 rand_core 0.6.4 | MIT OR Apache-2.0 | SOUNDING-201,SOUNDING-205,SOUNDING-203
 range-alloc 0.1.5 | MIT OR Apache-2.0 | SOUNDING-001,SOUNDING-207
 raw-window-handle 0.6.2 | MIT OR Apache-2.0 OR Zlib | SOUNDING-021,SOUNDING-208,SOUNDING-209
-raw-window-metal 1.1.0 | MIT OR Apache-2.0 | SOUNDING-147,SOUNDING-210
+raw-window-metal 1.1.0 | MIT OR Apache-2.0 | SOUNDING-148,SOUNDING-210
 rawpointer 0.2.1 | MIT/Apache-2.0 | SOUNDING-011,SOUNDING-093
-rayon 1.12.0 | MIT OR Apache-2.0 | SOUNDING-011,SOUNDING-148
-rayon-core 1.13.0 | MIT OR Apache-2.0 | SOUNDING-011,SOUNDING-148
+rayon 1.12.0 | MIT OR Apache-2.0 | SOUNDING-011,SOUNDING-149
+rayon-core 1.13.0 | MIT OR Apache-2.0 | SOUNDING-011,SOUNDING-149
 read-fonts 0.37.0 | MIT OR Apache-2.0 | SOUNDING-109,SOUNDING-110
 redox_syscall 0.4.1 | MIT | SOUNDING-211
 redox_syscall 0.5.18 | MIT | SOUNDING-211
@@ -28346,9 +28618,9 @@ ring 0.17.14 | Apache-2.0 AND ISC | SOUNDING-213,SOUNDING-214,SOUNDING-215,SOUND
 rsa 0.9.10 | MIT OR Apache-2.0 | SOUNDING-122,SOUNDING-217
 rustc-hash 1.1.0 | Apache-2.0/MIT | SOUNDING-011,SOUNDING-005
 rustc-hash 2.1.3 | Apache-2.0 OR MIT | SOUNDING-218,SOUNDING-217
-rustc_version 0.4.1 | MIT OR Apache-2.0 | SOUNDING-011,SOUNDING-156
-rustix 0.38.44 | Apache-2.0 WITH LLVM-exception OR Apache-2.0 OR MIT | SOUNDING-219,SOUNDING-011,SOUNDING-154,SOUNDING-005
-rustix 1.1.4 | Apache-2.0 WITH LLVM-exception OR Apache-2.0 OR MIT | SOUNDING-219,SOUNDING-011,SOUNDING-154,SOUNDING-005
+rustc_version 0.4.1 | MIT OR Apache-2.0 | SOUNDING-011,SOUNDING-157
+rustix 0.38.44 | Apache-2.0 WITH LLVM-exception OR Apache-2.0 OR MIT | SOUNDING-219,SOUNDING-011,SOUNDING-155,SOUNDING-005
+rustix 1.1.4 | Apache-2.0 WITH LLVM-exception OR Apache-2.0 OR MIT | SOUNDING-219,SOUNDING-011,SOUNDING-155,SOUNDING-005
 rustls 0.23.43 | Apache-2.0 OR ISC OR MIT | SOUNDING-011,SOUNDING-220,SOUNDING-221
 rustls-pki-types 1.15.1 | MIT OR Apache-2.0 | SOUNDING-222,SOUNDING-223
 rustls-rustcrypto 0.0.2-alpha | MIT OR Apache-2.0 | SOUNDING-008,SOUNDING-224
@@ -28357,119 +28629,154 @@ rustls-webpki 0.103.13 | ISC | SOUNDING-225
 rusttype 0.9.3 | MIT / Apache-2.0 | SOUNDING-226,SOUNDING-227
 rustversion 1.0.23 | MIT OR Apache-2.0 | SOUNDING-070,SOUNDING-005
   rustwx-calc: package declares MIT; no separate notice file; authors: ; grant text below.
-rustwx-calc 0.1.0 | MIT | SOUNDING-162
+rustwx-calc 0.1.0 | MIT | SOUNDING-130
   rustwx-contour: package declares MIT; no separate notice file; authors: ; grant text below.
-rustwx-contour 0.1.0 | MIT | SOUNDING-162
+rustwx-contour 0.1.0 | MIT | SOUNDING-130
   rustwx-core: package declares MIT; no separate notice file; authors: ; grant text below.
-rustwx-core 0.1.0 | MIT | SOUNDING-162
+rustwx-core 0.1.0 | MIT | SOUNDING-130
+  rustwx-cross-section: package declares MIT; no separate notice file; authors: ; grant text below.
+rustwx-cross-section 0.1.0 | MIT | SOUNDING-130
+  rustwx-ensemble: package declares MIT; no separate notice file; authors: ; grant text below.
+rustwx-ensemble 0.1.0 | MIT | SOUNDING-130
+  rustwx-io: package declares MIT; no separate notice file; authors: ; grant text below.
+rustwx-io 0.1.0 | MIT | SOUNDING-130
+  rustwx-models: package declares MIT; no separate notice file; authors: ; grant text below.
+rustwx-models 0.1.0 | MIT | SOUNDING-130
+  rustwx-products: package declares MIT; no separate notice file; authors: ; grant text below.
+rustwx-products 0.1.0 | MIT | SOUNDING-130
 rustwx-render 0.1.0 | MIT | SOUNDING-228
 rustwx-sounding 0.1.0 | Apache-2.0 | SOUNDING-004
+  rusty-weather: package declares MIT; no separate notice file; authors: ; grant text below.
+rusty-weather 0.1.0 | MIT | SOUNDING-130
+  rw-fieldcmp: package declares MIT; no separate notice file; authors: ; grant text below.
+rw-fieldcmp 0.1.0 | MIT | SOUNDING-130
   rw-host-memory: package declares MIT; no separate notice file; authors: ; grant text below.
-rw-host-memory 0.1.0 | MIT | SOUNDING-162
+rw-host-memory 0.1.0 | MIT | SOUNDING-130
+  rw-http: package declares MIT; no separate notice file; authors: ; grant text below.
+rw-http 0.1.0 | MIT | SOUNDING-130
+  rw-ingest: package declares MIT; no separate notice file; authors: ; grant text below.
+rw-ingest 0.1.0 | MIT | SOUNDING-130
+  rw-isobaric: package declares MIT; no separate notice file; authors: ; grant text below.
+rw-isobaric 0.1.0 | MIT | SOUNDING-130
   rw-libm: package declares MIT; no separate notice file; authors: ; grant text below.
-rw-libm 0.1.0 | MIT | SOUNDING-162
+rw-libm 0.1.0 | MIT | SOUNDING-130
+  rw-mlexport: package declares MIT; no separate notice file; authors: ; grant text below.
+rw-mlexport 0.1.0 | MIT | SOUNDING-130
 rw-mpas 0.1.0 | MIT | SOUNDING-229
+  rw-nexrad: package declares MIT; no separate notice file; authors: ; grant text below.
+rw-nexrad 0.1.0 | MIT | SOUNDING-130
+rw-obs 0.1.0 | MIT | SOUNDING-230,SOUNDING-231
+  rw-post: package declares Apache-2.0; no separate notice file; authors: ; grant text below.
+rw-post 0.1.0 | Apache-2.0 | SOUNDING-002
+  rw-sat: package declares MIT; no separate notice file; authors: ; grant text below.
+rw-sat 0.1.0 | MIT | SOUNDING-130
+  rw-scoreboard: package declares MIT; no separate notice file; authors: ; grant text below.
+rw-scoreboard 0.1.0 | MIT | SOUNDING-130
 rw-soundings 0.1.0 | Apache-2.0 | SOUNDING-004
   rw-store: package declares MIT; no separate notice file; authors: ; grant text below.
-rw-store 0.1.0 | MIT | SOUNDING-162
-same-file 1.0.6 | Unlicense/MIT | SOUNDING-042,SOUNDING-230
+rw-store 0.1.0 | MIT | SOUNDING-130
+  rw-wrfbatch: package declares MIT; no separate notice file; authors: ; grant text below.
+rw-wrfbatch 0.1.0 | MIT | SOUNDING-130
+  rw-wxtiles: package declares MIT; no separate notice file; authors: ; grant text below.
+rw-wxtiles 0.1.0 | MIT | SOUNDING-130
+same-file 1.0.6 | Unlicense/MIT | SOUNDING-042,SOUNDING-232
 scoped-tls 1.0.1 | MIT/Apache-2.0 | SOUNDING-011,SOUNDING-049
-scopeguard 1.2.0 | MIT OR Apache-2.0 | SOUNDING-011,SOUNDING-231
-sec1 0.7.3 | Apache-2.0 OR MIT | SOUNDING-008,SOUNDING-232
-self_cell 1.3.0 | Apache-2.0 OR GPL-2.0-only | SOUNDING-056,SOUNDING-233
+scopeguard 1.2.0 | MIT OR Apache-2.0 | SOUNDING-011,SOUNDING-233
+sec1 0.7.3 | Apache-2.0 OR MIT | SOUNDING-008,SOUNDING-234
+self_cell 1.3.0 | Apache-2.0 OR GPL-2.0-only | SOUNDING-056,SOUNDING-235
 semver 1.0.28 | MIT OR Apache-2.0 | SOUNDING-070,SOUNDING-005
 serde 1.0.229 | MIT OR Apache-2.0 | SOUNDING-070,SOUNDING-005
 serde_core 1.0.229 | MIT OR Apache-2.0 | SOUNDING-070,SOUNDING-005
 serde_derive 1.0.229 | MIT OR Apache-2.0 | SOUNDING-070,SOUNDING-005
 serde_json 1.0.151 | MIT OR Apache-2.0 | SOUNDING-070,SOUNDING-005
-serde_spanned 1.1.2 | MIT OR Apache-2.0 | SOUNDING-234,SOUNDING-235
-sha2 0.10.9 | MIT OR Apache-2.0 | SOUNDING-008,SOUNDING-236
+serde_spanned 1.1.2 | MIT OR Apache-2.0 | SOUNDING-236,SOUNDING-237
+sha2 0.10.9 | MIT OR Apache-2.0 | SOUNDING-008,SOUNDING-238
 shapefile 0.7.0 | MIT | SOUNDING-075
-sharppyrs 0.1.0 | BSD-3-Clause | SOUNDING-237,SOUNDING-238
-sharprs 0.1.0 | MIT AND BSD-3-Clause | SOUNDING-239
-shlex 2.0.1 | MIT OR Apache-2.0 | SOUNDING-240,SOUNDING-241
+sharppyrs 0.1.0 | BSD-3-Clause | SOUNDING-239,SOUNDING-240
+sharprs 0.1.0 | MIT AND BSD-3-Clause | SOUNDING-241
+shlex 2.0.1 | MIT OR Apache-2.0 | SOUNDING-242,SOUNDING-243
 signature 2.2.0 | Apache-2.0 OR MIT | SOUNDING-008,SOUNDING-091
-simd-adler32 0.3.10 | MIT | SOUNDING-242
+simd-adler32 0.3.10 | MIT | SOUNDING-244
 simd_cesu8 1.2.0 | Apache-2.0 OR MIT | SOUNDING-011,SOUNDING-005
-simdutf8 0.1.5 | MIT OR Apache-2.0 | SOUNDING-243,SOUNDING-244
+simdutf8 0.1.5 | MIT OR Apache-2.0 | SOUNDING-245,SOUNDING-246
 skrifa 0.40.0 | MIT OR Apache-2.0 | SOUNDING-109,SOUNDING-110
-slab 0.4.12 | MIT | SOUNDING-245
-slotmap 1.1.1 | Zlib | SOUNDING-246
-smallvec 1.15.2 | MIT OR Apache-2.0 | SOUNDING-011,SOUNDING-247
-smithay-client-toolkit 0.20.0 | MIT | SOUNDING-248
-smithay-clipboard 0.7.3 | MIT | SOUNDING-249
+slab 0.4.12 | MIT | SOUNDING-247
+slotmap 1.1.1 | Zlib | SOUNDING-248
+smallvec 1.15.2 | MIT OR Apache-2.0 | SOUNDING-011,SOUNDING-249
+smithay-client-toolkit 0.20.0 | MIT | SOUNDING-250
+smithay-clipboard 0.7.3 | MIT | SOUNDING-251
 smol_str 0.2.2 | MIT OR Apache-2.0 | SOUNDING-011,SOUNDING-005
 socket2 0.6.5 | MIT OR Apache-2.0 | SOUNDING-011,SOUNDING-049
-spin 0.9.9 | MIT | SOUNDING-250
+spin 0.9.9 | MIT | SOUNDING-252
   spirv: package declares Apache-2.0; no separate notice file; authors: Lei Zhang <antiagainst@gmail.com>; grant text below.
 spirv 0.4.0+sdk-1.4.341.0 | Apache-2.0 | SOUNDING-002
 spki 0.7.3 | Apache-2.0 OR MIT | SOUNDING-008,SOUNDING-188
-sprintf 0.1.4 | MIT | SOUNDING-251
-stable_deref_trait 1.2.1 | MIT OR Apache-2.0 | SOUNDING-011,SOUNDING-252
-static-fields 0.1.0 | MIT | SOUNDING-253
-static_assertions 1.1.0 | MIT OR Apache-2.0 | SOUNDING-147,SOUNDING-254
-subtle 2.6.1 | BSD-3-Clause | SOUNDING-255
+sprintf 0.1.4 | MIT | SOUNDING-253
+stable_deref_trait 1.2.1 | MIT OR Apache-2.0 | SOUNDING-011,SOUNDING-254
+static-fields 0.1.0 | MIT | SOUNDING-255
+static_assertions 1.1.0 | MIT OR Apache-2.0 | SOUNDING-148,SOUNDING-256
+subtle 2.6.1 | BSD-3-Clause | SOUNDING-257
 syn 2.0.119 | MIT OR Apache-2.0 | SOUNDING-070,SOUNDING-005
 syn 3.0.3 | MIT OR Apache-2.0 | SOUNDING-070,SOUNDING-005
-synstructure 0.14.0 | MIT | SOUNDING-256
+synstructure 0.14.0 | MIT | SOUNDING-258
 termcolor 1.4.1 | Unlicense OR MIT | SOUNDING-042,SOUNDING-043
 thiserror 1.0.69 | MIT OR Apache-2.0 | SOUNDING-070,SOUNDING-005
 thiserror 2.0.19 | MIT OR Apache-2.0 | SOUNDING-070,SOUNDING-005
 thiserror-impl 1.0.69 | MIT OR Apache-2.0 | SOUNDING-070,SOUNDING-005
 thiserror-impl 2.0.19 | MIT OR Apache-2.0 | SOUNDING-070,SOUNDING-005
-tiff 0.11.3 | MIT | SOUNDING-257,SOUNDING-258
-time 0.3.54 | MIT OR Apache-2.0 | SOUNDING-021,SOUNDING-259
-time-core 0.1.9 | MIT OR Apache-2.0 | SOUNDING-021,SOUNDING-259
-tinystr 0.8.4 | Unicode-3.0 | SOUNDING-140
-tokio 1.53.1 | MIT | SOUNDING-260
-tokio-macros 2.7.2 | MIT | SOUNDING-261
-toml 1.1.8+spec-1.1.0 | MIT OR Apache-2.0 | SOUNDING-234,SOUNDING-235
-toml_datetime 1.1.2+spec-1.1.0 | MIT OR Apache-2.0 | SOUNDING-234,SOUNDING-235
-toml_edit 0.25.17+spec-1.1.0 | MIT OR Apache-2.0 | SOUNDING-234,SOUNDING-235
-toml_parser 1.1.5+spec-1.1.0 | MIT OR Apache-2.0 | SOUNDING-234,SOUNDING-235
-tracing 0.1.44 | MIT | SOUNDING-262
-tracing-core 0.1.36 | MIT | SOUNDING-262,SOUNDING-263
-ttf-parser 0.15.2 | MIT OR Apache-2.0 | SOUNDING-011,SOUNDING-264
-twox-hash 2.1.3 | MIT | SOUNDING-265
-type-map 0.5.1 | MIT/Apache-2.0 | SOUNDING-266,SOUNDING-267
-typenum 1.20.1 | MIT OR Apache-2.0 | SOUNDING-268,SOUNDING-269,SOUNDING-270
-unicode-ident 1.0.24 | (MIT OR Apache-2.0) AND Unicode-3.0 | SOUNDING-070,SOUNDING-005,SOUNDING-271
-unicode-segmentation 1.13.3 | MIT OR Apache-2.0 | SOUNDING-272,SOUNDING-011,SOUNDING-114
-unicode-width 0.2.2 | MIT OR Apache-2.0 | SOUNDING-272,SOUNDING-011,SOUNDING-114
-universal-hash 0.5.1 | MIT OR Apache-2.0 | SOUNDING-008,SOUNDING-273
-untrusted 0.9.0 | ISC | SOUNDING-274
-ureq 3.3.0 | MIT OR Apache-2.0 | SOUNDING-056,SOUNDING-275
-ureq-proto 0.6.0 | MIT OR Apache-2.0 | SOUNDING-276
-url 2.5.8 | MIT OR Apache-2.0 | SOUNDING-011,SOUNDING-141
+tiff 0.11.3 | MIT | SOUNDING-259,SOUNDING-260
+time 0.3.54 | MIT OR Apache-2.0 | SOUNDING-021,SOUNDING-261
+time-core 0.1.9 | MIT OR Apache-2.0 | SOUNDING-021,SOUNDING-261
+tinystr 0.8.4 | Unicode-3.0 | SOUNDING-141
+tokio 1.53.1 | MIT | SOUNDING-262
+tokio-macros 2.7.2 | MIT | SOUNDING-263
+toml 1.1.8+spec-1.1.0 | MIT OR Apache-2.0 | SOUNDING-236,SOUNDING-237
+toml_datetime 1.1.2+spec-1.1.0 | MIT OR Apache-2.0 | SOUNDING-236,SOUNDING-237
+toml_edit 0.25.17+spec-1.1.0 | MIT OR Apache-2.0 | SOUNDING-236,SOUNDING-237
+toml_parser 1.1.5+spec-1.1.0 | MIT OR Apache-2.0 | SOUNDING-236,SOUNDING-237
+tracing 0.1.44 | MIT | SOUNDING-264
+tracing-core 0.1.36 | MIT | SOUNDING-264,SOUNDING-265
+ttf-parser 0.15.2 | MIT OR Apache-2.0 | SOUNDING-011,SOUNDING-266
+twox-hash 2.1.3 | MIT | SOUNDING-267
+type-map 0.5.1 | MIT/Apache-2.0 | SOUNDING-268,SOUNDING-269
+typenum 1.20.1 | MIT OR Apache-2.0 | SOUNDING-270,SOUNDING-271,SOUNDING-272
+unicode-ident 1.0.24 | (MIT OR Apache-2.0) AND Unicode-3.0 | SOUNDING-070,SOUNDING-005,SOUNDING-273
+unicode-segmentation 1.13.3 | MIT OR Apache-2.0 | SOUNDING-274,SOUNDING-011,SOUNDING-114
+unicode-width 0.2.2 | MIT OR Apache-2.0 | SOUNDING-274,SOUNDING-011,SOUNDING-114
+universal-hash 0.5.1 | MIT OR Apache-2.0 | SOUNDING-008,SOUNDING-275
+untrusted 0.9.0 | ISC | SOUNDING-276
+ureq 3.3.0 | MIT OR Apache-2.0 | SOUNDING-056,SOUNDING-277
+ureq-proto 0.6.0 | MIT OR Apache-2.0 | SOUNDING-278
+url 2.5.8 | MIT OR Apache-2.0 | SOUNDING-011,SOUNDING-142
 utf8-zero 0.8.1 | MIT OR Apache-2.0 | SOUNDING-070,SOUNDING-005
-utf8_iter 1.0.4 | Apache-2.0 OR MIT | SOUNDING-277,SOUNDING-147,SOUNDING-278
-uuid 1.28.0 | Apache-2.0 OR MIT | SOUNDING-011,SOUNDING-279
-vello_common 0.0.6 | Apache-2.0 OR MIT | SOUNDING-001,SOUNDING-280
-vello_cpu 0.0.6 | Apache-2.0 OR MIT | SOUNDING-001,SOUNDING-280
-version_check 0.9.5 | MIT/Apache-2.0 | SOUNDING-011,SOUNDING-281
+utf8_iter 1.0.4 | Apache-2.0 OR MIT | SOUNDING-279,SOUNDING-148,SOUNDING-280
+uuid 1.28.0 | Apache-2.0 OR MIT | SOUNDING-011,SOUNDING-281
+vello_common 0.0.6 | Apache-2.0 OR MIT | SOUNDING-001,SOUNDING-282
+vello_cpu 0.0.6 | Apache-2.0 OR MIT | SOUNDING-001,SOUNDING-282
+version_check 0.9.5 | MIT/Apache-2.0 | SOUNDING-011,SOUNDING-283
 walkdir 2.5.0 | Unlicense/MIT | SOUNDING-042,SOUNDING-043
-wasi 0.11.1+wasi-snapshot-preview1 | Apache-2.0 WITH LLVM-exception OR Apache-2.0 OR MIT | SOUNDING-011,SOUNDING-154,SOUNDING-005
+wasi 0.11.1+wasi-snapshot-preview1 | Apache-2.0 WITH LLVM-exception OR Apache-2.0 OR MIT | SOUNDING-011,SOUNDING-155,SOUNDING-005
 wasm-bindgen 0.2.126 | MIT OR Apache-2.0 | SOUNDING-011,SOUNDING-049
 wasm-bindgen-futures 0.4.76 | MIT OR Apache-2.0 | SOUNDING-011,SOUNDING-049
 wasm-bindgen-macro 0.2.126 | MIT OR Apache-2.0 | SOUNDING-011,SOUNDING-049
 wasm-bindgen-macro-support 0.2.126 | MIT OR Apache-2.0 | SOUNDING-011,SOUNDING-049
 wasm-bindgen-shared 0.2.126 | MIT OR Apache-2.0 | SOUNDING-011,SOUNDING-049
-wayland-backend 0.3.17 | MIT | SOUNDING-282
-wayland-client 0.31.15 | MIT | SOUNDING-282
+wayland-backend 0.3.17 | MIT | SOUNDING-284
+wayland-client 0.31.15 | MIT | SOUNDING-284
 wayland-csd-frame 0.3.0 | MIT | SOUNDING-072
-wayland-cursor 0.31.14 | MIT | SOUNDING-282
-wayland-protocols 0.32.13 | MIT | SOUNDING-282,SOUNDING-283
-wayland-protocols-experimental 20250721.0.1 | MIT | SOUNDING-282
-wayland-protocols-misc 0.3.12 | MIT | SOUNDING-282
-wayland-protocols-wlr 0.3.12 | MIT | SOUNDING-282
-wayland-scanner 0.31.11 | MIT | SOUNDING-282
-wayland-sys 0.31.11 | MIT | SOUNDING-282
+wayland-cursor 0.31.14 | MIT | SOUNDING-284
+wayland-protocols 0.32.13 | MIT | SOUNDING-284,SOUNDING-285
+wayland-protocols-experimental 20250721.0.1 | MIT | SOUNDING-284
+wayland-protocols-misc 0.3.12 | MIT | SOUNDING-284
+wayland-protocols-wlr 0.3.12 | MIT | SOUNDING-284
+wayland-scanner 0.31.11 | MIT | SOUNDING-284
+wayland-sys 0.31.11 | MIT | SOUNDING-284
 web-sys 0.3.103 | MIT OR Apache-2.0 | SOUNDING-011,SOUNDING-049
-web-time 1.1.0 | MIT OR Apache-2.0 | SOUNDING-284,SOUNDING-285
-webbrowser 1.2.4 | MIT OR Apache-2.0 | SOUNDING-286,SOUNDING-287
-webpki-roots 0.26.11 | CDLA-Permissive-2.0 | SOUNDING-288
-webpki-roots 1.0.9 | CDLA-Permissive-2.0 | SOUNDING-288
-weezl 0.1.12 | MIT OR Apache-2.0 | SOUNDING-122,SOUNDING-289
+web-time 1.1.0 | MIT OR Apache-2.0 | SOUNDING-286,SOUNDING-287
+webbrowser 1.2.4 | MIT OR Apache-2.0 | SOUNDING-288,SOUNDING-289
+webpki-roots 0.26.11 | CDLA-Permissive-2.0 | SOUNDING-290
+webpki-roots 1.0.9 | CDLA-Permissive-2.0 | SOUNDING-290
+weezl 0.1.12 | MIT OR Apache-2.0 | SOUNDING-122,SOUNDING-291
 wgpu 29.0.4 | MIT OR Apache-2.0 | SOUNDING-001,SOUNDING-170
 wgpu-core 29.0.4 | MIT OR Apache-2.0 | SOUNDING-001,SOUNDING-170
 wgpu-core-deps-apple 29.0.4 | MIT OR Apache-2.0 | SOUNDING-001,SOUNDING-170
@@ -28479,75 +28786,75 @@ wgpu-core-deps-windows-linux-android 29.0.4 | MIT OR Apache-2.0 | SOUNDING-001,S
 wgpu-hal 29.0.4 | MIT OR Apache-2.0 | SOUNDING-001,SOUNDING-170
 wgpu-naga-bridge 29.0.4 | MIT OR Apache-2.0 | SOUNDING-001,SOUNDING-170
 wgpu-types 29.0.4 | MIT OR Apache-2.0 | SOUNDING-001,SOUNDING-170
-winapi-util 0.1.11 | Unlicense OR MIT | SOUNDING-042,SOUNDING-230
-windows 0.62.2 | MIT OR Apache-2.0 | SOUNDING-290,SOUNDING-291
-windows-collections 0.3.2 | MIT OR Apache-2.0 | SOUNDING-290,SOUNDING-291
-windows-core 0.62.2 | MIT OR Apache-2.0 | SOUNDING-290,SOUNDING-291
-windows-future 0.3.2 | MIT OR Apache-2.0 | SOUNDING-290,SOUNDING-291
-windows-implement 0.60.2 | MIT OR Apache-2.0 | SOUNDING-290,SOUNDING-291
-windows-interface 0.59.3 | MIT OR Apache-2.0 | SOUNDING-290,SOUNDING-291
-windows-link 0.2.1 | MIT OR Apache-2.0 | SOUNDING-290,SOUNDING-291
-windows-numerics 0.3.1 | MIT OR Apache-2.0 | SOUNDING-290,SOUNDING-291
-windows-result 0.4.1 | MIT OR Apache-2.0 | SOUNDING-290,SOUNDING-291
-windows-strings 0.5.1 | MIT OR Apache-2.0 | SOUNDING-290,SOUNDING-291
-windows-sys 0.52.0 | MIT OR Apache-2.0 | SOUNDING-290,SOUNDING-291
-windows-sys 0.61.2 | MIT OR Apache-2.0 | SOUNDING-290,SOUNDING-291
-windows-targets 0.52.6 | MIT OR Apache-2.0 | SOUNDING-290,SOUNDING-291
-windows-threading 0.2.1 | MIT OR Apache-2.0 | SOUNDING-290,SOUNDING-291
-windows_aarch64_gnullvm 0.52.6 | MIT OR Apache-2.0 | SOUNDING-290,SOUNDING-291
-windows_aarch64_msvc 0.52.6 | MIT OR Apache-2.0 | SOUNDING-290,SOUNDING-291
-windows_i686_gnu 0.52.6 | MIT OR Apache-2.0 | SOUNDING-290,SOUNDING-291
-windows_i686_gnullvm 0.52.6 | MIT OR Apache-2.0 | SOUNDING-290,SOUNDING-291
-windows_i686_msvc 0.52.6 | MIT OR Apache-2.0 | SOUNDING-290,SOUNDING-291
-windows_x86_64_gnu 0.52.6 | MIT OR Apache-2.0 | SOUNDING-290,SOUNDING-291
-windows_x86_64_gnullvm 0.52.6 | MIT OR Apache-2.0 | SOUNDING-290,SOUNDING-291
-windows_x86_64_msvc 0.52.6 | MIT OR Apache-2.0 | SOUNDING-290,SOUNDING-291
+winapi-util 0.1.11 | Unlicense OR MIT | SOUNDING-042,SOUNDING-232
+windows 0.62.2 | MIT OR Apache-2.0 | SOUNDING-292,SOUNDING-293
+windows-collections 0.3.2 | MIT OR Apache-2.0 | SOUNDING-292,SOUNDING-293
+windows-core 0.62.2 | MIT OR Apache-2.0 | SOUNDING-292,SOUNDING-293
+windows-future 0.3.2 | MIT OR Apache-2.0 | SOUNDING-292,SOUNDING-293
+windows-implement 0.60.2 | MIT OR Apache-2.0 | SOUNDING-292,SOUNDING-293
+windows-interface 0.59.3 | MIT OR Apache-2.0 | SOUNDING-292,SOUNDING-293
+windows-link 0.2.1 | MIT OR Apache-2.0 | SOUNDING-292,SOUNDING-293
+windows-numerics 0.3.1 | MIT OR Apache-2.0 | SOUNDING-292,SOUNDING-293
+windows-result 0.4.1 | MIT OR Apache-2.0 | SOUNDING-292,SOUNDING-293
+windows-strings 0.5.1 | MIT OR Apache-2.0 | SOUNDING-292,SOUNDING-293
+windows-sys 0.52.0 | MIT OR Apache-2.0 | SOUNDING-292,SOUNDING-293
+windows-sys 0.61.2 | MIT OR Apache-2.0 | SOUNDING-292,SOUNDING-293
+windows-targets 0.52.6 | MIT OR Apache-2.0 | SOUNDING-292,SOUNDING-293
+windows-threading 0.2.1 | MIT OR Apache-2.0 | SOUNDING-292,SOUNDING-293
+windows_aarch64_gnullvm 0.52.6 | MIT OR Apache-2.0 | SOUNDING-292,SOUNDING-293
+windows_aarch64_msvc 0.52.6 | MIT OR Apache-2.0 | SOUNDING-292,SOUNDING-293
+windows_i686_gnu 0.52.6 | MIT OR Apache-2.0 | SOUNDING-292,SOUNDING-293
+windows_i686_gnullvm 0.52.6 | MIT OR Apache-2.0 | SOUNDING-292,SOUNDING-293
+windows_i686_msvc 0.52.6 | MIT OR Apache-2.0 | SOUNDING-292,SOUNDING-293
+windows_x86_64_gnu 0.52.6 | MIT OR Apache-2.0 | SOUNDING-292,SOUNDING-293
+windows_x86_64_gnullvm 0.52.6 | MIT OR Apache-2.0 | SOUNDING-292,SOUNDING-293
+windows_x86_64_msvc 0.52.6 | MIT OR Apache-2.0 | SOUNDING-292,SOUNDING-293
 winit 0.30.13 | Apache-2.0 | SOUNDING-085
-winnow 1.0.4 | MIT | SOUNDING-292
+winnow 1.0.4 | MIT | SOUNDING-294
   wrf-core: package declares MIT; no separate notice file; authors: ; grant text below.
-wrf-core 0.1.0 | None | SOUNDING-293
-writeable 0.6.4 | Unicode-3.0 | SOUNDING-140
+wrf-core 0.1.0 | None | SOUNDING-130
+writeable 0.6.4 | Unicode-3.0 | SOUNDING-141
   wx-core: package declares MIT; no separate notice file; authors: Fahrenheit Research; grant text below.
-wx-core 0.3.10 | MIT | SOUNDING-162
+wx-core 0.3.10 | MIT | SOUNDING-130
   wx-core: package declares MIT; no separate notice file; authors: Fahrenheit Research; grant text below.
-wx-core 0.3.9 | MIT | SOUNDING-294
+wx-core 0.3.9 | MIT | SOUNDING-295
   wx-field: package declares MIT; no separate notice file; authors: Fahrenheit Research; grant text below.
-wx-field 0.3.6 | MIT | SOUNDING-162
+wx-field 0.3.6 | MIT | SOUNDING-130
   wx-field: package declares MIT; no separate notice file; authors: Fahrenheit Research; grant text below.
-wx-field 0.3.6 | MIT | SOUNDING-294
+wx-field 0.3.6 | MIT | SOUNDING-295
   wx-math: package declares MIT; no separate notice file; authors: Fahrenheit Research; grant text below.
-wx-math 0.3.6 | MIT | SOUNDING-162
+wx-math 0.3.6 | MIT | SOUNDING-130
   wx-math: package declares MIT; no separate notice file; authors: Fahrenheit Research; grant text below.
-wx-math 0.3.6 | MIT | SOUNDING-294
+wx-math 0.3.6+arwen | MIT | SOUNDING-130
   wx-radar: package declares MIT; no separate notice file; authors: Fahrenheit Research; grant text below.
-wx-radar 0.3.6 | MIT | SOUNDING-162
+wx-radar 0.3.6 | MIT | SOUNDING-130
   wx-radar: package declares MIT; no separate notice file; authors: Fahrenheit Research; grant text below.
-wx-radar 0.3.6 | MIT | SOUNDING-294
-x11rb 0.13.2 | MIT OR Apache-2.0 | SOUNDING-147,SOUNDING-295
-x11rb-protocol 0.13.2 | MIT OR Apache-2.0 | SOUNDING-147,SOUNDING-295
-x25519-dalek 2.0.1 | BSD-3-Clause | SOUNDING-296
-xcursor 0.3.11 | MIT | SOUNDING-297
-xkbcommon-dl 0.4.2 | MIT | SOUNDING-298
-xkeysym 0.2.1 | MIT OR Apache-2.0 OR Zlib | SOUNDING-299,SOUNDING-300,SOUNDING-301
-xml-rs 0.8.29 | MIT | SOUNDING-302
-yoke 0.8.3 | Unicode-3.0 | SOUNDING-140
-yoke-derive 0.8.4 | Unicode-3.0 | SOUNDING-140
-zerocopy 0.8.55 | BSD-2-Clause OR Apache-2.0 OR MIT | SOUNDING-303,SOUNDING-304,SOUNDING-305
-zerocopy-derive 0.8.55 | BSD-2-Clause OR Apache-2.0 OR MIT | SOUNDING-303,SOUNDING-304,SOUNDING-305
-zerofrom 0.1.8 | Unicode-3.0 | SOUNDING-140
-zerofrom-derive 0.1.8 | Unicode-3.0 | SOUNDING-140
-zeroize 1.9.0 | Apache-2.0 OR MIT | SOUNDING-147,SOUNDING-306
-zeroize_derive 1.5.0 | Apache-2.0 OR MIT | SOUNDING-147,SOUNDING-307
-zerotrie 0.2.5 | Unicode-3.0 | SOUNDING-140
-zerovec 0.11.8 | Unicode-3.0 | SOUNDING-140
-zerovec-derive 0.11.6 | Unicode-3.0 | SOUNDING-140
-zlib-rs 0.6.8 | Zlib | SOUNDING-308
+wx-radar 0.3.6 | MIT | SOUNDING-295
+x11rb 0.13.2 | MIT OR Apache-2.0 | SOUNDING-148,SOUNDING-296
+x11rb-protocol 0.13.2 | MIT OR Apache-2.0 | SOUNDING-148,SOUNDING-296
+x25519-dalek 2.0.1 | BSD-3-Clause | SOUNDING-297
+xcursor 0.3.11 | MIT | SOUNDING-298
+xkbcommon-dl 0.4.2 | MIT | SOUNDING-299
+xkeysym 0.2.1 | MIT OR Apache-2.0 OR Zlib | SOUNDING-300,SOUNDING-301,SOUNDING-302
+xml-rs 0.8.29 | MIT | SOUNDING-303
+yoke 0.8.3 | Unicode-3.0 | SOUNDING-141
+yoke-derive 0.8.4 | Unicode-3.0 | SOUNDING-141
+zerocopy 0.8.55 | BSD-2-Clause OR Apache-2.0 OR MIT | SOUNDING-304,SOUNDING-305,SOUNDING-306
+zerocopy-derive 0.8.55 | BSD-2-Clause OR Apache-2.0 OR MIT | SOUNDING-304,SOUNDING-305,SOUNDING-306
+zerofrom 0.1.8 | Unicode-3.0 | SOUNDING-141
+zerofrom-derive 0.1.8 | Unicode-3.0 | SOUNDING-141
+zeroize 1.9.0 | Apache-2.0 OR MIT | SOUNDING-148,SOUNDING-307
+zeroize_derive 1.5.0 | Apache-2.0 OR MIT | SOUNDING-148,SOUNDING-308
+zerotrie 0.2.5 | Unicode-3.0 | SOUNDING-141
+zerovec 0.11.8 | Unicode-3.0 | SOUNDING-141
+zerovec-derive 0.11.6 | Unicode-3.0 | SOUNDING-141
+zlib-rs 0.6.8 | Zlib | SOUNDING-309
 zmij 1.0.23 | MIT | SOUNDING-005
-zstd 0.13.3 | MIT | SOUNDING-309
-zstd-safe 7.2.4 | MIT OR Apache-2.0 | SOUNDING-310,SOUNDING-021,SOUNDING-309
-zstd-sys 2.0.16+zstd.1.5.7 | MIT/Apache-2.0 | SOUNDING-310,SOUNDING-021,SOUNDING-311,SOUNDING-309,SOUNDING-233,SOUNDING-312
-zune-core 0.5.3 | MIT OR Apache-2.0 OR Zlib | SOUNDING-056,SOUNDING-313,SOUNDING-314
-zune-jpeg 0.5.15 | MIT OR Apache-2.0 OR Zlib | SOUNDING-056,SOUNDING-313,SOUNDING-314
+zstd 0.13.3 | MIT | SOUNDING-310
+zstd-safe 7.2.4 | MIT OR Apache-2.0 | SOUNDING-311,SOUNDING-021,SOUNDING-310
+zstd-sys 2.0.16+zstd.1.5.7 | MIT/Apache-2.0 | SOUNDING-311,SOUNDING-021,SOUNDING-312,SOUNDING-310,SOUNDING-235,SOUNDING-313
+zune-core 0.5.3 | MIT OR Apache-2.0 OR Zlib | SOUNDING-056,SOUNDING-314,SOUNDING-315
+zune-jpeg 0.5.15 | MIT OR Apache-2.0 OR Zlib | SOUNDING-056,SOUNDING-314,SOUNDING-315
 
 ==============================================================================
 SOUNDING-001
@@ -28750,6 +29057,7 @@ tools/rustwx/vendor/crates-io/wgpu-types-29.0.4/LICENSE.APACHE
 
 ==============================================================================
 SOUNDING-002
+LICENSE
 LICENSE
 LICENSE
 LICENSE
@@ -37159,6 +37467,71 @@ THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR IMPLI
 
 ==============================================================================
 SOUNDING-130
+tools/rustwx/LICENSE
+tools/rustwx/LICENSE
+tools/rustwx/LICENSE
+tools/rustwx/LICENSE
+tools/rustwx/LICENSE
+tools/rustwx/LICENSE
+tools/rustwx/LICENSE
+tools/rustwx/LICENSE
+tools/rustwx/LICENSE
+tools/rustwx/LICENSE
+tools/rustwx/LICENSE
+tools/rustwx/LICENSE
+tools/rustwx/LICENSE
+tools/rustwx/LICENSE
+tools/rustwx/LICENSE
+tools/rustwx/LICENSE
+tools/rustwx/LICENSE
+tools/rustwx/LICENSE
+tools/rustwx/LICENSE
+tools/rustwx/LICENSE
+tools/rustwx/LICENSE
+tools/rustwx/LICENSE
+tools/rustwx/LICENSE
+tools/rustwx/LICENSE
+tools/rustwx/LICENSE
+tools/rustwx/LICENSE
+tools/rustwx/LICENSE
+tools/rustwx/LICENSE
+tools/rustwx/LICENSE
+tools/rustwx/LICENSE
+tools/rustwx/LICENSE
+tools/rustwx/LICENSE
+tools/rustwx/LICENSE
+
+MIT License
+
+Copyright (c) 2026 rustwx contributors
+
+Permission is hereby granted, free of charge, to any person obtaining a copy
+of this software and associated documentation files (the "Software"), to deal
+in the Software without restriction, including without limitation the rights
+to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+copies of the Software, and to permit persons to whom the Software is
+furnished to do so, subject to the following conditions:
+
+The above copyright notice and this permission notice shall be included in all
+copies or substantial portions of the Software.
+
+THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
+SOFTWARE.
+
+---
+
+Vendored components under vendor/ retain their original licenses:
+sharprs (BSD-3-Clause), metrust/wx-core/wx-math/wx-field/wx-radar/ecape-rs/
+netcrust (MIT or MIT/Apache-2.0), hdf5-reader (per its bundled license).
+See each crate's LICENSE file.
+
+==============================================================================
+SOUNDING-131
 tools/rustwx/vendor/crates-io/group/COPYRIGHT
 
 Copyrights in the "group" library are retained by their contributors. No
@@ -37177,7 +37550,7 @@ license, shall be dual licensed as above, without any additional terms or
 conditions.
 
 ==============================================================================
-SOUNDING-131
+SOUNDING-132
 tools/rustwx/vendor/crates-io/hashbrown-0.15.5/LICENSE-MIT
 tools/rustwx/vendor/crates-io/hashbrown/LICENSE-MIT
 tools/rustwx/vendor/crates-io/hashbrown-0.17.1/LICENSE-MIT
@@ -37209,7 +37582,7 @@ IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER
 DEALINGS IN THE SOFTWARE.
 
 ==============================================================================
-SOUNDING-132
+SOUNDING-133
 licenses/soundings/LICENSE-CC0-1.0.txt
 
 Creative Commons Legal Code
@@ -37335,7 +37708,7 @@ express Statement of Purpose.
     this CC0 or use of the Work.
 
 ==============================================================================
-SOUNDING-133
+SOUNDING-134
 tools/rustwx/vendor/crates-io/hkdf/LICENSE-APACHE
 
                               Apache License
@@ -37541,7 +37914,7 @@ See the License for the specific language governing permissions and
 limitations under the License.
 
 ==============================================================================
-SOUNDING-134
+SOUNDING-135
 tools/rustwx/vendor/crates-io/hkdf/LICENSE-MIT
 
 Copyright (c) 2015-2018 Vlad Filippov
@@ -37572,7 +37945,7 @@ IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER
 DEALINGS IN THE SOFTWARE.
 
 ==============================================================================
-SOUNDING-135
+SOUNDING-136
 tools/rustwx/vendor/crates-io/http/LICENSE-APACHE
 
                               Apache License
@@ -37778,7 +38151,7 @@ See the License for the specific language governing permissions and
 limitations under the License.
 
 ==============================================================================
-SOUNDING-136
+SOUNDING-137
 tools/rustwx/vendor/crates-io/http/LICENSE-MIT
 
 Copyright (c) 2017 http-rs authors
@@ -37808,7 +38181,7 @@ IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER
 DEALINGS IN THE SOFTWARE.
 
 ==============================================================================
-SOUNDING-137
+SOUNDING-138
 tools/rustwx/vendor/crates-io/httparse/LICENSE-MIT
 
 Copyright (c) 2015-2025 Sean McArthur
@@ -37832,7 +38205,7 @@ OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN
 THE SOFTWARE.
 
 ==============================================================================
-SOUNDING-138
+SOUNDING-139
 tools/rustwx/vendor/crates-io/iana-time-zone/LICENSE-APACHE
 tools/rustwx/vendor/crates-io/iana-time-zone-haiku/LICENSE-APACHE
 
@@ -38039,7 +38412,7 @@ See the License for the specific language governing permissions and
 limitations under the License.
 
 ==============================================================================
-SOUNDING-139
+SOUNDING-140
 tools/rustwx/vendor/crates-io/iana-time-zone/LICENSE-MIT
 tools/rustwx/vendor/crates-io/iana-time-zone-haiku/LICENSE-MIT
 
@@ -38070,7 +38443,7 @@ IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER
 DEALINGS IN THE SOFTWARE.
 
 ==============================================================================
-SOUNDING-140
+SOUNDING-141
 tools/rustwx/vendor/crates-io/icu_collections-2.3.0/LICENSE
 tools/rustwx/vendor/crates-io/icu_locale_core-2.3.0/LICENSE
 tools/rustwx/vendor/crates-io/icu_normalizer-2.3.0/LICENSE
@@ -38138,7 +38511,7 @@ Portions of ICU4X may have been adapted from ICU4C and/or ICU4J.
 ICU 1.8.1 to ICU 57.1 © 1995-2016 International Business Machines Corporation and others.
 
 ==============================================================================
-SOUNDING-141
+SOUNDING-142
 tools/rustwx/vendor/crates-io/idna-1.1.0/LICENSE-MIT
 tools/rustwx/vendor/crates-io/percent-encoding/LICENSE-MIT
 tools/rustwx/vendor/crates-io/url-2.5.8/LICENSE-MIT
@@ -38170,7 +38543,7 @@ IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER
 DEALINGS IN THE SOFTWARE.
 
 ==============================================================================
-SOUNDING-142
+SOUNDING-143
 tools/rustwx/vendor/crates-io/idna_adapter-1.2.2/LICENSE-MIT
 
 Copyright (c) The rust-url developers
@@ -38200,7 +38573,7 @@ IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER
 DEALINGS IN THE SOFTWARE.
 
 ==============================================================================
-SOUNDING-143
+SOUNDING-144
 tools/rustwx/vendor/crates-io/indexmap-2.14.2/LICENSE-MIT
 
 Copyright (c) 2016--2017
@@ -38230,7 +38603,7 @@ IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER
 DEALINGS IN THE SOFTWARE.
 
 ==============================================================================
-SOUNDING-144
+SOUNDING-145
 tools/rustwx/vendor/crates-io/inout/LICENSE-MIT
 
 Copyright (c) 2022 The RustCrypto Project Developers
@@ -38261,7 +38634,7 @@ IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER
 DEALINGS IN THE SOFTWARE.
 
 ==============================================================================
-SOUNDING-145
+SOUNDING-146
 tools/rustwx/vendor/crates-io/jni-sys-0.3.1/LICENSE-MIT
 tools/rustwx/vendor/crates-io/jni-sys-0.4.1/LICENSE-MIT
 
@@ -38286,7 +38659,7 @@ OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 SOFTWARE.
 
 ==============================================================================
-SOUNDING-146
+SOUNDING-147
 tools/rustwx/vendor/crates-io/kittest-0.4.0/LICENSE-MIT
 
 Copyright (c) 2024 Rerun Technologies AB <opensource@rerun.io>
@@ -38316,7 +38689,7 @@ IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER
 DEALINGS IN THE SOFTWARE.
 
 ==============================================================================
-SOUNDING-147
+SOUNDING-148
 tools/rustwx/vendor/crates-io/kurbo-0.13.1/LICENSE-APACHE
 tools/rustwx/vendor/crates-io/nohash-hasher-0.2.0/LICENSE-APACHE
 tools/rustwx/vendor/crates-io/polycool-0.4.0/LICENSE-APACHE
@@ -38532,7 +38905,7 @@ tools/rustwx/vendor/crates-io/zeroize_derive/LICENSE-APACHE
    limitations under the License.
 
 ==============================================================================
-SOUNDING-148
+SOUNDING-149
 tools/rustwx/vendor/crates-io/lazy_static/LICENSE-MIT
 tools/rustwx/vendor/crates-io/rayon/LICENSE-MIT
 tools/rustwx/vendor/crates-io/rayon-core/LICENSE-MIT
@@ -38564,7 +38937,7 @@ IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER
 DEALINGS IN THE SOFTWARE.
 
 ==============================================================================
-SOUNDING-149
+SOUNDING-150
 tools/rustwx/vendor/crates-io/libc/LICENSE-MIT
 
 Copyright (c) The Rust Project Developers
@@ -38594,7 +38967,7 @@ IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER
 DEALINGS IN THE SOFTWARE.
 
 ==============================================================================
-SOUNDING-150
+SOUNDING-151
 tools/rustwx/vendor/crates-io/libloading-0.8.9/LICENSE
 tools/rustwx/vendor/crates-io/libloading-0.9.0/LICENSE
 
@@ -38612,7 +38985,7 @@ NEGLIGENCE OR OTHER TORTIOUS ACTION, ARISING OUT OF OR IN CONNECTION WITH THE US
 THIS SOFTWARE.
 
 ==============================================================================
-SOUNDING-151
+SOUNDING-152
 tools/rustwx/vendor/crates-io/libm/LICENSE.txt
 
 rust-lang/libm as a whole is available for use under the MIT license:
@@ -38875,7 +39248,7 @@ have been licensed under extremely permissive terms.
 Copyright notices are retained in src/* files where relevant.
 
 ==============================================================================
-SOUNDING-152
+SOUNDING-153
 tools/rustwx/vendor/crates-io/libredox-0.1.25/LICENSE
 
 MIT License
@@ -38901,7 +39274,7 @@ OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 SOFTWARE.
 
 ==============================================================================
-SOUNDING-153
+SOUNDING-154
 tools/rustwx/vendor/crates-io/linux-raw-sys/COPYRIGHT
 tools/rustwx/vendor/crates-io/linux-raw-sys-0.4.15/COPYRIGHT
 
@@ -38936,7 +39309,7 @@ is licensed under:
 at your option.
 
 ==============================================================================
-SOUNDING-154
+SOUNDING-155
 tools/rustwx/vendor/crates-io/linux-raw-sys/LICENSE-Apache-2.0_WITH_LLVM-exception
 tools/rustwx/vendor/crates-io/linux-raw-sys-0.4.15/LICENSE-Apache-2.0_WITH_LLVM-exception
 tools/rustwx/vendor/crates-io/rustix-0.38.44/LICENSE-Apache-2.0_WITH_LLVM-exception
@@ -39164,7 +39537,7 @@ the License, but only in their entirety and only with respect to the Combined
 Software.
 
 ==============================================================================
-SOUNDING-155
+SOUNDING-156
 tools/rustwx/vendor/crates-io/litrs-1.0.1/LICENSE-MIT
 
 Copyright (c) 2020 Project Developers
@@ -39194,7 +39567,7 @@ IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER
 DEALINGS IN THE SOFTWARE.
 
 ==============================================================================
-SOUNDING-156
+SOUNDING-157
 tools/rustwx/vendor/crates-io/lock_api/LICENSE-MIT
 tools/rustwx/vendor/crates-io/parking_lot/LICENSE-MIT
 tools/rustwx/vendor/crates-io/parking_lot_core/LICENSE-MIT
@@ -39227,7 +39600,7 @@ IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER
 DEALINGS IN THE SOFTWARE.
 
 ==============================================================================
-SOUNDING-157
+SOUNDING-158
 tools/rustwx/vendor/crates-io/lru/LICENSE
 
 MIT License
@@ -39253,7 +39626,7 @@ OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 SOFTWARE.
 
 ==============================================================================
-SOUNDING-158
+SOUNDING-159
 tools/rustwx/vendor/crates-io/lz4_flex/LICENSE
 
 The MIT License (MIT)
@@ -39278,7 +39651,7 @@ IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM, OUT OF OR IN
 CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
 
 ==============================================================================
-SOUNDING-159
+SOUNDING-160
 tools/rustwx/vendor/crates-io/matrixmultiply/LICENSE-MIT
 
 Copyright (c) 2016 - 2023 Ulrik Sverdrup "bluss"
@@ -39310,7 +39683,7 @@ IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER
 DEALINGS IN THE SOFTWARE.
 
 ==============================================================================
-SOUNDING-160
+SOUNDING-161
 tools/rustwx/vendor/crates-io/memmap2/LICENSE-APACHE
 
                               Apache License
@@ -39516,7 +39889,7 @@ See the License for the specific language governing permissions and
 limitations under the License.
 
 ==============================================================================
-SOUNDING-161
+SOUNDING-162
 tools/rustwx/vendor/crates-io/memmap2/LICENSE-MIT
 
 Copyright (c) 2020 Yevhenii Reizner
@@ -39545,50 +39918,6 @@ CLAIM, DAMAGES OR OTHER LIABILITY, WHETHER IN AN ACTION
 OF CONTRACT, TORT OR OTHERWISE, ARISING FROM, OUT OF OR
 IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER
 DEALINGS IN THE SOFTWARE.
-
-==============================================================================
-SOUNDING-162
-tools/rustwx/LICENSE
-tools/rustwx/LICENSE
-tools/rustwx/LICENSE
-tools/rustwx/LICENSE
-tools/rustwx/LICENSE
-tools/rustwx/LICENSE
-tools/rustwx/LICENSE
-tools/rustwx/LICENSE
-tools/rustwx/LICENSE
-tools/rustwx/LICENSE
-tools/rustwx/LICENSE
-tools/rustwx/LICENSE
-
-MIT License
-
-Copyright (c) 2026 rustwx contributors
-
-Permission is hereby granted, free of charge, to any person obtaining a copy
-of this software and associated documentation files (the "Software"), to deal
-in the Software without restriction, including without limitation the rights
-to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
-copies of the Software, and to permit persons to whom the Software is
-furnished to do so, subject to the following conditions:
-
-The above copyright notice and this permission notice shall be included in all
-copies or substantial portions of the Software.
-
-THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
-IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
-FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
-AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
-LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
-OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
-SOFTWARE.
-
----
-
-Vendored components under vendor/ retain their original licenses:
-sharprs (BSD-3-Clause), metrust/wx-core/wx-math/wx-field/wx-radar/ecape-rs/
-netcrust (MIT or MIT/Apache-2.0), hdf5-reader (per its bundled license).
-See each crate's LICENSE file.
 
 ==============================================================================
 SOUNDING-163
@@ -43916,6 +44245,59 @@ SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
 
 ==============================================================================
 SOUNDING-230
+tools/rustwx/crates/rw-obs/tables/bufr/NOTICE.md
+
+# WMO BUFR master tables, version 46
+
+`element.table` (Table B, the element descriptors: code, abbreviation,
+type, name, unit, scale, reference value, bit width) and `sequence.def`
+(Table D, the sequence descriptors) as distributed by ECMWF's ecCodes
+(`definitions/bufr/tables/0/wmo/46/`, Apache License 2.0, Copyright
+2005- ECMWF), transcribing the WMO Manual on Codes (WMO-No. 306), FM 94
+BUFR master table version 46.  Table B and D entries are stable across
+versions (a published entry never changes its width, scale or reference;
+later versions add entries), so this one table set decodes messages of
+every earlier master table version the WIS2 global broker carries
+(measured 2026-09-06: versions 22 to 38 across 29 centres).
+
+`rw-obs/src/bufr.rs` reads these files at build time (`include_str!`);
+a local descriptor (class 48 and above, or an entry these tables do not
+carry) is refused by name unless the message skips it with operator 206.
+
+==============================================================================
+SOUNDING-231
+tools/rustwx/crates/rw-obs/tests/fixtures/prepbufr/NOTICE.md
+
+# prepbufr test fixture
+
+`rap-t12z-fixture.bufr` (115,722 bytes, SHA-256
+`6990bf368929cb1b3990bc5ff0a3586d3d4fe140938593ec35e8b7aeba9c1e22`) is cut
+from NOAA's public rapid-refresh prepbufr for 2026-10-03 12Z:
+`https://nomads.ncep.noaa.gov/pub/data/nccf/com/obsproc/prod/rap.20261003/rap.t12z.prepbufr.tm00.nr`
+(9,555,520 bytes, SHA-256
+`0f6b607e7b578656f46c7968777e4ac969e1c13d82ae07785a35cef1beb4fa16`,
+Last-Modified 2026-10-03 13:07:52 GMT).  NOAA observation data are a
+work of the United States government and in the public domain.
+
+The cut keeps whole messages, unchanged and in file order: the seven
+dictionary messages at the head of the file (the last is the empty end
+marker), then the shortest data message of each type present except the
+satellite winds: ADPUPA (4 subsets), AIRCFT (29), PROFLR (2), ADPSFC (89),
+SFCSHP (7), RASSDA (15) and ASCATW (5); for VADWND, the shortest message
+with a report inside GSI's VAD time windows whose superobs pass their
+marks (2 subsets, message at byte 4,097,536 of the source).
+
+`rap-t12z-fixture.oracle.txt.gz` is the listing a Fortran program on
+NCEPLIBS-bufr v12.3.0 (commit `328f2294082ad1fac27525859b8422882295671a`)
+printed for this fixture, making GSI's own `ufbint` and `ufbevn` calls
+(the header, observation, mark, error, drift and background lists, the
+subtype and the program codes); `rw_obs::prepbufr::dump` must reproduce
+it byte for byte.  The listing format is stated in
+`rw_obs::prepbufr::dump`.  NCEPLIBS-bufr is a test oracle only; nothing
+in this crate links it.
+
+==============================================================================
+SOUNDING-232
 tools/rustwx/vendor/crates-io/same-file-1.0.6/LICENSE-MIT
 tools/rustwx/vendor/crates-io/winapi-util-0.1.11/LICENSE-MIT
 
@@ -43942,7 +44324,7 @@ OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN
 THE SOFTWARE.
 
 ==============================================================================
-SOUNDING-231
+SOUNDING-233
 tools/rustwx/vendor/crates-io/scopeguard/LICENSE-MIT
 
 Copyright (c) 2016-2019 Ulrik Sverdrup "bluss" and scopeguard developers
@@ -43972,7 +44354,7 @@ IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER
 DEALINGS IN THE SOFTWARE.
 
 ==============================================================================
-SOUNDING-232
+SOUNDING-234
 tools/rustwx/vendor/crates-io/sec1/LICENSE-MIT
 
 Copyright (c) 2021-2022 The RustCrypto Project Developers
@@ -44002,7 +44384,7 @@ IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER
 DEALINGS IN THE SOFTWARE.
 
 ==============================================================================
-SOUNDING-233
+SOUNDING-235
 tools/rustwx/vendor/crates-io/self_cell-1.3.0/LICENSE-GPLv2
 tools/rustwx/vendor/crates-io/zstd-sys/zstd/COPYING
 
@@ -44347,7 +44729,7 @@ library.  If this is what you want to do, use the GNU Lesser General
 Public License instead of this License.
 
 ==============================================================================
-SOUNDING-234
+SOUNDING-236
 tools/rustwx/vendor/crates-io/serde_spanned-1.1.2/LICENSE-APACHE
 tools/rustwx/vendor/crates-io/toml-1.1.8+spec-1.1.0/LICENSE-APACHE
 tools/rustwx/vendor/crates-io/toml_datetime-1.1.2+spec-1.1.0/LICENSE-APACHE
@@ -44557,7 +44939,7 @@ tools/rustwx/vendor/crates-io/toml_parser-1.1.5+spec-1.1.0/LICENSE-APACHE
    limitations under the License.
 
 ==============================================================================
-SOUNDING-235
+SOUNDING-237
 tools/rustwx/vendor/crates-io/serde_spanned-1.1.2/LICENSE-MIT
 tools/rustwx/vendor/crates-io/toml-1.1.8+spec-1.1.0/LICENSE-MIT
 tools/rustwx/vendor/crates-io/toml_datetime-1.1.2+spec-1.1.0/LICENSE-MIT
@@ -44585,7 +44967,7 @@ OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 SOFTWARE.
 
 ==============================================================================
-SOUNDING-236
+SOUNDING-238
 tools/rustwx/vendor/crates-io/sha2/LICENSE-MIT
 
 Copyright (c) 2006-2009 Graydon Hoare
@@ -44617,7 +44999,7 @@ IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER
 DEALINGS IN THE SOFTWARE.
 
 ==============================================================================
-SOUNDING-237
+SOUNDING-239
 tools/rustwx/vendor/sharppyrs/LICENSE
 
 BSD 3-Clause License
@@ -44662,7 +45044,7 @@ Bundled Rusty Weather executables are distributed under their accompanying
 license notice in sharpmod/resources/bin/RUSTY-WEATHER-LICENSE.txt.
 
 ==============================================================================
-SOUNDING-238
+SOUNDING-240
 tools/rustwx/vendor/sharppyrs/assets/fonts/OFL.txt
 
 Copyright 2020 The Space Grotesk Project Authors (https://github.com/floriankarsten/space-grotesk)
@@ -44760,7 +45142,7 @@ FROM, OUT OF THE USE OR INABILITY TO USE THE FONT SOFTWARE OR FROM
 OTHER DEALINGS IN THE FONT SOFTWARE.
 
 ==============================================================================
-SOUNDING-239
+SOUNDING-241
 tools/rustwx/vendor/sharprs/LICENSE
 
 MIT License
@@ -44824,7 +45206,7 @@ ANY THEORY OF LIABILITY, WHETHER IN CONTRACT, STRICT LIABILITY, OR TORT
 SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
 
 ==============================================================================
-SOUNDING-240
+SOUNDING-242
 tools/rustwx/vendor/crates-io/shlex/LICENSE-APACHE
 
 Copyright 2015 Nicholas Allegra (comex).
@@ -44842,7 +45224,7 @@ See the License for the specific language governing permissions and
 limitations under the License.
 
 ==============================================================================
-SOUNDING-241
+SOUNDING-243
 tools/rustwx/vendor/crates-io/shlex/LICENSE-MIT
 
 The MIT License (MIT)
@@ -44868,7 +45250,7 @@ OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN
 THE SOFTWARE.
 
 ==============================================================================
-SOUNDING-242
+SOUNDING-244
 tools/rustwx/vendor/crates-io/simd-adler32/LICENSE.md
 
 MIT License
@@ -44894,7 +45276,7 @@ OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 SOFTWARE.
 
 ==============================================================================
-SOUNDING-243
+SOUNDING-245
 tools/rustwx/vendor/crates-io/simdutf8-0.1.5/LICENSE-Apache
 
 
@@ -45076,7 +45458,7 @@ tools/rustwx/vendor/crates-io/simdutf8-0.1.5/LICENSE-Apache
    END OF TERMS AND CONDITIONS
 
 ==============================================================================
-SOUNDING-244
+SOUNDING-246
 tools/rustwx/vendor/crates-io/simdutf8-0.1.5/LICENSE-MIT
 
 MIT License
@@ -45100,7 +45482,7 @@ OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 SOFTWARE.
 
 ==============================================================================
-SOUNDING-245
+SOUNDING-247
 tools/rustwx/vendor/crates-io/slab/LICENSE
 
 Copyright (c) 2019 Carl Lerche
@@ -45130,7 +45512,7 @@ IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER
 DEALINGS IN THE SOFTWARE.
 
 ==============================================================================
-SOUNDING-246
+SOUNDING-248
 tools/rustwx/vendor/crates-io/slotmap-1.1.1/LICENSE
 
 Copyright (c) 2021 Orson Peters <orsonpeters@gmail.com>
@@ -45154,7 +45536,7 @@ the following restrictions:
  3. This notice may not be removed or altered from any source distribution.
 
 ==============================================================================
-SOUNDING-247
+SOUNDING-249
 tools/rustwx/vendor/crates-io/smallvec/LICENSE-MIT
 
 Copyright (c) 2018 The Servo Project Developers
@@ -45184,7 +45566,7 @@ IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER
 DEALINGS IN THE SOFTWARE.
 
 ==============================================================================
-SOUNDING-248
+SOUNDING-250
 tools/rustwx/vendor/crates-io/smithay-client-toolkit-0.20.0/LICENSE.txt
 
 Copyright (c) 2018 Victor Berger
@@ -45208,7 +45590,7 @@ OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN
 THE SOFTWARE.
 
 ==============================================================================
-SOUNDING-249
+SOUNDING-251
 tools/rustwx/vendor/crates-io/smithay-clipboard-0.7.3/LICENSE
 
 Copyright (c) 2018 Lucas Timmins & Victor Berger
@@ -45232,7 +45614,7 @@ OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN
 THE SOFTWARE.
 
 ==============================================================================
-SOUNDING-250
+SOUNDING-252
 tools/rustwx/vendor/crates-io/spin/LICENSE
 
 The MIT License (MIT)
@@ -45258,7 +45640,7 @@ OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 SOFTWARE.
 
 ==============================================================================
-SOUNDING-251
+SOUNDING-253
 tools/rustwx/vendor/crates-io/sprintf/COPYING
 
 Copyright (c) 2021 Thomas Jollans
@@ -45281,7 +45663,7 @@ WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM, OUT OF
 OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
 
 ==============================================================================
-SOUNDING-252
+SOUNDING-254
 tools/rustwx/vendor/crates-io/stable_deref_trait-1.2.1/LICENSE-MIT
 
 Copyright (c) 2017 Robert Grosse
@@ -45311,7 +45693,7 @@ IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER
 DEALINGS IN THE SOFTWARE.
 
 ==============================================================================
-SOUNDING-253
+SOUNDING-255
 tools/rustwx/crates/static-fields/LICENSE-NumPy-BSD-3-Clause.txt
 
 Copyright (c) 2005-2024, NumPy Developers.
@@ -45346,7 +45728,7 @@ THEORY OF LIABILITY, WHETHER IN CONTRACT, STRICT LIABILITY, OR TORT
 OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
 
 ==============================================================================
-SOUNDING-254
+SOUNDING-256
 tools/rustwx/vendor/crates-io/static_assertions-1.1.0/LICENSE-MIT
 
 MIT License
@@ -45372,7 +45754,7 @@ OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 SOFTWARE.
 
 ==============================================================================
-SOUNDING-255
+SOUNDING-257
 tools/rustwx/vendor/crates-io/subtle/LICENSE
 
 Copyright (c) 2016-2017 Isis Agora Lovecruft, Henry de Valence. All rights reserved.
@@ -45406,7 +45788,7 @@ NEGLIGENCE OR OTHERWISE) ARISING IN ANY WAY OUT OF THE USE OF THIS
 SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
 
 ==============================================================================
-SOUNDING-256
+SOUNDING-258
 tools/rustwx/vendor/crates-io/synstructure-0.14.0/LICENSE
 
 Copyright 2016 Nika Layzell
@@ -45418,7 +45800,7 @@ The above copyright notice and this permission notice shall be included in all c
 THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY, FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM, OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
 
 ==============================================================================
-SOUNDING-257
+SOUNDING-259
 tools/rustwx/vendor/crates-io/tiff-0.11.3/LICENSE
 
 MIT License
@@ -45444,7 +45826,7 @@ OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 SOFTWARE.
 
 ==============================================================================
-SOUNDING-258
+SOUNDING-260
 tools/rustwx/vendor/crates-io/tiff-0.11.3/tests/COPYRIGHT
 
 subsubifd.tif:
@@ -45457,7 +45839,7 @@ usda/*.tif
   license: Public Domain
 
 ==============================================================================
-SOUNDING-259
+SOUNDING-261
 tools/rustwx/vendor/crates-io/time/LICENSE-MIT
 tools/rustwx/vendor/crates-io/time-core/LICENSE-MIT
 
@@ -45482,7 +45864,7 @@ OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 SOFTWARE.
 
 ==============================================================================
-SOUNDING-260
+SOUNDING-262
 tools/rustwx/vendor/crates-io/tokio-1.53.1/LICENSE
 
 MIT License
@@ -45508,7 +45890,7 @@ OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 SOFTWARE.
 
 ==============================================================================
-SOUNDING-261
+SOUNDING-263
 tools/rustwx/vendor/crates-io/tokio-macros-2.7.2/LICENSE
 
 MIT License
@@ -45535,7 +45917,7 @@ OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 SOFTWARE.
 
 ==============================================================================
-SOUNDING-262
+SOUNDING-264
 tools/rustwx/vendor/crates-io/tracing-0.1.44/LICENSE
 tools/rustwx/vendor/crates-io/tracing-core-0.1.36/LICENSE
 
@@ -45566,7 +45948,7 @@ IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER
 DEALINGS IN THE SOFTWARE.
 
 ==============================================================================
-SOUNDING-263
+SOUNDING-265
 tools/rustwx/vendor/crates-io/tracing-core-0.1.36/src/spin/LICENSE
 
 The MIT License (MIT)
@@ -45592,7 +45974,7 @@ OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 SOFTWARE.
 
 ==============================================================================
-SOUNDING-264
+SOUNDING-266
 tools/rustwx/vendor/crates-io/ttf-parser/LICENSE-MIT
 
 Copyright (c) 2018 Yevhenii Reizner
@@ -45616,7 +45998,7 @@ OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN
 THE SOFTWARE.
 
 ==============================================================================
-SOUNDING-265
+SOUNDING-267
 tools/rustwx/vendor/crates-io/twox-hash/LICENSE.txt
 
 The MIT License (MIT)
@@ -45642,7 +46024,7 @@ OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 SOFTWARE.
 
 ==============================================================================
-SOUNDING-266
+SOUNDING-268
 tools/rustwx/vendor/crates-io/type-map-0.5.1/LICENSE-APACHE
 
                               Apache License
@@ -46052,7 +46434,7 @@ limitations under the License.
    limitations under the License.
 
 ==============================================================================
-SOUNDING-267
+SOUNDING-269
 tools/rustwx/vendor/crates-io/type-map-0.5.1/LICENSE-MIT
 
 Copyright (c) 2022 Jacob Brown
@@ -46136,13 +46518,13 @@ IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER
 DEALINGS IN THE SOFTWARE.
 
 ==============================================================================
-SOUNDING-268
+SOUNDING-270
 tools/rustwx/vendor/crates-io/typenum/LICENSE
 
 MIT OR Apache-2.0
 
 ==============================================================================
-SOUNDING-269
+SOUNDING-271
 tools/rustwx/vendor/crates-io/typenum/LICENSE-APACHE
 
                               Apache License
@@ -46348,7 +46730,7 @@ See the License for the specific language governing permissions and
 limitations under the License.
 
 ==============================================================================
-SOUNDING-270
+SOUNDING-272
 tools/rustwx/vendor/crates-io/typenum/LICENSE-MIT
 
 The MIT License (MIT)
@@ -46374,7 +46756,7 @@ OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 SOFTWARE.
 
 ==============================================================================
-SOUNDING-271
+SOUNDING-273
 tools/rustwx/vendor/crates-io/unicode-ident/LICENSE-UNICODE
 
 UNICODE LICENSE V3
@@ -46418,7 +46800,7 @@ dealings in these Data Files or Software without prior written
 authorization of the copyright holder.
 
 ==============================================================================
-SOUNDING-272
+SOUNDING-274
 tools/rustwx/vendor/crates-io/unicode-segmentation-1.13.3/COPYRIGHT
 tools/rustwx/vendor/crates-io/unicode-width-0.2.2/COPYRIGHT
 
@@ -46431,7 +46813,7 @@ notice may not be copied, modified, or distributed except
 according to those terms.
 
 ==============================================================================
-SOUNDING-273
+SOUNDING-275
 tools/rustwx/vendor/crates-io/universal-hash/LICENSE-MIT
 
 Copyright (c) 2019-2020 RustCrypto Developers
@@ -46461,7 +46843,7 @@ IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER
 DEALINGS IN THE SOFTWARE.
 
 ==============================================================================
-SOUNDING-274
+SOUNDING-276
 tools/rustwx/vendor/crates-io/untrusted/LICENSE.txt
 
 // Copyright 2015-2016 Brian Smith.
@@ -46479,7 +46861,7 @@ tools/rustwx/vendor/crates-io/untrusted/LICENSE.txt
 // OR IN CONNECTION WITH THE USE OR PERFORMANCE OF THIS SOFTWARE.
 
 ==============================================================================
-SOUNDING-275
+SOUNDING-277
 tools/rustwx/vendor/crates-io/ureq/LICENSE-MIT
 
 MIT License
@@ -46505,7 +46887,7 @@ OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 SOFTWARE.
 
 ==============================================================================
-SOUNDING-276
+SOUNDING-278
 tools/rustwx/vendor/crates-io/ureq-proto/LICENSE-MIT.txt
 
 Copyright 2022 Martin Algesten
@@ -46517,7 +46899,7 @@ The above copyright notice and this permission notice shall be included in all c
 THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY, FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM, OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
 
 ==============================================================================
-SOUNDING-277
+SOUNDING-279
 tools/rustwx/vendor/crates-io/utf8_iter-1.0.4/COPYRIGHT
 
 Copyright Mozilla Foundation
@@ -46564,7 +46946,7 @@ licensed under the Apache License, Version 2.0 <LICENSE-APACHE> or
 <LICENSE-MIT> or <http://opensource.org/licenses/MIT>, at your option.
 
 ==============================================================================
-SOUNDING-278
+SOUNDING-280
 tools/rustwx/vendor/crates-io/utf8_iter-1.0.4/LICENSE-MIT
 
 Copyright Mozilla Foundation
@@ -46594,7 +46976,7 @@ IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER
 DEALINGS IN THE SOFTWARE.
 
 ==============================================================================
-SOUNDING-279
+SOUNDING-281
 tools/rustwx/vendor/crates-io/uuid-1.28.0/LICENSE-MIT
 
 Copyright (c) 2014 The Rust Project Developers
@@ -46625,7 +47007,7 @@ IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER
 DEALINGS IN THE SOFTWARE.
 
 ==============================================================================
-SOUNDING-280
+SOUNDING-282
 tools/rustwx/vendor/crates-io/vello_common-0.0.6/LICENSE-MIT
 tools/rustwx/vendor/crates-io/vello_cpu-0.0.6/LICENSE-MIT
 
@@ -46656,7 +47038,7 @@ IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER
 DEALINGS IN THE SOFTWARE.
 
 ==============================================================================
-SOUNDING-281
+SOUNDING-283
 tools/rustwx/vendor/crates-io/version_check/LICENSE-MIT
 
 The MIT License (MIT)
@@ -46680,7 +47062,7 @@ IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM, OUT OF OR IN
 CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
 
 ==============================================================================
-SOUNDING-282
+SOUNDING-284
 tools/rustwx/vendor/crates-io/wayland-backend-0.3.17/LICENSE.txt
 tools/rustwx/vendor/crates-io/wayland-client-0.31.15/LICENSE.txt
 tools/rustwx/vendor/crates-io/wayland-cursor-0.31.14/LICENSE.txt
@@ -46712,7 +47094,7 @@ OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN
 THE SOFTWARE.
 
 ==============================================================================
-SOUNDING-283
+SOUNDING-285
 tools/rustwx/vendor/crates-io/wayland-protocols-0.32.13/protocols/COPYING
 
 Copyright © 2008-2013 Kristian Høgsberg
@@ -46750,7 +47132,7 @@ The above is the version of the MIT "Expat" License used by X.org:
     http://cgit.freedesktop.org/xorg/xserver/tree/COPYING
 
 ==============================================================================
-SOUNDING-284
+SOUNDING-286
 tools/rustwx/vendor/crates-io/web-time-1.1.0/LICENSE-APACHE
 
                                  Apache License
@@ -46956,7 +47338,7 @@ tools/rustwx/vendor/crates-io/web-time-1.1.0/LICENSE-APACHE
    limitations under the License.
 
 ==============================================================================
-SOUNDING-285
+SOUNDING-287
 tools/rustwx/vendor/crates-io/web-time-1.1.0/LICENSE-MIT
 
 MIT License
@@ -46982,7 +47364,7 @@ OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 SOFTWARE.
 
 ==============================================================================
-SOUNDING-286
+SOUNDING-288
 tools/rustwx/vendor/crates-io/webbrowser-1.2.4/LICENSE-APACHE
 
                               Apache License
@@ -47177,7 +47559,7 @@ See the License for the specific language governing permissions and
 limitations under the License.
 
 ==============================================================================
-SOUNDING-287
+SOUNDING-289
 tools/rustwx/vendor/crates-io/webbrowser-1.2.4/LICENSE-MIT
 
 The MIT License (MIT)
@@ -47209,7 +47591,7 @@ IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER
 DEALINGS IN THE SOFTWARE.
 
 ==============================================================================
-SOUNDING-288
+SOUNDING-290
 tools/rustwx/vendor/crates-io/webpki-roots-0.26.11/LICENSE
 tools/rustwx/vendor/crates-io/webpki-roots/LICENSE
 
@@ -47276,7 +47658,7 @@ of Data, including for example machine learning models and models'
 insights.
 
 ==============================================================================
-SOUNDING-289
+SOUNDING-291
 tools/rustwx/vendor/crates-io/weezl/LICENSE-MIT
 
 The MIT License (MIT)
@@ -47302,7 +47684,7 @@ OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 SOFTWARE.
 
 ==============================================================================
-SOUNDING-290
+SOUNDING-292
 tools/rustwx/vendor/crates-io/windows-0.62.2/license-apache-2.0
 tools/rustwx/vendor/crates-io/windows-collections-0.3.2/license-apache-2.0
 tools/rustwx/vendor/crates-io/windows-core/license-apache-2.0
@@ -47529,7 +47911,7 @@ tools/rustwx/vendor/crates-io/windows_x86_64_msvc/license-apache-2.0
    limitations under the License.
 
 ==============================================================================
-SOUNDING-291
+SOUNDING-293
 tools/rustwx/vendor/crates-io/windows-0.62.2/license-mit
 tools/rustwx/vendor/crates-io/windows-collections-0.3.2/license-mit
 tools/rustwx/vendor/crates-io/windows-core/license-mit
@@ -47576,7 +47958,7 @@ tools/rustwx/vendor/crates-io/windows_x86_64_msvc/license-mit
     SOFTWARE
 
 ==============================================================================
-SOUNDING-292
+SOUNDING-294
 tools/rustwx/vendor/crates-io/winnow-1.0.4/LICENSE-MIT
 
 Permission is hereby granted, free of charge, to any person obtaining
@@ -47599,41 +47981,7 @@ OF CONTRACT, TORT OR OTHERWISE, ARISING FROM, OUT OF OR IN CONNECTION
 WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
 
 ==============================================================================
-SOUNDING-293
-tools/rustwx/LICENSE
-
-MIT License
-
-Declared package authors: wrf-core contributors
-
-Permission is hereby granted, free of charge, to any person obtaining a copy
-of this software and associated documentation files (the "Software"), to deal
-in the Software without restriction, including without limitation the rights
-to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
-copies of the Software, and to permit persons to whom the Software is
-furnished to do so, subject to the following conditions:
-
-The above copyright notice and this permission notice shall be included in all
-copies or substantial portions of the Software.
-
-THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
-IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
-FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
-AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
-LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
-OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
-SOFTWARE.
-
----
-
-Vendored components under vendor/ retain their original licenses:
-sharprs (BSD-3-Clause), metrust/wx-core/wx-math/wx-field/wx-radar/ecape-rs/
-netcrust (MIT or MIT/Apache-2.0), hdf5-reader (per its bundled license).
-See each crate's LICENSE file.
-
-==============================================================================
-SOUNDING-294
-tools/rustwx/LICENSE
+SOUNDING-295
 tools/rustwx/LICENSE
 tools/rustwx/LICENSE
 tools/rustwx/LICENSE
@@ -47668,7 +48016,7 @@ netcrust (MIT or MIT/Apache-2.0), hdf5-reader (per its bundled license).
 See each crate's LICENSE file.
 
 ==============================================================================
-SOUNDING-295
+SOUNDING-296
 tools/rustwx/vendor/crates-io/x11rb-0.13.2/LICENSE-MIT
 tools/rustwx/vendor/crates-io/x11rb-protocol-0.13.2/LICENSE-MIT
 
@@ -47699,7 +48047,7 @@ IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER
 DEALINGS IN THE SOFTWARE.
 
 ==============================================================================
-SOUNDING-296
+SOUNDING-297
 tools/rustwx/vendor/crates-io/x25519-dalek/LICENSE
 
 Copyright (c) 2017-2021 isis agora lovecruft. All rights reserved.
@@ -47733,7 +48081,7 @@ NEGLIGENCE OR OTHERWISE) ARISING IN ANY WAY OUT OF THE USE OF THIS
 SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
 
 ==============================================================================
-SOUNDING-297
+SOUNDING-298
 tools/rustwx/vendor/crates-io/xcursor-0.3.11/LICENSE
 
 MIT License
@@ -47759,7 +48107,7 @@ OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 SOFTWARE.
 
 ==============================================================================
-SOUNDING-298
+SOUNDING-299
 tools/rustwx/vendor/crates-io/xkbcommon-dl-0.4.2/LICENSE
 
 The MIT License (MIT)
@@ -47785,7 +48133,7 @@ OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 SOFTWARE.
 
 ==============================================================================
-SOUNDING-299
+SOUNDING-300
 tools/rustwx/vendor/crates-io/xkeysym-0.2.1/LICENSE-APACHE
 
 
@@ -47992,7 +48340,7 @@ tools/rustwx/vendor/crates-io/xkeysym-0.2.1/LICENSE-APACHE
    limitations under the License.
 
 ==============================================================================
-SOUNDING-300
+SOUNDING-301
 tools/rustwx/vendor/crates-io/xkeysym-0.2.1/LICENSE-MIT
 
 Copyright (c) 2022-2023 John Nunley
@@ -48016,7 +48364,7 @@ OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 SOFTWARE.
 
 ==============================================================================
-SOUNDING-301
+SOUNDING-302
 tools/rustwx/vendor/crates-io/xkeysym-0.2.1/LICENSE-ZLIB
 
 Copyright (c) 2022-2023 John Nunley
@@ -48032,7 +48380,7 @@ Permission is granted to anyone to use this software for any purpose, including 
 3. This notice may not be removed or altered from any source distribution.
 
 ==============================================================================
-SOUNDING-302
+SOUNDING-303
 tools/rustwx/vendor/crates-io/xml-rs-0.8.29/LICENSE
 
 The MIT License (MIT)
@@ -48058,7 +48406,7 @@ OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 SOFTWARE.
 
 ==============================================================================
-SOUNDING-303
+SOUNDING-304
 tools/rustwx/vendor/crates-io/zerocopy/LICENSE-APACHE
 tools/rustwx/vendor/crates-io/zerocopy-derive/LICENSE-APACHE
 
@@ -48265,7 +48613,7 @@ tools/rustwx/vendor/crates-io/zerocopy-derive/LICENSE-APACHE
    limitations under the License.
 
 ==============================================================================
-SOUNDING-304
+SOUNDING-305
 tools/rustwx/vendor/crates-io/zerocopy/LICENSE-BSD
 tools/rustwx/vendor/crates-io/zerocopy-derive/LICENSE-BSD
 
@@ -48295,7 +48643,7 @@ THEORY OF LIABILITY, WHETHER IN CONTRACT, STRICT LIABILITY, OR TORT
 OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
 
 ==============================================================================
-SOUNDING-305
+SOUNDING-306
 tools/rustwx/vendor/crates-io/zerocopy/LICENSE-MIT
 tools/rustwx/vendor/crates-io/zerocopy-derive/LICENSE-MIT
 
@@ -48326,7 +48674,7 @@ IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER
 DEALINGS IN THE SOFTWARE.
 
 ==============================================================================
-SOUNDING-306
+SOUNDING-307
 tools/rustwx/vendor/crates-io/zeroize/LICENSE-MIT
 
 Copyright (c) 2018-2026 The RustCrypto Project Developers
@@ -48356,7 +48704,7 @@ IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER
 DEALINGS IN THE SOFTWARE.
 
 ==============================================================================
-SOUNDING-307
+SOUNDING-308
 tools/rustwx/vendor/crates-io/zeroize_derive/LICENSE-MIT
 
 Copyright (c) 2019-2026 The RustCrypto Project Developers
@@ -48386,7 +48734,7 @@ IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER
 DEALINGS IN THE SOFTWARE.
 
 ==============================================================================
-SOUNDING-308
+SOUNDING-309
 tools/rustwx/vendor/crates-io/zlib-rs-0.6.8/LICENSE
 
 (C) 2024 Trifecta Tech Foundation
@@ -48410,7 +48758,7 @@ freely, subject to the following restrictions:
 3. This notice may not be removed or altered from any source distribution.
 
 ==============================================================================
-SOUNDING-309
+SOUNDING-310
 tools/rustwx/vendor/crates-io/zstd/LICENSE
 tools/rustwx/vendor/crates-io/zstd-safe/LICENSE.Mit
 tools/rustwx/vendor/crates-io/zstd-sys/LICENSE.Mit
@@ -48425,14 +48773,14 @@ The above copyright notice and this permission notice shall be included in all c
 THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY, FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM, OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
 
 ==============================================================================
-SOUNDING-310
+SOUNDING-311
 tools/rustwx/vendor/crates-io/zstd-safe/LICENSE
 tools/rustwx/vendor/crates-io/zstd-sys/LICENSE
 
 MIT or Apache-2.0
 
 ==============================================================================
-SOUNDING-311
+SOUNDING-312
 tools/rustwx/vendor/crates-io/zstd-sys/LICENSE.BSD-3-Clause
 
 The auto-generated bindings are under the 3-clause BSD license:
@@ -48469,7 +48817,7 @@ ANY THEORY OF LIABILITY, WHETHER IN CONTRACT, STRICT LIABILITY, OR TORT
 SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
 
 ==============================================================================
-SOUNDING-312
+SOUNDING-313
 tools/rustwx/vendor/crates-io/zstd-sys/zstd/LICENSE
 
 BSD License
@@ -48504,7 +48852,7 @@ ANY THEORY OF LIABILITY, WHETHER IN CONTRACT, STRICT LIABILITY, OR TORT
 SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
 
 ==============================================================================
-SOUNDING-313
+SOUNDING-314
 tools/rustwx/vendor/crates-io/zune-core-0.5.3/LICENSE-MIT
 tools/rustwx/vendor/crates-io/zune-jpeg-0.5.15/LICENSE-MIT
 
@@ -48531,7 +48879,7 @@ OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 SOFTWARE.
 
 ==============================================================================
-SOUNDING-314
+SOUNDING-315
 tools/rustwx/vendor/crates-io/zune-core-0.5.3/LICENSE-ZLIB
 tools/rustwx/vendor/crates-io/zune-jpeg-0.5.15/LICENSE-ZLIB
 
@@ -55409,7 +55757,7 @@ freely, subject to the following restrictions:
 END COUPLED HYDRO OUTPUT LIBRARY DEPENDENCY NOTICES
 
 ------------------------------------------------------------------------------
-[ZARR-090] sha256 792d075c7bad6dac258a44e799eb64cbf465e24d9932d27669be08c5ec957e27
+[ZARR-091] sha256 792d075c7bad6dac258a44e799eb64cbf465e24d9932d27669be08c5ec957e27
 As carried by:
   tools/rustwx/vendor/crates-io/matrixmultiply/LICENSE-MIT
 ------------------------------------------------------------------------------
@@ -55442,7 +55790,7 @@ IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER
 DEALINGS IN THE SOFTWARE.
 
 ------------------------------------------------------------------------------
-[ZARR-091] sha256 04ea4849dba9dcae07113850c6f1b1a69052c625210639914eee352023f750ad
+[ZARR-092] sha256 04ea4849dba9dcae07113850c6f1b1a69052c625210639914eee352023f750ad
 As carried by:
   tools/rustwx/vendor/crates-io/memmap2/LICENSE-APACHE
 ------------------------------------------------------------------------------
@@ -55649,7 +55997,7 @@ See the License for the specific language governing permissions and
 limitations under the License.
 
 ------------------------------------------------------------------------------
-[ZARR-092] sha256 0d25d03b5ab49576178ad0cae7a2648d12c17ad0452fe49c07e55e4b59aa5257
+[ZARR-093] sha256 0d25d03b5ab49576178ad0cae7a2648d12c17ad0452fe49c07e55e4b59aa5257
 As carried by:
   tools/rustwx/vendor/crates-io/memmap2/LICENSE-MIT
 ------------------------------------------------------------------------------
@@ -55681,7 +56029,7 @@ IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER
 DEALINGS IN THE SOFTWARE.
 
 ------------------------------------------------------------------------------
-[ZARR-093] sha256 df9cfd06d8a44d9a671eadd39ffd97f166481da015a30f45dfd27886209c5922
+[ZARR-094] sha256 df9cfd06d8a44d9a671eadd39ffd97f166481da015a30f45dfd27886209c5922
 As carried by:
   tools/rustwx/vendor/crates-io/mime-0.3.17/LICENSE-MIT
 ------------------------------------------------------------------------------
@@ -55706,7 +56054,7 @@ OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN
 THE SOFTWARE.
 
 ------------------------------------------------------------------------------
-[ZARR-094] sha256 4108245a1f2df9d4e94df8abed5b4ba0759bb2f9b40a6b939f1be141077ae50b
+[ZARR-095] sha256 4108245a1f2df9d4e94df8abed5b4ba0759bb2f9b40a6b939f1be141077ae50b
 As carried by:
   tools/rustwx/vendor/crates-io/miniz_oxide-0.9.1/LICENSE
 ------------------------------------------------------------------------------
@@ -55737,7 +56085,7 @@ OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 SOFTWARE.
 
 ------------------------------------------------------------------------------
-[ZARR-095] sha256 0d542e0c8804e39aa7f37eb00da5a762149dc682d7829451287e11b938e94594
+[ZARR-096] sha256 0d542e0c8804e39aa7f37eb00da5a762149dc682d7829451287e11b938e94594
 As carried by:
   tools/rustwx/vendor/crates-io/miniz_oxide-0.9.1/LICENSE-APACHE.md
   tools/rustwx/vendor/crates-io/pin-project-lite/LICENSE-APACHE
@@ -55923,7 +56271,7 @@ As carried by:
    END OF TERMS AND CONDITIONS
 
 ------------------------------------------------------------------------------
-[ZARR-096] sha256 799e9ca9d179295ef372f25d3769cdda7d25bb2668add6a6a1e22d1e4c678b8d
+[ZARR-097] sha256 799e9ca9d179295ef372f25d3769cdda7d25bb2668add6a6a1e22d1e4c678b8d
 As carried by:
   tools/rustwx/vendor/crates-io/miniz_oxide-0.9.1/LICENSE-MIT.md
 ------------------------------------------------------------------------------
@@ -55953,7 +56301,7 @@ OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 SOFTWARE.
 
 ------------------------------------------------------------------------------
-[ZARR-097] sha256 0a54e647fe54104658b5e563c04c6f9edf251710e47bce692e0bd990a4ddaa39
+[ZARR-098] sha256 0a54e647fe54104658b5e563c04c6f9edf251710e47bce692e0bd990a4ddaa39
 As carried by:
   tools/rustwx/vendor/crates-io/miniz_oxide-0.9.1/LICENSE-ZLIB.md
 ------------------------------------------------------------------------------
@@ -55973,7 +56321,7 @@ Permission is granted to anyone to use this software for any purpose, including 
 3. This notice may not be removed or altered from any source distribution.
 
 ------------------------------------------------------------------------------
-[ZARR-098] sha256 07919255c7e04793d8ea760d6c2ce32d19f9ff02bdbdde3ce90b1e1880929a9b
+[ZARR-099] sha256 07919255c7e04793d8ea760d6c2ce32d19f9ff02bdbdde3ce90b1e1880929a9b
 As carried by:
   tools/rustwx/vendor/crates-io/mio-1.2.3/LICENSE
 ------------------------------------------------------------------------------
@@ -55998,7 +56346,7 @@ OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN
 THE SOFTWARE.
 
 ------------------------------------------------------------------------------
-[ZARR-099] sha256 021f4a01e58372b826203064fac216e15d51e07f7739b8ca33d4b746ec8abb3b
+[ZARR-100] sha256 021f4a01e58372b826203064fac216e15d51e07f7739b8ca33d4b746ec8abb3b
 As carried by:
   tools/rustwx/vendor/crates-io/moka-0.12.16/LICENSE-APACHE
 ------------------------------------------------------------------------------
@@ -56205,7 +56553,7 @@ As carried by:
    limitations under the License.
 
 ------------------------------------------------------------------------------
-[ZARR-100] sha256 7fe7e5e13e445074314ba0aa12ec2e71132931632876ba27b98a1020cf24eb57
+[ZARR-101] sha256 7fe7e5e13e445074314ba0aa12ec2e71132931632876ba27b98a1020cf24eb57
 As carried by:
   tools/rustwx/vendor/crates-io/moka-0.12.16/LICENSE-MIT
 ------------------------------------------------------------------------------
@@ -56232,7 +56580,7 @@ OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 SOFTWARE.
 
 ------------------------------------------------------------------------------
-[ZARR-101] sha256 f6d3f84b39d597c19748c6b50a04abe1634edb3c0b15392daa217ec44119f652
+[ZARR-102] sha256 f6d3f84b39d597c19748c6b50a04abe1634edb3c0b15392daa217ec44119f652
 As carried by:
   tools/rustwx/vendor/crates-io/moka-0.12.16/NOTICE
 ------------------------------------------------------------------------------
@@ -56252,7 +56600,7 @@ These files were ported from the Java Caffeine library and are not dual-licensed
 Please refer to the LICENSE-APACHE file for more details on the Apache License 2.0.
 
 ------------------------------------------------------------------------------
-[ZARR-102] sha256 f2ad7982ddbfa8c45eb965315718c55b70b9cc311b49afacb50d5fe84173ae2c
+[ZARR-103] sha256 f2ad7982ddbfa8c45eb965315718c55b70b9cc311b49afacb50d5fe84173ae2c
 As carried by:
   tools/rustwx/vendor/crates-io/native-tls-0.2.18/LICENSE-MIT
 ------------------------------------------------------------------------------
@@ -56277,7 +56625,7 @@ OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 SOFTWARE.
 
 ------------------------------------------------------------------------------
-[ZARR-103] sha256 1fd6747d2c8e80f9fa766f57c5888864774621deb85cc2838ccaed727db32d45
+[ZARR-104] sha256 1fd6747d2c8e80f9fa766f57c5888864774621deb85cc2838ccaed727db32d45
 As carried by:
   tools/rustwx/vendor/crates-io/ndarray/LICENSE-MIT
 ------------------------------------------------------------------------------
@@ -56310,7 +56658,7 @@ IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER
 DEALINGS IN THE SOFTWARE.
 
 ------------------------------------------------------------------------------
-[ZARR-104] sha256 8e684fc8a89c34c7f7b8b5ffb386f6b5270b1116b6c258a450ba44d8c9025606
+[ZARR-105] sha256 8e684fc8a89c34c7f7b8b5ffb386f6b5270b1116b6c258a450ba44d8c9025606
 As carried by:
   tools/rustwx/vendor/netcrust/vendor/netcdf-reader/LICENSE-APACHE
   tools/rustwx/vendor/netcrust/LICENSE-APACHE
@@ -56458,7 +56806,7 @@ such warranty or additional liability.
 END OF TERMS AND CONDITIONS
 
 ------------------------------------------------------------------------------
-[ZARR-105] sha256 200a8eb7ca809b2c1ef2476c7473159ef5924a23fc5f719739efccd463469cdc
+[ZARR-106] sha256 200a8eb7ca809b2c1ef2476c7473159ef5924a23fc5f719739efccd463469cdc
 As carried by:
   tools/rustwx/vendor/netcrust/vendor/netcdf-reader/LICENSE-MIT
   tools/rustwx/vendor/netcrust/LICENSE-MIT
@@ -56486,7 +56834,7 @@ OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 SOFTWARE.
 
 ------------------------------------------------------------------------------
-[ZARR-106] sha256 a6af136f3e15038a666b61f376612a07d9a4e48cb7c01adbf3e33b3f14ab49b6
+[ZARR-107] sha256 a6af136f3e15038a666b61f376612a07d9a4e48cb7c01adbf3e33b3f14ab49b6
 As carried by:
   tools/rustwx/vendor/crates-io/openjp2/LICENSE
 ------------------------------------------------------------------------------
@@ -56531,7 +56879,7 @@ As carried by:
  */
 
 ------------------------------------------------------------------------------
-[ZARR-107] sha256 f3d4287b4a21c5176fea2f9bd4ae800696004e2fb8e05cbc818be513f188a941
+[ZARR-108] sha256 f3d4287b4a21c5176fea2f9bd4ae800696004e2fb8e05cbc818be513f188a941
 As carried by:
   tools/rustwx/vendor/crates-io/openssl-0.10.81/LICENSE
 ------------------------------------------------------------------------------
@@ -56552,7 +56900,7 @@ See the License for the specific language governing permissions and
 limitations under the License.
 
 ------------------------------------------------------------------------------
-[ZARR-108] sha256 ea5ab440900ab271811d5c2dc02a9de6e03a6956ac5727e85c11d76df5883d30
+[ZARR-109] sha256 ea5ab440900ab271811d5c2dc02a9de6e03a6956ac5727e85c11d76df5883d30
 As carried by:
   tools/rustwx/vendor/crates-io/openssl-macros-0.1.1/LICENSE-MIT
 ------------------------------------------------------------------------------
@@ -56577,7 +56925,7 @@ OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 SOFTWARE.
 
 ------------------------------------------------------------------------------
-[ZARR-109] sha256 9837f05336ef3cbacb6a96e1672a0426d81ad01191f214b8d48e22ca62338181
+[ZARR-110] sha256 9837f05336ef3cbacb6a96e1672a0426d81ad01191f214b8d48e22ca62338181
 As carried by:
   tools/rustwx/vendor/crates-io/openssl-src-300.6.1+3.6.3/openssl/external/perl/Text-Template-1.56/LICENSE
 ------------------------------------------------------------------------------
@@ -56961,7 +57309,7 @@ MERCHANTIBILITY AND FITNESS FOR A PARTICULAR PURPOSE.
 The End
 
 ------------------------------------------------------------------------------
-[ZARR-110] sha256 7d5450cb2d142651b8afa315b5f238efc805dad827d91ba367d8516bc9d49e7a
+[ZARR-111] sha256 7d5450cb2d142651b8afa315b5f238efc805dad827d91ba367d8516bc9d49e7a
 As carried by:
   tools/rustwx/vendor/crates-io/openssl-src-300.6.1+3.6.3/openssl/LICENSE.txt
 ------------------------------------------------------------------------------
@@ -57144,7 +57492,7 @@ As carried by:
    END OF TERMS AND CONDITIONS
 
 ------------------------------------------------------------------------------
-[ZARR-111] sha256 04213b69dbebc8ba0dd8a6216af1d9422f9b63619c1cf2f1d8aa107b83bbb608
+[ZARR-112] sha256 04213b69dbebc8ba0dd8a6216af1d9422f9b63619c1cf2f1d8aa107b83bbb608
 As carried by:
   tools/rustwx/vendor/crates-io/openssl-src-300.6.1+3.6.3/openssl/util/perl/OpenSSL/copyright.pm
 ------------------------------------------------------------------------------
@@ -57193,7 +57541,7 @@ sub latest {
 1;
 
 ------------------------------------------------------------------------------
-[ZARR-112] sha256 769f80b5bcb42ed0af4e4d2fd74e1ac9bf843cb80c5a29219d1ef3544428a6bb
+[ZARR-113] sha256 769f80b5bcb42ed0af4e4d2fd74e1ac9bf843cb80c5a29219d1ef3544428a6bb
 As carried by:
   tools/rustwx/vendor/crates-io/page_size-0.6.0/LICENSE-APACHE
 ------------------------------------------------------------------------------
@@ -57400,7 +57748,7 @@ See the License for the specific language governing permissions and
 limitations under the License.
 
 ------------------------------------------------------------------------------
-[ZARR-113] sha256 14435fbcd271e2783f721b57b7bf4f6502c1379249a4300e0e5bb774686c2d90
+[ZARR-114] sha256 14435fbcd271e2783f721b57b7bf4f6502c1379249a4300e0e5bb774686c2d90
 As carried by:
   tools/rustwx/vendor/crates-io/page_size-0.6.0/LICENSE-MIT
 ------------------------------------------------------------------------------
@@ -57431,7 +57779,7 @@ IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER
 DEALINGS IN THE SOFTWARE.
 
 ------------------------------------------------------------------------------
-[ZARR-114] sha256 9a6d7a3c1b8edcc706c4b6c37f8dae9a77f02c7f9051df603f975db136b55419
+[ZARR-115] sha256 9a6d7a3c1b8edcc706c4b6c37f8dae9a77f02c7f9051df603f975db136b55419
 As carried by:
   tools/rustwx/vendor/crates-io/parking-2.2.1/LICENSE-THIRD-PARTY
 ------------------------------------------------------------------------------
@@ -57446,7 +57794,7 @@ option. All files in the project carrying such notice may not be
 copied, modified, or distributed except according to those terms.
 
 ------------------------------------------------------------------------------
-[ZARR-115] sha256 dd7818e575815db1fc6ba5ae894cd1674dfbff78562407b1f9f44da0fb857fe4
+[ZARR-116] sha256 dd7818e575815db1fc6ba5ae894cd1674dfbff78562407b1f9f44da0fb857fe4
 As carried by:
   tools/rustwx/vendor/crates-io/pathdiff-0.2.3/LICENSE-APACHE
 ------------------------------------------------------------------------------
@@ -57653,7 +58001,7 @@ See the License for the specific language governing permissions and
 limitations under the License.
 
 ------------------------------------------------------------------------------
-[ZARR-116] sha256 ba863c4ebbcc3f662ee8d57de983fca431f6379c64eb7814686f17868b38c87c
+[ZARR-117] sha256 ba863c4ebbcc3f662ee8d57de983fca431f6379c64eb7814686f17868b38c87c
 As carried by:
   tools/rustwx/vendor/crates-io/positioned-io-0.3.5/LICENSE-MIT
 ------------------------------------------------------------------------------
@@ -57680,7 +58028,7 @@ OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN
 THE SOFTWARE.
 
 ------------------------------------------------------------------------------
-[ZARR-117] sha256 0621878e61f0d0fda054bcbe02df75192c28bde1ecc8289cbd86aeba2dd72720
+[ZARR-118] sha256 0621878e61f0d0fda054bcbe02df75192c28bde1ecc8289cbd86aeba2dd72720
 As carried by:
   tools/rustwx/vendor/crates-io/rayon/LICENSE-MIT
   tools/rustwx/vendor/crates-io/rayon-core/LICENSE-MIT
@@ -57712,7 +58060,7 @@ IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER
 DEALINGS IN THE SOFTWARE.
 
 ------------------------------------------------------------------------------
-[ZARR-118] sha256 74db5baf44a41b1000312c673544b3374e4198af5605c7f9080a402cec42cfa3
+[ZARR-119] sha256 74db5baf44a41b1000312c673544b3374e4198af5605c7f9080a402cec42cfa3
 As carried by:
   tools/rustwx/vendor/crates-io/regex-syntax-0.8.11/src/unicode_tables/LICENSE-UNICODE
 ------------------------------------------------------------------------------
@@ -57775,7 +58123,7 @@ use or other dealings in these Data Files or Software without prior
 written authorization of the copyright holder.
 
 ------------------------------------------------------------------------------
-[ZARR-119] sha256 751963a8b88c0e3a9f27e98933079fbcf09b9998b2c13ac49c2e4d58444520d6
+[ZARR-120] sha256 751963a8b88c0e3a9f27e98933079fbcf09b9998b2c13ac49c2e4d58444520d6
 As carried by:
   tools/rustwx/vendor/crates-io/reqwest-0.12.28/LICENSE-APACHE
 ------------------------------------------------------------------------------
@@ -57982,7 +58330,7 @@ See the License for the specific language governing permissions and
 limitations under the License.
 
 ------------------------------------------------------------------------------
-[ZARR-120] sha256 47d4e1803702728e03d30f8a848ae2249ba274bbd9f8443e803f7924d83cd371
+[ZARR-121] sha256 47d4e1803702728e03d30f8a848ae2249ba274bbd9f8443e803f7924d83cd371
 As carried by:
   tools/rustwx/vendor/crates-io/reqwest-0.12.28/LICENSE-MIT
 ------------------------------------------------------------------------------
@@ -58007,7 +58355,7 @@ OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN
 THE SOFTWARE.
 
 ------------------------------------------------------------------------------
-[ZARR-121] sha256 b3d734001a94efff3579978d953391aa7115f877657d25eb54037a43875d078a
+[ZARR-122] sha256 b3d734001a94efff3579978d953391aa7115f877657d25eb54037a43875d078a
 As carried by:
   tools/rustwx/vendor/crates-io/ring/LICENSE
 ------------------------------------------------------------------------------
@@ -58022,7 +58370,7 @@ See src/polyfill/once_cell/LICENSE-APACHE and src/polyfill/once_cell/LICENSE-MIT
 for the license to code that was sourced from the once_cell project.
 
 ------------------------------------------------------------------------------
-[ZARR-122] sha256 005fc765ddc5115da796cca915baa9557abae13ff35e0a47c47affc56f6c414d
+[ZARR-123] sha256 005fc765ddc5115da796cca915baa9557abae13ff35e0a47c47affc56f6c414d
 As carried by:
   tools/rustwx/vendor/crates-io/ring/LICENSE-BoringSSL
 ------------------------------------------------------------------------------
@@ -58300,7 +58648,7 @@ THEORY OF LIABILITY, WHETHER IN CONTRACT, STRICT LIABILITY, OR TORT
 OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
 
 ------------------------------------------------------------------------------
-[ZARR-123] sha256 f025ccfb7dfb6bdfedc75ca0f67acc69e6fb4998143d834f7c2f38a29989680f
+[ZARR-124] sha256 f025ccfb7dfb6bdfedc75ca0f67acc69e6fb4998143d834f7c2f38a29989680f
 As carried by:
   tools/rustwx/vendor/crates-io/ring/LICENSE-other-bits
 ------------------------------------------------------------------------------
@@ -58319,7 +58667,7 @@ OF CONTRACT, NEGLIGENCE OR OTHER TORTIOUS ACTION, ARISING OUT OF OR IN
 CONNECTION WITH THE USE OR PERFORMANCE OF THIS SOFTWARE.
 
 ------------------------------------------------------------------------------
-[ZARR-124] sha256 6ee2ed6c77710de911761acd5fc1ad1da00f476beb1a7ef27e78c2d1858deafc
+[ZARR-125] sha256 6ee2ed6c77710de911761acd5fc1ad1da00f476beb1a7ef27e78c2d1858deafc
 As carried by:
   tools/rustwx/vendor/crates-io/ring/src/polyfill/once_cell/LICENSE-MIT
 ------------------------------------------------------------------------------
@@ -58348,7 +58696,7 @@ IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER
 DEALINGS IN THE SOFTWARE.
 
 ------------------------------------------------------------------------------
-[ZARR-125] sha256 9eacbcb81be660840c714a560a9d65ba07913db98dd4baf969f78dd499fdd60f
+[ZARR-126] sha256 9eacbcb81be660840c714a560a9d65ba07913db98dd4baf969f78dd499fdd60f
 As carried by:
   tools/rustwx/vendor/crates-io/ring/third_party/fiat/LICENSE
 ------------------------------------------------------------------------------
@@ -58369,7 +58717,7 @@ See the License for the specific language governing permissions and
 limitations under the License.
 
 ------------------------------------------------------------------------------
-[ZARR-126] sha256 45fd05c4865e7c350b98ad7ac50e1b15462d49af4a91e9b0c9dd933dc9a69742
+[ZARR-127] sha256 45fd05c4865e7c350b98ad7ac50e1b15462d49af4a91e9b0c9dd933dc9a69742
 As carried by:
   tools/rustwx/vendor/crates-io/rustls-pki-types/LICENSE-APACHE
 ------------------------------------------------------------------------------
@@ -58576,7 +58924,7 @@ See the License for the specific language governing permissions and
 limitations under the License.
 
 ------------------------------------------------------------------------------
-[ZARR-127] sha256 9117d922e667125508dde62b02c1f57ed22f5ad21eb536aa2e2d99e1c796e639
+[ZARR-128] sha256 9117d922e667125508dde62b02c1f57ed22f5ad21eb536aa2e2d99e1c796e639
 As carried by:
   tools/rustwx/vendor/crates-io/rustls-pki-types/LICENSE-MIT
 ------------------------------------------------------------------------------
@@ -58607,7 +58955,7 @@ IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER
 DEALINGS IN THE SOFTWARE.
 
 ------------------------------------------------------------------------------
-[ZARR-128] sha256 5b698ca13897be3afdb7174256fa1574f8c6892b8bea1a66dd6469d3fe27885a
+[ZARR-129] sha256 5b698ca13897be3afdb7174256fa1574f8c6892b8bea1a66dd6469d3fe27885a
 As carried by:
   tools/rustwx/vendor/crates-io/rustls-webpki-0.103.15/LICENSE
 ------------------------------------------------------------------------------
@@ -58632,7 +58980,7 @@ The files under third-party/chromium are licensed as described in
 third-party/chromium/LICENSE.
 
 ------------------------------------------------------------------------------
-[ZARR-129] sha256 c9bff75738922193e67fa726fa225535870d2aa1059f91452c411736284ad566
+[ZARR-130] sha256 c9bff75738922193e67fa726fa225535870d2aa1059f91452c411736284ad566
 As carried by:
   tools/rustwx/vendor/crates-io/ryu-1.0.23/LICENSE-BOOST
 ------------------------------------------------------------------------------
@@ -58661,7 +59009,7 @@ ARISING FROM, OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER
 DEALINGS IN THE SOFTWARE.
 
 ------------------------------------------------------------------------------
-[ZARR-130] sha256 cb3c929a05e6cbc9de9ab06a4c57eeb60ca8c724bef6c138c87d3a577e27aa14
+[ZARR-131] sha256 cb3c929a05e6cbc9de9ab06a4c57eeb60ca8c724bef6c138c87d3a577e27aa14
 As carried by:
   tools/rustwx/vendor/crates-io/same-file-1.0.6/LICENSE-MIT
   tools/rustwx/vendor/crates-io/winapi-util-0.1.11/LICENSE-MIT
@@ -58689,7 +59037,7 @@ OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN
 THE SOFTWARE.
 
 ------------------------------------------------------------------------------
-[ZARR-131] sha256 aa72991ac35b4de0034da0afe943e62b48c4092fc2ba13ae47806d8e9a4ad551
+[ZARR-132] sha256 aa72991ac35b4de0034da0afe943e62b48c4092fc2ba13ae47806d8e9a4ad551
 As carried by:
   tools/rustwx/vendor/crates-io/schannel-0.1.29/LICENSE.md
 ------------------------------------------------------------------------------
@@ -58702,7 +59050,7 @@ The above copyright notice and this permission notice shall be included in all c
 THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY, FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM, OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
 
 ------------------------------------------------------------------------------
-[ZARR-132] sha256 fb77f0a9c53e473abe5103c8632ef9f0f2874d4fb3f17cb2d8c661aab9cee9d7
+[ZARR-133] sha256 fb77f0a9c53e473abe5103c8632ef9f0f2874d4fb3f17cb2d8c661aab9cee9d7
 As carried by:
   tools/rustwx/vendor/crates-io/scopeguard/LICENSE-MIT
 ------------------------------------------------------------------------------
@@ -58733,7 +59081,7 @@ IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER
 DEALINGS IN THE SOFTWARE.
 
 ------------------------------------------------------------------------------
-[ZARR-133] sha256 b9eb266294324f672cbe945fe8f2e32f85024f0d61a1a7d14382cdde0ac44769
+[ZARR-134] sha256 b9eb266294324f672cbe945fe8f2e32f85024f0d61a1a7d14382cdde0ac44769
 As carried by:
   tools/rustwx/vendor/crates-io/serde_urlencoded-0.7.1/LICENSE-MIT
 ------------------------------------------------------------------------------
@@ -58764,7 +59112,7 @@ IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER
 DEALINGS IN THE SOFTWARE.
 
 ------------------------------------------------------------------------------
-[ZARR-134] sha256 b4eb00df6e2a4d22518fcaa6a2b4646f249b3a3c9814509b22bd2091f1392ff1
+[ZARR-135] sha256 b4eb00df6e2a4d22518fcaa6a2b4646f249b3a3c9814509b22bd2091f1392ff1
 As carried by:
   tools/rustwx/vendor/crates-io/sha2/LICENSE-MIT
 ------------------------------------------------------------------------------
@@ -58797,7 +59145,7 @@ IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER
 DEALINGS IN THE SOFTWARE.
 
 ------------------------------------------------------------------------------
-[ZARR-135] sha256 553fffcd9b1cb158bc3e9edc35da85ca5c3b3d7d2e61c883ebcfa8a65814b583
+[ZARR-136] sha256 553fffcd9b1cb158bc3e9edc35da85ca5c3b3d7d2e61c883ebcfa8a65814b583
 As carried by:
   tools/rustwx/vendor/crates-io/shlex/LICENSE-APACHE
 ------------------------------------------------------------------------------
@@ -58816,7 +59164,7 @@ See the License for the specific language governing permissions and
 limitations under the License.
 
 ------------------------------------------------------------------------------
-[ZARR-136] sha256 4455bf75a91154108304cb283e0fea9948c14f13e20d60887cf2552449dea3b1
+[ZARR-137] sha256 4455bf75a91154108304cb283e0fea9948c14f13e20d60887cf2552449dea3b1
 As carried by:
   tools/rustwx/vendor/crates-io/shlex/LICENSE-MIT
 ------------------------------------------------------------------------------
@@ -58843,7 +59191,7 @@ OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN
 THE SOFTWARE.
 
 ------------------------------------------------------------------------------
-[ZARR-137] sha256 42a35170233e83e18856792e748de4c1ce4a63b2afce9a370c89ef3fe23f9f2d
+[ZARR-138] sha256 42a35170233e83e18856792e748de4c1ce4a63b2afce9a370c89ef3fe23f9f2d
 As carried by:
   tools/rustwx/vendor/crates-io/simd-adler32/LICENSE.md
 ------------------------------------------------------------------------------
@@ -58870,7 +59218,7 @@ OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 SOFTWARE.
 
 ------------------------------------------------------------------------------
-[ZARR-138] sha256 8ce0830173fdac609dfb4ea603fdc002c2f4af0dc9b1a005653f5da9cf534b18
+[ZARR-139] sha256 8ce0830173fdac609dfb4ea603fdc002c2f4af0dc9b1a005653f5da9cf534b18
 As carried by:
   tools/rustwx/vendor/crates-io/slab/LICENSE
 ------------------------------------------------------------------------------
@@ -58901,7 +59249,7 @@ IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER
 DEALINGS IN THE SOFTWARE.
 
 ------------------------------------------------------------------------------
-[ZARR-139] sha256 0b28172679e0009b655da42797c03fd163a3379d5cfa67ba1f1655e974a2a1a9
+[ZARR-140] sha256 0b28172679e0009b655da42797c03fd163a3379d5cfa67ba1f1655e974a2a1a9
 As carried by:
   tools/rustwx/vendor/crates-io/smallvec-1.16.0/LICENSE-MIT
 ------------------------------------------------------------------------------
@@ -58932,7 +59280,7 @@ IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER
 DEALINGS IN THE SOFTWARE.
 
 ------------------------------------------------------------------------------
-[ZARR-140] sha256 55172044f7e241207117448a4d9d6ba1d0925c8ad66b5d4c08c70adfa9cc3de6
+[ZARR-141] sha256 55172044f7e241207117448a4d9d6ba1d0925c8ad66b5d4c08c70adfa9cc3de6
 As carried by:
   tools/rustwx/vendor/crates-io/snappy_src-0.2.5+snappy.1.2.2/snappy/COPYING
 ------------------------------------------------------------------------------
@@ -58992,7 +59340,7 @@ Some of the benchmark data in testdata/ is licensed differently:
    (http://www.gutenberg.org/ebooks/53).
 
 ------------------------------------------------------------------------------
-[ZARR-141] sha256 5126354dfd2b5353c0db53f8db9a10edcac04d7acc95d797c9129a333f2a99a6
+[ZARR-142] sha256 5126354dfd2b5353c0db53f8db9a10edcac04d7acc95d797c9129a333f2a99a6
 As carried by:
   tools/rustwx/vendor/crates-io/sprintf/COPYING
 ------------------------------------------------------------------------------
@@ -59016,7 +59364,7 @@ WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM, OUT OF
 OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
 
 ------------------------------------------------------------------------------
-[ZARR-142] sha256 5e05b024f653a5ce199e77cbbbd42fb5553562ec714b819421ed0c3e552a75d7
+[ZARR-143] sha256 5e05b024f653a5ce199e77cbbbd42fb5553562ec714b819421ed0c3e552a75d7
 As carried by:
   tools/rustwx/vendor/crates-io/stable_deref_trait-1.2.1/LICENSE-MIT
 ------------------------------------------------------------------------------
@@ -59047,7 +59395,7 @@ IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER
 DEALINGS IN THE SOFTWARE.
 
 ------------------------------------------------------------------------------
-[ZARR-143] sha256 d1fc1bc0d155df60b2e7705b6b2ae02a05c96f948e1cec6e2fb86360b09f346b
+[ZARR-144] sha256 d1fc1bc0d155df60b2e7705b6b2ae02a05c96f948e1cec6e2fb86360b09f346b
 As carried by:
   tools/rustwx/vendor/crates-io/subtle/LICENSE
 ------------------------------------------------------------------------------
@@ -59082,7 +59430,7 @@ NEGLIGENCE OR OTHERWISE) ARISING IN ANY WAY OUT OF THE USE OF THIS
 SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
 
 ------------------------------------------------------------------------------
-[ZARR-144] sha256 219920e865eee70b7dcfc948a86b099e7f4fe2de01bcca2ca9a20c0a033f2b59
+[ZARR-145] sha256 219920e865eee70b7dcfc948a86b099e7f4fe2de01bcca2ca9a20c0a033f2b59
 As carried by:
   tools/rustwx/vendor/crates-io/synstructure-0.13.2/LICENSE
 ------------------------------------------------------------------------------
@@ -59095,7 +59443,7 @@ The above copyright notice and this permission notice shall be included in all c
 THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY, FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM, OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
 
 ------------------------------------------------------------------------------
-[ZARR-145] sha256 a2b15e1e900414317d0e00d887dd2747d4abd00382c6addeb5daf746bed4b52b
+[ZARR-146] sha256 a2b15e1e900414317d0e00d887dd2747d4abd00382c6addeb5daf746bed4b52b
 As carried by:
   tools/rustwx/vendor/crates-io/tagptr-0.2.0/LICENSE-APACHE
 ------------------------------------------------------------------------------
@@ -59114,7 +59462,7 @@ See the License for the specific language governing permissions and
 limitations under the License.
 
 ------------------------------------------------------------------------------
-[ZARR-146] sha256 175d33d2e88fc3944f1f54125e886e7232a85380b73dce505e9088fe4e91c576
+[ZARR-147] sha256 175d33d2e88fc3944f1f54125e886e7232a85380b73dce505e9088fe4e91c576
 As carried by:
   tools/rustwx/vendor/crates-io/tagptr-0.2.0/LICENSE-MIT
 ------------------------------------------------------------------------------
@@ -59141,7 +59489,7 @@ OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 SOFTWARE.
 
 ------------------------------------------------------------------------------
-[ZARR-147] sha256 fd80a26fbb3f644af1fa994134446702932968519797227e07a1368dea80f0bc
+[ZARR-148] sha256 fd80a26fbb3f644af1fa994134446702932968519797227e07a1368dea80f0bc
 As carried by:
   tools/rustwx/vendor/crates-io/tinyvec-1.13.2/LICENSE-MIT.md
 ------------------------------------------------------------------------------
@@ -59152,7 +59500,7 @@ The above copyright notice and this permission notice shall be included in all c
 THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY, FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM, OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
 
 ------------------------------------------------------------------------------
-[ZARR-148] sha256 4f44572785f35152c1fd2eadf565b7e079c0f300b4324f0af653419f9d76b735
+[ZARR-149] sha256 4f44572785f35152c1fd2eadf565b7e079c0f300b4324f0af653419f9d76b735
 As carried by:
   tools/rustwx/vendor/crates-io/tinyvec_macros-0.1.1/LICENSE-APACHE.md
 ------------------------------------------------------------------------------
@@ -59359,7 +59707,7 @@ As carried by:
    limitations under the License.
 
 ------------------------------------------------------------------------------
-[ZARR-149] sha256 1dd8eca0f83669e75fa119e34fb9e1be9d16e3e9b6368962b8019db6e8ae5f7b
+[ZARR-150] sha256 1dd8eca0f83669e75fa119e34fb9e1be9d16e3e9b6368962b8019db6e8ae5f7b
 As carried by:
   tools/rustwx/vendor/crates-io/tinyvec_macros-0.1.1/LICENSE-MIT.md
 ------------------------------------------------------------------------------
@@ -59386,7 +59734,7 @@ OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 SOFTWARE.
 
 ------------------------------------------------------------------------------
-[ZARR-150] sha256 41ace205715d9f19a3214218cc1c01d57c533e02cd0fef7c8e51a49a7fce5ac5
+[ZARR-151] sha256 41ace205715d9f19a3214218cc1c01d57c533e02cd0fef7c8e51a49a7fce5ac5
 As carried by:
   tools/rustwx/vendor/crates-io/tinyvec_macros-0.1.1/LICENSE-ZLIB.md
 ------------------------------------------------------------------------------
@@ -59411,7 +59759,7 @@ freely, subject to the following restrictions:
 3. This notice may not be removed or altered from any source distribution.
 
 ------------------------------------------------------------------------------
-[ZARR-151] sha256 253cd04c6714889df2d32f3f64d669179a1c95c76ac43c40882c52eb06bc3552
+[ZARR-152] sha256 253cd04c6714889df2d32f3f64d669179a1c95c76ac43c40882c52eb06bc3552
 As carried by:
   tools/rustwx/vendor/crates-io/tokio-1.53.1/LICENSE
   tools/rustwx/vendor/crates-io/tokio-util-0.7.19/LICENSE
@@ -59439,7 +59787,7 @@ OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 SOFTWARE.
 
 ------------------------------------------------------------------------------
-[ZARR-152] sha256 898b1ae9821e98daf8964c8d6c7f61641f5f5aa78ad500020771c0939ee0dea1
+[ZARR-153] sha256 898b1ae9821e98daf8964c8d6c7f61641f5f5aa78ad500020771c0939ee0dea1
 As carried by:
   tools/rustwx/vendor/crates-io/tokio-native-tls-0.3.1/LICENSE
   tools/rustwx/vendor/crates-io/tracing-0.1.44/LICENSE
@@ -59472,7 +59820,7 @@ IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER
 DEALINGS IN THE SOFTWARE.
 
 ------------------------------------------------------------------------------
-[ZARR-153] sha256 cc117d90b498b32b11a886f279b359da16a73c3b01efbb2f5cc004b20262334e
+[ZARR-154] sha256 cc117d90b498b32b11a886f279b359da16a73c3b01efbb2f5cc004b20262334e
 As carried by:
   tools/rustwx/vendor/crates-io/tokio-rustls-0.26.5/LICENSE-APACHE
 ------------------------------------------------------------------------------
@@ -59679,7 +60027,7 @@ See the License for the specific language governing permissions and
 limitations under the License.
 
 ------------------------------------------------------------------------------
-[ZARR-154] sha256 e20fa2b8e0a2565f24a792b94b4bf4b6c2b9d36f781d8a9516e218a036e6677a
+[ZARR-155] sha256 e20fa2b8e0a2565f24a792b94b4bf4b6c2b9d36f781d8a9516e218a036e6677a
 As carried by:
   tools/rustwx/vendor/crates-io/tokio-rustls-0.26.5/LICENSE-MIT
 ------------------------------------------------------------------------------
@@ -59710,7 +60058,7 @@ IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER
 DEALINGS IN THE SOFTWARE.
 
 ------------------------------------------------------------------------------
-[ZARR-155] sha256 4249c8e6c5ebb85f97c77e6457c6fafc1066406eb8f1ef61e796fbdc5ff18482
+[ZARR-156] sha256 4249c8e6c5ebb85f97c77e6457c6fafc1066406eb8f1ef61e796fbdc5ff18482
 As carried by:
   tools/rustwx/vendor/crates-io/tower-0.5.3/LICENSE
   tools/rustwx/vendor/crates-io/tower-layer-0.3.3/LICENSE
@@ -59743,7 +60091,7 @@ IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER
 DEALINGS IN THE SOFTWARE.
 
 ------------------------------------------------------------------------------
-[ZARR-156] sha256 5049cf464977eff4b4fcfa7988d84e74116956a3eb9d5f1d451b3f828f945233
+[ZARR-157] sha256 5049cf464977eff4b4fcfa7988d84e74116956a3eb9d5f1d451b3f828f945233
 As carried by:
   tools/rustwx/vendor/crates-io/tower-http-0.6.11/LICENSE
 ------------------------------------------------------------------------------
@@ -59774,7 +60122,7 @@ IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER
 DEALINGS IN THE SOFTWARE.
 
 ------------------------------------------------------------------------------
-[ZARR-157] sha256 58545fed1565e42d687aecec6897d35c6d37ccb71479a137c0deb2203e125c79
+[ZARR-158] sha256 58545fed1565e42d687aecec6897d35c6d37ccb71479a137c0deb2203e125c79
 As carried by:
   tools/rustwx/vendor/crates-io/tracing-core-0.1.36/src/spin/LICENSE
 ------------------------------------------------------------------------------
@@ -59801,7 +60149,7 @@ OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 SOFTWARE.
 
 ------------------------------------------------------------------------------
-[ZARR-158] sha256 c816a0749cdc6bf062a5111c159723de51b2bfac66a1dac2655abd9e6b1583eb
+[ZARR-159] sha256 c816a0749cdc6bf062a5111c159723de51b2bfac66a1dac2655abd9e6b1583eb
 As carried by:
   tools/rustwx/vendor/crates-io/try-lock-0.2.5/LICENSE
 ------------------------------------------------------------------------------
@@ -59827,7 +60175,7 @@ OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN
 THE SOFTWARE.
 
 ------------------------------------------------------------------------------
-[ZARR-159] sha256 f59bcb1c02654665f78a5f290bae76b6358137675f6459f51e6d474a4623d8ea
+[ZARR-160] sha256 f59bcb1c02654665f78a5f290bae76b6358137675f6459f51e6d474a4623d8ea
 As carried by:
   tools/rustwx/vendor/crates-io/twox-hash-2.1.4/LICENSE.txt
 ------------------------------------------------------------------------------
@@ -59854,14 +60202,14 @@ OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 SOFTWARE.
 
 ------------------------------------------------------------------------------
-[ZARR-160] sha256 db11fec9946737df39ca3898d9cd8c10ec6f6c3a884a6802b0ad0b81b4e8f23a
+[ZARR-161] sha256 db11fec9946737df39ca3898d9cd8c10ec6f6c3a884a6802b0ad0b81b4e8f23a
 As carried by:
   tools/rustwx/vendor/crates-io/typenum/LICENSE
 ------------------------------------------------------------------------------
 MIT OR Apache-2.0
 
 ------------------------------------------------------------------------------
-[ZARR-161] sha256 516b24e051bf5630880ebbd55c40a25ce9552ebaf8970a53e8976eb70e522406
+[ZARR-162] sha256 516b24e051bf5630880ebbd55c40a25ce9552ebaf8970a53e8976eb70e522406
 As carried by:
   tools/rustwx/vendor/crates-io/typenum/LICENSE-APACHE
 ------------------------------------------------------------------------------
@@ -60068,7 +60416,7 @@ See the License for the specific language governing permissions and
 limitations under the License.
 
 ------------------------------------------------------------------------------
-[ZARR-162] sha256 a825bd853ab71619a4923d7b4311221427848070ff44d990da39b0b274c1683f
+[ZARR-163] sha256 a825bd853ab71619a4923d7b4311221427848070ff44d990da39b0b274c1683f
 As carried by:
   tools/rustwx/vendor/crates-io/typenum/LICENSE-MIT
 ------------------------------------------------------------------------------
@@ -60095,7 +60443,7 @@ OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 SOFTWARE.
 
 ------------------------------------------------------------------------------
-[ZARR-163] sha256 f7db81051789b729fea528a63ec4c938fdcb93d9d61d97dc8cc2e9df6d47f2a1
+[ZARR-164] sha256 f7db81051789b729fea528a63ec4c938fdcb93d9d61d97dc8cc2e9df6d47f2a1
 As carried by:
   tools/rustwx/vendor/crates-io/unicode-ident/LICENSE-UNICODE
 ------------------------------------------------------------------------------
@@ -60140,7 +60488,7 @@ dealings in these Data Files or Software without prior written
 authorization of the copyright holder.
 
 ------------------------------------------------------------------------------
-[ZARR-164] sha256 23860c2a7b5d96b21569afedf033469bab9fe14a1b24a35068b8641c578ce24d
+[ZARR-165] sha256 23860c2a7b5d96b21569afedf033469bab9fe14a1b24a35068b8641c578ce24d
 As carried by:
   tools/rustwx/vendor/crates-io/unicode-segmentation-1.13.3/COPYRIGHT
   tools/rustwx/vendor/crates-io/unicode-xid-0.2.6/COPYRIGHT
@@ -60154,7 +60502,7 @@ notice may not be copied, modified, or distributed except
 according to those terms.
 
 ------------------------------------------------------------------------------
-[ZARR-165] sha256 7b63ecd5f1902af1b63729947373683c32745c16a10e8e6292e2e2dcd7e90ae0
+[ZARR-166] sha256 7b63ecd5f1902af1b63729947373683c32745c16a10e8e6292e2e2dcd7e90ae0
 As carried by:
   tools/rustwx/vendor/crates-io/unicode-segmentation-1.13.3/LICENSE-MIT
   tools/rustwx/vendor/crates-io/unicode-xid-0.2.6/LICENSE-MIT
@@ -60186,7 +60534,7 @@ IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER
 DEALINGS IN THE SOFTWARE.
 
 ------------------------------------------------------------------------------
-[ZARR-166] sha256 7abd9b6960dcf7d4d0a48606a5b71bfe37d472db68d70637f3a58a56785f1621
+[ZARR-167] sha256 7abd9b6960dcf7d4d0a48606a5b71bfe37d472db68d70637f3a58a56785f1621
 As carried by:
   tools/rustwx/vendor/crates-io/untrusted/LICENSE.txt
 ------------------------------------------------------------------------------
@@ -60205,7 +60553,7 @@ As carried by:
 // OR IN CONNECTION WITH THE USE OR PERFORMANCE OF THIS SOFTWARE.
 
 ------------------------------------------------------------------------------
-[ZARR-167] sha256 c30152c94a6d75e021adbc52b3a52470366a46edb917e17deae3259251af244c
+[ZARR-168] sha256 c30152c94a6d75e021adbc52b3a52470366a46edb917e17deae3259251af244c
 As carried by:
   tools/rustwx/vendor/crates-io/utf8_iter-1.0.4/COPYRIGHT
 ------------------------------------------------------------------------------
@@ -60253,7 +60601,7 @@ licensed under the Apache License, Version 2.0 <LICENSE-APACHE> or
 <LICENSE-MIT> or <http://opensource.org/licenses/MIT>, at your option.
 
 ------------------------------------------------------------------------------
-[ZARR-168] sha256 436bc5a105d8e57dcd8778730f3754f7bf39c14d2f530e4cde4bd2d17a83ec3d
+[ZARR-169] sha256 436bc5a105d8e57dcd8778730f3754f7bf39c14d2f530e4cde4bd2d17a83ec3d
 As carried by:
   tools/rustwx/vendor/crates-io/uuid-1.26.0/LICENSE-MIT
 ------------------------------------------------------------------------------
@@ -60285,7 +60633,7 @@ IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER
 DEALINGS IN THE SOFTWARE.
 
 ------------------------------------------------------------------------------
-[ZARR-169] sha256 60c93a31f490375aadf64098b75f10715010379541021e00261045d7800611d3
+[ZARR-170] sha256 60c93a31f490375aadf64098b75f10715010379541021e00261045d7800611d3
 As carried by:
   tools/rustwx/vendor/crates-io/vcpkg-0.2.15/LICENSE-APACHE
 ------------------------------------------------------------------------------
@@ -60492,7 +60840,7 @@ See the License for the specific language governing permissions and
 limitations under the License.
 
 ------------------------------------------------------------------------------
-[ZARR-170] sha256 016d20f335060a70e79d9fcf8dfaa6201114d65d592211f4bdfb8ae9ca2bc1dc
+[ZARR-171] sha256 016d20f335060a70e79d9fcf8dfaa6201114d65d592211f4bdfb8ae9ca2bc1dc
 As carried by:
   tools/rustwx/vendor/crates-io/vcpkg-0.2.15/LICENSE-MIT
 ------------------------------------------------------------------------------
@@ -60523,7 +60871,7 @@ IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER
 DEALINGS IN THE SOFTWARE.
 
 ------------------------------------------------------------------------------
-[ZARR-171] sha256 b7e650f3fce5c53249d1cdc608b54df156a97edd636cf9d23498d0cfe7aec63e
+[ZARR-172] sha256 b7e650f3fce5c53249d1cdc608b54df156a97edd636cf9d23498d0cfe7aec63e
 As carried by:
   tools/rustwx/vendor/crates-io/version_check/LICENSE-MIT
 ------------------------------------------------------------------------------
@@ -60548,7 +60896,7 @@ IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM, OUT OF OR IN
 CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
 
 ------------------------------------------------------------------------------
-[ZARR-172] sha256 a65f5d0a945d267751344c95665945b90c030ea107faf5c85d518929886187da
+[ZARR-173] sha256 a65f5d0a945d267751344c95665945b90c030ea107faf5c85d518929886187da
 As carried by:
   tools/rustwx/vendor/crates-io/want-0.3.1/LICENSE
 ------------------------------------------------------------------------------
@@ -60573,7 +60921,7 @@ OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN
 THE SOFTWARE.
 
 ------------------------------------------------------------------------------
-[ZARR-173] sha256 b40930bbcf80744c86c46a12bc9da056641d722716c378f5659b9e555ef833e1
+[ZARR-174] sha256 b40930bbcf80744c86c46a12bc9da056641d722716c378f5659b9e555ef833e1
 As carried by:
   tools/rustwx/vendor/crates-io/winapi-0.3.9/LICENSE-APACHE
 ------------------------------------------------------------------------------
@@ -60780,7 +61128,7 @@ As carried by:
    limitations under the License.
 
 ------------------------------------------------------------------------------
-[ZARR-174] sha256 ce7bc3499fee93d5022ef430d5e4201e79a6d9154f3974e42f41349f0569e09b
+[ZARR-175] sha256 ce7bc3499fee93d5022ef430d5e4201e79a6d9154f3974e42f41349f0569e09b
 As carried by:
   tools/rustwx/vendor/crates-io/winapi-0.3.9/LICENSE-MIT
 ------------------------------------------------------------------------------
@@ -60805,7 +61153,7 @@ OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 SOFTWARE.
 
 ------------------------------------------------------------------------------
-[ZARR-175] sha256 c16f8dcf1a368b83be78d826ea23de4079fe1b4469a0ab9ee20563f37ff3d44b
+[ZARR-176] sha256 c16f8dcf1a368b83be78d826ea23de4079fe1b4469a0ab9ee20563f37ff3d44b
 As carried by:
   tools/rustwx/vendor/crates-io/windows-link/license-apache-2.0
   tools/rustwx/vendor/crates-io/windows-registry-0.6.1/license-apache-2.0
@@ -61016,7 +61364,7 @@ As carried by:
    limitations under the License.
 
 ------------------------------------------------------------------------------
-[ZARR-176] sha256 c2cfccb812fe482101a8f04597dfc5a9991a6b2748266c47ac91b6a5aae15383
+[ZARR-177] sha256 c2cfccb812fe482101a8f04597dfc5a9991a6b2748266c47ac91b6a5aae15383
 As carried by:
   tools/rustwx/vendor/crates-io/windows-link/license-mit
   tools/rustwx/vendor/crates-io/windows-registry-0.6.1/license-mit
@@ -61047,7 +61395,7 @@ As carried by:
     SOFTWARE
 
 ------------------------------------------------------------------------------
-[ZARR-177] sha256 9d185ac6703c4b0453974c0d85e9eee43e6941009296bb1f5eb0b54e2329e9f3
+[ZARR-178] sha256 9d185ac6703c4b0453974c0d85e9eee43e6941009296bb1f5eb0b54e2329e9f3
 As carried by:
   tools/rustwx/vendor/crates-io/zerocopy-0.8.56/LICENSE-APACHE
   tools/rustwx/vendor/crates-io/zerocopy-derive-0.8.56/LICENSE-APACHE
@@ -61255,7 +61603,7 @@ As carried by:
    limitations under the License.
 
 ------------------------------------------------------------------------------
-[ZARR-178] sha256 83c1763356e822adde0a2cae748d938a73fdc263849ccff6b27776dff213bd32
+[ZARR-179] sha256 83c1763356e822adde0a2cae748d938a73fdc263849ccff6b27776dff213bd32
 As carried by:
   tools/rustwx/vendor/crates-io/zerocopy-0.8.56/LICENSE-BSD
   tools/rustwx/vendor/crates-io/zerocopy-derive-0.8.56/LICENSE-BSD
@@ -61286,7 +61634,7 @@ THEORY OF LIABILITY, WHETHER IN CONTRACT, STRICT LIABILITY, OR TORT
 OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
 
 ------------------------------------------------------------------------------
-[ZARR-179] sha256 1a2f5c12ddc934d58956aa5dbdd3255fe55fd957633ab7d0d39e4f0daa73f7df
+[ZARR-180] sha256 1a2f5c12ddc934d58956aa5dbdd3255fe55fd957633ab7d0d39e4f0daa73f7df
 As carried by:
   tools/rustwx/vendor/crates-io/zerocopy-0.8.56/LICENSE-MIT
   tools/rustwx/vendor/crates-io/zerocopy-derive-0.8.56/LICENSE-MIT
@@ -61318,7 +61666,7 @@ IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER
 DEALINGS IN THE SOFTWARE.
 
 ------------------------------------------------------------------------------
-[ZARR-180] sha256 8c7516d4b27b1e495be5e38b612298b63de48d05f49cdac94f70f3cd70f8864b
+[ZARR-181] sha256 8c7516d4b27b1e495be5e38b612298b63de48d05f49cdac94f70f3cd70f8864b
 As carried by:
   tools/rustwx/vendor/crates-io/zeroize/LICENSE-MIT
 ------------------------------------------------------------------------------
@@ -61349,7 +61697,7 @@ IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER
 DEALINGS IN THE SOFTWARE.
 
 ------------------------------------------------------------------------------
-[ZARR-181] sha256 e72111c52b7d96ebe25348dee19f0744f444d3c95ae6b1ecb6ccaecc5bce05ba
+[ZARR-182] sha256 e72111c52b7d96ebe25348dee19f0744f444d3c95ae6b1ecb6ccaecc5bce05ba
 As carried by:
   tools/rustwx/vendor/crates-io/zlib-rs-0.6.7/LICENSE
 ------------------------------------------------------------------------------
@@ -61374,7 +61722,7 @@ freely, subject to the following restrictions:
 3. This notice may not be removed or altered from any source distribution.
 
 ------------------------------------------------------------------------------
-[ZARR-182] sha256 129e8edef29e9abcd2ebabe252f4ef1b1289cdca356bf0040284a2fbccfb96c8
+[ZARR-183] sha256 129e8edef29e9abcd2ebabe252f4ef1b1289cdca356bf0040284a2fbccfb96c8
 As carried by:
   tools/rustwx/vendor/crates-io/zstd/LICENSE
 ------------------------------------------------------------------------------
@@ -61388,7 +61736,7 @@ The above copyright notice and this permission notice shall be included in all c
 THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY, FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM, OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
 
 ------------------------------------------------------------------------------
-[ZARR-183] sha256 ce4868c8e4ebe47a7d4b3c93dbf6b802033e5ae2fa7638098173f80836daac60
+[ZARR-184] sha256 ce4868c8e4ebe47a7d4b3c93dbf6b802033e5ae2fa7638098173f80836daac60
 As carried by:
   tools/rustwx/vendor/crates-io/zstd-safe-7.3.0/LICENSE
   tools/rustwx/vendor/crates-io/zstd-sys-2.1.0+zstd.1.5.7/LICENSE
@@ -61423,7 +61771,7 @@ OR TORT (INCLUDING NEGLIGENCE OR OTHERWISE) ARISING IN ANY WAY OUT OF THE USE
 OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
 
 ------------------------------------------------------------------------------
-[ZARR-184] sha256 bf7017a73a95ea63bf3716b13ec2bcd79c92942356e3408c6fb66332bad6d977
+[ZARR-185] sha256 bf7017a73a95ea63bf3716b13ec2bcd79c92942356e3408c6fb66332bad6d977
 As carried by:
   tools/rustwx/vendor/crates-io/zstd-sys-2.1.0+zstd.1.5.7/LICENSE.BSD-3-Clause
 ------------------------------------------------------------------------------
@@ -61461,7 +61809,7 @@ ANY THEORY OF LIABILITY, WHETHER IN CONTRACT, STRICT LIABILITY, OR TORT
 SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
 
 ------------------------------------------------------------------------------
-[ZARR-185] sha256 f9c375a1be4a41f7b70301dd83c91cb89e41567478859b77eef375a52d782505
+[ZARR-186] sha256 f9c375a1be4a41f7b70301dd83c91cb89e41567478859b77eef375a52d782505
 As carried by:
   tools/rustwx/vendor/crates-io/zstd-sys-2.1.0+zstd.1.5.7/zstd/COPYING
 ------------------------------------------------------------------------------
@@ -61806,7 +62154,7 @@ library.  If this is what you want to do, use the GNU Lesser General
 Public License instead of this License.
 
 ------------------------------------------------------------------------------
-[ZARR-186] sha256 7055266497633c9025b777c78eb7235af13922117480ed5c674677adc381c9d8
+[ZARR-187] sha256 7055266497633c9025b777c78eb7235af13922117480ed5c674677adc381c9d8
 As carried by:
   tools/rustwx/vendor/crates-io/zstd-sys-2.1.0+zstd.1.5.7/zstd/LICENSE
 ------------------------------------------------------------------------------

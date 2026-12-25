@@ -107,14 +107,22 @@ def test_loaders_pass_handles_through_the_slot():
 
 
 def test_nothing_outside_gpuwm_ad_imports_it():
-    """The forecast path never loads gpuwm.ad; only the CLI names it, lazily."""
+    """The forecast path never loads gpuwm.ad; only the CLI names it, lazily.
+
+    An import inside one of the CLI's functions runs when that word is typed, so it counts as lazy; one at the top of
+    any module, or in a module the forecast loads, does not.
+    """
     imports, lazy = [], []
     for path in (ROOT / "gpuwm").rglob("*.py"):
         rel = path.relative_to(ROOT).as_posix()
         if rel.startswith("gpuwm/ad/"):
             continue
         tree = ast.parse(path.read_text(encoding="utf-8", errors="replace"))
+        inside = {id(n) for f in ast.walk(tree) if isinstance(f, (ast.FunctionDef, ast.AsyncFunctionDef))
+                  for n in ast.walk(f)} if rel == "gpuwm/cli.py" else set()
         for node in ast.walk(tree):
+            if id(node) in inside and isinstance(node, (ast.Import, ast.ImportFrom)):
+                continue
             if isinstance(node, ast.ImportFrom) and node.module and (
                     node.module == "gpuwm.ad" or node.module.startswith("gpuwm.ad.")
                     or (node.module == "gpuwm" and any(a.name == "ad" for a in node.names))):

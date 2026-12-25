@@ -108,10 +108,13 @@ def include_tree_dependencies(options, snapshots, *, exclude_python_bytecode=Tru
         if isinstance(previous, ValueError):
             raise ValueError(str(previous)) from None
         if key not in snapshots:
-            paths = sorted(p for p in root.rglob("*") if p.is_file()
-                           and not (exclude_python_bytecode and
-                                    ("__pycache__" in p.relative_to(root).parts
-                                     or p.suffix in (".pyc", ".pyo"))))
+            # By the spelling of the path's parts, as Linux orders them: a Windows path sorts without regard to case, and
+            # the same headers then gave another tree digest than the packs carry.
+            paths = sorted((p for p in root.rglob("*") if p.is_file()
+                            and not (exclude_python_bytecode and
+                                     ("__pycache__" in p.relative_to(root).parts
+                                      or p.suffix in (".pyc", ".pyo")))),
+                           key=lambda p: p.relative_to(root).parts)
             def read(path):
                 data = path.read_bytes()
                 escapes = _escaping_includes(path, data, resolved_roots)

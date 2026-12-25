@@ -180,7 +180,11 @@ pub fn scorecard(receipt: &VerificationReceipt, path: &Path) -> Result<(), Strin
         for row in &receipt.grid_errors {
             let title = RADAR_QUANTITIES.iter().find(|(q,_,_,_)|*q==row.quantity)
                 .map(|(_,t,_,_)|*t).unwrap_or(&row.quantity);
-            text(&mut image, &format!("{title} ({})", row.units), 28, y, ink);
+            let units = match row.floor {
+                Some(f) => format!("{}, below {f:.0} as {f:.0}", row.units),
+                None => row.units.clone(),
+            };
+            text(&mut image, &format!("{title} ({units})"), 28, y, ink);
             for (i,a) in row.arms.iter().enumerate() {
                 let line = if a.count > 0 {
                     let n=a.count as f64;
@@ -253,6 +257,9 @@ pub fn map_sheets(
     let Some(grid) = arms.first().and_then(|a| a.grid.as_ref()) else {
         return Ok(Vec::new());
     };
+    // Units by place, as the forecast's own maps of this grid are drawn.
+    let _units = rustwx_products::plot_design::enter_unit_system(
+        rustwx_products::plot_design::UnitSystem::for_points(&grid.lat, &grid.lon));
     let day = &request.valid_time[..10];
     let stamp = request.valid_time.replace(['-', ':', 'T', 'Z'], "");
     let domain = crate::panel::safe_component(&request.domain, "native_grid");
@@ -269,6 +276,9 @@ pub fn map_sheets(
         {
             continue;
         }
+        rustwx_products::plot_design::name_unit_pair(
+            &format!("verify_{}", crate::panel::safe_component(title, "field")),
+            rustwx_products::plot_design::unit_pair_drawn(|| style(quantity).ok().map(|style| style.display_units)));
         let style = style(quantity)?;
         let folder = root
             .join(&domain)
@@ -416,7 +426,7 @@ pub fn map_sheets(
                     .ok_or("precipitation reference has no legend position")?,
             );
             let rgba = |color: rustwx_render::Rgba| [color.r, color.g, color.b, color.a];
-            let metadata = serde_json::json!({"schema":"gpuwm.verify-visuals.units.v1","quantity":quantity,"canonical_units":"mm","display_units":style.display_units,"conversion":"mm / 25.4","palette_levels":cmap.legend_levels_for_display(),"reference":{"canonical_value":25.4,"display_value":physical_reference,"map_rgba":rgba(map_color),"legend_rgba":rgba(legend_color)},"panels":unit_rows,"image_sha256":image_artifact.sha256});
+            let metadata = serde_json::json!({"schema":"gpuwm.verify-visuals.units.v1","quantity":quantity,"canonical_units":"mm","display_units":style.display_units,"conversion":if style.display_units == "in" { "mm / 25.4" } else { "none" },"palette_levels":cmap.legend_levels_for_display(),"reference":{"canonical_value":25.4,"display_value":physical_reference,"map_rgba":rgba(map_color),"legend_rgba":rgba(legend_color)},"panels":unit_rows,"image_sha256":image_artifact.sha256});
             let metadata_path = folder.join(format!("verification_{stamp}.units.json"));
             std::fs::write(
                 &metadata_path,

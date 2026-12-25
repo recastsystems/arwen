@@ -5,7 +5,9 @@ Since 2.9.12 the native-WRF captures under ``gpuwm/data/<scheme>/oracle``
 ship in this distribution instead of the ``gpuwm`` wheel.  The reason is
 the 100,000,000-byte per-file limit: the 2.9.12 ``gpuwm`` manylinux wheel
 measured 109,246,370 bytes with them and ``gpuwm-data`` had 1.37 MB of room,
-so they moved to the one required companion with space for them.
+so they moved to the one required companion with space for them.  Since
+3.0.20 the nine largest trees ship in the ``gpuwm`` wheel again, and this
+one carries the rest.
 ``gpuwm.data_assets.verify_oracle_path`` reads them from here on an install.
 
 The repository keeps ONE copy, in ``gpuwm/data``, where the oracle builders

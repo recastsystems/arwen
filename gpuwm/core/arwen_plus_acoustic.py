@@ -26,8 +26,8 @@ _CACHE_LOCK = threading.Lock()
 _MOD_CACHE: dict = {}
 
 
-def enabled() -> bool:
-    return arwen_plus.on(ACOUSTIC)
+def enabled(cfg=None) -> bool:
+    return arwen_plus.on(ACOUSTIC, cfg)
 
 
 def float_math() -> bool:

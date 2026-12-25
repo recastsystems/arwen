@@ -1,6 +1,7 @@
 # Promote a complete prepared packet without rebuilding its bytes.
 # gpuwm, gpuwm-data and gpuwm-kernels use the publish.yml / pypi Trusted Publisher
-# binding; gpuwm-kernels-startup uses publish.yml / pypi-startup (job publish_startup).
+# binding; gpuwm-kernels-startup uses publish.yml / pypi-startup (job publish_startup)
+# and gpuwm-native publish.yml / pypi-native (job publish_native).
 # See docs/dev/prepared-publication.md for preparation and retry procedure.
 name: publish
 
@@ -213,7 +214,7 @@ jobs:
         env:
           CONTROLLER_SHA256: ${{ needs.controller.outputs.controller_sha256 }}
         run: echo "$CONTROLLER_SHA256  tools/promote_prepared_release.py" | sha256sum --check --strict
-      - name: prove all six distributions and exact native bundles
+      - name: prove every distribution and the exact native bundles
         run: |
           [ "$PUBLICATION_COMMIT" = "$GITHUB_SHA" ]
           python -m pip install 'twine>=7,<8' 'setuptools>=77' packaging
@@ -337,7 +338,7 @@ jobs:
   # PyPI refuses two identical pending trusted publishers (same repository,
   # workflow and environment): its publisher is bound to environment pypi-startup,
   # gpuwm-kernels' to pypi. It runs before publish, so every companion is indexed
-  # before the engine wheels that depend on it.
+  # before the engine wheel that depends on it.
   publish_startup:
     if: github.event_name != 'pull_request'
     needs: [test, release_authority, prepare, assets]
@@ -378,7 +379,7 @@ jobs:
   # OIDC alone: gpuwm-data and gpuwm-kernels have no dependency on
   # gpuwm-kernels-startup, so they publish in parallel with publish_startup
   # (separate environments: pypi vs pypi-startup) and both finish before publish
-  # uploads the first engine wheel.
+  # uploads the engine wheel.
   publish_companions:
     if: github.event_name != 'pull_request'
     needs: [test, release_authority, prepare, assets]
@@ -426,12 +427,63 @@ jobs:
       - name: prove both kernel companion index entries
         run: python controller/promote_prepared_release.py wait-index --proof "$RUNNER_TEMP/release-proof" --project gpuwm-kernels --out "$RUNNER_TEMP/KERNELS-INDEX.json"
 
+  # OIDC alone, in a job of its own for publish_startup's reason: gpuwm-native's
+  # publisher is bound to environment pypi-native. The wheels that hold the
+  # programs go first and the one for every other system last, so no Linux or
+  # Windows install in between can take the wheel without programs.
+  publish_native:
+    if: github.event_name != 'pull_request'
+    needs: [test, release_authority, prepare, assets]
+    runs-on: ubuntu-24.04
+    permissions:
+      id-token: write
+    environment: pypi-native
+    env:
+      PUBLICATION_COMMIT: ${{ needs.release_authority.outputs.commit }}
+      PUBLICATION_MANIFEST_SHA256: ${{ needs.release_authority.outputs.manifest_sha256 }}
+    steps:
+      - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5
+        with:
+          python-version: '3.11'
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+        with:
+          name: publication-controller
+          path: controller
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+        with:
+          name: release-proof
+          path: ${{ runner.temp }}/release-proof
+      - name: verify the tested controller
+        env:
+          CONTROLLER_SHA256: ${{ needs.test.outputs.controller_sha256 }}
+        run: echo "$CONTROLLER_SHA256  controller/promote_prepared_release.py" | sha256sum --check --strict
+      - id: native
+        name: reconcile and stage only missing platform wheels
+        run: python controller/promote_prepared_release.py stage-missing --proof "$RUNNER_TEMP/release-proof" --dists "$RUNNER_TEMP/release-proof/dists" --project gpuwm-native --phase native --out upload-native
+      - name: upload the Linux and Windows wheels
+        if: steps.native.outputs.upload_required == 'true'
+        uses: pypa/gh-action-pypi-publish@dc37677b2e1c63e2034f94d8a5b11f265b73ba33
+        with:
+          packages-dir: upload-native/
+      - name: prove both platform index entries
+        run: python controller/promote_prepared_release.py wait-index --proof "$RUNNER_TEMP/release-proof" --project gpuwm-native --phase native --out "$RUNNER_TEMP/NATIVE-INDEX.json"
+      - id: pure
+        name: reconcile and stage the wheel for every other system
+        run: python controller/promote_prepared_release.py stage-missing --proof "$RUNNER_TEMP/release-proof" --dists "$RUNNER_TEMP/release-proof/dists" --project gpuwm-native --phase pure --out upload-pure
+      - name: upload the wheel for every other system
+        if: steps.pure.outputs.upload_required == 'true'
+        uses: pypa/gh-action-pypi-publish@dc37677b2e1c63e2034f94d8a5b11f265b73ba33
+        with:
+          packages-dir: upload-pure/
+      - name: prove the complete gpuwm-native index
+        run: python controller/promote_prepared_release.py wait-index --proof "$RUNNER_TEMP/release-proof" --project gpuwm-native --out "$RUNNER_TEMP/NATIVE-PACKAGE-INDEX.json"
+
   # OIDC alone: no checkout, GitHub credential, build or asset mutation here.
-  # Runs only after all three companions (publish_startup and publish_companions)
-  # are indexed on PyPI.
+  # Runs only after every package the engine pins (publish_startup,
+  # publish_companions and publish_native) is indexed on PyPI.
   publish:
     if: github.event_name != 'pull_request'
-    needs: [test, release_authority, prepare, assets, publish_startup, publish_companions]
+    needs: [test, release_authority, prepare, assets, publish_startup, publish_companions, publish_native]
     runs-on: ubuntu-24.04
     permissions:
       id-token: write
@@ -455,30 +507,20 @@ jobs:
         env:
           CONTROLLER_SHA256: ${{ needs.test.outputs.controller_sha256 }}
         run: echo "$CONTROLLER_SHA256  controller/promote_prepared_release.py" | sha256sum --check --strict
-      - id: native
-        name: reconcile and stage only missing platform engine wheels
-        run: python controller/promote_prepared_release.py stage-missing --proof "$RUNNER_TEMP/release-proof" --dists "$RUNNER_TEMP/release-proof/dists" --project gpuwm --phase native --out upload-native
-      - name: upload platform engine wheels
-        if: steps.native.outputs.upload_required == 'true'
+      - id: engine
+        name: reconcile and stage the engine wheel if it is missing
+        run: python controller/promote_prepared_release.py stage-missing --proof "$RUNNER_TEMP/release-proof" --dists "$RUNNER_TEMP/release-proof/dists" --project gpuwm --out upload-engine
+      - name: upload the engine wheel
+        if: steps.engine.outputs.upload_required == 'true'
         uses: pypa/gh-action-pypi-publish@dc37677b2e1c63e2034f94d8a5b11f265b73ba33
         with:
-          packages-dir: upload-native/
-      - name: prove both native engine index entries
-        run: python controller/promote_prepared_release.py wait-index --proof "$RUNNER_TEMP/release-proof" --project gpuwm --phase native --out "$RUNNER_TEMP/NATIVE-INDEX.json"
-      - id: pure
-        name: reconcile and stage only missing universal engine files
-        run: python controller/promote_prepared_release.py stage-missing --proof "$RUNNER_TEMP/release-proof" --dists "$RUNNER_TEMP/release-proof/dists" --project gpuwm --phase pure --out upload-pure
-      - name: upload universal wheel and engine source
-        if: steps.pure.outputs.upload_required == 'true'
-        uses: pypa/gh-action-pypi-publish@dc37677b2e1c63e2034f94d8a5b11f265b73ba33
-        with:
-          packages-dir: upload-pure/
-      - name: prove the complete four-file engine index
+          packages-dir: upload-engine/
+      - name: prove the engine index
         run: python controller/promote_prepared_release.py wait-index --proof "$RUNNER_TEMP/release-proof" --project gpuwm --out "$RUNNER_TEMP/ENGINE-INDEX.json"
 
   release:
     if: github.event_name != 'pull_request'
-    needs: [test, release_authority, publish_startup, publish_companions, publish]
+    needs: [test, release_authority, publish_startup, publish_companions, publish_native, publish]
     runs-on: ubuntu-24.04
     permissions:
       contents: read
@@ -501,7 +543,7 @@ jobs:
         env:
           CONTROLLER_SHA256: ${{ needs.test.outputs.controller_sha256 }}
         run: echo "$CONTROLLER_SHA256  controller/promote_prepared_release.py" | sha256sum --check --strict
-      - name: record exact public release and both complete indexes
+      - name: record exact public release and every complete index
         env:
           GH_TOKEN: ${{ github.token }}
         run: python controller/promote_prepared_release.py finish --proof "$RUNNER_TEMP/release-proof" --out "$RUNNER_TEMP/PUBLICATION-RESULT.json"

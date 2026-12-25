@@ -253,7 +253,7 @@ function bestPanel(ev, best, words, cites, onrow) {
   function paint() {
     const row = chosen !== null ? cards.find((c) => c.card_gb === chosen) : pick.row;
     const own = sys && sys.card_gb;
-    // the card itself, which is not always a layout size: a 10 GB card runs the 8 GB layout
+    // the card's own size, which is not always a layout size: a 10 GB card runs the 8 GB layout
     const ownGb = sys && sys.memory_gib ? Math.round(sys.memory_gib) : own;
     const seg = h("span", { class: "seg", role: "group", "aria-label": wb.cards }, cards.map((c) => {
       const on = row && c.card_gb === row.card_gb;

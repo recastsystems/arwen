@@ -75,7 +75,7 @@ jobs:
         with:
           python-version: "3.11"
       - name: install matching editable packages from this checkout
-        run: python -m pip install -e ./gpuwm-data -e ./gpuwm-kernels -e ./gpuwm-kernels-startup -e ".[dev]"
+        run: python -m pip install -e ./gpuwm-data -e ./gpuwm-kernels -e ./gpuwm-kernels-startup -e ./gpuwm-native -e ".[dev]"
       - name: import every module the wheel ships
         run: python -m tools.import_sweep
         env:
@@ -86,6 +86,10 @@ jobs:
       fail-fast: false
       matrix:
         os: [ubuntu-24.04, windows-2025]
+        # Three disjoint shards of the selection on each system (tools/battery/run_stage1.py --shard, dealt by the
+        # recorded seconds in tools/battery/stage1_file_seconds.json): every public ci run from 3.0.12 to 3.0.19
+        # cancelled the single ubuntu job at its 300-minute limit before the selection ended.
+        shard: ["1/3", "2/3", "3/3"]
         include:
           # Four on both legs: the hosted runners have 4 vCPU. The ubuntu leg ran two until 3.0.14; with two it was
           # cancelled at its 300-minute limit at [ 96%] in public ci 48102746724. The memory-heavy files run alone
@@ -107,6 +111,8 @@ jobs:
     # 3.0.13 (public ci 48102746724) hit it on ubuntu at [ 96%], and windows took 262 min. Since 3.0.14 the long
     # files run test by test (tools/battery/stage1_by_test_files.txt) and ubuntu runs four workers, which is meant
     # to bring both legs under 200 min; the bound stays at 300 so a slow runner day is not a red.
+    # It did not: every run from 3.0.12 to 3.0.19 (public ci 50659329589: native build 38 min, by-test pass 84,
+    # by-file pass past 168 at [ 99%]) cancelled the ubuntu leg at 300, so the legs run as three shards each.
     timeout-minutes: 300
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
@@ -118,7 +124,7 @@ jobs:
         with:
           python-version: "3.11"
       - name: install matching editable packages from this checkout
-        run: python -m pip install -e ./gpuwm-data -e ./gpuwm-kernels -e ./gpuwm-kernels-startup -e ".[dev]" numpy==${{ matrix.numpy }}
+        run: python -m pip install -e ./gpuwm-data -e ./gpuwm-kernels -e ./gpuwm-kernels-startup -e ./gpuwm-native -e ".[dev]" numpy==${{ matrix.numpy }}
       - uses: ./.github/actions/build-native
         if: matrix.platform == 'linux'
       # Every staged table and static asset is pin-checked by rw_fetch (its
@@ -155,7 +161,7 @@ jobs:
       - name: the CPU-runnable estate
         run: |
           python tools/battery/run_stage1.py --manifest tools/battery/stage1_files.txt \
-            --native-manifest tools/battery/stage1_native_files.txt --platform ${{ matrix.platform }} --minimum 389 -- \
+            --native-manifest tools/battery/stage1_native_files.txt --platform ${{ matrix.platform }} --minimum 389 --shard ${{ matrix.shard }} -- \
             -q -p no:cacheprovider -n ${{ matrix.workers }} --dist loadfile \
             -m "not gpu and not slow and not network and not static_platform_qualification" \
             --junitxml="$RUNNER_TEMP/stage1.xml" --basetemp="$RUNNER_TEMP/b"
@@ -185,7 +191,7 @@ jobs:
       # The float32 build profile is measured by the MYNN oracle fingerprint;
       # dependency upgrades require another measured row, not wider ULP limits.
       - name: install matching editable packages from this checkout
-        run: python -m pip install -e ./gpuwm-data -e ./gpuwm-kernels -e ./gpuwm-kernels-startup -e ".[dev]" numpy==${{ matrix.numpy }}
+        run: python -m pip install -e ./gpuwm-data -e ./gpuwm-kernels -e ./gpuwm-kernels-startup -e ./gpuwm-native -e ".[dev]" numpy==${{ matrix.numpy }}
       - uses: ./.github/actions/build-native
       - name: stage the declared external Thompson tables
         run: python -m gpuwm.cli fetch-tables
@@ -220,7 +226,7 @@ jobs:
           python-version: "3.11"
       # TUI Cargo tests invoke the real CLI using this same interpreter.
       - name: install matching editable packages from this checkout
-        run: python -m pip install -e ./gpuwm-data -e ./gpuwm-kernels -e ./gpuwm-kernels-startup -e ".[dev]"
+        run: python -m pip install -e ./gpuwm-data -e ./gpuwm-kernels -e ./gpuwm-kernels-startup -e ./gpuwm-native -e ".[dev]"
       - name: use the release Rust toolchain
         run: |
           rustup toolchain install 1.94.0 --profile minimal
@@ -256,6 +262,27 @@ jobs:
         env:
           CARGO_TARGET_DIR: ${{ runner.temp }}/gpuwm-dealias-tests
 
+  # NVRTC compiles without a card. THE BREAKAGE THIS PREVENTS: a kernel whose binary32 form is wrong runs in binary64
+  # on a default forecast, or stops it at a module that does not load, and no other hosted job compiles a kernel.
+  # The two version bounds are pyproject.toml's gpu-cu13 extra.
+  binary32:
+    name: Every kernel in binary32
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5
+        with:
+          python-version: "3.11"
+      - name: install the packages from this checkout with CuPy and NVRTC
+        run: python -m pip install -e ./gpuwm-data -e ./gpuwm-kernels -e ./gpuwm-kernels-startup -e ./gpuwm-native -e ".[dev,gpu-cu13]"
+      - name: compile every kernel's binary32 form
+        run: python -m tools.binary32_check --workers 4
+        env:
+          GPUWM_NO_LOCAL_GPU: "1"
+
   static_qualification:
     name: Static qualification (${{ matrix.os == 'ubuntu-24.04' && 'Linux UNQUALIFIED' || 'Windows exact comparisons' }})
     strategy:
@@ -272,7 +299,7 @@ jobs:
         with:
           python-version: "3.11"
       - name: install the declared Python reference profile
-        run: python -m pip install -e ./gpuwm-data -e ./gpuwm-kernels -e ./gpuwm-kernels-startup -e ".[dev]" numpy==2.2.6
+        run: python -m pip install -e ./gpuwm-data -e ./gpuwm-kernels -e ./gpuwm-kernels-startup -e ./gpuwm-native -e ".[dev]" numpy==2.2.6
       - name: use the release Rust toolchain
         run: |
           rustup toolchain install 1.94.0 --profile minimal
@@ -308,7 +335,7 @@ jobs:
         run: |
           environment="$RUNNER_TEMP/gpuwm-ci-$GITHUB_RUN_ID-$GITHUB_RUN_ATTEMPT"
           python -m venv --system-site-packages "$environment"
-          "$environment/bin/python" -m pip install -e ./gpuwm-data -e ./gpuwm-kernels -e ./gpuwm-kernels-startup -e ".[dev]"
+          "$environment/bin/python" -m pip install -e ./gpuwm-data -e ./gpuwm-kernels -e ./gpuwm-kernels-startup -e ./gpuwm-native -e ".[dev]"
           echo "$environment/bin" >> "$GITHUB_PATH"
       - uses: ./.github/actions/build-native
       - name: the device is present before anything claims to have used it
@@ -380,7 +407,7 @@ jobs:
           python -m pip install build pyyaml
           python -m build --outdir companion-dist gpuwm-data
           python -m pip install companion-dist/*.whl
-          python -m pip install -e ".[dev]"
+          python -m pip install -e ./gpuwm-kernels -e ./gpuwm-kernels-startup -e ./gpuwm-native -e ".[dev]"
       # Table staging invokes rw_fetch even for local synthetic bytes.
       # Build it from this checkout with ci.yml's pinned toolchain and flags.
       # The remaining selected tests use fixtures or explicit optional-native

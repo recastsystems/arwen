@@ -151,10 +151,16 @@ def describe():
         },
     }
     for model, distribution, module, commit, entrypoint, requirements in (
-        ("hex", "gpuwm-hex", "hexcore.simulated_radar",
-         "edd87c72eae24187bf860f1d763874b0873bd9c8",
-         "gpuwm-hex forecast ... --simulated-radar radar.toml --radar-window WINDOW",
-         ["companion forecast door forwards both radar arguments",
+        # gpuwm-hex has no radar option on its forecast door and no
+        # hexcore.simulated_radar module (wave2/hex, 21 Dec 2026); the commit
+        # this row used to name is in no hex history.  What it has is a radar
+        # column stream: GPUWM_HEX_RADAR_MINUTES=5|10 makes the forecast write
+        # the columns rw_mpas_convert field_set=full reads between histories
+        # (hexcore/forecast_start.py radar_streams), for a radar consumer.
+        ("hex", "gpuwm-hex", "hexcore.simulated_radar", None,
+         "none: gpuwm-hex forecast takes no radar option; GPUWM_HEX_RADAR_MINUTES=5 or 10 "
+         "writes radar column frames between histories for a radar consumer",
+         ["a gpuwm-hex forecast option that forwards a radar request (gpuwm-hex has none)",
           "rw_mpas_convert field_set=full with the run mesh and initial vertical coordinate",
           "engine/companion compatibility admission for the installed artifacts"]),
         ("global", "gpuwm-global", "arwen_global.simulated_radar",

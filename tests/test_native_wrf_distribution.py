@@ -338,7 +338,7 @@ def test_native_wrf_contract_is_versioned_and_explicit():
         == "rust-parallel-fp32-v1"
     assert "parallel CPU" in contract["public_controls"]["gfs"]["preprocessing"]
     assert "parallel CPU" in contract["public_controls"]["era5"]["preprocessing"]
-    assert "max_dom=4" in contract["public_controls"]["20crv3"]["domain"]
+    assert "up to 21 domains" in contract["public_controls"]["20crv3"]["domain"]
     assert "packaged" in contract["public_controls"]["20crv3"]["authorities"]
     assert "d01 through d04" in (
         contract["public_controls"]["mapped"]["real_gates"]

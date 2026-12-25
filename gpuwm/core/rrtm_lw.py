@@ -1080,7 +1080,7 @@ class RRTMLongwaveRadiation:
         from gpuwm.core import constants as c
         from gpuwm.core.mynn_radiation import (merge_mynn_bl_clouds,
                                                mynn_bl_cloud_active,
-                                               wrf_itimestep, phase_elapsed)
+                                               resolved_cloud_kept, wrf_itimestep, phase_elapsed)
         from gpuwm.core.rrtmg_legacy import legacy_cloud_fraction_flags
         from gpuwm.core.rrtmgp import cal_cldfra1, cal_cldfra2
 
@@ -1167,7 +1167,8 @@ class RRTMLongwaveRadiation:
                 itimestep=(wrf_itimestep(phase_elapsed(state), cfg.dt)
                            if active_bl else 1),
                 bl_mynn_version=getattr(cfg, "bl_mynn_version", "wrf_461"),
-                temperature=t_cols if active_bl else None)
+                temperature=t_cols if active_bl else None,
+                keep_resolved=active_bl and resolved_cloud_kept(cfg))
             from gpuwm.core.column_cumulus import merge_column_cumulus_clouds
             qc, qi, cldfra = merge_column_cumulus_clouds(
                 qc, qi, cldfra, fields=fields, cfg=cfg,

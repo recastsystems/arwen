@@ -118,7 +118,7 @@ class FrontDoor:
 
         found = self.find()
         if found is None and fetch_on_demand(self.name):
-            # An on-demand door (not in the platform wheel, pinned in the
+            # An on-demand door (not in gpuwm-native, pinned in the
             # bundle) is staged on its first use, so a bare install runs it.
             found = self.find()
         if found is None:

@@ -88,6 +88,22 @@ class Lattice:
             float(np.nanmax(np.abs(lon - self.lon))) < 1e-3
 
 
+def at_station_height(t2, td2, dz):
+    """2 m temperature and dew point (K) moved from the model's ground to the station's, ``dz`` metres higher.
+
+    The rule of the single forecast's scoreboard (rw-scoreboard ``to_station_height``): 0.0065 K a metre for temperature
+    (WMO-No. 485), left out beyond 500 m; 0.0012 K a metre for dew point (our choice), at any difference, never above the
+    temperature moved to the same height. An unknown ``dz`` (NaN) leaves both as the model has them.
+    THE BREAKAGE THIS PREVENTS: a member was charged for the metres between its ground and the station's: 1.3 K at a
+    valley station 200 m below the cell, and more for the model with the smoother terrain.
+    """
+    known = np.where(np.isfinite(dz), dz, 0.0)
+    moved = t2 - 0.0065 * known
+    dew = td2 - 0.0012 * known
+    dew = np.where(known != 0.0, np.fmin(dew, moved), dew)
+    return np.where(np.abs(known) > 500.0, np.nan, moved), dew
+
+
 def _write_tsv(path: Path, rows):
     with open(path, "w") as f:
         for r in rows:
@@ -150,7 +166,7 @@ def run(members_doc: dict, baselines_doc: dict, obs_doc: dict, out: Path, keep_f
     max_km = float(obs_doc.get("stationMaxKm", lattice.dx_km))
     cache = work / "obs"
     cache.mkdir()
-    point_obs, stations = {}, {}
+    point_obs, stations, no_height = {}, {}, []
     a = obs_doc.get("asos")
     if a:
         files = [Path(p) for p in a.get("csv", [])]
@@ -171,7 +187,10 @@ def run(members_doc: dict, baselines_doc: dict, obs_doc: dict, out: Path, keep_f
         stations.update({s["id"]: s for s in st})
     b = obs_doc.get("ndbc")
     if b:
-        o, st = obs_mod.read_ndbc(b["files"], b["table"], valids, int(b.get("matchMinutes", 30)))
+        o, st, no_height = obs_mod.read_ndbc(b["files"], b["table"], valids, int(b.get("matchMinutes", 30)), b.get("heights"))
+        if no_height:
+            log(f"buoy wind left out at {', '.join(no_height)}: the height of the anemometer is not known; name it in "
+                "OBS.json ndbc.heights as {\"ID\": metres}")
         point_obs.update(o)
         stations.update({s["id"]: s for s in st})
     obs_error = {**obs_mod.OBS_ERROR, **obs_doc.get("obsError", {})}
@@ -191,10 +210,10 @@ def run(members_doc: dict, baselines_doc: dict, obs_doc: dict, out: Path, keep_f
             loc[sid] = (int(j), int(i), float(d) if d != "NaN" else None, status)
     with open(out / "stations.csv", "w", newline="") as f:
         w = csv.writer(f)
-        w.writerow(["station", "network", "lat", "lon", "kind", "j", "i", "distance_km", "status"])
+        w.writerow(["station", "network", "lat", "lon", "kind", "j", "i", "distance_km", "status", "elevation_m"])
         for sid, s in sorted(stations.items()):
             j, i, d, status = loc.get(sid, (-1, -1, None, "outside"))
-            w.writerow([sid, s.get("network", ""), s["lat"], s["lon"], s["kind"], j, i, d, status])
+            w.writerow([sid, s.get("network", ""), s["lat"], s["lon"], s["kind"], j, i, d, status, s.get("elev", "")])
     used = {sid: (v[0], v[1]) for sid, v in loc.items() if v[3] in ("kept", "moved")}
     upper_sites = {sid: ij for sid, ij in used.items() if stations[sid]["kind"] == "any"}
     log(f"stations: {len(stations)} read, {len(used)} scored "
@@ -206,6 +225,8 @@ def run(members_doc: dict, baselines_doc: dict, obs_doc: dict, out: Path, keep_f
     fields_dir.mkdir()
     field_files = {}   # (var, member id) -> path
     upper_vals = {}    # (var, lead, station, member id) -> value
+    grounds = {}       # member id -> the model's ground (m) on the lattice, flat
+    to_height = bool(obs_doc.get("stationHeight", True))
     member_rows = []
     hpa = obs_mod.UPPER_HPA
     for m in members:
@@ -217,6 +238,10 @@ def run(members_doc: dict, baselines_doc: dict, obs_doc: dict, out: Path, keep_f
             np.asarray(mlat, np.float32).tofile(mlat_p)
             np.asarray(mlon, np.float32).tofile(mlon_p)
             idx = lattice.index_map(f"member-{m.id}", f"points|{mlat_p}|{mlon_p}", lattice.dx_km)
+        ground = m.terrain() if to_height else None
+        if ground is not None and ground.size == np.size(mlat):
+            ground = np.asarray(ground, np.float32).ravel()
+            grounds[m.id] = ground if idx is None else np.where(idx >= 0, ground[np.clip(idx, 0, None)], np.nan)
         # Sounding cells on the member's own grid (for column reads).
         if idx is None:
             mcells = dict(upper_sites)
@@ -272,17 +297,16 @@ def run(members_doc: dict, baselines_doc: dict, obs_doc: dict, out: Path, keep_f
                         key, val = line.split("\t")
                         var, target, sid = key.split("|")
                         got[(var, int(target), sid)] = float(val)
-                    for (var, target, sid), val in got.items():
-                        upper_vals[(f"{var}{target}", n, sid, m.id)] = val
-                    for target in hpa:
-                        for sid in sids:
-                            uu, vv = got.get(("u", target, sid)), got.get(("v", target, sid))
-                            if uu is not None and vv is not None:
-                                upper_vals[(f"ws{target}", n, sid, m.id)] = float(np.hypot(uu, vv))
                 else:
-                    for (var, target), arr in m.levels(v, cells, hpa).items():
-                        for c, sid in enumerate(sids):
-                            upper_vals[(f"{var}{target}", n, sid, m.id)] = float(arr[c])
+                    got = {(var, target, sid): float(arr[c]) for (var, target), arr in m.levels(v, cells, hpa).items()
+                           for c, sid in enumerate(sids)}
+                for (var, target, sid), val in got.items():
+                    upper_vals[(f"{var}{target}", n, sid, m.id)] = val
+                for target in hpa:
+                    for sid in sids:
+                        uu, vv = got.get(("u", target, sid)), got.get(("v", target, sid))
+                        if uu is not None and vv is not None:
+                            upper_vals[(f"ws{target}", n, sid, m.id)] = float(np.hypot(uu, vv))
         for var, cube in cubes.items():
             raw = fields_dir / f"{m.id.replace(':', '_')}-{var}.f32"
             np.asarray(cube).tofile(raw)
@@ -313,6 +337,10 @@ def run(members_doc: dict, baselines_doc: dict, obs_doc: dict, out: Path, keep_f
         cubes, upper, found = base_mod.fetch_member(lattice, source, cyc, number, valids, upper_sites,
                                                     want_psfc="pres_buoy" in point_obs, cache_dir=cache_dir,
                                                     lattice_key=lattice_key)
+        if found and to_height and ("t2" in point_obs or "td2" in point_obs):
+            ground = base_mod.fetch_terrain(lattice, source, cyc, number, valids, cache_dir, lattice_key)
+            if ground is not None:
+                grounds[bid] = ground
         return item, (cubes, upper, found), time.time() - t0
 
     for row in (baselines_doc or {}).get("baselines", []):
@@ -379,9 +407,20 @@ def run(members_doc: dict, baselines_doc: dict, obs_doc: dict, out: Path, keep_f
     glm_totals = ("files", "flashes_in_box", "points", "placed")
 
     def glm_piece(grid, receipt, k):
+        # A missing hour is not kept: its files may still come.
         hour = receipt["hours"][k]
-        return ({"files": hour["files"], "flashes_in_box": hour["flashes_in_box"],
-                 "points": hour["flashes_in_box"], "placed": int(np.nansum(grid[k]))}, hour["files"] > 0)
+        return ({"files": hour["files"], "flashes_in_box": hour["flashes_in_box"], "satellite": hour["satellite"],
+                 "points": hour["flashes_in_box"], "placed": int(np.nansum(grid[k]))},
+                hour["files"] >= obs_mod.GLM_HOUR_FILES)
+
+    def glm_join(pieces):
+        gone = [{"valid": f"{v:%Y-%m-%dT%H}", "files": p["files"], "satellite": p["satellite"]}
+                for v, p in zip(valids, pieces) if p["files"] < obs_mod.GLM_HOUR_FILES]
+        if gone:
+            log(f"lightning: {len(gone)} of {nl} hours have fewer than {obs_mod.GLM_HOUR_FILES} GLM files and are not "
+                f"scored: {', '.join(g['valid'] + ' (' + str(g['files']) + ')' for g in gone)}")
+        return {**{t: sum(p[t] for p in pieces) for t in glm_totals},
+                "satellites": sorted({p["satellite"] for p in pieces}), "hours_missing": gone}
 
     if mr.get("fetch") and "mrms_refc" in want:
         gridded["mrms_refc"], receipts["mrms_refc"] = cached("mrms_refc", lambda vs: obs_mod.mrms(
@@ -393,9 +432,11 @@ def run(members_doc: dict, baselines_doc: dict, obs_doc: dict, out: Path, keep_f
         q[0] = np.nan  # the hour before the first valid time is outside the window
         gridded["mrms_qpe01h"], receipts["mrms_qpe01h"] = q, k
     if gl.get("fetch") and "glm_flashes" in want:
-        gridded["glm_flashes"], receipts["glm_flashes"] = cached("glm_flashes", lambda vs: obs_mod.glm(
-            lattice, vs, gl.get("satellite", "goes19"), work), glm_piece,
-            lambda pieces: {t: sum(p[t] for p in pieces) for t in glm_totals})
+        # The name of a kept hour holds the rule: hours kept before an incomplete hour was missing are asked for again,
+        # and an hour of one satellite is not read as another's.
+        sat = gl.get("satellite")
+        gridded["glm_flashes"], receipts["glm_flashes"] = cached(
+            f"glm_flashes-{sat or 'east'}-full", lambda vs: obs_mod.glm(lattice, vs, sat, work), glm_piece, glm_join)
     for name, arr in gridded.items():
         arr.astype(np.float32).tofile(work / f"obs-{name}.f32")
         log(f"gridded obs {name}: {int(np.isfinite(arr).any(axis=(1, 2)).sum())} of {nl} hours")
@@ -431,6 +472,38 @@ def run(members_doc: dict, baselines_doc: dict, obs_doc: dict, out: Path, keep_f
     sid_ok = set(used)
     lead_of = {v: n for n, v in enumerate(valids)}
     scored_vars = []
+    height = {"moved": bool(to_height), "members_without_terrain": [], "stations_without_height": 0,
+              "station_members_over_500_m": 0}
+    screen = {}  # (var, station) -> member values [lead, member] at the station's height
+
+    def screen_values():
+        # The 2 m temperature and dew point of every member at the stations, moved to the stations' heights.
+        sids = sorted(sid for sid in sid_ok if stations[sid]["kind"] != "any")
+        cells = np.array([used[sid][0] * lattice.nx + used[sid][1] for sid in sids], np.int64)
+        elev = np.array([obs_mod._num(stations[sid].get("elev")) for sid in sids], np.float64)
+        out = {var: np.full((nl, len(sids), len(all_ids)), np.nan) for var in ("t2", "td2")}
+        for k, mid in enumerate(all_ids):
+            got = {}
+            for var in out:
+                if (var, mid) in field_files:
+                    cube = np.memmap(field_files[(var, mid)], np.float32, "r", shape=(nl, lattice.ny * lattice.nx))
+                    got[var] = np.asarray(cube[:, cells], np.float64)
+            if not got:
+                continue
+            if mid not in grounds:
+                height["members_without_terrain"].append(mid)
+            dz = elev - grounds[mid][cells] if mid in grounds else np.full(len(sids), np.nan)
+            height["station_members_over_500_m"] += int((np.abs(dz) > 500.0).sum())
+            blank = np.full((nl, len(sids)), np.nan)
+            out["t2"][:, :, k], out["td2"][:, :, k] = at_station_height(got.get("t2", blank), got.get("td2", blank), dz)
+        height["stations_without_height"] = int((~np.isfinite(elev)).sum())
+        return {(var, sid): out[var][:, s] for var in out for s, sid in enumerate(sids)}
+
+    if to_height and any((var, mid) in field_files and var in point_obs for var in ("t2", "td2") for mid in all_ids):
+        screen = screen_values()
+        log(f"2 m temperature and dew point at the stations' heights; {height['stations_without_height']} stations with no "
+            f"height and {len(height['members_without_terrain'])} members with no terrain "
+            f"({','.join(height['members_without_terrain']) or 'none'}) as the models have them")
     for var, rows in sorted(point_obs.items()):
         base = var.rstrip("0123456789") if var[-3:].isdigit() else var
         err = obs_error.get(var, obs_error.get(base, 1.0))
@@ -457,11 +530,15 @@ def run(members_doc: dict, baselines_doc: dict, obs_doc: dict, out: Path, keep_f
         if not lines:
             continue
         p = work / f"points-{var}.tsv"
+        given = "points"
+        if screen and var in ("t2", "td2"):
+            given = "pointvals"
+            lines = [(n, sid, val, *screen[(var, sid)][n]) for n, sid, _, _, val in lines]
         _write_tsv(p, lines)
-        spec.append(("points", var, p, err, 0, UNITS.get(var, "")))
+        spec.append((given, var, p, err, 0, UNITS.get(var, "")))
         scored_vars.append(var)
         if var in ("t2", "td2"):
-            spec.append(("points", f"{var}_debiased", p, err, 1, UNITS.get(var, "")))
+            spec.append((given, f"{var}_debiased", p, err, 1, UNITS.get(var, "")))
             scored_vars.append(f"{var}_debiased")
     for pe in obs_doc.get("pointEvents", DEFAULT_POINT_EVENTS):
         if pe["var"] in scored_vars:
@@ -487,6 +564,11 @@ def run(members_doc: dict, baselines_doc: dict, obs_doc: dict, out: Path, keep_f
     native.run("score", spec_path, raw_scores)
     score_seconds = time.time() - t0
     scores = json.loads(raw_scores.read_text())
+    points_skipped = []
+    for var, ids in scores.get("points_lacking", {}).items():
+        without = [g for g, _, members_of in groups if set(ids) & set(members_of)]
+        points_skipped.append({"variable": var, "members_lacking": ids, "groups": without})
+        log(f"{var}: {','.join(ids)} carry none; not scored on it: {', '.join(without)}")
     doc = {
         "schema": "gpuwm.verify-ensemble.v1",
         "name": name, "init": f"{init:%Y-%m-%dT%H}", "hours": hours,
@@ -494,10 +576,12 @@ def run(members_doc: dict, baselines_doc: dict, obs_doc: dict, out: Path, keep_f
                     "from": anchor.id if anchor is not None else {"domain": spec_l["domain"]},
                     "box": lattice.box(), "edge_cells": edge},
         "members": member_rows, "members_missing": missing, "events_skipped": events_skipped,
+        "points_skipped": points_skipped,
         "baselines": baseline_rows,
         "groups": scores["groups"],
         "observations": {"stations_read": len(stations), "stations_scored": len(used), "surface_rule": rule,
                          "match_minutes": match, "obs_error": obs_error, "point_vars": scored_vars,
+                         "station_height": height, "buoys_without_anemometer_height": no_height,
                          "gridded": {k: (v if isinstance(v, dict) else [x for x in v]) for k, v in receipts.items()},
                          "common_sample": bool(obs_doc.get("commonSample"))},
         "events": [e for e in obs_doc.get("events", DEFAULT_EVENTS)],
@@ -509,6 +593,9 @@ def run(members_doc: dict, baselines_doc: dict, obs_doc: dict, out: Path, keep_f
             "crps": "empirical-distribution CRPS; crps_fair uses N(N-1) for the member-pair term",
             "rank": "N+1 bins; members perturbed by N(0, obs_error) before ranking (Hamill 2001); ties random; seeded",
             "debiased": "each engine's mean error over the whole sample removed from its members (in-sample)",
+            "height": "2 m temperature (0.0065 K/m, left out beyond 500 m) and dew point (0.0012 K/m, never above the "
+                      "temperature) moved from each member's ground to the station's; a member or station with no height "
+                      "is scored as published (observations.station_height)",
             "nmep": "event probability = share of members with the event anywhere in a (2r+1)^2 square of cells; "
                     "observed = the event anywhere in the same square; Brier, reliability (11 bins), ROC (101 levels)",
             "fss": "square windows; efss = neighbourhood ensemble probability against observed fractions; "

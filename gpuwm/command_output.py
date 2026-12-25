@@ -145,6 +145,39 @@ def text_chunks(text):
         yield text[offset:offset + OUTPUT_CHUNK_SIZE]
 
 
+class AdvisoryLines:
+    """The ``warning:`` and ``note:`` lines of a captured output, for the terminal.
+
+    A relay reads its child line by line and shows only the lines that open
+    an advisory.  One that ends in a colon goes on below itself: the note
+    that names the products a run drew no picture of gives each one's reason
+    on an indented line of its own.  The breakage this prevents: the relays
+    showed "... every other product drew at least one picture.  Why:" and
+    dropped every reason.
+
+    ``first`` says whether an advisory is new to this terminal; the lines
+    under one that was already shown are left out with it.
+    """
+
+    def __init__(self, first=None):
+        self.first = first
+        self.indent = None
+
+    def shown(self, line: str) -> str | None:
+        """``line`` as the terminal prints it, or None when it stays in the log."""
+
+        said = line.strip()
+        indent = len(line) - len(line.lstrip())
+        if said.lower().startswith(("warning:", "note:")):
+            new = self.first is None or self.first(line)
+            self.indent = indent if new and said.endswith(":") else None
+            return said if new else None
+        if said and self.indent is not None and indent > self.indent:
+            return "  " + said
+        self.indent = None
+        return None
+
+
 class AdapterOutputError(RuntimeError):
     """The child ran, but its output could not be retained or delivered."""
 

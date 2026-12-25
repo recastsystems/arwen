@@ -25,6 +25,8 @@ pair them:
   builds. (Its first floor, `torch>=2.4`, let pip and uv choose torch 2.10.0, a CUDA 12.8 build, beside
   cupy-cuda13x, and no kernel compiled.) It also holds nvJitLink below 13.3, to the minor of the NVRTC torch 2.15.0
   pins (13.2.86); gpu-cu13 alone would take nvJitLink 13.4.92 beside it, which the ensemble's batched mixing refuses.
+  It holds PyTorch below 2.16: torch 2.16.0 pins a cuBLAS (13.4.3.11) other than the one of the CUDA toolkit it
+  pins (13.4.1.3 in cuda-toolkit 13.2.2), and `pip install "gpuwm[torch]"` stopped without installing.
 - `[torch-cu12]` is `gpuwm[gpu-cu12]` with `torch>=2.4`: beside cupy-cuda12x's CUDA 12 toolkit the resolver
   keeps a CUDA 12 build (2.10.0 from PyPI, or a CUDA 12 build from pytorch.org already installed).
 - `gpuwm[gpu-cu12,torch]` does not resolve (the two CUDA toolkits conflict), and pip says so at install time.
@@ -343,4 +345,5 @@ in single precision and 31 GB in double ('At the real size' in docs/adjoint.md).
 - No whole-step tangent-linear (forward-mode) through the front: the regional adjoint has none.
 - No second derivative: the backward pass is not itself differentiable (`once_differentiable`).
 - One context per model: a state copy per call, one card. Batches of cases are separate models.
-- Speed: the backward pass records the window again and runs the float64 adjoint; see the times above.
+- Speed: the backward pass records the window again and runs the adjoint, in float32 on a card that is slow in double
+  and in float64 on any other (docs/adjoint.md, "Single-precision derivative"); see the times above.

@@ -601,8 +601,10 @@ def domain_run(fit, d, run_seconds):
     from gpuwm.config import RunConfig
     from gpuwm.domain_wizard import shared_physics
     from gpuwm.physics_source_defaults import (authored_ruc_defaults, land_scoped_defaults,
-                                               recipe_physics_defaults, recipe_root_defaults)
+                                               recipe_physics_defaults, recipe_root_defaults,
+                                               suite_physics_defaults)
     shared = shared_physics(fit_profile(fit))
+    shared.update(suite_physics_defaults(fit_profile(fit)))
     # The source's own recipe settings, filled as the domain door fills them (gpuwm.domain_wizard): an HRRR
     # fit runs with alb_sol = 1, whose three solar-albedo fields every history frame carries.  Left out, the
     # designer priced an HRRR 1 km nest's history 81.6 MB under the engine's resolve for the same grids.
@@ -636,10 +638,14 @@ def projection(fit, run_seconds, root_s, nest_s) -> dict:
     engine counts them; they do not change with the output intervals. The history is the writer's
     inventory for each grid's own run settings (:func:`domain_run`). The pictures are counted too: the
     page starts every recipe with the standard picture set (an intent plan draws it by default, and the
-    storm-following layout's plan names it), so every recipe run draws them.
+    storm-following layout's plan names it), so every recipe run draws them, priced as that set
+    (gpuwm.first_products.DEFAULT_RENDER_PRODUCTS).  Since the default set became the 36 standard maps
+    (f592e31e34), pricing every map the renderer offers charged a two-grid six hour fit 6.1 GB of pictures
+    where the page's run of it draws 0.95 GB, and would fit a row to coarser output than its disk allows.
     """
     from types import SimpleNamespace
     from gpuwm import disk_budget
+    from gpuwm.first_products import DEFAULT_RENDER_PRODUCTS
     domains = fit["domains"]
     exp = SimpleNamespace(run_seconds=float(run_seconds), restart_interval_s=float(fit.get("restart_interval_s") or 0),
                           domains=[
@@ -647,7 +653,8 @@ def projection(fit, run_seconds, root_s, nest_s) -> dict:
                         run=domain_run(fit, d, run_seconds))
         for i, d in enumerate(domains)])
     return disk_budget.projected_run_bytes(exp, keep_checkpoints=KEEP_CHECKPOINTS, fetch=fit.get("fetch"),
-                                           chain=fit.get("chain"), render=True)
+                                           chain=fit.get("chain"), render=True,
+                                           render_products=DEFAULT_RENDER_PRODUCTS)
 
 
 def require_renderer_catalog():

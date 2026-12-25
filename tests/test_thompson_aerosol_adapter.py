@@ -4530,7 +4530,7 @@ def test_the_cuda_symbol_inventory_of_one_mp28_call_is_pinned():
 def test_preflight_module_inventory_covers_every_launched_module():
     """Every CUDA module an mp=28 call compiles is priced by preflight.
 
-    ``gpuwm/core/preflight.py``'s mp=28 row lists six modules.  A module the
+    ``gpuwm/core/preflight.py``'s mp=28 row lists seven modules.  A module the
     adapter launches that preflight does not name is device memory the VRAM
     estimate never saw.
     """
@@ -4545,8 +4545,8 @@ def test_preflight_module_inventory_covers_every_launched_module():
     assert isinstance(row, tuple)
     listed = set(row)
     assert listed == {
-        "thompson", "thompson_aerosol_state", "thompson_aerosol_sat",
-        "thompson_aerosol_cold", "thompson_aerosol_warm",
+        "thompson", "thompson_fall", "thompson_aerosol_state",
+        "thompson_aerosol_sat", "thompson_aerosol_cold", "thompson_aerosol_warm",
         "thompson_aerosol_sed"}, sorted(listed)
 
 
