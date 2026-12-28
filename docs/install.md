@@ -12,7 +12,7 @@ Windows. On Linux:
 ```bash
 python3 -m venv .venv   # on Debian and Ubuntu, first: sudo apt install python3-venv
 . .venv/bin/activate
-python -m pip install 'gpuwm[all-cu13]==3.1.2'
+python -m pip install 'gpuwm[all-cu13]==3.1.3'
 gpuwm doctor
 ```
 
@@ -22,7 +22,7 @@ On Windows, in PowerShell:
 py -m venv .venv
 Set-ExecutionPolicy -Scope Process RemoteSigned -Force   # Windows runs no scripts until told; this window only
 .\.venv\Scripts\Activate.ps1
-python -m pip install 'gpuwm[all-cu13]==3.1.2'
+python -m pip install 'gpuwm[all-cu13]==3.1.3'
 gpuwm doctor
 ```
 
@@ -78,8 +78,7 @@ a forecast run on another machine.
 RW-WPS ships inside the gpuwm package: `pip install gpuwm` installs the
 `rw-wps` command and the preparation library it runs. A developer checkout
 (below) is for reading the code, building the native programs and running the
-tests. RW-WPS is also built as sealed Linux and Windows x86-64 archives, for
-preprocessing on its own: [RW-WPS sealed archives](dev/rw-wps-sealed-archives.md).
+tests.
 
 ## Developer checkout
 
@@ -165,11 +164,7 @@ Use Python 3.11 or newer and Rust 1.94 or newer (`rustc --version`). The
 terminal and Zarr reader workspaces refuse an older compiler, and a
 distribution's packaged Rust can be older; `rustup update stable` brings a
 rustup install up to date. An editable developer checkout still installs the
-monorepo metadata and its forecast/plot dependencies. The sealed release
-builder instead creates a dedicated `rw-wps` wheel containing the source
-adapters, initialization/export state, required setup kernels, and HRRR
-preprocessing helpers; forecast executors and forecast-only physics data are
-absent.
+monorepo metadata and its forecast/plot dependencies.
 
 POSIX:
 

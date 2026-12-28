@@ -623,6 +623,11 @@ def estimate_child(exp, *, parent_top_pa=10000., restoring=False, **kwargs):
         priced = estimate_workspace(exp, estimate, profile, top_pa=parent_top_pa,
                                     restoring=restoring)
         return priced if priced is not None else estimate
+    if cfg.mp_physics == 18 and not cfg.bl_pbl_physics and cfg.km_opt in (2, 3):
+        from gpuwm.core.les_child_memory import estimate_les_workspace
+        priced = estimate_les_workspace(exp, estimate, profile, top_pa=parent_top_pa,
+                                        restoring=restoring)
+        return priced if priced is not None else estimate
     if cfg.mp_physics == 18 and cfg.bl_pbl_physics in (5, 11):
         from gpuwm.core import arwen_plus
         from gpuwm.core.child_memory import estimate_workspace

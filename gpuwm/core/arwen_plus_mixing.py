@@ -365,27 +365,28 @@ def compute_smag_hd_fast(state, cfg, km, kh, specs, deformation, *,
 
 
 def _ordered_hd(state, cfg, specs, deformation, *, time_t, mix2_exempt, diff6_fuse_ctx):
-    """Keep the original Smagorinsky instruction order and batch the NOAA filter.
-
-    In fast numerics the same expression in a new kernel can contract differently.
-    Share the ordinary stress and flux entry points, including their theta
-    reconstruction. Cache the mass and taper per four moisture fields without
-    padding any of them. The caller filters the four dry fields as before.
-    """
+    """Use the qualified stresses when available, then batch the NOAA filter."""
     from gpuwm.core import dycore as dy
 
+    from gpuwm.core import mixing_ordered as ordered
+    fuse = time_t and not mix2_exempt and ordered.qualified(state, cfg)
     # Neither momentum output can overwrite deformation until both finish.
-    for row, temp in zip(specs[:2], ("diff6_x", "diff6_y")):
-        f, _, k, _, _, _, stag = row
-        buf = state.scratch(f.shape, temp)
-        buf[...] = 0
-        dy.launch_wrf_smag2d_hd(state, cfg, f, k, buf, stagger=stag,
-                                time_t=time_t, deformation=deformation)
-        dy._zero_open_strips(buf, cfg, 1)
+    if not (fuse and ordered.launch_uv(state, cfg, specs, deformation)):
+        for row, temp in zip(specs[:2], ("diff6_x", "diff6_y")):
+            f, _, k, _, _, _, stag = row
+            buf = state.scratch(f.shape, temp)
+            buf[...] = 0
+            dy.launch_wrf_smag2d_hd(state, cfg, f, k, buf, stagger=stag,
+                                    time_t=time_t, deformation=deformation)
+            dy._zero_open_strips(buf, cfg, 1)
     for row, temp in zip(specs[:2], ("diff6_x", "diff6_y")):
         state.scratch(row[0].shape, row[5])[...] = state.scratch(row[0].shape, temp)
 
+    w_done = fuse and ordered.launch_w(state, cfg, specs[2])
+    scalars_done = fuse and ordered.launch_scalars(state, cfg, specs[3:])
     for f, _, k, _, _, slot, stag in specs[2:]:
+        if (w_done and stag == "z") or (scalars_done and not stag):
+            continue
         buf = state.scratch(f.shape, slot)
         buf[...] = 0
         if slot in mix2_exempt:

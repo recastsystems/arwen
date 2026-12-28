@@ -1798,7 +1798,10 @@ def runtime_wrfinput_fields(initial_result, met, soil, static, grid, cfg, valid_
                   for name, value in canonical_noah_surface(soil).items())
     arrays.update({'result/surface_pressure': initial_result.surface_pressure,
                    'result/surface_qv': initial_result.surface_qv})
-    view = SimpleNamespace(_arrays=arrays, array=lambda name: host(arrays[name]))
+    # The water surface's receipt says which field is the sea surface, on the terms the prepared cache keeps it by.
+    water = getattr(met, "water_temperature_receipt", None) or {}
+    metadata = ({"water_temperature": dict(water)} if water.get("lake_water_mapping") or water.get("water_fill") else {})
+    view = SimpleNamespace(_arrays=arrays, array=lambda name: host(arrays[name]), header={"metadata": metadata})
     geometry = native_geometry_contract(grid, cfg)
     values = _wrfinput_fields(view, native_static_export_fields(static, grid), geometry, valid_time,
         p_top=float(initial_result.base.p_top), mp_physics=cfg.mp_physics,
@@ -2025,7 +2028,9 @@ def _wrfinput_fields(cache: PreparedCache, static: Mapping[str, np.ndarray],
         "SNOWC": (snow >= 10.0).astype(np.float64),
         "LANDMASK": landmask,
         "LAKEMASK": lake_mask.astype(np.float64),
-        "SST": surface["TSK"],
+        "SST": (cache.array("met/SST") if
+                cache.header.get("metadata", {}).get("water_temperature", {}).get("policy") == "wps_water"
+                else surface["TSK"]),
     }
     # Source analyses generally do not carry scheme-specific extra moments.
     # WRF real.exe's Registry ``i0`` policy initializes absent package

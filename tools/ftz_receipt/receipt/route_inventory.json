@@ -10,9 +10,9 @@
     "cupy.ReductionKernel",
     "cupy.cuda.compiler.compile_using_nvrtc"
   ],
-  "site_count": 646,
+  "site_count": 648,
   "site_count_by_kind": {
-    "cupy.ElementwiseKernel": 64,
+    "cupy.ElementwiseKernel": 66,
     "cupy.RawKernel": 74,
     "cupy.RawModule": 385,
     "cupy.ReductionKernel": 14,
@@ -23,7 +23,7 @@
       "cupy.RawKernel": 10
     },
     "package": {
-      "cupy.ElementwiseKernel": 52,
+      "cupy.ElementwiseKernel": 54,
       "cupy.RawKernel": 16,
       "cupy.RawModule": 179,
       "cupy.ReductionKernel": 10,
@@ -3110,6 +3110,42 @@
       "options_are_literal": false,
       "text": "_STORE_KERNEL[card] = cp.ElementwiseKernel(",
       "call_sha256": "b4cf730afab861212938a0e97bceddfef232fc19ff601739466c36fec430586b"
+    },
+    {
+      "site": "gpuwm/core/nssl2_diagnostics.py::_initial_fixed_size_kernel#0",
+      "file": "gpuwm/core/nssl2_diagnostics.py",
+      "qualname": "_initial_fixed_size_kernel",
+      "ordinal": 0,
+      "surface": "package",
+      "constructor": "cp.ElementwiseKernel",
+      "constructor_kind": "cupy.ElementwiseKernel",
+      "enclosing": "_initial_fixed_size_kernel",
+      "takes_caller_options": true,
+      "options_argument_present": false,
+      "options_expression": null,
+      "options": null,
+      "options_element_expressions": null,
+      "options_are_literal": false,
+      "text": "return cp.ElementwiseKernel(",
+      "call_sha256": "127baba9b61c95260af288d994768163b8d38970430f188cba4bba6623d05f88"
+    },
+    {
+      "site": "gpuwm/core/nssl2_diagnostics.py::_initial_rimed_size_kernel#0",
+      "file": "gpuwm/core/nssl2_diagnostics.py",
+      "qualname": "_initial_rimed_size_kernel",
+      "ordinal": 0,
+      "surface": "package",
+      "constructor": "cp.ElementwiseKernel",
+      "constructor_kind": "cupy.ElementwiseKernel",
+      "enclosing": "_initial_rimed_size_kernel",
+      "takes_caller_options": true,
+      "options_argument_present": false,
+      "options_expression": null,
+      "options": null,
+      "options_element_expressions": null,
+      "options_are_literal": false,
+      "text": "return cp.ElementwiseKernel(",
+      "call_sha256": "9e9af9051b7247d5d32f9ae08ef353f88a47d87f098189f51ea1488de6769ea9"
     },
     {
       "site": "gpuwm/core/nssl2_fast.py::kernel#0",

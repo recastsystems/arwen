@@ -142,3 +142,9 @@ def test_shared_workspace_guard(monkeypatch, cfg):
     for key, value in (("store", "device"), ("nbuffers", 1), ("write_mode", "shadow"),
                        ("ntiles", 1), ("window_cols", 1000)):
         assert not streaming.shared_tile_workspace_enabled(cfg, **{**args, key: value})
+
+
+def test_balancing_keeps_the_nssl_radii_in_the_shin_skip_set(cfg):
+    skipped = inventory.StepInventory.likely_skipped_keys(cfg)
+    assert {"state/effc", "state/effi", "state/effs"} <= skipped
+    assert {"fields/tke_pbl", "fields/el_pbl"} <= skipped

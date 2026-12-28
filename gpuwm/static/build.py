@@ -2219,6 +2219,7 @@ def geog_selection_from_catalog(catalog, domain_id: int) -> GeogSelection:
 
 
 def build_static_for_domain(grid, catalog, domain_id: int, *, cfg=None,
+                            verified_root: bool = False,
                             timing_report: MutableMapping[str, object]
                             | None = None) -> dict:
     """Build one domain's statics from the preflight catalog inventory.
@@ -2244,6 +2245,15 @@ def build_static_for_domain(grid, catalog, domain_id: int, *, cfg=None,
     from .orographic import with_terrain_drag_statics
     selection = with_terrain_drag_statics(selection, cfg)
     geog_root = selection.root
+    if verified_root:
+        # Recheck the actual source files on each direct preparation. The
+        # in-process child memo below has no tile identity in its key.
+        from .direct_cache import root_fields
+        fields = root_fields(grid, selection, timing_report=timing_report)
+        for value in fields.values():
+            if isinstance(value, np.ndarray):
+                value.setflags(write=False)
+        return fields
     # known_x/known_y are part of the projected geometry: two placements of
     # a relocating nest share every other parameter (translated grids keep
     # the reference point and move it in index space), so a key without the

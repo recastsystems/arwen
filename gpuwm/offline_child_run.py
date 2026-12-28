@@ -31,7 +31,7 @@ from gpuwm.ingest import host_arrays
 from gpuwm.io import ncdata as netCDF4
 from gpuwm import downscale_pricing
 from gpuwm.core import streaming
-from gpuwm.core.build_spill import GIB, BuildSpill, available_host_bytes
+from gpuwm.core.build_spill import BuildSpill, available_host_bytes
 from tilestream.hoststore import HostStoreError
 from gpuwm.aerosol_source_receipt import aerosol_source_report_entry
 from gpuwm.config import (
@@ -65,6 +65,8 @@ from gpuwm.offline_child import (
     les_child_regime,
     open_parent_history,
     read_child_surface_state,
+    require_child_host_room,
+    require_child_motion_room,
     require_offline_child_root_forcing,
     require_runnable_child_radiation_from_archive,
     reserve_output_root,
@@ -190,8 +192,12 @@ def _strict_json(document, **options) -> str:
 
 
 def _log(event: str, **values) -> None:
-    print(_strict_json({"event": event, **values}, sort_keys=True),
-          flush=True)
+    # The history writer can announce an analysis while the solver
+    # reports another event. Write the newline with its JSON as one unit.
+    stream = sys.stdout
+    if stream is not None:
+        stream.write(_strict_json({"event": event, **values}, sort_keys=True) + "\n")
+        stream.flush()
 
 
 from gpuwm.first_products import DEFAULT_WAIT_SECONDS as _EARLY_RENDER_WAIT
@@ -696,18 +702,22 @@ class _ChildProgress:
         Columns run even without pictures. Leaving them to close() put a
         columns_written event after the stop and abandoned no-picture passes.
         """
-        columns, self._columns = self._columns, None
+        # A stop can interrupt the final join. Keep the worker reachable
+        # by _record_stop until the join has actually returned.
+        columns = self._columns
         if columns is not None:
             try:
                 s = columns.halt() if halt else columns.stop()
+                self._columns = None
                 #: Read by the finished child (:func:`_finish_child_render`): an hour still missing fails it.
                 self.columns_summary = None if halt else s
                 self.emit("columns_written", files=s["files"], bytes=s["bytes"], seconds=s["seconds"],
                           failed=len(s["failed"]), out=s["out"], missing=s.get("missing"))
             except Exception as error:  # noqa: BLE001 - the store's own failure is said; the child goes on
+                self._columns = None
                 self.warn("columns_not_written", str(error))
 
-    def _column_frame(self, fields) -> None:
+    def _column_frame(self, fields, *, final=False) -> None:
         """The child's any-point column store (rw-store v2), written beside its frames for every output hour."""
         try:
             if self._columns is None and self.outdir is not None:
@@ -719,7 +729,7 @@ class _ChildProgress:
                                             say=lambda line: print(f"gpuwm downscale: {line}", flush=True))
             if self._columns is not None:
                 self._columns.frame_committed(domain=int(fields["domain"]), valid_time=fields["valid_time"],
-                                              path=fields["path"])
+                                              path=fields["path"], final=final)
         except Exception as error:  # noqa: BLE001 - telemetry never fails
             self.warn("columns_not_written", f"committed frame could not be queued: {error}",
                       frame=str(fields.get("path")))
@@ -831,7 +841,7 @@ class _ChildProgress:
             seconds_from_plan_accepted=elapsed,
             complete=receipt.get("complete", True))
 
-    def output_committed(self, **fields) -> None:
+    def output_committed(self, *, final=False, **fields) -> None:
         """One child history frame is durable.  It is drawn as it lands.
 
         The event is the same one this route always emitted; the
@@ -848,7 +858,7 @@ class _ChildProgress:
         # it rather than the root of a hierarchy it does not have.
         self._root_domain = int(fields["domain"])
         self.emit("output_committed", **fields)
-        self._column_frame(fields)
+        self._column_frame(fields, final=final)
         claimed = False
         if self._first_products is not None:
             claimed = bool(self._first_products.frame_committed(
@@ -1171,7 +1181,7 @@ def _file_receipt(path: Path, *, initial=False, final=False) -> dict[str, object
     digest = None
     if initial or final:
         from gpuwm.child_inputs import take_digest
-        digest = take_digest(resolved, final=final)
+        digest = take_digest(resolved, final=final, shared=True)
     return {
         "path": str(resolved),
         "bytes": size,
@@ -2719,7 +2729,8 @@ def _write_frame(path: Path, state, cfg, initial, valid_time,
                  history_selection=None, simulation_start=None,
                  history_parent_start=None, store_frame=None,
                  statics=None, history=None, landed=None,
-                 store_checkpoint=False, snapshot_clock=None, store_order=None) -> None:
+                 store_checkpoint=False, snapshot_clock=None, store_order=None,
+                 published=None) -> None:
     from gpuwm.io.child_history import HistoryFile
     from gpuwm.io.wrfout import severe_attrs
 
@@ -2828,7 +2839,7 @@ def _write_frame(path: Path, state, cfg, initial, valid_time,
         path, valid_time.strftime("%Y-%m-%d_%H:%M:%S"),
         dict(nx=cfg.nx, ny=cfg.ny, nz=cfg.nz, dx=cfg.dx, dy=cfg.dy,
              title="gpuwm native standalone offline child", global_attrs=attrs,
-             soil_layers=soil_layer_count(cfg)))
+             soil_layers=soil_layer_count(cfg)), published=published)
     if history is None:
         write(frame)
         if landed is not None:
@@ -3488,7 +3499,7 @@ def _say_missing(progress, undrawn) -> None:
 _NON_SPECIES_Q = frozenset({"Q2", "QFX", "QSFC", "QKE", "QKE_ADV"})
 
 
-def _interpolation_price(contract, placement, cfg, *, own_terrain=False):
+def _interpolation_price(contract, placement, cfg, *, own_terrain=False, batch_levels=None):
     """The device price of interpolating this parent onto this child."""
     from gpuwm.ingest.preparation_price import price_downscale_interpolation
 
@@ -3496,11 +3507,52 @@ def _interpolation_price(contract, placement, cfg, *, own_terrain=False):
     dimensions = dict(frame.dimensions)
     species = sum(1 for name in frame.variables
                   if name.startswith("Q") and name not in _NON_SPECIES_Q)
+    nx, ny = int(placement.parent_nx), int(placement.parent_ny)
+    nz = int(dimensions.get("bottom_top", cfg.nz))
+    target_species = band_cells = 0
+    if batch_levels is not None:
+        from gpuwm.offline_child import _conversion_rows, _transported_source_fields
+
+        target_species = len(_transported_source_fields(cfg.mp_physics))
+        band_cells = _conversion_rows(nz, ny, nx) * nz * nx
     return price_downscale_interpolation(
-        parent_nx=int(placement.parent_nx), parent_ny=int(placement.parent_ny),
-        parent_nz=int(dimensions.get("bottom_top", cfg.nz)),
-        parent_fields=8 + species, child_cfg=cfg, own_terrain=own_terrain,
-        converts=int(cfg.mp_physics) != int(contract.source_mp_physics))
+        parent_nx=nx, parent_ny=ny, parent_nz=nz, parent_fields=8 + species,
+        child_cfg=cfg, own_terrain=own_terrain,
+        converts=int(cfg.mp_physics) != int(contract.source_mp_physics),
+        batch_levels=batch_levels, target_species=target_species,
+        conversion_band_cells=band_cells)
+
+
+def _interpolation_backend(requested, contract, placement, cfg, *,
+                           own_terrain, detached, whole, transport="linear"):
+    """Keep the whole interpolation when it fits, otherwise price level batches."""
+    from gpuwm.ingest.preprocess_backend import decide_preparation_device
+
+    backend, selection = whole
+    fit = (selection or {}).get("device_fit", {})
+    prior = require_child_motion_room(
+        cfg, contract, placement, transport, fit.get("free_bytes"))
+    if prior:
+        fit = dict(fit, free_bytes=fit["free_bytes"] - prior)
+    if fit.get("free_bytes") is None or fit["need_bytes"] <= fit["free_bytes"]:
+        return backend, selection, None
+
+    # Limit the coupled fields on the parent and the largest individual
+    # output on the child to eight levels or about 8 million cells each.
+    # Keep the same probe throughout: a second reading after planning
+    # might otherwise select a different backend.
+    largest = max(placement.parent_nx * placement.parent_ny, cfg.nx * cfg.ny)
+    levels = min(8, max(1, (8 << 20) // largest))
+    while True:
+        price = _interpolation_price(
+            contract, placement, cfg, own_terrain=own_terrain, batch_levels=levels)
+        if price.need_bytes <= fit["free_bytes"] or levels == 1:
+            break
+        levels //= 2
+    backend, selection = decide_preparation_device(
+        requested, price, overflows=detached, probe=fit)
+    selection.update(whole_need_bytes=fit["need_bytes"], batch_levels=levels)
+    return backend, selection, levels
 
 
 def _price_on_cold_card(args, cfg, tiles, devices, parent_top_pa):
@@ -3896,6 +3948,9 @@ def _run(args: argparse.Namespace,
             admit_child_memory(cfg, asked, asked_machine)
         except HostStoreError as error:
             raise OfflineChildContractError(str(error)) from error
+    require_child_host_room(
+        cfg, contract, placement, strip=strip, options=tiles,
+        cpu_transport=edge.policy if args.preprocess_backend == "cpu" else None)
     # Only this route asks for exactly the same fields, including THM
     # and the parent's aerosol records. Strip updates copy writable data.
     from gpuwm.offline_child import InitialDonors
@@ -4032,6 +4087,22 @@ def _run(args: argparse.Namespace,
     detached = (not devices.enabled and bool(getattr(streaming_decision, "stream", False))
                 and str(getattr(streaming_decision, "store", "")) == "host")
     if detached:
+        # Include the pageable part too. A lookahead read can still
+        # be released before refusing a store against current free RAM.
+        forecast = streaming.streamed_envelope(
+            cfg, tiles, machine=admission_machine, decision=streaming_decision,
+            resident_estimate=pricing.estimate)
+
+        def require_child_room():
+            require_child_host_room(cfg, contract, placement, strip=strip,
+                                    options=tiles, forecast=forecast)
+
+        try:
+            require_child_room()
+        except OfflineChildContractError:
+            if initial_donors is None or not initial_donors.discard_read():
+                raise
+            require_child_room()
         # Other programs may hold some of the computer's memory.  A child
         # whose build the card holds is only warned about.
         if "child_build" not in (streaming_decision.detail or {}):
@@ -4040,6 +4111,7 @@ def _run(args: argparse.Namespace,
                 refuse=False)
         analysis, room = downscale_pricing.analysis_host_bytes(cfg), available_host_bytes()
         if analysis > room:
+            from gpuwm.core.preflight import GIB
             warn(f"preparing this child takes about {analysis / GIB:.1f} GiB of host memory "
                  f"and {room / GIB:.1f} GiB is free",
                  why="The computer may swap while the parent is interpolated. "
@@ -4096,17 +4168,17 @@ def _run(args: argparse.Namespace,
         spill = BuildSpill(refuse=OfflineChildContractError)
         streaming.at_pool_scope_exit(spill.close)
         spill.open()
-    # WHERE THE INTERPOLATION RUNS, PRICED BEFORE IT ALLOCATES.  The
-    # boundary interpolation holds every parent field on the PARENT's
-    # extent and levels, which a child-sized price cannot see.  On the
-    # host-store road above, the card always takes it.  On the others, one
-    # that does not fit the card's free memory waits for it, and one larger
-    # than the card is refused by name (A65).  The child state itself is
-    # the forecast's, on the card either way, and was priced above.
-    preprocess_backend, preprocess_selection = decide_preparation_device(
+    # Even a resident child can come from a parent much larger than
+    # the card. Probe the whole interpolation first, without waiting for
+    # it, then price a smaller working set on the same device if needed.
+    whole = decide_preparation_device(
         args.preprocess_backend,
         _interpolation_price(contract, placement, cfg, own_terrain=geography is not None),
-        overflows=detached)
+        overflows=True)
+    preprocess_backend, preprocess_selection, batch_levels = _interpolation_backend(
+        args.preprocess_backend, contract, placement, cfg,
+        own_terrain=geography is not None, detached=detached, whole=whole,
+        transport=edge.policy)
     if preprocess_selection is not None:
         _log("preprocess_backend_selection", **preprocess_selection)
 
@@ -4115,7 +4187,7 @@ def _run(args: argparse.Namespace,
         physics_binding=binding, target_mp_physics=cfg.mp_physics,
         backend=preprocess_backend,
         child_eta_levels=cfg.eta_levels, child_cfg=cfg,
-        geography=geography, _initial_donors=initial_donors)
+        geography=geography, _initial_donors=initial_donors, batch_levels=batch_levels)
     if geography is not None:
         _log("child_terrain", **_jsonable(dict(initial.receipt["terrain"])))
     if (surface is None and land_geography is not None
@@ -4126,7 +4198,7 @@ def _run(args: argparse.Namespace,
             valid_time=contract.start_time, terrain_child=initial.fields["HGT"],
             psfc=initial.fields["PSFC"],
             ground_water=takes_parent_ground(args, cfg))
-        surface_file_receipts.append(_file_receipt(surface.path))
+        surface_file_receipts.append(_file_receipt(surface.path, initial=True))
     # Noah mosaic's land-use fractions, from the source the child's
     # dominant category came from; None when mosaic is off.
     mosaic_landuse = child_mosaic_landuse(
@@ -4151,6 +4223,7 @@ def _run(args: argparse.Namespace,
              device=conversion["device"],
              host_chunked=bool(conversion["host_chunked"]))
     boundary_options = dict(target_mp_physics=cfg.mp_physics, backend=preprocess_backend,
+                            batch_levels=batch_levels,
                             child_eta_levels=cfg.eta_levels, child_cfg=cfg, geography=geography)
     if strip is None:
         prepared = build_offline_lateral_boundaries(
@@ -4287,8 +4360,13 @@ def _run(args: argparse.Namespace,
         from gpuwm.offline_child_resume import checkpoint_step, seek_child_clock
 
         try:
+            # A child that began with --warm-from has rain totals in its
+            # outermost cells: the earlier child's, or the parent's.  No
+            # step adds to them there, so the file is the only place that
+            # still has them.  Any other child's are zero in the file.
             with checkpoint_read.restoring(child_restart.path):
-                restore_restart(child_restart.path, child, cfg)
+                restore_restart(child_restart.path, child, cfg,
+                                keep_ring_totals=True)
         except (RestartMismatchError, RestartManifestError) as error:
             raise OfflineChildContractError(
                 f"--restart {child_restart.path} does not belong to this "
@@ -4331,6 +4409,13 @@ def _run(args: argparse.Namespace,
     if not devices.enabled and not streaming_decision.stream and cfg.mp_physics == 18:
         from gpuwm.core.step_scratch import prepare_resident_nssl
         resident_nssl = prepare_resident_nssl(child, cfg)
+        # Only the selected resident estimate grants these loans. Tiles
+        # keep their domain builder and the unmodified scratch inventory.
+        epilogue = getattr(pricing.estimate, "shin_epilogue", ())
+        if epilogue:
+            from gpuwm.core.step_scratch import bind_shin_epilogue
+            bind_shin_epilogue(child, epilogue)
+            cp.get_default_memory_pool().free_all_blocks()
     # ``[tiles]``, wired exactly the way the prepared front doors wire it
     # (gpuwm.prepared_single_domain_forecast: decide ONCE, hand the decision
     # to make_stepper, record it).  With no block this is
@@ -4460,13 +4545,28 @@ def _run(args: argparse.Namespace,
         if valid.microsecond and path in output_paths:
             raise OfflineChildContractError(f"history frame already published at {path}")
 
-        def landed():
-            output_paths.append(path)
+        # The analysis can be durable long before the solver finishes its
+        # first step. Notify its readers at close. Leave the output inventory
+        # on the solver as before. History.wait joins both operations before
+        # a subsequent frame, a checkpoint or terminal event.
+        # A streamed checkpoint can finish before the solver polls this
+        # frame. Queue the final column job on the same close notification
+        # so it overlaps the checkpoint and receipt checks. Only the path
+        # crosses into LiveColumns, never a borrowed device or store view.
+        final = step == steps
+        announce_at_close = (step == 0 or final) and history is not None and not synchronous
+
+        def announce():
             size = path.stat().st_size
             _log("child_output", elapsed_seconds=elapsed, path=str(path), bytes=size)
             progress.output_committed(
                 domain=int(cfg.grid_id), valid_time=valid.strftime("%Y-%m-%dT%H:%M:%SZ"),
-                path=str(path), bytes=size)
+                path=str(path), bytes=size, final=final)
+
+        def landed():
+            output_paths.append(path)
+            if not announce_at_close:
+                announce()
 
         store_checkpoint = (before_checkpoint and history is not None
                             and not synchronous and store_frame is not None
@@ -4488,7 +4588,8 @@ def _run(args: argparse.Namespace,
             _write_frame(path, child, cfg, initial, valid, projection_attrs,
                          placement, refl_field=refl, store_frame=store_frame,
                          history=None if synchronous else history, landed=landed,
-                         store_checkpoint=store_checkpoint, **options)
+                         store_checkpoint=store_checkpoint,
+                         published=announce if announce_at_close else None, **options)
         # Copies precede the reset on the solver stream. A host store's
         # mutable views have already been copied or consumed by the writer.
         from gpuwm.core.uh_diag import reset_up_heli_max
@@ -4716,6 +4817,13 @@ def _run(args: argparse.Namespace,
     if not devices.enabled and not streaming_decision.stream and cfg.mp_physics == 18:
         from gpuwm.core.rrtmgp import resident_step
         radiation_scope = resident_step
+    if (not devices.enabled and not streaming_decision.stream
+            and getattr(pricing.estimate, "aerosol_layout", None) is not None):
+        from functools import partial
+        from gpuwm.core import aerosol_resident
+        air = aerosol_resident.bind(child, pricing.estimate)
+        radiation_scope = partial(aerosol_resident.step, air=air)
+        cp.get_default_memory_pool().free_all_blocks()
     # Only permit lookahead with no reader or publication on this step.
     # A health row includes progress and the trend used by a failure report.
     flags_run, may_defer = _child_sweep_policy(

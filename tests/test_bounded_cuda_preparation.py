@@ -149,6 +149,14 @@ def _equal(left, right):
     assert left.tobytes() == right.tobytes()
 
 
+def test_a_start_built_on_the_host_gives_its_geopotential_in_binary64():
+    """The blend of two starts takes its heights from this array; the state's own words are binary32 on every route."""
+    from test_real_init import _analyzed_hrrr_real_init
+    result, _ = _analyzed_hrrr_real_init(8, shape=(11, 13), terrain_m=100.0)
+    assert result.total_geopotential.dtype == np.float64
+    assert np.array_equal(result.total_geopotential, np.asarray(result.state.phb + result.state.php, dtype=np.float64))
+
+
 @requires_gpu
 @pytest.mark.gpu
 @pytest.mark.parametrize("cells", [23, 192, 4096])

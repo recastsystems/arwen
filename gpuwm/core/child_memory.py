@@ -43,6 +43,8 @@ class ChildWorkspaceEstimate(ExperimentMemoryEstimate):
     toolchain_margin: int
     pbl_workspace_bytes: int = 0
     private_rate_bytes: int = 0
+    shin_epilogue: tuple = ()
+    aerosol_layout: object | None = None
 
     @property
     def alloc_estimate_bytes(self):
@@ -113,7 +115,8 @@ def _shin_noah(cfg):
 
 
 def _aerosol_supported(exp, estimate, profile):
-    """Only the two specified Thompson aerosol-aware child configurations."""
+    """Specified Thompson aerosol-aware child configurations."""
+    from gpuwm.core import aerosol_resident
     from gpuwm.core import regional_speed
     from gpuwm.config import DEFAULT_COLUMN_CHUNK
 
@@ -140,7 +143,8 @@ def _aerosol_supported(exp, estimate, profile):
             or cfg.obs_nudge_opt or not cfg.moist or not cfg.moist_cq
             or cfg.moist_adv_opt != 1 or cfg.scalar_adv_opt != 1 or cfg.momentum_adv_opt != 1
             or (cfg.h_sca_adv_order, cfg.h_mom_adv_order) != (5, 5)
-            or (cfg.v_sca_adv_order, cfg.v_mom_adv_order) != (5, 5)
+            or (cfg.v_sca_adv_order, cfg.v_mom_adv_order) not in ((3, 3), (5, 5))
+            or (cfg.v_sca_adv_order == 3 and not aerosol_resident.supported(cfg))
             or cfg.zadvect_implicit not in (0, 1) or cfg.zadvect_implicit_variant != "wrf_471"
             or not regional_speed.fast_defaults_active()
             or regional_speed._mode_now() != "fast"
@@ -465,7 +469,9 @@ def _aerosol_workspace(exp, estimate, profile, top_pa, restoring, items):
     checkpoint = held + 4 * mass
     if restoring:
         # A loaded checkpoint can split the two structural zero stacks.
-        extra = 7 * pitch
+        # The 5/3 plan can price all seven independent owners at
+        # their exact shapes. There are no vertical-face rates.
+        extra = private_rate_bytes(cfg) if cfg.v_sca_adv_order == 3 else 7 * pitch
         step += extra
         radiation += extra
         history += extra
@@ -497,7 +503,11 @@ def estimate_workspace(exp, estimate, profile, *, top_pa, restoring=False):
             or "lbc_forcing_tables" not in items or not required.issubset(items)):
         return None
     if cfg.mp_physics == 28:
-        return _aerosol_workspace(exp, estimate, profile, top_pa, restoring, items)
+        workspace = _aerosol_workspace(exp, estimate, profile, top_pa, restoring, items)
+        if cfg.v_sca_adv_order == 3:
+            from gpuwm.core import aerosol_resident
+            return aerosol_resident.estimate(cfg, workspace, items)
+        return workspace
     x, y, z = cfg.nx, cfg.ny, cfg.nz
     n = x * y
     plane, mass = _up(4 * n), _up(4 * n * z)
@@ -523,6 +533,11 @@ def estimate_workspace(exp, estimate, profile, *, top_pa, restoring=False):
         # once the analysis frame has its own reflectivity. They are never
         # read by step diagnostics. Keep the analysis charge separately.
         omitted.update(("da_nssl_rho", "da_nssl_t"))
+    # These are late bindings only. Charge the original arrays to
+    # construction, and do not grant the MYNN/RUC early binding credits.
+    from gpuwm.core.step_scratch import shin_epilogue_layout
+    epilogue = shin_epilogue_layout(cfg, items) if shin else ()
+    omitted.update(slot for slot, _, _ in epilogue)
     held = block + forcing - land_slab
     air = fresh = extra = shin_output = 0
     from gpuwm.core import output_diagnostics, level_output, hail
@@ -623,4 +638,5 @@ def estimate_workspace(exp, estimate, profile, *, top_pa, restoring=False):
         history=history, checkpoint=checkpoint, reserve=reserve,
         shared_block_bytes=block, forcing_bytes=forcing, backing_bytes=held,
         solver_bytes=rte, toolchain_margin=margin,
-        pbl_workspace_bytes=estimate.column_workspace_bytes, private_rate_bytes=private)
+        pbl_workspace_bytes=estimate.column_workspace_bytes, private_rate_bytes=private,
+        shin_epilogue=epilogue)

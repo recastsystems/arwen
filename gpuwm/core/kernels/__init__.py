@@ -1069,6 +1069,12 @@ def module_source(name: str, *, kernel_dir: Path = _KDIR, fast_libm: bool | None
         # unit with binary32 tables, rates and literals; "thompson" is unchanged.
         from gpuwm.core.thompson_f32 import rewrite_source
         return rewrite_source(module_source("thompson", kernel_dir=kernel_dir))
+    if name == "real_rh_balance":
+        # A separate preparation unit keeps the shipped REAL thermodynamics
+        # image intact. Reproduce the exact previously checked CUDA source,
+        # including its normal headers and the order of the definitions.
+        return (module_source("real_init_math", kernel_dir=kernel_dir, fast_libm=fast_libm)
+                + (Path(kernel_dir) / "real_rh_balance.cuh").read_text(encoding=_ENCODING))
     if name == "smag2d_wfaces":
         # GPUWM_SMAG_W_STRESS_CACHE's unit (opt-in): smag2d's whole module
         # source, then the face-deformation W route, so the route reuses
@@ -1200,6 +1206,8 @@ _PORT_IEEE_DIVISION_MODULES = _GFDLETA_MODULES | frozenset({
 
 def module_options(name: str) -> tuple[str, ...]:
     """Compile options shared by runtime, oracle and division census."""
+    if name == "real_rh_balance":
+        return module_options("real_init_math")
     if name == "deng":
         from gpuwm.numerics import is_strict
         return (("-std=c++17", "--fmad=false", "--ftz=false") if is_strict()

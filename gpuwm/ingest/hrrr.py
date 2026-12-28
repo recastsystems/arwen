@@ -829,6 +829,31 @@ class _ProjectedGpuPlan:
             self.source_shape, indices_y, indices_x, weights, report)
 
 
+class _BoundedProjectedGpuPlan(_ProjectedGpuPlan):
+    """Keep global donors but stage just a few native levels at a time.
+
+    The WPS stencil is horizontal. Cutting levels, never its window, keeps
+    the same fractional weights, edge fallback and coastal search domain.
+    The output of every batch goes straight into its final host slice.
+    """
+
+    def __init__(self, snapshot, target_lat, target_lon, backend, **options):
+        super().__init__(snapshot, target_lat, target_lon, **options)
+        self.planes = max(1, backend.chunk_cells // max(
+            int(np.prod(self.source_shape)), int(np.prod(self.target_shape))))
+
+    def apply(self, field, *, method="parabolic"):
+        if field.ndim == 2:
+            return super().apply(field, method=method).get()
+        if field.ndim != 3:
+            raise ValueError("native fields must be planes or stacks of planes")
+        result = np.empty((len(field), *self.target_shape), dtype=np.float32)
+        for start in range(0, len(field), self.planes):
+            planes = slice(start, start + self.planes)
+            super().apply(field[planes], method=method).get(out=result[planes])
+        return result
+
+
 class _ProjectedCpuPlan:
     """Exact-donor WPS interpolation on projected source indices.
 
@@ -1807,7 +1832,9 @@ def interpolate_hrrr_to_lambert(
     mass_lat, mass_lon = grid.latlon_mass()
     u_lat, u_lon = grid.latlon_u()
     v_lat, v_lon = grid.latlon_v()
+    bounded = getattr(engine, "bounded_cuda", False)
     plan_type = (
+        _BoundedProjectedGpuPlan if bounded else
         _ProjectedGpuPlan if getattr(engine, "name", None) == "cuda"
         else _ProjectedCpuPlan)
     # The target IS the native grid, or a whole-cell piece of it (one of
@@ -2003,6 +2030,8 @@ def interpolate_hrrr_to_lambert(
     for name, water_fill in (("SOILT", out["SKINTEMP"]), ("SOILW", 1.0)):
         out[name] = land_stencil.apply_selected(
             source[name], target_land, water_fill)
+        if bounded:
+            out[name] = out[name].get()
     # LANDSEA is the model/static surface classification.  Preserve the
     # nearest source classification separately for WPS-oracle diagnostics.
     out["SOURCE_LANDSEA"] = mass_plan.apply(
@@ -2036,14 +2065,27 @@ def interpolate_hrrr_to_lambert(
         source_cosa_backend = engine.float32(source_cosa)
         if source_u.shape != source_v.shape:
             raise ValueError("u_grid and v_grid shapes differ")
-        if isinstance(source_u, np.ndarray):
-            source_u_earth, source_v_earth = host_arrays.wind_to_earth(
-                source_u, source_v, source_sina_backend, source_cosa_backend)
+        def rotate_source(u, v, sina, cosa):
+            if bounded:
+                cp = _cupy()
+                u, v, sina, cosa = map(cp.asarray, (u, v, sina, cosa))
+            return u * cosa - v * sina, v * cosa + u * sina
+
+        operands = (source_u, source_v, source_sina_backend, source_cosa_backend)
+        if bounded:
+            # The source rotation is separate CuPy multiplies and sums.
+            # Substituting the fused wind kernel can change the last bit.
+            from gpuwm.ingest.bounded_cuda import _plane_rotation
+            if source_u.ndim == 3:
+                source_u_earth, source_v_earth = _plane_rotation(
+                    rotate_source, operands, engine.chunk_cells)
+            else:
+                source_u_earth, source_v_earth = (
+                    value.get() for value in rotate_source(*operands))
+        elif isinstance(source_u, np.ndarray):
+            source_u_earth, source_v_earth = host_arrays.wind_to_earth(*operands)
         else:
-            source_u_earth = (
-                source_u * source_cosa_backend - source_v * source_sina_backend)
-            source_v_earth = (
-                source_v * source_cosa_backend + source_u * source_sina_backend)
+            source_u_earth, source_v_earth = rotate_source(*operands)
         u_earth_at_u = u_plan.apply(source_u_earth, method="parabolic")
         v_earth_at_u = u_plan.apply(source_v_earth, method="parabolic")
         target_sina_u, target_cosa_u = lambert_rotation(grid, "u")

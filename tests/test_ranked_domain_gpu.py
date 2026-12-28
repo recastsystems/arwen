@@ -379,12 +379,12 @@ def test_output_snapshot_survives_steps_during_a_delayed_download(grid, monkeypa
     original = gather.TilePlan.execute
     delayed = False
 
-    def execute(plan, src, dst, stream=None):
+    def execute(plan, src, dst, stream=None, **options):
         if delayed and plan.direction == "scatter":
             # Delay only this stream's host transfer. A long GPU kernel
             # also blocks unrelated numerical kernels on some hardware.
             stream.launch_host_func(lambda signal: signal.wait(), release)
-        return original(plan, src, dst, stream)
+        return original(plan, src, dst, stream, **options)
 
     monkeypatch.setattr(gather.TilePlan, "execute", execute)
     try:

@@ -343,8 +343,43 @@ def _plan_slabs(ny: int, rows_per_slab: int) -> tuple[tuple[int, int], ...]:
     return tuple(out)
 
 
+def _stage_prognostics(cached, names, store, first, ny):
+    """Read subsequent state rows in parallel directly into their store slots.
+
+    The first slab supplied the exact inventory. Only untouched, non-overlap
+    rows may serve as staging. Their full mapped sources have already passed
+    the manifest check. Recheck identity after the copy. Physics and carrier
+    transforms still run on every row, and overwrite these inputs in place.
+    """
+    from gpuwm.ingest.host_parallel import map_ordered
+    from tilestream.hoststore import owning_block
+
+    def copy_field(name):
+        key = "state/" + name
+        dst = store.get(key)
+        if (dst is None or dst.ndim not in (2, 3) or dst.shape[-2] != ny
+                or not dst.flags.c_contiguous or owning_block(dst) is None):
+            return None
+        src = cached.verified_array(key)
+        if dst.shape != src.shape or dst.dtype != src.dtype:
+            return None
+        np.copyto(dst[..., first:, :], src[..., first:, :], casting="no")
+        cached._check_unchanged(key)
+        return name
+
+    return frozenset(name for name in map_ordered(copy_field, names) if name is not None)
+
+
+def _upload_rows(runtime, stream, dst, src):
+    """Copy the verified rows from their pinned slots to a slab on the card."""
+    width = src.shape[-2] * src.shape[-1] * src.dtype.itemsize
+    pitch = width if src.ndim == 2 else src.strides[0]
+    runtime.memcpy2DAsync(dst.data.ptr, width, src.ctypes.data, pitch, width,
+                          src.nbytes // width, runtime.memcpyHostToDevice, stream.ptr)
+
+
 def _slab_state(cfg_slab, coord, base_slab, static_slab, cache_rows,
-                state_names):
+                state_names, *, staged=()):
     """One slab-height state, carrying the cache's own rows.
 
     The construction is ``restore_prepared_cache``'s, at slab height:
@@ -376,25 +411,33 @@ def _slab_state(cfg_slab, coord, base_slab, static_slab, cache_rows,
         static_slab["MAPFAC_V"], static_slab["F"], static_slab["E"],
         sina=static_slab["SINALPHA"], cosa=static_slab["COSALPHA"],
         msfv_inv=static_slab.get("MF_VX_INV"))
-    for name in state_names:
-        target = getattr(state, name, None)
-        if target is None:
-            raise PreparedStoreError(
-                f"the cache carries state/{name} but a slab-height state has "
-                "no such array; the active config does not match the cache")
-        rows = cache_rows(name)
-        if tuple(rows.shape) != tuple(target.shape) \
-                or rows.dtype != target.dtype:
-            raise PreparedStoreError(
-                f"prepared cache state/{name} windowed to {rows.shape} "
-                f"{rows.dtype} against a slab expecting {target.shape} "
-                f"{target.dtype}")
-        # ascontiguousarray, not asarray: a row window of a memory-mapped
-        # array is a strided VIEW, and a host->device copy of one is either
-        # a silent extra copy or a refusal depending on the backend's mood.
-        # Made explicit so the cost is visible and the behaviour is not a
-        # property of which CuPy is installed.
-        target[...] = cp.asarray(np.ascontiguousarray(rows))
+    stream = cp.cuda.get_current_stream() if staged else None
+    try:
+        for name in state_names:
+            target = getattr(state, name, None)
+            if target is None:
+                raise PreparedStoreError(
+                    f"the cache carries state/{name} but a slab-height state has "
+                    "no such array; the active config does not match the cache")
+            rows = cache_rows(name)
+            if tuple(rows.shape) != tuple(target.shape) \
+                    or rows.dtype != target.dtype:
+                raise PreparedStoreError(
+                    f"prepared cache state/{name} windowed to {rows.shape} "
+                    f"{rows.dtype} against a slab expecting {target.shape} "
+                    f"{target.dtype}")
+            if name in staged and target.flags.c_contiguous:
+                _upload_rows(cp.cuda.runtime, stream, target, rows)
+                continue
+            # ascontiguousarray, not asarray: a row window of a memory-mapped
+            # array is a strided VIEW, and a host->device copy of one is either
+            # a silent extra copy or a refusal depending on the backend's mood.
+            # Made explicit so the cost is visible and the behaviour is not a
+            # property of which CuPy is installed.
+            target[...] = cp.asarray(np.ascontiguousarray(rows))
+    finally:
+        if stream is not None:
+            stream.synchronize()
     # Match the resident cache door before any physics or inventory reads.
     # The original base remains in the immutable cache/bundle for identity.
     from gpuwm.core.state import adopt_wrf_theta_carrier
@@ -751,10 +794,64 @@ def _own_rows(host: np.ndarray, south: int, rows: int, height: int):
     return host[..., int(south):int(south) + int(rows) + staggered, :]
 
 
+def _allocate_pinned_fields(requests, allocate, *, block_limit=512 << 20):
+    """Group adjacent store fields without padding or changing their shapes.
+
+    Many fields are single planes. Allocate the exact total already admitted,
+    in bounded blocks, so a wide inventory needs far fewer hostAlloc calls.
+    Views keep their PinnedBlock alive for DMA. A single larger field still
+    occupies one allocation, as before.
+    """
+    pending = []
+    size = 0
+
+    def flush():
+        block = allocate((size,), np.uint8)
+        for offset, length, shape, dtype in pending:
+            yield block[offset:offset + length].view(dtype).reshape(shape)
+
+    for shape, dtype in requests:
+        dtype = np.dtype(dtype)
+        length = int(np.prod(shape)) * dtype.itemsize
+        if not length or dtype.hasobject:
+            raise PreparedStoreError("pinned store fields must be nonempty numeric arrays")
+        if pending and (size + length > block_limit or size % dtype.alignment):
+            yield from flush()
+            pending.clear()
+            size = 0
+        pending.append((size, length, shape, dtype))
+        size += length
+    if pending:
+        yield from flush()
+
+
+def _download_to_store(runtime, stream, dst, src, j0, rows):
+    """Copy a contiguous slab to its final pinned rows, one pitch per plane.
+
+    Only called for a page-locked destination and a device source retained
+    through the stream fence. Shared y-faces still use the checked seam path.
+    No dtype conversion or unchecked pointer geometry is allowed here.
+    """
+    if (src.ndim < 2 or src.shape[:-2] != dst.shape[:-2]
+            or src.shape[-1] != dst.shape[-1] or src.shape[-2] != rows
+            or src.dtype != dst.dtype or not src.flags.c_contiguous
+            or not dst.flags.c_contiguous or not dst.flags.writeable
+            or not src.size or j0 < 0 or rows <= 0 or j0 + rows > dst.shape[-2]):
+        return False
+    row_bytes = src.shape[-1] * src.dtype.itemsize
+    width = rows * row_bytes
+    pitch = dst.shape[-2] * row_bytes
+    runtime.memcpy2DAsync(dst.ctypes.data + j0 * row_bytes, pitch,
+                          src.data.ptr, width, width, src.nbytes // width,
+                          runtime.memcpyDeviceToHost, stream.ptr)
+    return True
+
+
 class _StoreFill:
     """Pinned full-domain host arrays, filled from slab-height states."""
 
-    def __init__(self, nz, ny, nx, *, inventory_fn, budget_bytes, log):
+    def __init__(self, nz, ny, nx, *, inventory_fn, budget_bytes, log, direct=False):
+        self.direct = direct
         self.shape = (int(nz), int(ny), int(nx))
         self.inventory_fn = inventory_fn
         self.budget_bytes = budget_bytes
@@ -819,42 +916,71 @@ class _StoreFill:
             planned += sum(int(np.prod(shape))
                            * np.dtype(ginv[name].dtype).itemsize
                            for name, shape in geo_shapes.items())
-            hoststore.check_allocatable(planned, budget_bytes=self.budget_bytes)
-            self.log(f"    store: {planned / hoststore.GIB:.2f} GiB pinned "
+            mixed = hoststore.check_allocatable(
+                planned, budget_bytes=self.budget_bytes, allow_pageable=True)
+
+            def allocate(shape, dtype):
+                if mixed:
+                    from tilestream.gather import transfer_empty
+                    return transfer_empty(shape, dtype)
+                return hoststore.alloc_pinned_array(shape, dtype)
+
+            self.log(f"    store: {planned / hoststore.GIB:.2f} GiB "
+                f"{'mixed' if mixed else 'pinned'} "
                 f"({len(manifest)} carriers + {len(geo_shapes)} geography), "
                 "budget checked")
+            requests = [(spec.shape(nz, ny, nx), spec.dtype) for spec in manifest]
+            requests.extend((shape, np.dtype(ginv[name].dtype))
+                            for name, shape in geo_shapes.items())
+            # Preserve per-field pin admission for mixed stores. Grouping
+            # fields there could change which transfers need blocking copies.
+            arrays = (_allocate_pinned_fields(requests, allocate)
+                      if self.direct and not mixed else
+                      (allocate(shape, dtype) for shape, dtype in requests))
             for spec in manifest:
-                store[spec.name] = hoststore.alloc_pinned_array(
-                    spec.shape(nz, ny, nx), spec.dtype)
+                store[spec.name] = next(arrays)
             self.domain_carriers = {spec.name for spec in manifest
                                     if spec.fixed_shape is not None}
-            for name, shape in geo_shapes.items():
-                geo_store[name] = hoststore.alloc_pinned_array(
-                    shape, np.dtype(ginv[name].dtype))
+            for name in geo_shapes:
+                geo_store[name] = next(arrays)
             self.scalars = physinv.carrier_scalars(state)
 
-        for name, arr in inv.items():
-            if name not in store:
-                raise PreparedStoreError(
-                    f"slab {index} produced carrier {name!r} that slab 0 did "
-                    "not; the manifest is not slab-invariant")
-            host = _as_host(arr)
-            if name in self.domain_carriers:
-                _hold_domain_carrier(store[name], host, name, index)
-                seen.add(name)
-                continue
-            host = _own_rows(host, south, rows, height)
-            disagreed = _seam_disagreement(store[name], host, j0, rows)
-            if disagreed:
-                seams[name] = seams.get(name, 0) + disagreed
-            _scatter_rows(store[name], host, j0)
-            seen.add(name)
-        for name, arr in ginv.items():
+        stream = None
+        if self.direct:
+            import cupy as cp
+            runtime = cp.cuda.runtime
+            if not getattr(runtime, "is_hip", False) and hasattr(runtime, "memcpy2DAsync"):
+                stream = cp.cuda.get_current_stream()
+
+        def keep(name, arr, dst):
+            if (stream is not None and isinstance(arr, cp.ndarray)
+                    and hoststore.owning_block(dst) is not None
+                    and _download_to_store(runtime, stream, dst, arr, j0, rows)):
+                return
             host = _own_rows(_as_host(arr), south, rows, height)
-            disagreed = _seam_disagreement(geo_store[name], host, j0, rows)
+            disagreed = _seam_disagreement(dst, host, j0, rows)
             if disagreed:
                 seams[name] = seams.get(name, 0) + disagreed
-            _scatter_rows(geo_store[name], host, j0)
+            _scatter_rows(dst, host, j0)
+
+        try:
+            for name, arr in inv.items():
+                if name not in store:
+                    raise PreparedStoreError(
+                        f"slab {index} produced carrier {name!r} that slab 0 did "
+                        "not; the manifest is not slab-invariant")
+                if name in self.domain_carriers:
+                    _hold_domain_carrier(store[name], arr, name, index)
+                else:
+                    keep(name, arr, store[name])
+                seen.add(name)
+            for name, arr in ginv.items():
+                keep(name, arr, geo_store[name])
+        finally:
+            # inv and ginv own the sources until the final DMA completes,
+            # including on a validation error in a later carrier.
+            if stream is not None:
+                stream.synchronize()
 
     def require_agreeing_seams(self) -> None:
         seams = self.seams
@@ -1032,8 +1158,9 @@ def _store_from_prepared_cache_once(path, *, expected_identity, cfg, static,
                if center_lat is None else float(center_lat))
 
     fill = _StoreFill(nz, ny, nx, inventory_fn=inventory_fn,
-                      budget_bytes=budget_bytes, log=log)
+                      budget_bytes=budget_bytes, log=log, direct=True)
     template = None
+    staged = frozenset()
     lake_receipts = []
 
     for index, (j0, rows) in enumerate(slabs):
@@ -1045,7 +1172,7 @@ def _store_from_prepared_cache_once(path, *, expected_identity, cfg, static,
             for name in surface_names}))
         met_slab = SimpleNamespace(fields=MappingProxyType({
             name: _row_window(cached[f"met/{name}"], j0, rows, ny)
-            for name in met_names}))
+            for name in met_names}), water_temperature_receipt=metadata.get("water_temperature"))
         grid_slab = _realdata.window_grid(grid, 0, j0, nx, int(rows))
 
         # The base state is windowed exactly as the statics are, and for
@@ -1058,8 +1185,9 @@ def _store_from_prepared_cache_once(path, *, expected_identity, cfg, static,
         if state_initializer is None:
             state = _slab_state(
                 cfg_slab, coord, base_slab, static_slab,
-                lambda name: _row_window(cached[f"state/{name}"], j0, rows, ny),
-                state_names)
+                lambda name: _row_window(
+                    (fill.store if name in staged else cached)[f"state/{name}"], j0, rows, ny),
+                state_names, staged=staged)
         else:
             state = state_initializer(cfg_slab, coord, base_slab, static_slab, row_start=j0)
         result = CachedInitialResult(
@@ -1103,6 +1231,10 @@ def _store_from_prepared_cache_once(path, *, expected_identity, cfg, static,
         prime_lazy_carriers(state, cfg_slab)
 
         fill.take(state, index, j0, rows)
+        if (index == 0 and len(slabs) > 1 and verify_payload
+                and state_initializer is None and not getattr(cp.cuda.runtime, "is_hip", False)
+                and hasattr(cp.cuda.runtime, "memcpy2DAsync")):
+            staged = _stage_prognostics(cached, state_names, fill.store, rows, ny)
 
         if index == len(slabs) - 1:
             # Kept, not rebuilt: the last slab already carries the scheme
@@ -1120,9 +1252,15 @@ def _store_from_prepared_cache_once(path, *, expected_identity, cfg, static,
 
     if lake_receipts:
         template.physics.lake_initialization_receipt = _domain_lake_receipt(lake_receipts)
-    cached.close()
     fill.require_agreeing_seams()
-    boundaries = _store_boundaries(reader, metadata, boundary_source)
+    # Read the same mappings verified above. SideBoundary takes a private
+    # immutable copy, so closing the mapping registry is safe. Recheck file
+    # identities after the last consumer to reject a replacement mid-copy.
+    boundaries = _store_boundaries(
+        cached.read_only_reader() if verify_payload else reader, metadata, boundary_source)
+    if verify_payload:
+        cached.verify_all(log=lambda _: None)
+    cached.close()
     store, geo_store, scalars = fill.store, fill.geography, fill.scalars
     missing = fill.missing()
     receipt = MappingProxyType({
@@ -1185,12 +1323,16 @@ def store_from_slab_states(cfg, *, coord, base, boundaries, slab_state,
     try:
         return build()
     except _SlabIceDisagreement:
-        # As store_from_prepared_cache: sea ice is the domain's to switch on.
-        token = DOMAIN_OCEAN_ICE.set(True)
-        try:
-            return build()
-        finally:
-            DOMAIN_OCEAN_ICE.reset(token)
+        # Leave the handler before retrying. While the exception is active,
+        # its traceback retains every slab local, including the entire pinned
+        # store whose budget the retry is about to request again.
+        pass
+    gc.collect()
+    token = DOMAIN_OCEAN_ICE.set(True)
+    try:
+        return build()
+    finally:
+        DOMAIN_OCEAN_ICE.reset(token)
 
 
 def _store_from_slab_states_once(cfg, *, coord, base, boundaries, slab_state,
@@ -1316,8 +1458,13 @@ def store_from_prepared_cache(path, *args, **kwargs):
     try:
         return _store_from_prepared_cache_once(path, *args, **kwargs)
     except _SlabIceDisagreement:
-        token = DOMAIN_OCEAN_ICE.set(True)
-        try:
-            return _store_from_prepared_cache_once(path, *args, **kwargs)
-        finally:
-            DOMAIN_OCEAN_ICE.reset(token)
+        # Leave the handler before retrying. While the exception is active,
+        # its traceback retains every slab local, including the entire pinned
+        # store whose budget the retry is about to request again.
+        pass
+    gc.collect()
+    token = DOMAIN_OCEAN_ICE.set(True)
+    try:
+        return _store_from_prepared_cache_once(path, *args, **kwargs)
+    finally:
+        DOMAIN_OCEAN_ICE.reset(token)

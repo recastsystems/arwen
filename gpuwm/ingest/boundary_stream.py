@@ -2048,6 +2048,7 @@ class PreparedTreeWriter:
                    forcing=None,
                    tree: Mapping[str, object] | None = None,
                    extra_head_payload_bytes: int = 0,
+                   overlap_peak_bytes: int | None = None,
                    seal_completes: Sequence[str] = (),
                    as_posted: Mapping[str, object] | None = None,
                    ensemble_physical: Mapping[str, object] | None = None) -> str:
@@ -2251,7 +2252,8 @@ class PreparedTreeWriter:
                     forecast["total_bytes"] += store_bytes
             host = {**host_admission(
                 forecast_bytes=forecast["total_bytes"],
-                producer_peak_bytes=self._decision.get("producer_host_peak_bytes"),
+                producer_peak_bytes=(overlap_peak_bytes if overlap_peak_bytes is not None else
+                                     self._decision.get("producer_host_peak_bytes")),
                 producer_peak_required=self._decision.get("producer_host_peak_required", False),
                 producer_decode_bytes=self._decision.get("producer_decode_host_bytes", 0)),
                     "forecast_host_parts": forecast}
@@ -2535,6 +2537,11 @@ class PreparedTreeWriter:
         self._segments_written += 1
         return marker
 
+    @property
+    def forcing_admission(self):
+        """Memory already committed to the concurrent forecast and producer."""
+        return dict(self._decision)
+
     def stream_forcing_times(self, *, count: int,
                              build_forcing_time: Callable[[int], tuple],
                              forcing, times: Sequence,
@@ -2643,12 +2650,14 @@ class PreparedTreeWriter:
                 submit_next(beside_others=False)
                 for index in range(1, count):
                     (met, initialized), seconds = pending.pop(index).result()
-                    if index > 1:
-                        fill()
                     forcing.add_state(initialized.state, index=index)
                     del met, initialized
                     if release is not None:
                         release()
+                    # Refill only once this worker's resident arrays have
+                    # gone. Otherwise workers + 1 builds can coexist.
+                    if index > 1:
+                        fill()
                     self.note_build_seconds(seconds)
                     interval = forcing.interval(index - 1, times)
                     self.write_segment(index - 1, interval)

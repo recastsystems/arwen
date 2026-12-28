@@ -11,6 +11,8 @@ read audit in preflight.
 from __future__ import annotations
 
 import math
+from contextlib import contextmanager
+from contextvars import ContextVar
 
 import numpy as np
 
@@ -250,7 +252,70 @@ _RESIDENT_PHASES = (
 )
 
 
-def _phase_views(state):
+# A caller can supply a priced set of atmosphere destinations for the
+# first fused preparation only. The MP18 inventory here supplies none.
+_AIR = ContextVar("resident_shin_atmosphere", default=None)
+
+
+@contextmanager
+def shin_step(state, *, air):
+    """Give only the initial fused preparation this step's RK storage."""
+    from gpuwm.core.rrtmgp import resident_step
+    with resident_step(state):
+        token = _AIR.set((state, air))
+        try:
+            yield
+        finally:
+            _AIR.reset(token)
+
+
+def take_shin_air(state):
+    entry = _AIR.get()
+    if entry is not None and entry[0] is state:
+        _AIR.set(None)
+        return entry[1]
+    return None
+
+
+def shin_epilogue_layout(cfg, items):
+    """Prefix loans for a priced single-card Shin-Hong child, after RK.
+
+    The surface and PBL schemes lend nothing here. At the end of the
+    microphysics call moist_physics_finish consumes the vapour snapshot.
+    Only then may HAILCAST use rph_t. Hail returns before severe diagnostics
+    use rw_t. The next stage recreates all four tendency arrays.
+    """
+    from gpuwm.core import launch_observer
+    if (not cfg.specified or cfg.nested or cfg.chem_sets or cfg.dfi_opt
+            or cfg.madwrf_opt or cfg.tracer_opt or cfg.rk_ord != 3
+            or cfg.diff_opt != 1 or cfg.km_opt != 4 or not cfg.moist_cq
+            or launch_observer.OBSERVER is not None):
+        return ()
+    slots = {"mp_theta_m_qv_before": "rph_t", **_RESIDENT_PHASES[2]}
+    # A fixed-width HAILCAST column workspace can exceed rph_t on small
+    # grids. Keep that allocation private without losing the other loans.
+    return tuple((slot, owner, tuple(items[slot].shape))
+                 for slot, owner in slots.items()
+                 if slot in items and owner in items
+                 and items[slot].nbytes <= items[owner].nbytes
+                 and items[slot].dtype == items[owner].dtype == "float32")
+
+
+def bind_shin_epilogue(state, layout):
+    """After restore, before any graph, change only rebuilt scratch views."""
+    views = {}
+    for slot, owner, shape in layout:
+        src = getattr(state, owner)
+        old = state._scratch.get(slot)
+        size = math.prod(shape)
+        if (src.dtype != np.float32 or not src.flags.c_contiguous or src.size < size
+                or (old is not None and (old.shape != shape or old.dtype != src.dtype))):
+            raise ValueError(f"resident storage differs from the priced {slot} layout")
+        views[slot] = src.reshape(-1)[:size].reshape(shape)
+    state._scratch.update(views)
+
+
+def _phase_views(state, *, les=False):
     # physics_qtot uses ru_t and refl_t uses rth_t on either side of RK.
     # The NSSL solve precedes hail.update, which fetches the named arrays
     # afresh. Neither phase reads the five completed RK tendencies.
@@ -263,6 +328,12 @@ def _phase_views(state):
             shape = old.shape if old is not None else state.p.shape
             src = getattr(state, owner, None)
             size = math.prod(shape)
+            # HAILCAST has seven stacks of up to 32768 columns, wider
+            # than the RK plane on a 450 x 450 nest. Its existing private
+            # workspace can stay in place without losing the other loans.
+            if (les and name == "hail_column_workspace" and src is not None
+                    and size > src.size):
+                continue
             if (src is None or src.dtype != np.float32 or not src.flags.c_contiguous
                     or size > src.size or (old is not None and old.dtype != src.dtype)):
                 return {}
@@ -272,12 +343,17 @@ def _phase_views(state):
 
 def prepare_resident_nssl(state, cfg) -> bool:
     """Set up the offline resident MP18 child after attach and restore."""
-    from gpuwm.core import regional_speed
+    from gpuwm.core import arwen_plus, regional_speed
+    import os
+    les = (os.environ.get("GPUWM_LES_LATE_NSSL", "1") == "1"
+           and arwen_plus.les_child(cfg)
+           and arwen_plus.moist_part("ARWEN_PLUS_SCALARS", cfg)
+           and arwen_plus.moist_part("ARWEN_PLUS_RK3_SLOW", cfg))
     if (cfg.mp_physics != 18 or not cfg.specified or cfg.nested
             or not cfg.use_theta_m or cfg.use_adaptive_time_step
             or cfg.sf_sfclay_physics != 5 or cfg.bl_mynn_mixscalars
             or cfg.sf_urban_physics or cfg.sf_surface_mosaic
-            or cfg.bl_pbl_physics != 5 or cfg.sf_surface_physics != 3
+            or (cfg.bl_pbl_physics != 5 and not les) or cfg.sf_surface_physics != 3
             or cfg.cu_physics or cfg.shcu_physics or cfg.chem_sets
             or getattr(state, "_scratch_arena", None) is not None
             or not regional_speed.fast_defaults_active()
@@ -294,7 +370,7 @@ def prepare_resident_nssl(state, cfg) -> bool:
     if not isinstance(binding, NSSL2ProductionBinding) or binding.mode != DEFAULT_MODE:
         return False
     binding.validate(state, binding.dt_s)
-    views = _phase_views(state)
+    views = _phase_views(state, les=les)
     if not views:
         return False
     if (cfg.km_opt == 4 and cfg.diff_opt == 1 and not cfg.hmix_k_diag
@@ -312,6 +388,14 @@ def prepare_resident_nssl(state, cfg) -> bool:
         if cfg.moist_adv_opt == 1:
             views.update(moist_rq_t=state.p_pp, pd_divlow=state.p_pp_old,
                          pd_scale=state.al_pp)
+    if les:
+        # The two horizontal coefficients expire before the acoustic
+        # initialization. The three scalar work rows begin after its
+        # finish. The vertical pair and the held TKE source stay private.
+        # None of these rows depends on RUC's fixed 49-level layout.
+        views.update(smag_km=state.p_pp, smag_kh=state.p_pp_old,
+                     moist_rq_t=state.p_pp, pd_divlow=state.p_pp_old,
+                     pd_scale=state.al_pp)
     state._scratch.update(views)
     driver.nssl2_binding = make_nssl2_production_binding(
         state, binding.dt_s, mode=binding.mode,

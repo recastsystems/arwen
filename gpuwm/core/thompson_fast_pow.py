@@ -166,7 +166,9 @@ def unit_source(unit: str = UNIT) -> str:
 
 def _module(unit: str):
     import cupy as cp
-    key = (unit, int(cp.cuda.Device().id))
+    from gpuwm.core.regional_speed import fast_defaults_active
+    # List and post-source entry points are only compiled with defaults.
+    key = (unit, int(cp.cuda.Device().id), unit == F32_UNIT and fast_defaults_active())
     module = _MODULES.get(key)
     if module is None:
         with _MODULES_LOCK:

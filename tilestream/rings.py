@@ -1175,6 +1175,10 @@ class RingArena:
         if self._step_inventory is None:
             return blocks
         skip = self._step_inventory.inputs
+        # The owner still gathers and scatters its own old extrema.
+        # A neighbour never needs those words in its halo.
+        if self._step_inventory.interior_only:
+            skip |= self._step_inventory.interior_only
         if not skip or not blocks.groups:
             return blocks
         # Cache a small set of masks (ordinary, pre-rad, rad, output) so

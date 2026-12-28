@@ -495,8 +495,8 @@ def test_the_root_host_store_loads_the_head_and_takes_later_tables_at_seams(
     def no_seal_reader(*_args, **_kwargs):
         pytest.fail("the root store opened its sealed cache before the seal")
 
-    def slab(cfg_slab, coord, base_slab, static_slab, cache_rows, names):
-        assert names == ["u"]
+    def slab(cfg_slab, coord, base_slab, static_slab, cache_rows, names, *, staged=()):
+        assert names == ["u"] and set(staged) <= set(names)
         return SimpleNamespace(u=np.array(cache_rows("u"), copy=True))
 
     monkeypatch.setattr(prepared_cache, "PreparedCacheReader", no_seal_reader)

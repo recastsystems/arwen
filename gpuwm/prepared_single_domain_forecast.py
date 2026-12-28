@@ -9022,6 +9022,15 @@ def _stream_reserved_machine(machine, stream_head, *, device=0, identity=None):
         from gpuwm.core.preflight import host_available_bytes
 
         available = host_available_bytes()
+        room = getattr(machine, "phase_room", None)
+        if room is not None:
+            # Producer and forecast share available RAM. Keep the physical
+            # total intact for the system reserve and the page-lock limit.
+            current = room.available_bytes
+            if available is not None:
+                current = min(current, int(available))
+            return replace(machine, vram_bytes=reserved,
+                           host_available_bytes=_stream_host_budget(current, stream_head))
         if available is not None:
             host = min(host, int(available))
         host = _stream_host_budget(host, stream_head)
@@ -10430,6 +10439,12 @@ def run_prepared_forecast(
         inputs.experiment, output_directory, restart=restart,
         render_products=renderer_products(first_products, observer))
     _verify_thompson_runtime_environment(inputs.physics_receipt)
+    # The lake analysis is asked for now, beside the restore, and not with the card waiting for it.  An experimental dry
+    # start has no physics start and asks for none.
+    from gpuwm.ingest.lake_state import ask_ahead
+    ask_ahead(lambda: [] if inputs.source == "era5" and inputs.cache_identity.get("source_identity", {}).get(
+        "experimental_dry") is True else [(inputs.experiment.root.run, inputs.experiment.start_time, inputs.static,
+                                           inputs.landuse_identity, inputs.grid)])
 
     import cupy as cp
 
@@ -10674,6 +10689,33 @@ def run_prepared_forecast(
         from gpuwm.surface_series import held_where_divided
         exp = held_where_divided(exp, (exp.root.grid_id,), log=lambda line: print(line, flush=True))
         cfg, inputs = exp.root.run, replace(inputs, experiment=exp)
+    store_budget = getattr(tiles_options, "host_budget_bytes", None)
+    if (init_road == "store" and stream_decision is not None
+            and getattr(admission_machine, "phase_room", None) is not None):
+        # Include the live forcing inventory and the rings which will be
+        # allocated after loading. A fixed tiling has no planner check.
+        envelope = streaming.streamed_envelope(
+            cfg, tiles_options, machine=admission_machine,
+            decision=stream_decision, resident_estimate=resident_estimate,
+            forcing_intervals=_retained_interval_count(inputs.cache_reader),
+            source=priced_boundary)
+        if envelope is not None and envelope.host_available_bytes is not None:
+            from tilestream.hostroom import decoded_restart_bytes
+
+            # This is a fresh OS reading after startup and static loading.
+            # A user limit, unlike MemAvailable, still applies to the total.
+            payload = decoded_restart_bytes(restart)
+            live = envelope.physical_host_bytes(restart_bytes=payload, live=True)
+            total = envelope.physical_host_bytes(restart_bytes=payload)
+            reason = admission_machine.host_refusal(live)
+            if reason:
+                raise streaming.StreamingRefused(reason)
+            if store_budget is not None and total > store_budget:
+                raise streaming.StreamingRefused(
+                    f"The forecast needs {total / 2**30:.2f} GiB of host RAM "
+                    f"against a configured {store_budget / 2**30:.2f} GiB budget.")
+            store_budget = max(0, envelope.host_budget_bytes -
+                               (live - envelope.store_bytes))
     if init_receipt is not None:
         print(f"prepared forecast: {init_receipt['why']}", flush=True)
     if init_road != "store":
@@ -10832,10 +10874,8 @@ def run_prepared_forecast(
             boundary_source=boundary_source,
             landuse_attrs=inputs.landuse_identity, grid=inputs.grid,
             valid_time=exp.start_time,
-            # The user's own pinned-host budget when [tiles] carries one, so
-            # the store's pre-allocation guard refuses against the number the
-            # operator set rather than against the machine's whole RAM.
-            budget_bytes=getattr(tiles_options, "host_budget_bytes", None),
+            # Respect the user's cap and leave room for the forecast.
+            budget_bytes=store_budget,
             constant_glw_wm2=declared_constant_glw(exp),
             physics_initializer=initialize_cached_physics,
             log=lambda line: print(line, flush=True))

@@ -74,6 +74,10 @@ class _ReaderArrays:
     def _arrays(self):
         return self._reader.arrays
 
+    @property
+    def header(self):
+        return self._reader.header
+
 
 class DfiOutput:
     def __init__(self, model, start_time, directory):

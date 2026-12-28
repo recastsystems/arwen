@@ -416,7 +416,7 @@ def test_a_child_step_other_than_the_strips_is_named_with_both_values(tmp_path):
 #: ``--i-parent-start``/``--j-parent-start`` help, the ``--parent-strip`` help,
 #: the ``--edge-hold`` help and the parser epilog (from
 #: ``gpuwm.downscale_pricing.CHILD_SNAPSHOT_HELP_PHRASE``); and
-#: ``gpuwm/parent_strip.py`` ``add_strip_arguments``, which ``gpuwm run``
+#: ``gpuwm/stage_cli.py`` ``add_strip_arguments``, which ``gpuwm run``
 #: carries.  Held here as literals, not imported, so changing the words at
 #: their source fails this test.  ``fold`` is the runner's own normalisation
 #: (WRF-Runner ``models/arwen_regional.py``): whitespace collapsed, then lower

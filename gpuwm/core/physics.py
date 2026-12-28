@@ -2314,18 +2314,26 @@ def _prepare_atmosphere_fused(state: DomainState):
     oracle has T + 300 rather than the stock thb/thp pair. Return None
     when the caller must use the original array expressions.
     """
+    from gpuwm.core.step_scratch import take_shin_air
+    air = take_shin_air(state)
     if np.dtype(DTYPE) != np.float32 or getattr(cp, "ElementwiseKernel", None) is None:
+        if air is not None:
+            raise ValueError("resident atmosphere requires the priced fused preparation")
         return None
     if WRF_EXACT:
         # Strict numerics rounds phy_prep differently (_physics_exner's
         # scalar WRF power, the reciprocal-first rho); the fused body is the
         # default arithmetic only, so strict runs keep the unfused chain.
+        if air is not None:
+            raise ValueError("resident atmosphere requires the priced fused preparation")
         return None
     nz, ny, nx = state.p.shape
     species = tuple(name for name in ("qv", "qc", "qr", "qi", "qs", "qg", "qh", "qi2", "qi3")
                     if getattr(state, name, None) is not None)
     if not _device_float32(state.p, state.c1h, state.c2h, state.dnw,
                            state.alt, *(getattr(state, n) for n in species)):
+        if air is not None:
+            raise ValueError("resident atmosphere requires the priced fused preparation")
         return None
     from gpuwm.core import launch_observer as _lo, regional_speed as _rs
     use_prep_fast = (
@@ -2348,29 +2356,34 @@ def _prepare_atmosphere_fused(state: DomainState):
              and state.thp.shape == state.alt.shape == state.p.shape
              and state.c1h.shape == state.c2h.shape == state.dnw.shape == (nz,)
              and all(getattr(state, name).shape == state.p.shape for name in species))
+    if air is not None and (not moist or getattr(state, "_moving_frame_velocity", None)):
+        raise ValueError("resident atmosphere requires the priced moist preparation")
     if not moist:
         theta = cp.ascontiguousarray(state.total_theta())
     mu = state.total_mu()
     if not _device_float32(mu) or mu.shape != (ny, nx):
+        if air is not None:
+            raise ValueError("resident atmosphere requires the priced mass grid")
         return None
     if moist:
-        theta = cp.empty_like(state.p, order="C")
-        exner = cp.empty_like(state.p, order="C")
+        theta = air["theta"] if air is not None else cp.empty_like(state.p, order="C")
+        exner = air["exner"] if air is not None else cp.empty_like(state.p, order="C")
     else:
         if not _device_float32(theta) or theta.shape != (nz, ny, nx):
             return None
         exner = cp.ascontiguousarray(_physics_exner(state.p))
     if use_prep_fast:
-        u = cp.empty((nz, ny, nx), dtype=DTYPE)
-        v = cp.empty((nz, ny, nx), dtype=DTYPE)
+        u = air["u"] if air is not None else cp.empty((nz, ny, nx), dtype=DTYPE)
+        v = air["v"] if air is not None else cp.empty((nz, ny, nx), dtype=DTYPE)
         _phy_prep_destagger_uv_kernel()(
             state.u, state.v, np.int32(ny), np.int32(nx), u, v,
             size=nz * ny * nx)
         if getattr(state, "_moving_frame_velocity", None):
             from gpuwm.moving_frame import ground_relative_components
             u, v = ground_relative_components(state, u, v)
-        z_interface = cp.empty((nz + 1, ny, nx), dtype=DTYPE)
-        dz = cp.empty((nz, ny, nx), dtype=DTYPE)
+        z_interface = (air["z_interface"] if air is not None
+                       else cp.empty((nz + 1, ny, nx), dtype=DTYPE))
+        dz = air["dz"] if air is not None else cp.empty((nz, ny, nx), dtype=DTYPE)
         _phy_prep_heights_kernel(state.phb.ndim == 3)(
             state.phb, state.php, np.float32(c.G),
             np.int32(nz), np.uint64(ny * nx), z_interface, dz,
@@ -2391,10 +2404,14 @@ def _prepare_atmosphere_fused(state: DomainState):
     qtot = state.scratch((nz, ny, nx), "physics_qtot")
     qv = (state.qv if state.qv is not None
           else state.scratch((nz, ny, nx), "physics_dry_qv"))
-    temperature = cp.empty((nz, ny, nx), dtype=DTYPE)
-    rho = cp.empty((nz, ny, nx), dtype=DTYPE)
-    p_interface = cp.empty((nz + 1, ny, nx), dtype=DTYPE)
-    pressure = cp.empty((nz, ny, nx), dtype=DTYPE)
+    if air is None:
+        temperature = cp.empty((nz, ny, nx), dtype=DTYPE)
+        rho = cp.empty((nz, ny, nx), dtype=DTYPE)
+        p_interface = cp.empty((nz + 1, ny, nx), dtype=DTYPE)
+        pressure = cp.empty((nz, ny, nx), dtype=DTYPE)
+    else:
+        temperature, rho = air["temperature"], air["rho"]
+        p_interface, pressure = air["p_interface"], air["pressure"]
     if moist:
         _moist_prep_kernel(species, state.thb.ndim == 3)(
             state.thb, state.thp, state.p, state.alt, mu, state.c1h, state.c2h,
@@ -6360,9 +6377,18 @@ class PhysicsDriver:
             # multiply and add_a2a bounds as every other A-grid scalar
             # rate (module_physics_addtendc.F).  Held as plain-attribute
             # extras -- see PhysicsTendencies.scalar_for.
-            chm = (self.state.c1h[:, None, None]
-                   * self.state.total_mu()[None]
-                   + self.state.c2h[:, None, None])
+            reuse = _resident_mynn_numbers(self, cfg)
+            if reuse:
+                # Before the RK tendency reset, rth_t is idle. Preserve
+                # the two FP32 ufunc roundings of the ordinary expression.
+                chm = self.state.rth_t
+                cp.multiply(self.state.c1h[:, None, None],
+                            self.state.total_mu()[None], out=chm)
+                cp.add(chm, self.state.c2h[:, None, None], out=chm)
+            else:
+                chm = (self.state.c1h[:, None, None]
+                       * self.state.total_mu()[None]
+                       + self.state.c2h[:, None, None])
             extra: dict[str, cp.ndarray] = {}
             # The family solve ran for all four; only the species a
             # selected key names are coupled (config.MYNN_QN_MIX_KEYS).
@@ -6377,7 +6403,14 @@ class PhysicsDriver:
                     ("nwfa", "dnwfa"), ("nifa", "dnifa")):
                 if state_name not in coupled_species:
                     continue
-                coupled = chm * out[out_name]
+                if reuse:
+                    # MYNN validated the four fresh, private rate arrays
+                    # before returning. The coupled rates live through RK
+                    # without touching any earlier call's held outputs.
+                    coupled = out[out_name]
+                    cp.multiply(chm, coupled, out=coupled)
+                else:
+                    coupled = chm * out[out_name]
                 if cfg.specified or cfg.nested:
                     _specified_mass_mask(coupled)
                 extra[state_name] = coupled
@@ -8633,6 +8666,46 @@ class PhysicsDriver:
         from gpuwm.io.history_layout import physics_history_fields
 
         return physics_history_fields(self)
+
+
+# A replacement provider, validator or coupling hook can retain raw rates.
+_MYNN_STEP = mynn_pbl_step
+_MYNN_VALIDATE = validate_mynn_tendencies
+_PBL_COUPLE = PhysicsDriver._couple_pbl_slot
+_PBL_FRESH = tendency_coupling.couple_fresh_pbl
+_PBL_FACES = couple_ysu_tendencies
+_MYNN_RUN = PhysicsDriver._run_mynn_pbl
+
+
+def private_mynn_outputs():
+    """Wrappers may retain the uncoupled output after returning."""
+    return (mynn_pbl_step is _MYNN_STEP
+            and validate_mynn_tendencies is _MYNN_VALIDATE
+            and PhysicsDriver._couple_pbl_slot is _PBL_COUPLE
+            and PhysicsDriver._run_mynn_pbl is _MYNN_RUN
+            and tendency_coupling.couple_fresh_pbl is _PBL_FRESH
+            and couple_ysu_tendencies is _PBL_FACES)
+
+
+def _resident_mynn_numbers(driver, cfg):
+    """Own the raw diff4d outputs only on the resident offline step."""
+    state = driver.state
+    if not getattr(state, "_aerosol_resident", False):
+        return False
+    from gpuwm.core import regional_speed
+    from gpuwm.core.device_cache import stream_capturing
+    return (type(state) is DomainState and type(driver) is PhysicsDriver
+            and cfg.mp_physics == 28 and cfg.scalar_pblmix == 1
+            and not cfg.bl_mynn_mixscalars and not cfg.bldt
+            and cfg.physics_order == "wrf" and driver.wind_farm is None
+            and private_mynn_outputs()
+            and getattr(driver._couple_pbl_slot, "__func__", None) is _PBL_COUPLE
+            and getattr(driver._run_mynn_pbl, "__func__", None) is _MYNN_RUN
+            and not WRF_EXACT and regional_speed.fast_defaults_active()
+            and regional_speed._mode_now() == "fast"
+            and not regional_speed._adjoint_attached() and not stream_capturing()
+            and state.rth_t.dtype == cp.float32
+            and state.rth_t.shape == state.p.shape and state.rth_t.flags.c_contiguous)
 
 
 def _resolve_initial_glw(glw, *, ra_lw_physics: int, radiation_active: bool,

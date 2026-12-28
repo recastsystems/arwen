@@ -32,6 +32,7 @@ import os
 from pathlib import Path
 import sys
 import threading
+import time
 
 PINS_SCHEMA = "gpuwm-kernel-image-pins-v1"
 PINS_FILENAME = "kernel-image-pins.json"
@@ -41,16 +42,28 @@ FETCH_ENV = "GPUWM_KERNEL_IMAGES_FETCH"
 OFFLINE_ENV = "GPUWM_OFFLINE"
 RETRY_SECONDS_ENV = "GPUWM_KERNEL_IMAGES_RETRY_SECONDS"
 DEFAULT_UNAVAILABLE_TTL_SECONDS = 3600
+_PROGRESS_SECONDS = 10
+_FOREGROUND_SECONDS = 20
 
 _LOCK = threading.Lock()
 _RESOLVED: dict = {}
 _SAID: set = set()
 
 
+def _notice(text):
+    if sys.is_finalizing():
+        return
+    try:
+        print(f"gpuwm: {text}", file=sys.stderr, flush=True)
+    except (OSError, ValueError):
+        # A detached download can outlive its progress console.
+        pass
+
+
 def _say(key, text):
     if key not in _SAID:
         _SAID.add(key)
-        print(f"gpuwm: {text}", file=sys.stderr, flush=True)
+        _notice(text)
 
 
 def pins_path() -> Path:
@@ -124,7 +137,6 @@ def _is_negatively_cached(release, key: str, url: str) -> dict | None:
     ttl = _unavailable_ttl()
     if ttl <= 0.0:
         return None
-    import time
     marker = _unavailable_marker(release, key)
     try:
         data = json.loads(marker.read_text(encoding="utf-8"))
@@ -141,7 +153,6 @@ def _is_negatively_cached(release, key: str, url: str) -> dict | None:
 def _record_unavailable(release, key: str, url: str, reason: str) -> None:
     if _unavailable_ttl() <= 0.0:
         return
-    import time
     marker = _unavailable_marker(release, key)
     try:
         marker.parent.mkdir(parents=True, exist_ok=True)
@@ -225,6 +236,66 @@ def card_bundle_path(identity, card):
     return bundle_path(identity, card=card)
 
 
+def _fetch_for_run(*, url, cached, pin, key, release, where, remedy):
+    """Keep downloading to the verified cache once this run has chosen JIT.
+
+    Only the caller owns _RESOLVED. A late result must never change the
+    pack seen by later kernel lookups in the same process.
+    """
+    from contextvars import copy_context
+    from gpuwm import bridge_assets, progress
+
+    partial = cached.with_name(f".{cached.name}.{os.getpid()}.part")
+    done = threading.Event()
+    result = None
+    started = time.monotonic()
+
+    def fetch():
+        nonlocal result
+        try:
+            cached.parent.mkdir(parents=True, exist_ok=True)
+            with progress.TransferMonitor("gpuwm: ready-made GPU kernels") as monitor:
+                monitor.start(pin["filename"], expected_bytes=pin["bytes"], path=partial)
+                bridge_assets.download_bundle(url, partial, expected_bytes=pin["bytes"], progress=_notice)
+            if not _verified(partial, pin):
+                raise bridge_assets.AnotherBuildError(f"{url} does not match its pin")
+            os.replace(partial, cached)
+            _unavailable_marker(release, key).unlink(missing_ok=True)
+            result = cached
+            _say(("fetched", key), f"fetched kernel images for {where} into {cached.parent}; later runs read them there")
+        except (OSError, bridge_assets.BridgeAssetError) as error:
+            try:
+                partial.unlink(missing_ok=True)
+            except OSError:
+                pass
+            if "HTTP 404" in str(error) or isinstance(error, bridge_assets.AnotherBuildError):
+                _record_unavailable(release, key, url, str(error))
+            _say(("fetch", key), f"kernel images for {where} could not be fetched ({error})" + remedy)
+        finally:
+            done.set()
+
+    def report():
+        # The bridge reports range retries, but a stalled read issues no
+        # callbacks. Keep reporting even while waiting for the first byte.
+        while not done.wait(_PROGRESS_SECONDS):
+            try:
+                received = partial.stat().st_size
+            except OSError:
+                received = 0
+            _notice(f"downloading kernel images, {received / 1e6:.1f} of "
+                    f"{pin['bytes'] / 1e6:.1f} MB after {time.monotonic() - started:.0f} s")
+
+    threading.Thread(target=copy_context().run, args=(fetch,),
+                     name="kernel-images", daemon=True).start()
+    if not done.is_set():
+        threading.Thread(target=report, name="kernel-images-progress", daemon=True).start()
+    if done.wait(max(0., _FOREGROUND_SECONDS - (time.monotonic() - started))):
+        return result
+    _say(("background", key), f"kernel images are still downloading after {_FOREGROUND_SECONDS:g} s. "
+         "This run will use shipped images and compile missing kernels while the download continues.")
+    return None
+
+
 def bundle_path(identity, *, fetch=True, pins=None, card=None):
     """The verified whole first-run pack for ``identity`` on this machine, fetching it once; else None.
     ``card`` as in :func:`bundle_pin`."""
@@ -286,32 +357,10 @@ def bundle_path(identity, *, fetch=True, pins=None, card=None):
                  f"kernel images for {where}: {prior_404['reason']} (remembered; asked again within the hour)" + remedy)
             _RESOLVED[key] = None
             return None
-        from gpuwm import bridge_assets, progress
-        cached.parent.mkdir(parents=True, exist_ok=True)
-        partial = cached.with_name(f".{cached.name}.{os.getpid()}.part")
-        # One line before the bytes move, then size, share and speed while they do.
         _say(("fetching", key), f"fetching the ready-made GPU kernels for {compiler}, {pin['bytes'] / 1e6:.0f} MB, once")
-        try:
-            with progress.TransferMonitor("gpuwm: ready-made GPU kernels") as monitor:
-                monitor.start(pin["filename"], expected_bytes=pin["bytes"], path=partial)
-                bridge_assets.download_bundle(url, partial, expected_bytes=pin["bytes"], progress=lambda _text: None)
-            if not _verified(partial, pin):
-                raise bridge_assets.AnotherBuildError(f"{url} does not match its pin")
-            os.replace(partial, cached)
-            _unavailable_marker(pins["release"], key).unlink(missing_ok=True)
-        except (OSError, bridge_assets.BridgeAssetError) as error:
-            partial.unlink(missing_ok=True)
-            err_text = str(error)
-            # Another build under this name stays one until the page changes: remembered like a missing file,
-            # so that every new process does not fetch it again.
-            if "HTTP 404" in err_text or isinstance(error, bridge_assets.AnotherBuildError):
-                _record_unavailable(pins["release"], key, url, err_text)
-            _say(("fetch", key), f"kernel images for {where} could not be fetched ({error})" + remedy)
-            _RESOLVED[key] = None
-            return None
-        _say(("fetched", key), f"fetched kernel images for {where} into {cached.parent}; later runs read them there")
-        _RESOLVED[key] = cached
-        return cached
+        _RESOLVED[key] = _fetch_for_run(url=url, cached=cached, pin=pin, key=key,
+                                        release=pins["release"], where=where, remedy=remedy)
+        return _RESOLVED[key]
 
 
 __all__ = ["CACHE_SUBDIR", "DEFAULT_UNAVAILABLE_TTL_SECONDS", "FETCH_ENV", "IMAGE_URL_BASE_ENV",

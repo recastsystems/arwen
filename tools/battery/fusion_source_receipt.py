@@ -15,7 +15,7 @@ from pathlib import Path
 import subprocess
 
 ROOT = Path(__file__).resolve().parents[2]
-BASE = "856ba96daaab93985731c8722d2bda32e571c97d"
+BASE = "57d11aed915001dfce4b1a8b58ef9bc3f397affc"
 SOURCES = ("gpuwm/core/acoustic.py", "gpuwm/core/dycore.py")
 GENERATOR = "tools/assembled_legacy_replay.py"
 

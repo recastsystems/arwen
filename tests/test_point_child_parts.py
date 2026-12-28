@@ -123,3 +123,23 @@ def test_missing_row_part_is_absent_from_execution_and_inventory(monkeypatch, cu
             assert ("arwen_plus_phiw" in slots) == (cut != "ARWEN_PLUS_MIXING")
             assert ("arwen_plus_scalar_frame" in slots) == (cut != "ARWEN_PLUS_SCALARS")
     assert ap._CHILD_PARTS is None
+
+
+@pytest.mark.parametrize("change", [
+    dict(bl_mynn_mixscalars=1), dict(bl_mynn_tkeadvect=True), dict(damp_opt=0),
+])
+def test_unchecked_point_physics_retains_ordinary_path(change):
+    with ap.offline_child_scope():
+        cfg = point(**change)
+        ap.settle_child(cfg)
+        ordinary(cfg)
+
+
+def test_point_reports_ordinary_mynn_for_the_child():
+    with ap.offline_child_scope():
+        cfg = point()
+        ap.settle_child(cfg)
+        assert not ap.on("ARWEN_PLUS_MYNN")
+        assert not ap.on("ARWEN_PLUS_ADVECTION")
+        assert not ap.on("ARWEN_PLUS_RK3_SLOW")
+        assert "another domain" not in ap.domain_line(cfg)

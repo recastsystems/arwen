@@ -186,6 +186,13 @@ def _joined_uv(mapped, frame, sumflux, *shape):
     return _factory("core.acoustic_fusion", "_mapped_uv", _joined_acoustic(mapped, frame, sumflux, *shape))
 
 
+def _mean_uv(first, paired, mapped, frame, sumflux, *shape):
+    """The u/v entry that also sums the winds of a stage, by rows or by row pairs (gpuwm.core.acoustic_fusion._mean_uv_kernel)."""
+    unit = _joined_acoustic(mapped, frame, sumflux, *shape)
+    entry = unit.index(f"void {_core('acoustic_fusion').UV_ENTRY}(")
+    return _factory("core.acoustic_fusion", "_mean_uv_kernel", unit[:unit.index("{", entry)], first, paired)
+
+
 def _thompson_aerosol_f32(unit):
     return _core("thompson_f32").rewrite_aerosol_source(unit, _core("kernels")._KDIR)
 
@@ -279,6 +286,7 @@ COMPOSERS = {
     "no_ftz": _no_ftz,
     "joined_acoustic": _joined_acoustic,
     "joined_uv": _joined_uv,
+    "mean_uv": _mean_uv,
     "thompson_aerosol_f32": _thompson_aerosol_f32,
     "ruc": lambda nzs, soilprop, snow: _core("ruc_tier").ruc_kernel_source(nzs, soilprop, snow),
     "ruc_fused": lambda nzs, soilprop, snow: _core("ruc_tier").ruc_fused_source(nzs, soilprop=soilprop, snow=snow),
@@ -602,6 +610,7 @@ def candidates():
     for count in sorted({*levels, 62, 63}):     # 49 levels under a top of 50 hPa: RRTMGP adds its own above them
         yield from tier("rrtmgp_rte", (("RRTMGP_MAX_LAYERS", count),))
         yield ["fast", "rrtmgp_rte", [["RRTMGP_MAX_LAYERS", count], ["RRTMGP_FAST_MATH", 1]]]
+        yield ["fast", "rrtmgp_rte", [["RRTMGP_MAX_LAYERS", count], ["RRTMGP_REGULAR_LW", 1], ["RRTMGP_FAST_MATH", 1]]]
     yield ["fast", "rrtmgp_mcica", [["RRTMGP_FAST_MATH", 1]]]
     for deep, surface in itertools.product((*levels, None), (False, True)):
         yield ["fast", "wsm6", [*([["WSM6_KMAX", deep]] if deep else []), ["WSM6_FAST_F32", 1], ["WSM6_MIN_BLOCKS", 5],
@@ -616,6 +625,8 @@ def candidates():
     for flags in itertools.product((True, False), repeat=3):
         yield ["joined_acoustic", *flags]
         yield ["joined_uv", *flags]
+        for first, paired in itertools.product((True, False), repeat=2):
+            yield ["mean_uv", first, paired, *flags]
         for grid in GRIDS if flags[0] else ():
             yield ["joined_acoustic", *flags, *grid]
     for path in sorted(kernels._KDIR.glob("thompson_aerosol_*.cu")):
@@ -676,6 +687,12 @@ def candidates():
             yield ["scalar_pack", count, weno, order, ordered, True]
     for name in ("_compact_source", "_stage_source", "_coefficient_source"):
         yield ["call", "core.acoustic_columns", name]
+    for retained in (False, True):
+        yield ["call", "core.acoustic_columns", "_streamed_step", retained]
+    yield ["call", "core.mixing_ordered", "source"]
+    yield ["module", "real_rh_balance"]     # a native start's moisture and pressure columns, composed of two files
+    for name in ("_initial_rimed_size_kernel", "_initial_fixed_size_kernel"):
+        yield ["call", "core.nssl2_diagnostics", name]
     for unit, width in itertools.product(("nssl2_fused_gs", "nssl2_driver_support", "nssl2_scatter_radii", "nssl2_diagnostics",
                                           "nssl2_registry_fall", "nssl2_prepare_ice", "nssl2_nucond_scatter"), (1, 4, 8)):
         yield ["call", "core.nssl2_fast", "_source", unit, width]

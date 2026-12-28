@@ -125,8 +125,11 @@ from contextlib import ExitStack, contextmanager, nullcontext
 from contextvars import ContextVar
 from dataclasses import dataclass, field
 import operator
-from typing import Any, Literal
+from typing import TYPE_CHECKING, Any, Literal
 import weakref
+
+if TYPE_CHECKING:
+    from tilestream.hostroom import StoreWork
 
 
 #: The three legal values of ``[tiles] mode``.
@@ -670,9 +673,24 @@ def cold_admission_machine(planning_machine=None, *, options=None):
     if host is None:
         host = _host_total_bytes() or 0
     try:
-        from tilestream.autoplan import Machine
+        from tilestream.autoplan import Machine, measured_host_share
 
-        return Machine.detect(host_bytes=int(host))
+        from dataclasses import replace
+        machine = Machine.detect(host_bytes=int(host))
+        if getattr(options, "host_budget_bytes", None) is not None or not host:
+            return machine
+        # detect(host_bytes=...) skips host probing. A user-chosen tile
+        # still needs the same current headroom as one picked by the planner.
+        from gpuwm.core.preflight import host_available_bytes
+        from tilestream import hoststore
+        pin_limit = (hoststore.pinned_ceiling_bytes()
+                     if hoststore.pinned_ceiling_source() == "measured" else None)
+        available = host_available_bytes()
+        fraction, description = measured_host_share(int(host), available)
+        return replace(machine, host_available_bytes=available,
+                       pinned_fraction=fraction, host_room=description,
+                       host_probe=(int(host), machine.host_source),
+                       pin_ceiling_bytes=pin_limit)
     except Exception:                       # noqa: BLE001 - an unread card
         return None
 
@@ -1172,6 +1190,16 @@ def decide_over_cards(exp, table, cards, *, machine, reason: str, cfg=None):
         exp, devices=DEVICES_OFF, domains=(replace(exp.root, tiles=None),),
         tiles=replace(table, mode="on", write_mode="shadow", beside_cards=None))
     options = options_for_domain(single.root, single.tiles)
+    # Machine.detect receives the declared host size directly at launch.
+    # A review starts with planner_machine's sample of the reviewing host.
+    # Discard that sample for a declared target in both planning passes.
+    # Preserve live device probes and independent limits on a shared host.
+    if (options.host_budget_bytes is not None
+            and getattr(machine, "host_source", None) == "probe"
+            and machine.probe_device is None and machine.host_limit_bytes is None):
+        machine = replace(machine, host_bytes=int(options.host_budget_bytes),
+                          host_source="explicit", host_available_bytes=None,
+                          host_probe=None, host_room=None, pin_ceiling_bytes=None)
     decision = decide(cfg, options, machine=machine)
     if not decision.stream:
         raise DevicesRefused(f"{reason}, but the tile planner chose no tiling: "
@@ -1560,6 +1588,15 @@ def _largest_tile_that_fits(cfg, fp, *, nbuffers, budget, halo):
     return int(best["tile_nx"]), int(best["tile_ny"])
 
 
+def _thompson_host_windows(cfg, options):
+    """Admit balanced host windows without changing compact device admission."""
+    if (getattr(cfg, "mp_physics", None) != 8 or options.store != "host"
+            or options.write_mode != "ring" or not cfg.specified):
+        return False
+    from tilestream.physics_inventory import _standalone_mynn
+    return _standalone_mynn(cfg)
+
+
 def _pinned_strip(cfg, options, halo):
     """Balanced uniform compute window for non-periodic offline-child pins.
 
@@ -1573,9 +1610,10 @@ def _pinned_strip(cfg, options, halo):
     is_strip = (options.tile_nx == cfg.nx or options.tile_ny == cfg.ny)
     from tilestream import device_window, spec
 
-    if not device_window.eligible(cfg, options):
+    if not (device_window.eligible(cfg, options)
+            or _thompson_host_windows(cfg, options)):
         return None
-    # eligible() requires specified boundaries on both axes. Pinned
+    # Eligibility requires specified boundaries on both axes. Pinned
     # configurations need no import of the automatic planner.
     if options.tile_nx == cfg.nx and options.tile_ny == cfg.ny:
         raise StreamingRefused("a strip must split at least one axis")
@@ -1691,6 +1729,44 @@ def _pinned_admission(cfg, options, *, halo, ntiles, machine,
                                               else list(largest))))
 
 
+def _store_machine(machine, options, *, source=None):
+    """Restrict extra physical RAM to stores with a blocking transfer path.
+
+    The prepared HRRR loader and the detached child both own their host
+    arrays. A live tree, a shadow store or a different ingest path keeps
+    its existing page-locked contract. After preparation the run receives
+    just a single-domain store, without the advisory fetch metadata.
+    """
+    import dataclasses
+
+    if machine is None:
+        return None
+    limit = getattr(options, "host_budget_bytes", None)
+    if getattr(machine, "phase_room", None) is None:
+        # A total-only declaration has no availability to spend. Preserve
+        # its existing explicit-budget semantics, including offline sizing.
+        if limit is None:
+            return machine
+        return dataclasses.replace(machine, host_bytes=int(limit),
+                                   pinned_fraction=1.0, host_source="explicit")
+    context = getattr(options, "resident_context", None)
+    exp = getattr(context, "experiment", None)
+    single = exp is None or len(getattr(exp, "domains", ())) == 1
+    # After sealing, the cache's inventory can replace the source name.
+    from gpuwm.ingest.preparation_price import seals_a_prepared_store
+    prepared = (single and (seals_a_prepared_store(source)
+                            or (not isinstance(source, str) and exp is not None)))
+    detached = getattr(options, "snapshot_released", False)
+    mixed = (machine.pageable_store and (prepared or detached)
+             and getattr(options, "store", None) == "host"
+             and getattr(options, "write_mode", None) == "ring")
+    if machine.host_limit_bytes is not None:
+        limit = (machine.host_limit_bytes if limit is None
+                 else min(limit, machine.host_limit_bytes))
+    return dataclasses.replace(machine, pageable_store=mixed,
+                               host_limit_bytes=limit)
+
+
 def _pinned_footprint(cfg, options, machine, resident_estimate=None):
     """``(footprint, card budget, host shortage)`` of a pinned tiling.
 
@@ -1712,10 +1788,7 @@ def _pinned_footprint(cfg, options, machine, resident_estimate=None):
         machine = dataclasses.replace(
             machine, vram_bytes=min(machine.vram_bytes, options.vram_budget_bytes),
             vram_headroom=0.0)
-    if options.host_budget_bytes is not None:
-        machine = dataclasses.replace(
-            machine, host_bytes=int(options.host_budget_bytes),
-            pinned_fraction=1.0, host_source="explicit")
+    machine = _store_machine(machine, options)
     if resident_estimate is None and options.resident_context is not None:
         from gpuwm.core import preflight
         resident_estimate = preflight.estimate_experiment(
@@ -1901,10 +1974,7 @@ def decide(cfg, options: StreamingOptions | None = None, *, machine=None,
         machine = dataclasses.replace(
             machine, vram_bytes=min(machine.vram_bytes, options.vram_budget_bytes),
             vram_headroom=0.0)
-    if options.host_budget_bytes is not None:
-        machine = dataclasses.replace(
-            machine, host_bytes=int(options.host_budget_bytes),
-            pinned_fraction=1.0, host_source="explicit")
+    machine = _store_machine(machine, options)
     # What a resident run may take when auto declines every tiling it is
     # allowed: the card's measured free memory, or the declared budget.
     # Kept before the admission below narrows the machine to its budget.
@@ -1937,6 +2007,20 @@ def decide(cfg, options: StreamingOptions | None = None, *, machine=None,
                 resident_bytes=int(admission["envelope_bytes"]),
                 budget_bytes=int(admission["budget_bytes"]),
                 detail={"host_claim_bytes": 0, **acoustic_detail})
+
+    # The released-child planner prices a detached build and can elect to
+    # keep the child on device. A prepared single root owns neither that
+    # snapshot nor a device-store alternative. Share its window geometry,
+    # preserving resident decisions and explicit user choices.
+    if not prefer_resident and autoplan.root_host_eligible(cfg, options):
+        fp = radiation_footprint(cfg, options, resident_estimate=resident_estimate,
+                                 machine=machine)
+        host = autoplan.balanced_root_plan(cfg, options, machine, fp, int(halo))
+        if host:
+            host["detail"].update(acoustic_detail)
+            return StreamingDecision(
+                True, "balanced windows over the prepared host store",
+                store="host", write_mode="ring", **host)
 
     # THE PLANNER'S REDUNDANCY LIMIT BINDS AUTO TOO.  Auto used to catch the
     # limit's refusal, drop the limit and stream whatever tiling fit, noting
@@ -2157,6 +2241,24 @@ class StreamedEnvelope:
     #: (:func:`child_build_share`): beside the store while it is filled, given
     #: back before the arena is made.  Zero on every other road.
     build_host_bytes: int = 0
+    pin_budget_bytes: int | None = None
+    host_available_bytes: int | None = None
+    host_reserve_bytes: int = 0
+    # host_bytes remains the sum of the store, overlap and forcing terms.
+    # This separate peak includes ordinary RAM beyond those carriers.
+    host_work: StoreWork | None = None
+
+    def physical_host_bytes(self, *, restart_bytes=0, live=False) -> int:
+        if self.host_work is None:
+            return self.host_bytes + int(restart_bytes)
+        return self.host_work.peak(
+            store=self.store_bytes, arena=self.arena_bytes,
+            build=self.build_host_bytes, tables=self.boundary_table_bytes,
+            restart=restart_bytes, live=live)
+
+    @property
+    def peak_host_bytes(self) -> int:
+        return self.physical_host_bytes()
 
     def terms_lines(self) -> tuple:
         """The arithmetic behind the figures, one term per line.
@@ -2182,10 +2284,16 @@ class StreamedEnvelope:
 
     @property
     def pinned_bytes(self) -> int:
-        """The page-locked part of ``host_bytes``: the store plus its arena,
-        or plus a child build's share where that is the larger."""
-        return int(self.store_bytes) + max(int(self.arena_bytes),
-                                           int(self.build_host_bytes))
+        """Upper bound on page-locked bytes, including mapped child blocks."""
+        transfers = int(self.store_bytes) + max(int(self.arena_bytes),
+                                                int(self.build_host_bytes))
+        return (transfers if self.pin_budget_bytes is None else
+                min(transfers, self.pin_budget_bytes))
+
+    @property
+    def pageable_bytes(self) -> int:
+        """At least this much stays in ordinary RAM, including forcing."""
+        return self.host_bytes - self.pinned_bytes
 
     @property
     def peak_vram_bytes(self) -> int:
@@ -2207,8 +2315,8 @@ class StreamedEnvelope:
                      f"{float(self.redundancy):.2f}x redundancy")
         return text
 
-    def summary(self) -> str:
-        """One sentence, in the vocabulary of the table that configured it."""
+    def host_summary(self) -> str:
+        """Store lifetime, boundary tables and measured physical budget."""
         gib = 1024 ** 3
         beside = ("child build" if self.build_host_bytes > self.arena_bytes
                   else "arena")
@@ -2218,8 +2326,29 @@ class StreamedEnvelope:
                 f"({self.pinned_bytes / gib:.2f} GiB pinned store and {beside}, "
                 f"{self.boundary_table_bytes / gib:.2f} GiB lateral-boundary "
                 f"tables)")
+        if self.pageable_bytes > self.boundary_table_bytes:
+            host = (f"{self.host_bytes / gib:.2f} GiB of host RAM "
+                    f"(up to {self.pinned_bytes / gib:.2f} GiB pinned, "
+                    f"at least {self.pageable_bytes / gib:.2f} GiB pageable, "
+                    f"including {self.boundary_table_bytes / gib:.2f} GiB "
+                    "lateral-boundary tables)")
+        if self.host_work is not None:
+            host = (f"{self.peak_host_bytes / gib:.2f} GiB of host RAM at peak "
+                    f"(up to {self.pinned_bytes / gib:.2f} GiB pinned, "
+                    f"at least {(self.peak_host_bytes - self.pinned_bytes) / gib:.2f} GiB "
+                    f"pageable including {self.boundary_table_bytes / gib:.2f} GiB "
+                    "lateral-boundary tables)")
         if self.host_budget_bytes is not None:
             host += f" against a {self.host_budget_bytes / gib:.2f} GiB budget"
+        if self.host_available_bytes is not None:
+            host += (f" ({self.host_available_bytes / gib:.2f} GiB available, "
+                     f"{self.host_reserve_bytes / gib:.2f} GiB system reserve)")
+        return host
+
+    def summary(self) -> str:
+        """One sentence, in the vocabulary of the table that configured it."""
+        gib = 1024 ** 3
+        host = self.host_summary()
         # The PEAK is the headline number, because it is the one a reader
         # sizes a card with; the hold follows it so the two are never
         # confused for one another.
@@ -2337,6 +2466,7 @@ def streamed_envelope(cfg, options: "StreamingOptions | None" = None, *,
     """
     from tilestream import autoplan
 
+    machine = _store_machine(machine, options, source=source)
     if decision is None:
         decision = decide(cfg, options, machine=machine, resident_estimate=resident_estimate)
     if not decision.stream:
@@ -2369,6 +2499,8 @@ def streamed_envelope(cfg, options: "StreamingOptions | None" = None, *,
     # it: the compute window is the tile plus a halo on BOTH sides of BOTH
     # axes, and it is the window -- never the tile -- that a buffer holds.
     balanced = decision.detail.get("balanced_window")
+    if balanced and decision.store == "host" and nbuffers == 2 and not options.resident_snapshot_bytes:
+        fp = autoplan.root_window_footprint(fp)
     window_nx, window_ny = balanced or (tile_nx + 2 * halo, tile_ny + 2 * halo)
     # AT THE WINDOW'S OWN SHAPE.  Both roads know it here -- the pinned
     # tiling from [tiles], the planner's from the tile it chose -- and the
@@ -2383,6 +2515,24 @@ def streamed_envelope(cfg, options: "StreamingOptions | None" = None, *,
     # single-domain envelope and the tree walk's host ledger cannot drift
     # apart -- and unrounded, so every figure below is the one it was.
     store, arena = _store_and_arena_bytes(cfg, decision)
+    # The chained prefetch path orders the neighbour's read before the
+    # scatter. Its narrow seam therefore has no saved copy. Compute the
+    # actual plane count rather than charging both that copy and the
+    # output workspace. Keep the original upper bound for large searches,
+    # shadow stores, optional fire grids and routes without a live budget.
+    if (getattr(machine, "phase_room", None) is not None
+            and machine.pageable_store and not options.snapshot_released
+            and decision.store == "host" and decision.write_mode == "ring"
+            and options.pipeline == "prefetch" and nbuffers > 1
+            and not getattr(cfg, "ifire", 0) and "host_ring_bytes" not in decision.detail
+            and 1 < int(decision.ntiles or 0) <= 128):
+        from math import ceil
+        from tilestream.rings import build_ring_plan
+        specs = tile_specs(cfg, decision)
+        ring = build_ring_plan(specs, prefetch_depth=min(len(specs), nbuffers) - 1)
+        # All staggerings have at least nx * ny columns. Apply the largest
+        # area to every field, with the usual 5% per-ring allowance.
+        arena = ceil(1.05 * store * max(ring.plane_cells.values()) / (nx * ny))
     terms = dict(fp.terms(window_cells, nbuffers, window_shape))
     if decision.detail.get("compact_device") and fp.prepared_memory:
         terms = autoplan.device_window_price(fp, tile_specs(cfg, decision))
@@ -2395,24 +2545,41 @@ def streamed_envelope(cfg, options: "StreamingOptions | None" = None, *,
     # pinned_bytes by one byte.
     share = None if decision.detail.get("compact_device") else child_build_share(fp)
     build_host = 0 if share is None else share["host_bytes"]
-    pinned = int(store) + max(int(arena), build_host)
-    terms["host/pinned_bytes"] = pinned
+    transfers = int(store) + max(int(arena), build_host)
     boundary = _boundary_series_host_bytes(
         cfg, forcing_interval_seconds, forcing_intervals, source=source)
     terms["host/boundary_table_bytes"] = int(boundary)
     # A caller pricing another forecast host supplies that host's measured
     # Machine. Keep this budget report on the same host as the tile decision.
-    host_total = machine.host_bytes if machine is not None else _host_total_bytes()
+    target = machine
+    if target is None:
+        target = _store_machine(
+            planner_machine(vram_bytes=0, name="host probe"), options, source=source)
+    room = (getattr(target, "phase_room", None)
+            if getattr(target, "pageable_store", False) else None)
+    budget = getattr(target, "host_budget_bytes", None)
+    if budget is None and target is not None:
+        budget = int(target.host_bytes * autoplan.PINNED_FRACTION)
+    work = None
+    if room is not None and decision.store == "host":
+        from tilestream.hostroom import store_work
+        work = store_work(cfg, native=not options.snapshot_released)
+        terms.update({"host/" + name: value for name, value in vars(work).items()})
+    pins = transfers if room is None else min(transfers, room.pin_budget_bytes)
+    terms["host/pinned_bytes"] = pins
+    if transfers > pins:
+        terms["host/pageable_transfer_bytes"] = transfers - pins
     ntiles, redundancy = tiling_shape(cfg, tile_nx, tile_ny, halo)
     if balanced:
         redundancy = ntiles * window_nx * window_ny / (nx * ny)
     return StreamedEnvelope(
         vram_bytes=int(vram), store_bytes=int(store), arena_bytes=int(arena),
-        host_bytes=pinned + int(boundary),
+        host_bytes=transfers + int(boundary), host_work=work,
         boundary_table_bytes=int(boundary), build_host_bytes=build_host,
-        host_budget_bytes=(None if host_total is None else machine.host_budget_bytes
-                           if machine is not None else
-                           int(host_total * autoplan.this_host_share(host_total)[0])),
+        host_budget_bytes=budget,
+        pin_budget_bytes=None if room is None else room.pin_budget_bytes,
+        host_available_bytes=None if room is None else room.available_bytes,
+        host_reserve_bytes=0 if room is None else room.reserve_bytes,
         tile_nx=tile_nx, tile_ny=tile_ny, nbuffers=nbuffers, halo=halo,
         window_nx=window_nx, window_ny=window_ny, rung=fp.rung,
         write_mode=decision.write_mode,
@@ -2507,9 +2674,17 @@ def planner_machine(*, vram_bytes: int | None, name: str, device_profile=None):
     host = _host_total_bytes()
     if host is None:
         return None
-    fraction, room = autoplan.this_host_share(int(host))
+    from gpuwm.core.preflight import host_available_bytes
+    from tilestream import hoststore
+
+    pin_limit = (hoststore.pinned_ceiling_bytes()
+                 if hoststore.pinned_ceiling_source() == "measured" else None)
+    available = host_available_bytes()
+    fraction, room = autoplan.measured_host_share(int(host), available)
     return autoplan.Machine(vram_bytes=int(vram_bytes), host_bytes=int(host),
                             name=name, host_source="probe",
+                            host_available_bytes=available,
+                            host_probe=(int(host), "probe"), pin_ceiling_bytes=pin_limit,
                             device_profile=device_profile,
                             pinned_fraction=fraction, host_room=room)
 
@@ -6069,7 +6244,9 @@ def attach(state, cfg, decision: StreamingDecision, *, tile_state_factory,
         and decision.write_mode == "ring"
         and (decision.nbuffers or 0) == 2
         and (decision.ntiles or 0) >= 2
-        and getattr(cfg, "mp_physics", None) == 18
+        and (getattr(cfg, "mp_physics", None) == 18
+             or (standalone_store and getattr(cfg, "mp_physics", None) == 8
+                 and cfg.specified))
         and _rs_hd.fast_defaults_active()
         and (shin_host or _physics._standalone_mynn(cfg))
     )
@@ -9766,10 +9943,10 @@ def _decide_tree(nodes, options=None, *, machine=None,
         machine0 = dataclasses.replace(
             machine0, vram_bytes=min(machine0.vram_bytes, options.vram_budget_bytes),
             vram_headroom=0.0)
-    if consults_planner and options.host_budget_bytes is not None:
-        machine0 = dataclasses.replace(
-            machine0, host_bytes=int(options.host_budget_bytes),
-            pinned_fraction=1.0)
+    if consults_planner:
+        machine0 = _store_machine(machine0, options)
+        if len(nodes) > 1 and getattr(machine0, "host_available_bytes", None) is not None:
+            machine0 = dataclasses.replace(machine0, pageable_store=False)
     if consults_planner or options.vram_budget_bytes is not None:
         per_domain = [dataclasses.replace(o, vram_budget_bytes=None,
                                           host_budget_bytes=None)
@@ -9820,7 +9997,7 @@ def _decide_tree(nodes, options=None, *, machine=None,
             reduced_machine = dataclasses.replace(
                 reduced_machine,
                 host_bytes=max(0, machine0.host_budget_bytes - host_by),
-                pinned_fraction=1.0)
+                host_available_bytes=None, pinned_fraction=1.0)
         return reduced_machine
 
     # RESERVE BEFORE THE GREEDY CHOOSE.  Walking parent-first prices each

@@ -370,12 +370,32 @@ _GROUP_BRIDGES = "bridges"
 _GROUP_ENGINES = "rust engines"
 #: Programs this release publishes and the first command that needs one downloads (3.0.19 printed each as MISSING).
 _GROUP_ON_DEMAND = "programs that download themselves"
+#: Things that are absent and come by themselves (:func:`_comes_by_itself`), and the words their rows say it with.
+_GROUP_LATER = "not here yet"
+_FETCHED_LATER = "not here yet, fetched at the first run that needs it"
+_BUILT_LATER = "not here yet, built at the first run that needs it"
 
 #: The two ``gpuwm setup`` steps, by the command each one runs.  Doctor
 #: names ``gpuwm setup`` in its summary exactly when it would otherwise
 #: print more than one of these, which is the definition of a fresh
 #: install: the wrapper is a shorter true answer than the list.
 SETUP_ACTIONS = ("gpuwm fetch-bridges", "gpuwm fetch-tables")
+
+
+def _comes_by_itself(gap: Check, brief: str, *chosen: str) -> Check:
+    """``gap`` as information: the thing is absent, and the first run that needs it fetches or builds it.
+
+    ``chosen`` are the variables that name its place.  One that is set is the reader's own choice, and a choice that
+    leads nowhere stays MISSING with its repair.  Only the word changes: no gap that comes here blocks, so the exit
+    code is the same either way.
+
+    THE BREAKAGE (3.1.2): the first report on a good new install said READY, exited 0 and printed ``MISSING WPS_GEOG``
+    for land data the first forecast fetches.
+    """
+
+    if any((os.environ.get(name) or "").strip() for name in chosen):
+        return gap
+    return replace(gap, status="info", brief=brief, severity=None, group=_GROUP_LATER)
 
 
 def _short(text: str, limit: int = 64) -> str:
@@ -413,6 +433,13 @@ def _build_action(crate_relative: str = bridges.CRATE_RELATIVE) -> str:
 # Python packages: actual imports, in a subprocess
 # ---------------------------------------------------------------------------
 
+#: What the import probe answers with, where a reader below tells the answers apart: one name each for the writer
+#: and the readers, so that rewording an answer cannot leave a reader looking for the old one.
+_NOT_INSTALLED = "not installed"
+_PROBE_TIMED_OUT = "import probe timed out"
+_PROBE_INTERRUPTED = "import probe interrupted"
+
+
 def _import_probe(module: str,
                   distribution: str | None = None) -> tuple[bool, str]:
     """Actually import ``module`` in a subprocess; (ok, evidence).
@@ -433,7 +460,7 @@ def _import_probe(module: str,
     """
 
     if find_spec(module) is None:
-        return False, "not installed"
+        return False, _NOT_INSTALLED
     code = (
         "import sys, importlib.metadata as md\n"
         f"import {module} as m\n"
@@ -447,7 +474,7 @@ def _import_probe(module: str,
             [sys.executable, "-c", code], capture_output=True, text=True,
             errors="replace", timeout=_PROBE_TIMEOUT_S * 10)
     except subprocess.TimeoutExpired as error:
-        return False, (f"installed; import probe timed out after {error.timeout:g} s "
+        return False, (f"installed; {_PROBE_TIMED_OUT} after {error.timeout:g} s "
                        "without an answer (box load can delay a probe); retry doctor "
                        "when the load falls. No import failure was established.")
     except OSError as error:
@@ -458,15 +485,14 @@ def _import_probe(module: str,
             if line.strip()]
     reason = tail[-1] if tail else f"exit {probe.returncode}"
     if probe.returncode == -2 or reason == "KeyboardInterrupt":
-        return False, ("installed; import probe interrupted before an answer "
+        return False, (f"installed; {_PROBE_INTERRUPTED} before an answer "
                        "(SIGINT/KeyboardInterrupt, including an external probe timeout); "
                        "retry doctor when the load falls. No import failure was established.")
     return False, f"installed but failed to import: {reason}"
 
 
 def _import_probe_incomplete(evidence: str) -> bool:
-    return ("import probe timed out" in evidence
-            or "import probe interrupted" in evidence)
+    return _PROBE_TIMED_OUT in evidence or _PROBE_INTERRUPTED in evidence
 
 
 #: CuPy ships one wheel per CUDA major (``cupy-cuda12x``, ``cupy-cuda13x``)
@@ -886,7 +912,7 @@ def _cupy_check() -> Check:
     box_major = _driver_cuda_major()
     remedy, action = _gpu_extra_hint(box_major)
     served = "" if box_major is None else f"; this box serves CUDA {box_major}"
-    if evidence == "not installed":
+    if evidence == _NOT_INSTALLED:
         # BLOCKING, and it was not until 2026-08-14.  This line used to
         # be an "absent optional" beside `0 of them blocking (exit 0)`,
         # on a box where `gpuwm run` -- the product's headline command,
@@ -1336,6 +1362,11 @@ def _kernel_compiler_check(result: dict | None = None) -> Check:
         action="pip install --upgrade gpuwm", brief=_short(str(error), 64), severity=SEVERITY_BROKEN)
 
 
+#: The two answers of the kernel check that judged nothing.  ``gpuwm go`` starts on them, so it takes them from here.
+COMPILE_TIMED_OUT = "compile timed out"
+CUDA_PROBE_UNAVAILABLE = "CUDA probe unavailable"
+
+
 def _cuda_headers_check(*, reuse_bound=False) -> Check:
     """Can CuPy compile and run here, and which measured stage failed?
 
@@ -1376,14 +1407,14 @@ def _cuda_headers_check(*, reuse_bound=False) -> Check:
             name, "info",
             f"not judged -- the cold compile did not finish "
             f"({result['slow']}); a first compile on a busy box is slow",
-            brief="compile timed out", blocking=False)
+            brief=COMPILE_TIMED_OUT, blocking=False)
     if "probe" in result:
         return Check(
             name, "missing",
             f"the compile probe could not be run: {result['probe']}",
             "gpuwm doctor --explain\n# Read the probe process error above before choosing a repair.",
             action="gpuwm doctor --explain",
-            brief="CUDA probe unavailable", blocking=True)
+            brief=CUDA_PROBE_UNAVAILABLE, blocking=True)
 
     self_contained = result.get("self_contained", "did not report")
     headers = result.get("toolkit_headers", "did not report")
@@ -4597,6 +4628,10 @@ def _earth2_runtime_checks() -> list[Check]:
     from gpuwm import earth2_env
 
     absent = SEVERITY_OPT_IN if earth2_env.fetch_allowed() else SEVERITY_DEGRADED
+    try:
+        built_later = earth2_env.fetch_allowed() and earth2_env.provision_supported()
+    except Exception:  # a broken table must still print a line
+        built_later = False
     checks = []
     label = "Earth2Studio interpreter (tc-tracks wuduan/vitart, earth2-diagnose)"
     try:
@@ -4607,11 +4642,14 @@ def _earth2_runtime_checks() -> list[Check]:
         checks.append(Check(label, "verified", f"{found} -- earth2studio with the [cyclone] extra"))
     else:
         detail = "not found -- " + ("; ".join(notes) or "no candidate")
-        checks.append(Check(
+        row = Check(
             label, "missing", detail, "# " + earth2_env.remedy(("cyclone",)),
             action=earth2_env.SETUP_COMMAND,
             brief="missing; built on first use or by " + earth2_env.SETUP_COMMAND,
-            blocking=False, severity=absent))
+            blocking=False, severity=absent)
+        # A managed environment that is there and does not run is broken, not absent.
+        checks.append(_comes_by_itself(row, _BUILT_LATER, earth2_env.PYTHON_ENV, earth2_env.ROOT_ENV)
+                      if built_later and not earth2_env.managed_python().exists() else row)
     label = "TempestExtremes DetectNodes/StitchNodes (tc-tracks --backend tempestextremes)"
     try:
         tools = [earth2_env.find_tool(name) for name in earth2_env.TEMPEST_TOOLS]
@@ -4622,12 +4660,15 @@ def _earth2_runtime_checks() -> list[Check]:
         checks.append(Check(label, "present", " ".join(tools)))
     else:
         missing = [n for n, t in zip(earth2_env.TEMPEST_TOOLS, tools) if not t]
-        checks.append(Check(
+        row = Check(
             label, "missing", problem or f"{', '.join(missing)} not found (GPUWM_DETECTNODES/"
             f"GPUWM_STITCHNODES, PATH, {earth2_env.managed_tool_dir()})",
             "# " + earth2_env.tempest_remedy(), action=earth2_env.SETUP_COMMAND,
             brief="missing; built on first use or by " + earth2_env.SETUP_COMMAND,
-            blocking=False, severity=absent))
+            blocking=False, severity=absent)
+        checks.append(_comes_by_itself(row, _BUILT_LATER, earth2_env.ROOT_ENV,
+                                       *("GPUWM_" + name.upper() for name in earth2_env.TEMPEST_TOOLS))
+                      if built_later and not earth2_env.managed_tool_dir().exists() else row)
     return checks
 
 
@@ -6762,7 +6803,7 @@ def _ocean_climatology_check() -> Check:
         parts.append(f"month(s) {', '.join(f'{m:02d}' for m in damaged)} "
                      "do not match their pins (moved aside and refetched "
                      "on use)")
-    return Check(
+    row = Check(
         "ocean climatology", "missing",
         f"{'; '.join(parts)} at {root}; a forecast that sets "
         "sf_ocean_physics = 1 or 2 then fetches its month from NCEI at its "
@@ -6773,6 +6814,8 @@ def _ocean_climatology_check() -> Check:
         action="gpuwm fetch-tables --ocean",
         brief=f"{12 - len(valid)} of 12 WOA18 months not staged",
         blocking=False, severity="degraded")
+    # A damaged file is something present and wrong; an absent month is fetched by the forecast that needs it.
+    return row if damaged else _comes_by_itself(row, _FETCHED_LATER, climatology.CACHE_ENV)
 
 
 def _noah_tables_check() -> Check:
@@ -6991,10 +7034,13 @@ def _short_geog_datasets(geog: Path) -> list[str]:
 
 
 def unfetched_geography(check: Check) -> bool:
-    """True for the finding of a geography tree that was never fetched (not a partial one)."""
+    """True for the finding of a geography tree that was never fetched (not a partial one).
 
-    return (check.name == "WPS_GEOG" and check.status == "missing"
-            and (check.brief or "").endswith(" does not exist"))
+    Read off the row's status and whether it blocks, never off its words: :func:`_geog_tree_checks` gives a tree that
+    is partly there a row that blocks and an absent one a row that does not, and a whole one is ``verified``.
+    """
+
+    return check.name == "WPS_GEOG" and check.status in ("missing", "info") and not check.blocking
 
 
 def _mesh_geog_checks(geog: Path) -> list[Check]:
@@ -7057,6 +7103,25 @@ def _mesh_geog_checks(geog: Path) -> list[Check]:
         severity=SEVERITY_UNREACHABLE if requested else SEVERITY_OPT_IN)]
 
 
+def _default_geography_checks() -> list[Check]:
+    """The rows of the geography tree at the place nobody has chosen.
+
+    A tree that was never fetched, or holds only what forecasts here have fetched, is no gap there: ``gpuwm go`` gets
+    what a run lacks.  A tree that is partly there is a download that stopped and stays a gap, and so does any tree
+    ``GPUWM_WPS_GEOG`` names.  :func:`geography_gaps`, which ``gpuwm go`` asks before it fetches, reads
+    :func:`_geog_tree_checks` itself and is not changed by this.
+    """
+
+    from gpuwm.geog_assets import WPS_GEOG_ENV, default_geog_root
+
+    root = default_geog_root()
+    brief = _FETCHED_LATER if not root.is_dir() else "the tiles of forecasts made here; a run fetches what it lacks"
+    # Of the tree's own rows only the never-fetched one is opt-in; a partial tree is "broken" and blocks.
+    return [_comes_by_itself(check, brief, WPS_GEOG_ENV)
+            if check.name == "WPS_GEOG" and check.status == "missing" and check.severity == SEVERITY_OPT_IN else check
+            for check in _geog_tree_checks(root)]
+
+
 def _case_data_root_check() -> list[Check]:
     """The case-data root AND the static geography under it.
 
@@ -7085,7 +7150,7 @@ def _case_data_root_check() -> list[Check]:
                 "defaults to ${GPUWM_CASE_DATA_ROOT}/WPS_GEOG",
                 brief=f"not set; geog_root defaults to "
                       f"{default_geog_root()}"),
-            *_geog_tree_checks(default_geog_root()),
+            *_default_geography_checks(),
         ]
     root = Path(raw)
     if not root.is_dir():
@@ -8416,10 +8481,15 @@ def format_brief(checks: list[Check], identity: str | None = None) -> str:
     lines = verdict(checks) + ([f"  {_LABELS['info']} {identity}"] if identity else [])
     following = next((check.action for check in blocking_gaps(checks) + next_steps(checks)), None)
     shown, quiet, optional, on_demand = [], 0, {}, 0
+    # Each by its name, so read before folding, which keeps one name of several.
+    later = [check.name.partition(" (")[0] for check in checks
+             if check.group == _GROUP_LATER and not check.name.startswith(_SHORT_REPORT_ROWS)]
     for check, count in _fold(checks):
         named = check.name.startswith(_SHORT_REPORT_ROWS)
         if check.group == _GROUP_ON_DEMAND and check.status == "info":
             on_demand += count
+        elif check.group == _GROUP_LATER and not named:
+            continue
         elif _optional(check) and not named:
             kind = check.name.partition(" (")[0] if check.group not in (_GROUP_ENGINES, _GROUP_BRIDGES) else "programs"
             optional[kind] = optional.get(kind, 0) + count
@@ -8443,6 +8513,8 @@ def format_brief(checks: list[Check], identity: str | None = None) -> str:
         lines.append(f"  {_LABELS['verified']} {quiet} other check{'s' if quiet != 1 else ''}")
     if on_demand:
         lines.append(f"  {_LABELS['info']} {on_demand} {_GROUP_ON_DEMAND}, each at the first command that needs it")
+    if later:
+        lines.append(f"  {_LABELS['info']} {_GROUP_LATER}, each comes at the first run that needs it: {', '.join(later)}")
     if optional:
         named = ", ".join(kind if count == 1 else f"{count} {kind}" for kind, count in optional.items())
         lines.append(f"  {_LABELS['info']} optional, not installed, no forecast needs them: {named}")

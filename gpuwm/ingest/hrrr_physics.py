@@ -225,6 +225,8 @@ def initialize_prepared_physics(
     from gpuwm.static.build import monthly_interp_to_date
 
     fields = _validate_prepared_surface(surface, cfg)
+    if (getattr(met, "water_temperature_receipt", None) or {}).get("policy") == "wps_water":
+        fields = {**fields, "SST": met.fields["SST"]}
     near_surface_host = _validate_prepared_near_surface(result, met, cfg)
     required_attrs = {"MMINLU", "ISWATER", "ISLAKE", "ISICE"}
     admitted_attrs = (required_attrs | {"ISURBAN"}

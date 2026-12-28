@@ -1,5 +1,38 @@
 # Changelog
 
+## 3.1.3 (2026-12-29)
+
+Install or upgrade with `python -m pip install --upgrade "gpuwm[all-cu13]==3.1.3"`, or `all-cu12` on Windows (docs/install.md).
+gpuwm-kernels and gpuwm-kernels-startup are new with this version, about 200 MB together. gpuwm-native stays at 3.1.2.
+
+- **Nests of 300 m take less time a step.** On a 32 GB card of compute capability 12.0 the default nest, 700 x 630 x 49 points
+  under a 3 km HRRR run, takes 235 ms a step, 271 ms with 3.1.2, with the same numbers in its history files and checkpoint.
+- Runs in tiles and starts from GFS, ERA5 and HRRR move less data between the computer's memory and the card, with the same results.
+- With NSSL microphysics the first radar frame (REFL_10CM at the start time) uses the size limits of the scheme, as every later
+  frame does. The forecast itself is the same.
+- **The fast GFS v17 TEMPO derivative** (`GPUWM_GFS_V17_ANALYTICAL_AD=1`, docs/adjoint.md) builds with this version's TEMPO.
+  Its tangent and reverse agree with each other to single-precision rounding.
+- The default GFS v17 TEMPO derivative runs on cards of compute capability 8.9 with any mix of columns; its numbers are the same as before.
+- With `[tiles] write_mode = "shadow"` on one card, the maxima since the last history frame (updraft helicity, hail size) start
+  again after each frame.
+- **Starts no longer ask again for a lake analysis a server has refused.** When NOAA's servers say that they do not have a
+  past day, gpuwm keeps that answer in the lake cache for 7 to 30 days, and the next start of the same case does not ask again.
+  A server that is down, slow or busy is asked again as before. The run's lake line says which answers were remembered.
+- A start from before the period a server holds is settled with one or two requests for each lake, not one for every time
+  of day.
+- A lake file whose download is cut off is fetched again; a part of it is no longer taken for the whole file.
+- **A lake server that takes no connections no longer holds up a start for minutes.** gpuwm gives a server 8 s to open a
+  connection and tries twice, then goes on with the next source. A server that is slow to answer, or busy, still gets the same
+  time and the same retries as before.
+- **The lake analysis is asked for while the case is still being loaded**, so the start waits less for it. The lakes start from
+  the same file as before.
+- A nest started with `--warm-from` and continued with `--restart` carries its rain, snow, graupel and hail totals through to the
+  outermost cells.
+- On a new computer `gpuwm doctor` names the land data, the ocean climatology and the Earth2 tools as "not here yet": the first
+  run that needs one fetches or builds it. A folder that is named and absent, or a download that stopped halfway, is MISSING.
+- `gpuwm setup --with-geog` names the land data sets that did not arrive, gives the command that repeats the download, and ends
+  with a non-zero exit code.
+
 ## 3.1.2 (2026-12-28)
 
 Install or upgrade with `python -m pip install --upgrade "gpuwm[all-cu13]==3.1.2"`, or `all-cu12` on Windows (docs/install.md).

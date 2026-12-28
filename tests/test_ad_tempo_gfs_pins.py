@@ -7,6 +7,7 @@ CPU only (no card): the generator reads the headers and writes the active copy.
 """
 import hashlib
 import json
+import re
 from pathlib import Path
 
 from gpuwm.ad.tempo_gfs import generate as g
@@ -48,6 +49,18 @@ def test_regularized_generator_output_is_pinned():
     assert "AdHoldScope _ad_hold;" in src_r
 
 
+def test_the_active_column_hands_out_no_address_of_its_own_variables():
+    """Breakage prevented (public 3.1.1 and 3.1.2, RTX 4090): cloud_fallspeed wrote through a wrong address of its caller's
+    ktop_sedi and the record stopped with cudaErrorIllegalAddress."""
+    source, manifest = g.generate()
+    column = source.split("active column code", 1)[1].split("void tempo_main_column(", 1)[1].split("\n}\n", 1)[0]
+    handed = set(re.findall(r"[(,]\s*&([A-Za-z_]\w*)\s*(?=[,)])", column))
+    assert handed == {"substeps_sedi", "ktop_sedi", "sl_substeps_unused", "sl_ktop_unused", "supersaturated"}
+    for name in sorted(handed):
+        assert re.search(rf"(?:int|bool)& {name} = W\.out_[ib]", column), name
+    assert manifest["rules"]["caller_slots"] == len(g.CALLER_SLOTS)
+
+
 def test_a_changed_forward_is_refused(tmp_path):
     d = tmp_path / "tempo325"
     d.mkdir()
@@ -70,3 +83,33 @@ def test_forecast_does_not_import_the_twin():
     root = Path(g.__file__).resolve().parents[2]
     for p in (root / "gpuwm" / "core").glob("*.py"):
         assert "tempo_gfs" not in p.read_text(errors="ignore"), p
+
+
+def _arguments(text: str, start: int) -> int:
+    """How many arguments the parenthesis that opens at ``start`` holds."""
+    depth, count = 0, 1
+    for char in text[start:]:
+        depth += (char in "([{<") - (char in ")]}>")
+        if depth == 0:
+            return count
+        count += char == "," and depth == 1
+    raise AssertionError("no closing parenthesis")
+
+
+def test_the_stage_a_cell_calls_the_forward_functions_as_they_are_declared():
+    """Breakage prevented (3.1.2): the forward function collected_cloud_fusion_heat took one argument more, the call in
+    the twin's own stage-A cell did not, and the switch's TEMPO derivative stopped with a compile error on every card."""
+    from gpuwm.ad.gfs_v17.analytical import tempo325_ad_fast as TF
+    source = re.sub(r"//[^\n]*", "", TF.generate_fast_f32_source()[0])
+    start = source.index("#define DEFINE_STAGE_A_CELL(")
+    cell = source[start:source.index("\n\n", start)]
+    calls = {}
+    for call in re.finditer(r"\bNS::([a-z]\w*)\(", cell):
+        if call.group(1) not in ("tmin", "tmax"):
+            calls.setdefault(call.group(1), set()).add(_arguments(cell, call.end() - 1))
+    assert len(calls) > 15 and "collected_cloud_fusion_heat" in calls
+    for name, counts in calls.items():
+        declared = [_arguments(source, m.end() - 1)
+                    for m in re.finditer(rf"^(?:__device__|TEMPO_HD)[^\n;(#]*\b{name}\(", source, re.M)]
+        assert declared, name
+        assert counts <= set(declared), f"{name}: called with {sorted(counts)} arguments, declared with {sorted(set(declared))}"

@@ -230,6 +230,27 @@ def _rebalance_moist_pressure(pressure_guess, qtot, dry_mass, base, coord, *, co
     return out
 
 
+def balance_relative_humidity(theta, rh, qv, condensate, dry_mass, base, coord):
+    """Two qv diagnoses and three hydrostatic recurrences in one descent."""
+    cp = _cp()
+    t, r, q = (_contiguous(v, dtype=cp.float64) for v in (theta, rh, qv))
+    cloud = q if condensate is None else _contiguous(condensate, dtype=cp.float64)
+    mu, mub, pb = (_contiguous(v, dtype=cp.float64) for v in (dry_mass, base.mub, base.pb))
+    coeff = tuple(_contiguous(getattr(coord, v), dtype=cp.float64)
+                  for v in ("c1f", "c2f", "rdnw", "rdn"))
+    if not (q.shape == t.shape == r.shape == cloud.shape == pb.shape
+            and mu.shape == mub.shape == q.shape[1:]):
+        raise ValueError("inconsistent RH balance column shapes")
+    pressure, vapour, bad = cp.empty_like(q), cp.empty_like(q), _flag()
+    _launch("real_rh_balance", "real_rh_balance", mu.size, (
+        t, r, q, cloud, int(condensate is not None), mu, mub, pb, *coeff,
+        pressure, vapour, bad, mu.size, q.shape[0], float(c.P0), float(c.RCP),
+        float(10.0 * c.SVP1), float(c.SVP2), float(c.SVPT0), float(c.SVP3)))
+    if int(bad.item()):
+        raise ValueError("moist hydrostatic pressure recurrence failed")
+    return pressure, vapour
+
+
 def _fp32_geopotential_split(base, coord, dry_mass, alpha, hypsometric_opt=1, *, column_workers=1):
     _workers(column_workers)
     cp = _cp()

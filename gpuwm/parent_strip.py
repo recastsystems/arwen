@@ -23,34 +23,14 @@ import zlib
 
 import numpy as np
 
+from gpuwm.stage_cli import add_strip_arguments  # noqa: F401  (declared there: both wheels carry it)
+
 
 _ENV = "GPUWM_CHILD_STRIPS"
 _CLEANUP = ContextVar("strip_cleanup", default=None)
 _MAGIC = b"GPUWMPS1"
 _TRAILER = struct.Struct("<Q32s8s")
 _SIDES = (("west", "east"), ("south", "north"))
-
-
-def add_strip_arguments(parser):
-    from gpuwm.cli_numbers import positive_int
-
-    parser.add_argument("--child-strip", action="append", metavar="I,J,NX,NY,RATIO[,WIDTH]",
-                        help="save a perimeter strip for an offline child. --met-em "
-                        "writes for active direct nests by default. Use off to disable. "
-                        "Use one-based parent starts and child mass-cell counts, 'namelist' "
-                        "for direct children of d01, or a separate namelist.input path. "
-                        "Repeat for siblings.")
-    parser.add_argument("--strip-point", action="append", metavar="LAT,LON,NX,NY,RATIO",
-                        help="save a strip centred like downscale --point with a fixed --child-size")
-    parser.add_argument("--strip-steps", type=positive_int,
-                        help="write every N parent steps (default fits the remaining "
-                        "forecast in intervals up to 60 s, minimum one step; on a variable "
-                        "clock N counts the configured step)")
-    parser.add_argument("--strip-child-dt", metavar="SECONDS",
-                        help="align the strip to an independent child step "
-                        "(decimal or fraction, e.g. 4/3)")
-    parser.add_argument("--strip-start-seconds", type=int,
-                        help="start strip output this many seconds after the parent starts")
 
 
 def _namelist_boxes(path, *, active_only=False):
@@ -171,8 +151,11 @@ def _declarations(args):
     if getattr(args, "follow", None):
         raise ValueError("a moving parent cannot write a fixed-grid strip")
     previous = os.environ.get(_ENV)
-    os.environ[_ENV] = json.dumps(dict(boxes=boxes, points=points, steps=steps, delay=delay,
-                                      automatic=automatic, child_dt=child_dt), allow_nan=False)
+    request = dict(boxes=boxes, points=points, steps=steps, delay=delay,
+                   automatic=automatic, child_dt=child_dt)
+    if getattr(args, "command", None) == "sim" and getattr(args, "restart", None):
+        request["sim_restart"] = True
+    os.environ[_ENV] = json.dumps(request, allow_nan=False)
     try:
         yield
     finally:
@@ -427,7 +410,7 @@ class _Writer:
     """One bounded readback queue. Each complete record is independently readable."""
 
     def __init__(self, directory, cfg, placement, width, start, delay, stride, *,
-                 resume_step=None, child_dt=None, variable_dt=None):
+                 resume_step=None, child_dt=None, variable_dt=None, prefix_directory=None):
         dt = _fraction(cfg.dt) if variable_dt is None else variable_dt
         if delay < 0 or delay / dt % 1:
             raise ValueError("strip start must fall on a nonnegative parent step")
@@ -445,8 +428,10 @@ class _Writer:
             self.header["clock"] = "variable"
         if child_dt is not None and child_dt != dt / placement.parent_grid_ratio:
             self.header["child_step"] = str(child_dt)
+        self.prefix = (self.path if prefix_directory is None
+                       else Path(prefix_directory) / self.path.name)
         admitted = (None if resume_step is None else
-                    _resume_index(self.path, self.header, resume_step))
+                    _resume_index(self.prefix, self.header, resume_step))
         # found: the file as reviewed. previous: the part kept for the resume.
         self.found, self.previous = admitted or (None, None)
         self.index = [] if self.previous is None else self.previous["index"].copy()
@@ -514,9 +499,19 @@ class _Writer:
         from gpuwm.output_claim import acquire_output
         self.claim = acquire_output(self.path, prepare=lambda: self.path)
         try:
-            if self.previous is None:
+            if self.previous is None or self.prefix != self.path:
                 if self.path.exists() or self.path.is_symlink():
                     raise ValueError(f"parent strip already exists: {self.path}")
+                if self.previous is not None:
+                    # sim resumes into a fresh run. Copy only verified records
+                    # through its checkpoint, leaving the previous run intact.
+                    self.path.parent.mkdir(parents=True, exist_ok=True)
+                    with self.prefix.open("rb") as src, self.path.open("xb") as dst:
+                        _begin_live(dst, self.header)
+                        self.index = [_append_live(dst, row[0], _payload(src, row))
+                                      for row in self.index]
+                        self.previous = dict(self.header, live=True, index=self.index,
+                                             complete_bytes=dst.tell())
             elif self.path.is_symlink() or _header(self.path) != self.found:
                 raise ValueError(f"parent strip changed since restart review: {self.path}")
         except BaseException:
@@ -656,10 +651,13 @@ class StripOutput:
             writer = _Writer(directory, cfg, p, width[0] if width else max(5, 2 * ratio + 1),
                              start, delay, stride, resume_step=resume_step,
                              variable_dt=dt if variable else None,
+                             prefix_directory=request.get("prefix_directory"),
                              child_dt=(child_dt if not variable or request.get("child_dt")
                                        else None))
             self.writers[p] = writer
             saved = request.get("checkpoint")
+            if writer.prefix != writer.path and writer.index and saved is None:
+                raise ValueError(f"parent strip {writer.path}: restart has no strip checkpoint")
             if saved is not None:
                 record = saved.get(writer.path.name)
                 if record is None:
@@ -756,10 +754,14 @@ class StripOutput:
 
 
 def strip_output(directory, cfg, start, latlon, *, resume_step=None, review=False,
-                 restart_path=None, variable=False, resume_seconds=None):
+                 restart_path=None, variable=False, resume_seconds=None, tree_checkpoint=None):
     if _ENV not in os.environ:
         return None
     request = json.loads(os.environ[_ENV])
+    if request.get("sim_restart") and tree_checkpoint is not None:
+        # The root member is authoritative even when --restart named a child.
+        restart_path = Path(tree_checkpoint)
+        request["prefix_directory"] = restart_path.parent / "wrfout"
     if restart_path is not None:
         from gpuwm.io.restart import read_restart_header
         checkpoint = read_restart_header(restart_path)
@@ -787,14 +789,16 @@ def tree_strips(model, directory, adaptive):
     clock = model.schedule.clock
     cfg = replace(root.cfg.run, dt=clock.dt_exact(root.cfg.grid_id))
     resumed = getattr(model, "_resumed", False)
+    checkpoint = getattr(model, "_last_checkpoint", None) if resumed else None
     if adaptive is not None:
         return strip_output(
             Path(directory) / "wrfout", cfg, clock.start_time, root.grid.latlon_mass,
-            variable=True, resume_seconds=(Fraction(root.clock.ticks, root.clock.tick_den)
-                                           if resumed else None))
+            variable=True, tree_checkpoint=checkpoint,
+            resume_seconds=(Fraction(root.clock.ticks, root.clock.tick_den)
+                            if resumed else None))
     resume = root.clock.step_count if resumed else None
     return strip_output(Path(directory) / "wrfout", cfg, clock.start_time,
-                        root.grid.latlon_mass, resume_step=resume)
+                        root.grid.latlon_mass, resume_step=resume, tree_checkpoint=checkpoint)
 
 
 @dataclass(frozen=True)

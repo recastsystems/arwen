@@ -493,7 +493,7 @@ def _middle_stage(source):
 
 
 _BANDED_STAGE = r"""
-// Ordered MP18 RK1 and RK2. A whole block matches one activity word.
+// Ordered rolling RK1 and RK2. A whole block matches one activity word.
 // Visit a short latitude band through all levels before the next band,
 // so the neighbouring levels of all species fit together in L2.
 extern "C" __global__
@@ -546,7 +546,14 @@ void scalar_pack_banded(ScalarPack p,
 #endif
         for (int n = 0; n < PACK_N; ++n) {
             unsigned bit = 1u << (p.flags[n] >> 8);
-            if (!(mask & bit) && p.phys[n] == nullptr) continue;
+            // The four-species Thompson packs carry dense PBL pointers
+            // even for dry blocks. A raw +0 is safe here. A negative
+            // zero or a subnormal still takes the full update.
+            if (!(mask & bit) && (p.phys[n] == nullptr
+#if PACK_N == 4
+                                  || !__float_as_uint(p.phys[n][idx])
+#endif
+                                 )) continue;
             const real* q = p.q[n];
             real tend = 0.0f;
             if (!ring) {
@@ -1125,7 +1132,8 @@ def _kernel(name: str, count: int, weno: bool = False, order: int = 0, ordered=F
                 # for a fifth resident CTA on SM120.
                 registers = REGISTERS
                 if banded:
-                    registers = 56 if middle else 48
+                    # Two four-row Thompson packs, or three 6/5/5 NSSL packs.
+                    registers = (64 if count == 4 else 56) if middle else 48
                 elif sweep:
                     registers = 64 if r5_rk3 or order == 5 else 56
                 elif ordered and count > LIMITER_MAX:
@@ -1277,12 +1285,17 @@ def _lateral(state, cfg, names, take: bool):
 class _RollingSources(dict):
     """Step-local fixed sources, valid until their last read on stage 2."""
 
-    def __init__(self, fixed, arrays, dt_final):
+    def __init__(self, fixed, arrays, dt_final, tke=None):
         super().__init__(fixed)
         # The separate RK stage unit holds the original qh pointer
         # across all three stages. Preserve that address for hail.
         self.arrays = [(n, a, b) for n, a, b in arrays if n != "qh"]
         self.all_arrays = arrays
+        # Only the unlimited stages share the moisture stencil. The TKE
+        # limiter reads the RK2 estimate after restore, from tke0.
+        self.tke = tke
+        if tke is not None:
+            self.arrays.append(("tke", tke[0], tke[1]))
         self.dt_final = DTYPE(dt_final)
         self.exposed = False
         self.occupancy = None
@@ -1303,7 +1316,7 @@ class _RollingSources(dict):
 
 
 def rolling_sources(state, cfg, fixed, dt_final):
-    """Limit buffer rotation to ordered MP18 steps with distinct operands.
+    """Rotate distinct buffers in ordered Thompson and NSSL steps.
 
     The caller excludes stage hooks and whole-RK capture. The ordinary
     packed path remains available for individual stage calls.
@@ -1311,10 +1324,10 @@ def rolling_sources(state, cfg, fixed, dt_final):
     import cupy as cp
     from gpuwm.core import ad_seams, arwen_plus, dycore_fast, launch_observer
     from gpuwm.core.advection import vertical_orders
-    if (cfg.mp_physics != 18 or not cfg.specified or cfg.nested or not state.has_msf
+    if (cfg.mp_physics not in (8, 18) or not cfg.specified or cfg.nested or not state.has_msf
             or not fixed or cfg.spec_zone < 1 or cfg.zadvect_implicit
             or getattr(state, "_dfi_diagnostics", None) is not None
-            or getattr(state, "chem", None) is not None or getattr(state, "tke", None) is not None
+            or getattr(state, "chem", None) is not None
             or launch_observer.OBSERVER is not None or ad_seams.HANDLER is not None
             or not arwen_plus.moist_part(PART, cfg) or not dycore_fast.advection_enabled()
             or vertical_orders(cfg)[0] != 3 or not holds(state, cfg)):
@@ -1323,22 +1336,42 @@ def rolling_sources(state, cfg, fixed, dt_final):
     species = _species(state, cfg)
     if ((nz + 1) * (ny + 1) * (nx + 1) >= 2**30
             or -(-ny // (_SWEEP_ROWS - 3)) * LIMITER_MAX > 65535
-            or len(species) != 16 or any(opt != 1 for _, _, opt in species)):
+            or len(species) != (8 if cfg.mp_physics == 8 else 16)
+            or any(opt != 1 for _, _, opt in species)):
         return None
-    arrays = []
+    if cfg.mp_physics == 8:
+        # The mapped filter emits the two support maps before the RK loop.
+        # Keep the ordinary slots for extended inventories and other closures.
+        from gpuwm.core.moist import ICE_MASS_SPECIES, SPECIES, THOMPSON_NUMBER_SPECIES
+        if tuple(name for name, _, _ in species) != SPECIES + ICE_MASS_SPECIES + THOMPSON_NUMBER_SPECIES:
+            return None
+        entry = _OCC.get(state)
+        if entry is None or entry[1] is None or entry[1][0] != shape:
+            return None
+    arrays = [(name, getattr(state, name), getattr(state, name + "0")) for name, _, _ in species]
+    operands = [(live, saved, fixed.get(name)) for name, live, saved in arrays]
+    tke = None
+    if getattr(state, "tke", None) is not None:
+        # A seventeenth row has no boundary table or activity bit.
+        # Its saved and held values share the RK2 lifetime of moisture.
+        # Keep the original route if a sparse plan is in use.
+        if _USE_STAGE_OCCUPANCY or cfg.km_opt != 2 or not arwen_plus.les_child(cfg):
+            return None
+        tke = (state.tke, state.tke0, state.existing_scratch("smag_rtke"))
+        operands.append(tke)
+        if not arwen_plus.les_roll_tke():
+            tke = None
     starts = []
-    for name, _, _ in species:
-        live, saved = getattr(state, name), getattr(state, name + "0")
-        for a in (live, saved, fixed.get(name)):
+    for row in operands:
+        for a in row:
             if (not isinstance(a, cp.ndarray) or a.shape != shape
                     or a.dtype != np.float32 or not a.flags.c_contiguous):
                 return None
             starts.append(a.data.ptr)
-        arrays.append((name, live, saved))
     starts.sort()
     if any(j - i < state.p.nbytes for i, j in zip(starts, starts[1:])):
         return None
-    return _RollingSources(fixed, arrays, dt_final)
+    return _RollingSources(fixed, arrays, dt_final, tke)
 
 
 
@@ -1389,7 +1422,7 @@ def advance(state, cfg, ru, rv, ww, mu0, mu, dt_eff, *, final: bool, first: bool
     tiles = (vorder in (3, 5) and cfg.spec_zone >= 1
              and (nz + 1) * (ny + 1) * (nx + 1) < 2**31)
     # The ordinary route has separate folded inputs and staged outputs.
-    # Thompson shares one further slot for occupancy. Ordered MP18 can
+    # Nonrolling Thompson shares an extra slot for occupancy. Both schemes can
     # reuse the private stage storage when the caller supplied a plan.
     height = _sweep_rows(vorder)
     sweep_y = -(-ny // (height - 3))
@@ -1424,6 +1457,12 @@ def advance(state, cfg, ru, rv, ww, mu0, mu, dt_eff, *, final: bool, first: bool
              fixed_tendencies.get(name) if fixed_tendencies is not None else None,
              lateral.get(name), clamp, option)) for name, clamp, option in species]
     rows = [r for _, r in rows_named]
+    if rolling and not final and fixed_tendencies.tke is not None:
+        # The specified outer cell is replaced by TKE's flow boundary.
+        # It takes no entry in the table of sixteen forced rings. Bound it
+        # after this update. RK2 folds the source for the ordinary PD solve.
+        live_tke, saved_tke, rate_tke = fixed_tendencies.tke
+        rows.append((live_tke, saved_tke, None, rate_tke, None, False, 1))
     if roll and final:
         # RK2 remains the stencil. Use the original live arrays as output
         # and the former fixed slots as the already folded donor.
@@ -1465,7 +1504,7 @@ def advance(state, cfg, ru, rv, ww, mu0, mu, dt_eff, *, final: bool, first: bool
                         and sw_gy_r5 * LIMITER_MAX * sw_gx_r5 * 2 <= occ_buf[3].nbytes):
                     use_r5_rk3 = True
     rate = getattr(state, "rqvften", None) if export and not final else None
-    # Only the rolling MP18 contract guarantees distinct stencil, saved
+    # Only the rolling contract guarantees distinct stencil, saved
     # and held rows through the fold. Use the same occupancy record that
     # was validated against those pointers at the start of this step.
     if rolling and first:
@@ -1474,7 +1513,7 @@ def advance(state, cfg, ru, rv, ww, mu0, mu, dt_eff, *, final: bool, first: bool
               and fixed_tendencies.occupancy is occ_entry)
     if banded:
         src_map = occ_info[1]
-        band = 20
+        band = 12 if cfg.mp_physics == 8 else 20
         bands = (grid[1] + band - 1) // band
         band_grid = (grid[0], band, bands * nz)
         banded = bands * nz <= 65535

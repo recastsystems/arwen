@@ -644,7 +644,7 @@ def _register_run_parser(sub):
                      help="card capacity in GiB for tiled execution")
     from gpuwm.ocean.settings import add_arguments as add_wave_arguments
     add_wave_arguments(run)
-    from gpuwm.parent_strip import add_strip_arguments
+    from gpuwm.stage_cli import add_strip_arguments
     add_strip_arguments(run)
     run.add_argument("config", type=Path, metavar="CONFIG", nargs="?",
                      help=_CONFIG_HELP)
@@ -1267,6 +1267,10 @@ def main(argv: list[str] | None = None) -> int:
     with explain_scope(False), licence_scope(_values(tokens, "--accept-licence")), \
             verification_scope(None), arwen_plus.environment_scope(), \
             retention_restored():
+        if tokens[:1] == ["downscale"]:
+            from gpuwm.child_inputs import strip_lookahead
+            with strip_lookahead(tokens):
+                return _dispatch_argv(tokens)
         return _dispatch_argv(tokens)
 
 

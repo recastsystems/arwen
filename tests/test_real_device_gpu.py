@@ -206,5 +206,7 @@ def test_root_export_retains_reference_base():
 def test_surface_floor_receipt_signed_zero(values):
     q = np.array(values).reshape(2, 3)
     p = np.full_like(q, 100000.0)
-    identical(host._floor_flag_sh_surface_mixing_ratio(q, p),
-              dev._floor_flag_sh_surface_mixing_ratio(q, p))
+    (floored, receipt), (card, told) = (host._floor_flag_sh_surface_mixing_ratio(q, p),
+                                        dev._floor_flag_sh_surface_mixing_ratio(q, p))
+    identical(floored, card)
+    assert receipt == told  # among zeros of both signs the least value is a zero of either sign

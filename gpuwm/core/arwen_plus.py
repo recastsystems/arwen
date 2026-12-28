@@ -24,6 +24,7 @@ from __future__ import annotations
 
 import os
 from contextlib import contextmanager
+from contextvars import ContextVar
 
 ENV = "ARWEN_PLUS"
 OPTION = "--arwen-plus"
@@ -64,11 +65,20 @@ _DOMAINS: list[str] = []
 _MEMBERS: list[bool] = []
 _SAID: set[str] = set()
 
+# (inside an offline child scope, selected LES config). Cache only immutable
+# RunConfig selectors. Proof modes and speed switches remain live checks.
+_OFFLINE_CHILD = ContextVar("arwen_plus_offline_child", default=(False, None))
+
 _TRUTHY = frozenset(("1", "true", "yes", "on"))
 _FALSY = frozenset(("0", "false", "no", "off"))
 
 
 def _word(name: str, environ=None) -> bool | None:
+    # Two diff6 launchers consult the part word directly, without a config.
+    # Keep those launches ordinary too when LES has disabled the mixing part.
+    if (environ is None and name == "ARWEN_PLUS_MIXING"
+            and _OFFLINE_CHILD.get()[1] is not None and name in _RUN_OFF):
+        return False
     raw = (os.environ if environ is None else environ).get(name, "").strip().lower()
     if not raw:
         return None
@@ -243,6 +253,8 @@ def on(part: str, cfg=None) -> bool:
         return False
     if not requested() or _word(part) is False or part in _RUN_OFF:
         return False
+    if cfg is None and _OFFLINE_CHILD.get()[1] is not None and not _les_fast():
+        return False
     if cfg is not None and not holds(part, cfg):
         return False
     from gpuwm.core import regional_speed
@@ -293,6 +305,7 @@ def offline_child_scope():
     global _CHILD_PARTS
     saved = set(_RUN_OFF), list(_DOMAINS), list(_SETTLED), _CHILD_PARTS
     _CHILD_PARTS = None
+    token = _OFFLINE_CHILD.set((True, None))
     with environment_scope():
         try:
             # The CLI has entered arwen_door_scope already. A library caller
@@ -307,10 +320,67 @@ def offline_child_scope():
             _DOMAINS[:] = saved[1]
             _SETTLED[:] = saved[2]
             _CHILD_PARTS = saved[3]
+            _OFFLINE_CHILD.reset(token)
+
+
+def les_child(cfg) -> bool:
+    """The offline MP18 LES suite that can use the ordered moist stage.
+
+    Match review and execution, including a copied RunConfig. Leave the
+    general forecast, other closures, observers and proof modes alone.
+    The packed stages move MP18 and optionally TKE. TKE keeps its own limiter.
+    """
+    from gpuwm.core import les_fast
+    if not les_fast.selected("ROUTES", cfg):
+        return False
+    scoped, selected = _OFFLINE_CHILD.get()
+    if not scoped or getattr(cfg, "km_opt", None) not in (2, 3):
+        return False
+    if _word(ENV) is False or not _les_fast():
+        return False
+    if selected is cfg:
+        return True
+    from gpuwm.config import RunConfig
+    return (isinstance(cfg, RunConfig) and cfg.diff_opt == 2 and cfg.mix_isotropic == 1
+            and cfg.time_step_sound == 4 and not cfg.bl_pbl_physics
+            and cfg.specified and not (cfg.nested or cfg.open_x or cfg.open_y)
+            and cfg.use_theta_m == 1 and cfg.moist and cfg.moist_cq and cfg.mp_physics == 18
+            and cfg.nssl_2moment_on == cfg.nssl_ccn_on == cfg.nssl_density_on == cfg.nssl_hail_on == -1
+            and not (cfg.nssl_3moment or cfg.chem_sets or cfg.tracer_opt or cfg.madwrf_opt)
+            and cfg.rk_ord == 3 and cfg.h_sca_adv_order == cfg.h_mom_adv_order == 5
+            and cfg.v_sca_adv_order == cfg.v_mom_adv_order == 3
+            and cfg.moist_adv_opt == cfg.scalar_adv_opt == cfg.momentum_adv_opt == cfg.tke_adv_opt == 1
+            and not cfg.zadvect_implicit and cfg.zadvect_implicit_variant == "wrf_471"
+            and not (cfg.use_adaptive_time_step or cfg.dfi_opt or cfg.obs_nudge_opt or cfg.tke_budget)
+            and cfg.spec_zone == 1 and 1 <= cfg.relax_zone <= 7
+            and min(cfg.nx, cfg.ny) > max(6, 2 * cfg.relax_zone)
+            and 3 <= cfg.nz < 65535 and (cfg.nz + 1) * (cfg.ny + 1) * (cfg.nx + 1) < 2**30
+            and not (cfg.mix_full_fields or cfg.hmix_k_diag or cfg.m_opt)
+            and not (cfg.cu_physics or cfg.shcu_physics or cfg.bl_mynn_mixscalars or cfg.bl_mynn_tkeadvect)
+            and cfg.sf_sfclay_physics == 5 and cfg.sf_surface_physics == 3 and cfg.num_soil_layers == 9
+            and not cfg.sf_surface_mosaic and not cfg.sf_urban_physics
+            and cfg.ra_physics == 4 and cfg.ra_rrtmg_variant == "rte-rrtmgp"
+            and cfg.ra_lw_physics in (-1, 4) and cfg.ra_sw_physics in (-1, 4))
+
+
+def les_roll_tke() -> bool:
+    """Allow a qualified LES rolling driver to carry its TKE row."""
+    return os.environ.get("GPUWM_LES_ROLL_TKE", "1") == "1"
+
+
+def _les_fast() -> bool:
+    from gpuwm.core import regional_speed as rs
+    return (rs.fast_defaults_active() and rs._mode_now() == "fast"
+            and not rs.wrf_exact_requested() and not rs._adjoint_attached()
+            and all(rs.requested_by(key) is not None for key in (
+                "GPUWM_DYCORE_FAST_ADVECTION", "GPUWM_DYCORE_FAST_SLOW",
+                "GPUWM_DYCORE_FAST_ACOUSTIC")))
 
 
 def _automatic_child(cfg) -> bool:
     """Check the child itself, including a resumed or tiled run, at both doors."""
+    if les_child(cfg):
+        return True
     if not getattr(cfg, "use_theta_m", 0):
         return (getattr(cfg, "mp_physics", None) == 28
                 and cfg.specified and not cfg.nested and not cfg.dfi_opt and not cfg.chem_sets
@@ -338,6 +408,8 @@ def settle_child(cfg) -> None:
     global _CHILD_PARTS
     automatic = not asked() and _word(ENV) is not False
     _CHILD_PARTS = None
+    if _OFFLINE_CHILD.get()[1] is not None:
+        _OFFLINE_CHILD.set((True, None))
     if automatic and not _automatic_child(cfg):
         # Unset still permits mapped UV, interior diff6, MYNN replay and
         # moist_part. Pin all of them off inside offline_child_scope, even
@@ -351,6 +423,8 @@ def settle_child(cfg) -> None:
         # call, the child launcher, and libraries built without cfg.
         _CHILD_PARTS = _child_set(cfg)[0]
     validate_experiment(SimpleNamespace(domains=(cfg,)))
+    if requested() and les_child(cfg):
+        _OFFLINE_CHILD.set((True, cfg))
 
 
 def settled_aerosol_child(cfg) -> bool:
@@ -479,16 +553,18 @@ _MOIST_PARTS = frozenset(("ARWEN_PLUS_ADVECTION", "ARWEN_PLUS_MIXING", "ARWEN_PL
                           "ARWEN_PLUS_ACOUSTIC", "ARWEN_PLUS_SCALARS", "ARWEN_PLUS_LAND"))
 
 #: Each row names the required parts and the schemes of one offline child.
-#: The two moist-coordinate rows reproduce the ordinary checkpoint and
-#: history words. The dry-theta aerosol row uses the same fast arithmetic
-#: as its parent, including GSD MYNN and legacy longwave.
+#: The dry-theta aerosol row keeps the ordinary momentum transport,
+#: forcing and GSD MYNN. Those three alternatives change output words.
 _CHILD_SETS = (
     (frozenset((
-        "ARWEN_PLUS_ACOUSTIC", "ARWEN_PLUS_MIXING", "ARWEN_PLUS_SCALARS",
+        "ARWEN_PLUS_ACOUSTIC",
+        "ARWEN_PLUS_MIXING",
+        "ARWEN_PLUS_SCALARS",
         "ARWEN_PLUS_LAND", "ARWEN_PLUS_RADIATION",
     )), {
         "mp_physics": (28,), "thompson_version": ("wrf_39_noaa",), "use_theta_m": (0,),
         "bl_pbl_physics": (5,), "bl_mynn_version": ("gsd_41",), "scalar_pblmix": (1,),
+        "bl_mynn_mixscalars": (0,), "bl_mynn_tkeadvect": (False,),
         "mynn_sfclay_variant": ("gsl_wrf39",), "sf_sfclay_physics": (5,),
         "sf_surface_physics": (3,), "num_soil_layers": (9,), "sf_urban_physics": (0,),
         "sf_surface_mosaic": (0,), "mix_full_fields": (False,),
@@ -497,7 +573,7 @@ _CHILD_SETS = (
         "h_mom_adv_order": (5,), "h_sca_adv_order": (5,),
         "v_mom_adv_order": (5,), "v_sca_adv_order": (5,),
         "zadvect_implicit": (1,), "zadvect_implicit_variant": ("wrf_471",),
-        "diff_opt": (2,), "km_opt": (4,), "diff_6th_form": ("noaa_wrf39",),
+        "diff_opt": (2,), "km_opt": (4,), "diff_6th_form": ("noaa_wrf39",), "damp_opt": (3,),
         "diff_6th_opt": (2,), "diff_6th_slopeopt": (1,)}),
     (_MOIST_PARTS, {
         "mp_physics": (8, 18), "bl_pbl_physics": (5,), "bl_mynn_version": ("wrf_461",),
@@ -519,7 +595,9 @@ def _child_set(cfg):
 
 
 def moist_coordinates(cfg) -> bool:
-    """The mapped regional moist-theta suites with model-coordinate mixing."""
+    """The mapped moist-theta transport suites, including the offline LES child."""
+    if les_child(cfg):
+        return True
     return (getattr(cfg, "use_theta_m", 0) == 1
             and getattr(cfg, "diff_opt", None) == 1 and getattr(cfg, "km_opt", None) == 4
             and getattr(cfg, "mp_physics", None) in (8, 18)
@@ -529,6 +607,9 @@ def moist_coordinates(cfg) -> bool:
 
 def moist_part(part, cfg) -> bool:
     """Also cover the downscale child, which sets fast defaults without settling an experiment."""
+    if cfg is not None and _OFFLINE_CHILD.get()[1] is cfg:
+        # on -> holds -> moist_coordinates rechecks the current numerics.
+        return part in _MOIST_PARTS and on(part, cfg)
     if not moist_coordinates(cfg) or part not in _MOIST_PARTS or not holds(part, cfg):
         return False
     if _word(ENV) is not None:
@@ -563,6 +644,10 @@ def _settle_parts(exp) -> None:
         _RUN_OFF.update(PARTS.keys() - _CHILD_PARTS)
     if any(getattr(_run_of(dc), "use_theta_m", 0) for dc in getattr(exp, "domains", ())):
         _RUN_OFF.update(part for part in PARTS if part not in DYNAMICS and part not in _MOIST_PARTS)
+    if any(les_child(_run_of(dc)) for dc in getattr(exp, "domains", ())):
+        # Neither the 2-D Smagorinsky kernels nor RUC's register change
+        # is part of this transport path. Several launches omit cfg.
+        _RUN_OFF.update(("ARWEN_PLUS_MIXING", "ARWEN_PLUS_LAND"))
     for part, scheme in _RUN_WIDE.items():
         rows = PART_SUITE[part]
         for dc in getattr(exp, "domains", ()):
@@ -603,7 +688,8 @@ def domain_line(dc) -> str:
             # The scheme's own part, when there is one: the values it does not hold, or the domain that holds it off.
             why = [phrase for part in parts if value in PART_SUITE[part][key][0]
                    for phrase in _misses(PART_SUITE[part], run)
-                   or (["another domain runs it in another form"] if part in _RUN_OFF else ["turned off"])]
+                   or (["ordinary child selection"] if _CHILD_PARTS is not None and part not in _CHILD_PARTS
+                       else ["another domain runs it in another form"] if part in _RUN_OFF and not les_child(run) else ["turned off"])]
             other.append(f"{name} ({', '.join([f'{key} = {value}', *why])})")
     where = f"d{int(getattr(run, 'grid_id', 1) or 1):02d}, {float(getattr(run, 'dx', 0.0)) / 1000.0:g} km"
     words = ", ".join(_SHORT[part] for part in taken) or "nothing"
@@ -637,6 +723,7 @@ def scratch_slots(cfg) -> dict[str, tuple[int, ...]]:
     mass, u, v, w = (nz, ny, nx), (nz, ny, nx + 1), (nz, ny + 1, nx), (nz + 1, ny, nx)
     slots = {}
     if ((on("ARWEN_PLUS_RK3_SLOW", cfg) or moist_part("ARWEN_PLUS_RK3_SLOW", cfg))
+            and not les_child(cfg)  # ordered steps never call prefold_dry_fixed
             and not (moist_coordinates(cfg) and not getattr(cfg, "obs_nudge_opt", 0)
                      and getattr(cfg, "bl_pbl_physics", 0) != 0)):
         slots.update(arwen_plus_fix_ru=u, arwen_plus_fix_rv=v, arwen_plus_fix_rw=w, arwen_plus_fix_rth=mass)

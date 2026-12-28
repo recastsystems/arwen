@@ -11635,7 +11635,7 @@ def door_priced_analysis_shapes(exp, door) -> dict:
     return result
 
 
-def door_priced_ingest(ingest, exp, door):
+def door_priced_ingest(ingest, exp, door, *, free_bytes=None):
     """``ingest`` carrying the card price its own door admits it on.
 
     The door's call: the root, the nominal inventory, and
@@ -11644,11 +11644,21 @@ def door_priced_ingest(ingest, exp, door):
 
     import dataclasses
 
-    from gpuwm.ingest.preparation_price import price_preparation
+    from gpuwm.ingest.preparation_price import price_preparation, prices_native_batches
 
     workers = max(0, min(int(door.boundary_workers), int(ingest.n_forcing_times) - 1))
     price = price_preparation(door.route, [exp.root.run], door.inventory,
                               boundary_workers=workers)
+    if prices_native_batches(door.route) and free_bytes is not None:
+        from gpuwm.ingest.preparation_price import native_batch_price
+        from gpuwm.ingest.boundary_stream import chained_enabled
+        batches = native_batch_price(
+            exp.root.run, price, workers=workers, forcing_times=ingest.n_forcing_times,
+            chained=chained_enabled() and getattr(exp, "nudging", None) is None).native_batches
+        if batches.needed(price, free_bytes):
+            return dataclasses.replace(
+                ingest, door_price_bytes=batches.device_bytes,
+                door_host_bytes=batches.host_bytes)
     return dataclasses.replace(ingest, door_price_bytes=int(price.need_bytes))
 
 #: Cadence each PRICED product is fetched at.  The ingest phase's time
@@ -11991,6 +12001,9 @@ class IngestMemoryEstimate:
     #: where that door prices before any decode (:func:`door_priced_ingest`);
     #: ``None`` on every other road.
     door_price_bytes: int | None = None
+    # Host arrays retained between device batches, independent of the
+    # subsequent forecast store (the producer can finish before launch).
+    door_host_bytes: int = 0
 
     def category_bytes(self, category: str) -> int:
         return sum(item.nbytes for item in self.items
@@ -12416,6 +12429,7 @@ class PhaseMemoryEstimate:
     #: ``Machine.host_bytes``), or ``None`` when no machine was given.  What
     #: :meth:`host_preparation_refusal` weighs the CPU preparation against.
     host_ram_bytes: int | None = None
+    host_available_bytes: int | None = None
     #: The source whose published hydrometeors the forecast terms' root
     #: boundary tables carry (:func:`estimate_phases`' ``boundary_source``),
     #: so a surface re-taking a decision from these phases prices the same
@@ -12473,7 +12487,7 @@ class PhaseMemoryEstimate:
 
     @property
     def host_preparation_bytes(self) -> int:
-        """HOST RAM the preparation phase holds when it runs on the CPU.
+        """Host RAM for CPU preparation or the host-returning native CUDA build.
 
         The CPU preparation road (:mod:`gpuwm.preprocess_policy`) takes
         the whole ingest working set off the card, which is why
@@ -12491,6 +12505,8 @@ class PhaseMemoryEstimate:
         (:attr:`IngestMemoryEstimate.host_peak_estimate_bytes`); where they
         are not it is the working set alone.
         """
+        if self.ingest is not None and self.ingest.door_host_bytes:
+            return self.ingest.door_host_bytes
         if self.ingest is None or self.ingest.preprocess_backend != "cpu":
             return 0
         peak = self.ingest.host_peak_estimate_bytes
@@ -12500,13 +12516,15 @@ class PhaseMemoryEstimate:
 
     @property
     def host_preparation_floor_bytes(self) -> int:
-        """HOST RAM the CPU preparation certainly holds at one moment.
+        """Admission amount for CPU or bounded host-returning CUDA preparation.
 
         :attr:`IngestMemoryEstimate.host_preprocess_floor_bytes`, plus the
         decoded forcing where the files are visible (itself a floor).  No
         temporaries and no headroom, so a preparation refused on it could
         not have completed.  Zero on the device road.
         """
+        if self.ingest is not None and self.ingest.door_host_bytes:
+            return self.ingest.door_host_bytes
         if self.ingest is None or self.ingest.preprocess_backend != "cpu":
             return 0
         floor = self.ingest.host_floor_with_forcing_bytes
@@ -12540,6 +12558,13 @@ class PhaseMemoryEstimate:
         """
         host_bytes = self._weighed_host(host_bytes)
         floor = self.host_preparation_floor_bytes
+        if self.ingest is not None and self.ingest.door_host_bytes:
+            from tilestream.hostroom import host_room
+            available = self.host_available_bytes
+            if host_bytes is not None:
+                available = host_bytes if available is None else min(host_bytes, available)
+            room = host_room(total_bytes=self.host_ram_bytes, available_bytes=available)
+            return room.refusal(preparation_bytes=floor)
         if not floor or host_bytes is None or floor <= host_bytes:
             return None
         held = ("the decoded forcing, the start time's analysis and state "
@@ -12563,11 +12588,10 @@ class PhaseMemoryEstimate:
         THE ONE HOST ADMISSION FOR A STREAMED FORECAST.  ``gpuwm go``
         refuses on it before the download, ``gpuwm check`` fails on it and
         ``gpuwm domain`` sizes against it, so a configuration one of them
-        admits is never one another refuses.  Weighed is everything the
-        streamed run holds in host RAM for the whole run
-        (:attr:`StreamedEnvelope.host_bytes`: the pinned store and its
-        arena plus the lateral-boundary series) against the page-locking
-        budget of the machine it was priced for.
+        admits is never one another refuses.  The peak includes
+        the transfer inventory, lateral tables and, on a measured mixed
+        store, process, setup and history allocations. The independent
+        page-lock limit applies only to transfers and mapped build pages.
 
         The tile planner weighs the store and arena alone, so a domain
         whose store fits and whose boundary series does not was sized by
@@ -12583,9 +12607,18 @@ class PhaseMemoryEstimate:
         if env is None:
             return None
         budget = getattr(env, "host_budget_bytes", None)
-        if budget is None or int(env.host_bytes) <= int(budget):
+        need = int(getattr(env, "peak_host_bytes", env.host_bytes))
+        if budget is None or need <= int(budget):
             return None
         boundary = int(getattr(env, "boundary_table_bytes", 0) or 0)
+        available = getattr(env, "host_available_bytes", None)
+        if available is not None:
+            return (f"the streamed forecast needs {need / GIB:.2f} "
+                    f"GiB of host RAM, including {boundary / GIB:.2f} GiB of "
+                    f"lateral-boundary tables. Of {available / GIB:.2f} GiB "
+                    f"available, {env.host_reserve_bytes / GIB:.2f} GiB is "
+                    f"reserved for the system, leaving a "
+                    f"{budget / GIB:.2f} GiB host budget")
         if boundary:
             return (f"the streamed forecast holds "
                     f"{env.host_bytes / GIB:.2f} GiB of host RAM "
@@ -12631,8 +12664,8 @@ class PhaseMemoryEstimate:
         text = f", ingest {self.ingest_envelope_bytes / GIB:.2f} GiB"
         host = self.host_preparation_bytes
         if host:
-            text += (f" of card and about {host / GIB:.2f} GiB of host RAM "
-                     "on the CPU")
+            text += f" of card and about {host / GIB:.2f} GiB of host RAM"
+            text += (" for CUDA batches" if self.ingest.door_host_bytes else " on the CPU")
         return text
 
     def fits(self, budget_bytes: int) -> bool:
@@ -12751,7 +12784,9 @@ class PhaseMemoryEstimate:
                      f"{env.radiation_transient_bytes / GIB:.2f} GiB "
                      f"transient on top of them, which is the peak the card "
                      "has to hold")
-        if getattr(env, "boundary_table_bytes", 0):
+        if getattr(env, "pageable_bytes", 0) > getattr(env, "boundary_table_bytes", 0):
+            text += f", with the forecast itself in {env.host_summary()}"
+        elif getattr(env, "boundary_table_bytes", 0):
             text += (f", with the forecast itself in "
                      f"{env.pinned_bytes / GIB:.2f} GiB of pinned host RAM "
                      f"plus {env.boundary_table_bytes / GIB:.2f} GiB of "
@@ -12818,10 +12853,35 @@ def streamed_forecast_envelope(exp: ExperimentConfig, *, machine=None, resident_
     if not options.enabled:
         return None
     try:
-        return streaming.streamed_envelope(
-            exp.domains[0].run, options, machine=machine, resident_estimate=resident_estimate,
-            forcing_interval_seconds=forcing_interval_seconds,
-            forcing_intervals=forcing_intervals, source=source)
+        from dataclasses import replace
+        from tilestream import autoplan
+
+        cfg = exp.domains[0].run
+        def price(decision=None):
+            return streaming.streamed_envelope(
+                cfg, options, machine=machine, decision=decision,
+                resident_estimate=resident_estimate,
+                forcing_interval_seconds=forcing_interval_seconds,
+                forcing_intervals=forcing_intervals, source=source)
+        try:
+            return price()
+        except autoplan.CannotPlan as error:
+            target = streaming._store_machine(machine, options, source=source)
+            if (error.resource != "host" or target is None
+                    or not target.pageable_store or target.phase_room is None):
+                return None
+            # Report the rejected geometry against the real host. Without
+            # a tile shape a host refusal became a resident VRAM error.
+            # Only the size query gets unlimited RAM, never an admission.
+            trial = replace(target, host_bytes=1 << 60, host_available_bytes=None,
+                            host_limit_bytes=None, pinned_fraction=1.0)
+            shape = streaming.decide(
+                cfg, replace(options, host_budget_bytes=None), machine=trial,
+                resident_estimate=resident_estimate)
+            env = price(shape)
+            if env is not None and env.peak_host_bytes > target.host_budget_bytes:
+                return env
+            return None
     except Exception:                    # a gate never dies on its estimate
         return None
 
@@ -12971,7 +13031,9 @@ def estimate_phases(exp: ExperimentConfig, *, source: str,
             analysis_shapes_by_domain=analysis_shapes_by_domain, sequential_domains=sequential_domains,
             preprocess_backend=preprocess_backend, route=preparation_route)
         if own_door is not None:
-            ingest = door_priced_ingest(ingest, exp, own_door)
+            ingest = door_priced_ingest(
+                ingest, exp, own_door,
+                free_bytes=_machine_vram_bytes(machine) or card_free_bytes)
     resident_forecast = forecast.peak_envelope_bytes
     tree_road = None
     if len(getattr(exp, "domains", ()) or ()) > 1:
@@ -13028,6 +13090,7 @@ def estimate_phases(exp: ExperimentConfig, *, source: str,
         resident_forecast_envelope_bytes=resident_forecast,
         preprocess_backend=preprocess_backend,
         host_ram_bytes=_machine_host_bytes(machine),
+        host_available_bytes=getattr(machine, "host_available_bytes", None),
         boundary_source=boundary_source,
     )
 
@@ -16763,6 +16826,7 @@ def _check_main(args) -> int:
                 "resident_forecast_envelope_bytes":
                     phases.resident_forecast_envelope_bytes,
                 "host_bytes": int(env.host_bytes),
+                "peak_host_bytes": int(getattr(env, "peak_host_bytes", env.host_bytes)),
                 # host_bytes' lateral forcing series (ordinary host RAM,
                 # beside the pinned store); on a tree's mixed road, the
                 # root's, and zero when the root is resident.
@@ -17496,7 +17560,16 @@ def _check_main(args) -> int:
             parts = ("" if not boundary else
                      f" ({_format_bytes(phases.streamed.pinned_bytes).strip()} pinned, "
                      f"{_format_bytes(boundary).strip()} lateral-boundary tables)")
-            print(f"Streaming host memory: {_format_bytes(phases.streamed.host_bytes).strip()} needed{parts}; "
+            if getattr(phases.streamed, "pageable_bytes", 0) > boundary:
+                parts = (f" (up to {_format_bytes(phases.streamed.pinned_bytes).strip()} pinned, "
+                         f"at least {_format_bytes(phases.streamed.pageable_bytes).strip()} "
+                         f"pageable including {_format_bytes(boundary).strip()} lateral-boundary tables)")
+            peak = getattr(phases.streamed, "peak_host_bytes", phases.streamed.host_bytes)
+            if peak > phases.streamed.host_bytes:
+                parts = (f" (up to {_format_bytes(phases.streamed.pinned_bytes).strip()} pinned, "
+                         f"at least {_format_bytes(peak - phases.streamed.pinned_bytes).strip()} pageable "
+                         f"including {_format_bytes(boundary).strip()} lateral-boundary tables)")
+            print(f"Streaming host memory: {_format_bytes(peak).strip()} needed{parts}; "
                   f"budget {_format_bytes(getattr(phases.streamed, 'host_budget_bytes', None)).strip()}")
         print(f"BINDING PHASE: {binding_phase} needs {envelope / GIB:.2f} GiB; "
               f"whole-process budget {_format_bytes(envelope_budget).strip()}")

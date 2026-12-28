@@ -709,7 +709,7 @@ def test_the_root_static_build_carries_the_block(tmp_path, monkeypatch):
 
     built = []
     monkeypatch.setattr(era5_direct, "build_static_for_domain",
-                        lambda grid, catalog, grid_id: built.append(catalog)
+                        lambda grid, catalog, grid_id, **_: built.append(catalog)
                         or {})
     monkeypatch.setattr(era5_direct, "_validated_static",
                         lambda fields, *args, **kwargs: fields)

@@ -174,7 +174,7 @@ def snow_depth_choice(data, declared=None) -> str:
     declared = declared if declared is not None else getattr(data, "snow_depth", None)
     if declared is not None:
         return declared
-    return "wrf" if getattr(data, "water_temperature_policy", None) == "wrf_compat" else SNOW_DEPTH_CHOICES[0]
+    return "wrf" if getattr(data, "water_temperature_policy", None) in ("wrf_compat", "wps_water") else SNOW_DEPTH_CHOICES[0]
 
 
 def sea_ice_as_published(water, land):
@@ -301,7 +301,7 @@ class SnowStatics:
         the average. So has a start from a prebuilt static cache, which does not say which land-use category is ice.
         """
 
-        if policy == "wrf_compat" or landuse_attrs is None:
+        if policy in ("wrf_compat", "wps_water") or landuse_attrs is None:
             return None
         return cls.for_route(terrain=terrain, lu_index=lu_index, landuse_attrs=landuse_attrs)
 

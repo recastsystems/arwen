@@ -424,6 +424,10 @@ class PreparedTileMemory:
                 "local_memory_bytes": pf.kernel_local_memory_bytes(exp, profile=self.profile),
                 "unmodelled_bytes": pf.ENVELOPE_UNMODELLED_BYTES,
             }
+            # Fused gas tables keep the transposed copies as well. Both
+            # streams use the same two cached GasTables instances.
+            if self.paired_thompson:
+                fixed["k_tables_bytes"] *= 2
             rows = default_slab_rows(nx, ny)
             template_rows = 1
             if self.loader_budget_bytes is not None:
@@ -460,6 +464,11 @@ class PreparedTileMemory:
                          loader_pool_peak_bytes=slab.resident_bytes + slab.transient_bytes)
             self._cache["fixed"] = fixed
         return self._cache["fixed"]
+
+    @property
+    def paired_thompson(self):
+        from gpuwm.core.thompson_tile_price import paired
+        return paired(self)
 
     def _columns(self, window_cells):
         columns, rem = divmod(int(window_cells), self.nz)
@@ -554,6 +563,9 @@ class PreparedTileMemory:
                 "radiation_named_storage_bytes": self.radiation_storage_bytes(nx * ny),
                 "column_workspace_bytes": pf.column_workspace_bytes(work_exp, profile=self.profile),
             }
+            if self.paired_thompson:
+                from gpuwm.core.thompson_tile_price import adjust
+                adjust(self, itemized, nx, ny, self._cache[key], sized=shape is None)
         return self._cache[key]
 
     def radiation_storage_bytes(self, columns) -> int:
@@ -602,6 +614,8 @@ class PreparedTileMemory:
         """Which radiation model priced the buffer, for the refusal to print."""
         from gpuwm.config import radiation_scheme_ids
         from gpuwm.physics_compat import RRTMG_VARIANT_LEGACY, rrtmg_variant
+        if self.paired_thompson:
+            return "RTE+RRTMGP, fused paired LW and SW per independent Thompson buffer"
         cfg = self.cfg
         longwave, shortwave = radiation_scheme_ids(cfg)
         if 7 in (longwave, shortwave) and 4 not in (longwave, shortwave):
@@ -885,6 +899,10 @@ class PreparedTileMemory:
                 "radiation_transient_bytes": 0,
                 "vram_bytes": int(self.vram_bytes(window_cells, nbuffers, shape)),
             }
+        chunk = exp.column_chunk
+        if self.paired_thompson:
+            from gpuwm.core.rrtmgp import FUSED_FAST_COLUMN_CHUNK
+            chunk = FUSED_FAST_COLUMN_CHUNK
         buffers = nbuffers * per_buffer
         tables = fixed["k_tables_bytes"] + fixed["physics_tables_bytes"]
         pool = buffers + fixed["template_resident_bytes"] + tables
@@ -910,6 +928,7 @@ class PreparedTileMemory:
             "buffer/step_transient_bytes": buffer["step_transient_bytes"],
             "buffer/radiation_named_storage_bytes": buffer["radiation_named_storage_bytes"],
             "buffer/column_workspace_bytes": buffer["column_workspace_bytes"],
+            **{"buffer/" + k: v for k, v in buffer.items() if k.endswith("_adjustment_bytes")},
             "buffer/total_bytes": per_buffer,
             "buffer/per_column_bytes": per_buffer // columns,
             "buffers": f"{nbuffers} x {per_buffer / GIB:.3f} GiB",
@@ -929,7 +948,7 @@ class PreparedTileMemory:
             "fixed/local_memory_bytes": fixed["local_memory_bytes"],
             "fixed/unmodelled_bytes": fixed["unmodelled_bytes"],
             "store/device_carrier_bytes": self.device_store_bytes(),
-            "radiation_chunk_columns": min(columns, int(exp.column_chunk)),
+            "radiation_chunk_columns": min(columns, int(chunk)),
             "radiation_transient_bytes": 0,
             "vram_bytes": int(self.vram_bytes(window_cells, nbuffers, shape)),
         }

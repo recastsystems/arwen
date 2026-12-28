@@ -71,6 +71,8 @@ from gpuwm.ingest.preprocess_backend import (
     release_backend_memory,
     resolve_preprocess_backend,
 )
+from gpuwm.ingest.preparation_workers import direct_forcing_plan, write_direct_head
+from gpuwm.ingest.static_archive import archive_scope, start_archive, place_archive
 from gpuwm.ingest.real import initialize_real
 from gpuwm.ingest.land_state import land_state_context
 from gpuwm.ingest.ruc_soil import preprocess_land_surface_soil
@@ -94,7 +96,7 @@ from gpuwm.native_wrf_contract import (
     validate_native_static_fields,
     verify_native_static_receipt,
     write_native_geometry_receipt,
-    write_native_static_cache,
+    _write_native_static_arrays,
 )
 from gpuwm.source_hierarchy import (
     initialize_and_export_regular_source_hierarchy,
@@ -310,6 +312,7 @@ def _static_from_geog(
         **selection_carrier_kwargs(static_highres))
     fields = build_static_for_domain(
         grid, catalog, 1,
+        **({"verified_root": True} if receipt.get("geog_index_sha256") else {}),
         **({"cfg": cfg} if any(getattr(cfg, option, 0) for option in
             ("sf_lake_physics", "topo_wind", "gwd_opt")) else {}))
     # The land-use table's own ISLAKE/ISWATER, from the same GEOG index
@@ -323,11 +326,25 @@ def _static_from_geog(
 
 
 def _write_static_cache(path: Path, fields: Mapping[str, np.ndarray]) -> None:
-    write_native_static_cache(path, fields)
+    _write_native_static_arrays(Path(path), fields)
 
 
-def _write_geometry_receipt(path: Path, grid, cfg, static_path: Path) -> None:
-    write_native_geometry_receipt(path, grid, cfg, static_path)
+def _write_geometry_receipt(path: Path, grid, cfg, static_path: Path) -> dict:
+    return write_native_geometry_receipt(path, grid, cfg, static_path)
+
+
+def _staged_static_sha256(path, receipt):
+    """Bind the head to the geometry writer's just-hashed private cache.
+
+    Only used between staging and first publication. Readers and the seal
+    still hash the actual file. Writers without a receipt require a read.
+    """
+    if not isinstance(receipt, Mapping):
+        return _sha256(path)
+    cache = receipt["cache"]
+    if cache["path"] != path.name or cache["bytes"] != path.stat().st_size:
+        raise ValueError("staged static cache differs from the geometry receipt")
+    return cache["sha256"]
 
 
 def _canonical_surface(soil) -> dict[str, np.ndarray]:
@@ -412,6 +429,7 @@ def _soil_source_orography(declared, fields):
 
 
 @preprocess_math_call
+@archive_scope()
 def prepare_era5_wrf(
     *,
     grib: Path,
@@ -603,79 +621,93 @@ def prepare_era5_wrf(
         grids = validate_native_lambert_contracts(
             exp, paths["wps_namelist"], source_name="ERA5")
         grid = grids[0]
-    landuse_attrs = None
-    if static_input is None:
-        static, root_static_receipt, landuse_attrs = _static_from_geog(
-            paths["wps_namelist"], Path(geog_root), grid, cfg,
-            static_highres=static_highres)
-        root_static_provider = "native-wps-geog"
-    else:
-        root_static_receipt = verify_native_static_receipt(
-            Path(static_receipt), paths["static_input"], grid, cfg)
-        static = _load_static(paths["static_input"], grid, cfg.ny, cfg.nx)
-        root_static_provider = "prebuilt-hash-bound-cache"
-        if geog_root is not None:
-            catalog, _ = verified_static_catalog(
-                paths["wps_namelist"], Path(geog_root), (1,),
-                **selection_carrier_kwargs(static_highres))
-            landuse_attrs = geog_selection_from_catalog(
-                catalog, 1).landuse_global_attrs()
-    static, root_static_receipt = apply_prepared_highres(
-        static, grid, config=static_highres, domain_id=1,
-        case_date=exp.start_time.date(), landuse_attrs=landuse_attrs,
-        baseline_receipt=root_static_receipt, run=cfg)
-    # The land-height check reads the terrain the run will integrate: a
-    # declared high-resolution terrain gives the islands the baseline
-    # dataset holds at 0 m their height.
-    require_land_terrain(static["HGT_M"], static["LANDMASK"])
-    # THE COORDINATE, BEFORE ANYTHING IS BUILT ON IT.  The same call the
-    # other source doors make, in the same place: root terrain in hand,
-    # nothing yet built on a vertical coordinate.
-    exp, vertical_adaptation = adapt_experiment_for_statics(
-        exp, grids, root_terrain=static["HGT_M"],
-        static_catalog=_survey_static_catalog(
-            exp, paths["wps_namelist"], geog_root, static_highres),
-        static_highres=static_highres, announce=_announce_adaptation,
-        statics_corridor=statics_corridor)
-    cfg = exp.root.run
-    source_terrain = (
-        None if source_orography is None
-        else _load_source_orography(
-            Path(source_orography), source_orography_variable)
-    )
+    from gpuwm.ingest.direct_start import geography_and_decode
 
-    water_temperature_policy = validate_water_temperature_policy(
-        water_temperature_policy_declared
-        if water_temperature_policy_declared is not None
-        else ("external_overlay" if water_temperature_overlay is not None
-              else None))
-    water_statics = _water_temperature_statics(
-        static, landuse_attrs, water_temperature_policy)
-    if (water_statics is None and water_temperature_policy != "wrf_compat"
-            and (water_temperature_policy_declared is not None
-                 or water_temperature_overlay is not None)):
-        raise ValueError("declared water-temperature policy needs the selected land-use "
-                         "table's ISLAKE metadata; provide --geog-root with this static cache")
-    if water_statics is None:
-        # LOUD, and the coherent receipt is NOT printed: a prebuilt static
-        # NPZ is numeric fields only, so with no geog root there is no
-        # land-use table to read ISLAKE from, and the assembly would have to
-        # guess a category number.  Run the historical selector, say so, and
-        # name the one argument that restores the default treatment.
-        water_temperature_policy = "wrf_compat"
-        print(
-            "water temperature: the prebuilt static cache carries no "
-            "land-use metadata, so this run cannot tell an inland body from "
-            "the ocean and falls back to the historical per-cell selector "
-            "(lakes stay blocky).  Pass --geog-root, which is read only for "
-            "the land-use index, to get the default class-coherent "
-            "treatment.",
-            file=sys.stderr)
+    def geography(exp=exp, cfg=cfg):
+        landuse_attrs = None
+        if static_input is None:
+            static, root_static_receipt, landuse_attrs = _static_from_geog(
+                paths["wps_namelist"], Path(geog_root), grid, cfg,
+                static_highres=static_highres)
+            root_static_provider = "native-wps-geog"
+        else:
+            root_static_receipt = verify_native_static_receipt(
+                Path(static_receipt), paths["static_input"], grid, cfg)
+            static = _load_static(paths["static_input"], grid, cfg.ny, cfg.nx)
+            root_static_provider = "prebuilt-hash-bound-cache"
+            if geog_root is not None:
+                catalog, _ = verified_static_catalog(
+                    paths["wps_namelist"], Path(geog_root), (1,),
+                    **selection_carrier_kwargs(static_highres))
+                landuse_attrs = geog_selection_from_catalog(
+                    catalog, 1).landuse_global_attrs()
+        static, root_static_receipt = apply_prepared_highres(
+            static, grid, config=static_highres, domain_id=1,
+            case_date=exp.start_time.date(), landuse_attrs=landuse_attrs,
+            baseline_receipt=root_static_receipt, run=cfg)
+        # The land-height check reads the terrain the run will integrate: a
+        # declared high-resolution terrain gives the islands the baseline
+        # dataset holds at 0 m their height.
+        require_land_terrain(static["HGT_M"], static["LANDMASK"])
+        # THE COORDINATE, BEFORE ANYTHING IS BUILT ON IT.  The same call the
+        # other source doors make, in the same place: root terrain in hand,
+        # nothing yet built on a vertical coordinate.
+        exp, vertical_adaptation = adapt_experiment_for_statics(
+            exp, grids, root_terrain=static["HGT_M"],
+            static_catalog=_survey_static_catalog(
+                exp, paths["wps_namelist"], geog_root, static_highres),
+            static_highres=static_highres, announce=_announce_adaptation,
+            statics_corridor=statics_corridor)
+        cfg = exp.root.run
+        source_terrain = (
+            None if source_orography is None
+            else _load_source_orography(
+                Path(source_orography), source_orography_variable)
+        )
 
-    decode_started = time.perf_counter()
-    snapshots = cached_era5_snapshots(
-        paths["grib"], paths["vtable"], bridge=paths["bridge"])
-    decode_seconds = time.perf_counter() - decode_started
+        water_temperature_policy = validate_water_temperature_policy(
+            water_temperature_policy_declared
+            if water_temperature_policy_declared is not None
+            else ("external_overlay" if water_temperature_overlay is not None
+                  else None))
+        water_statics = _water_temperature_statics(
+            static, landuse_attrs, water_temperature_policy)
+        if (water_statics is None and water_temperature_policy != "wrf_compat"
+                and (water_temperature_policy_declared is not None
+                     or water_temperature_overlay is not None)):
+            raise ValueError("declared water-temperature policy needs the selected land-use "
+                             "table's ISLAKE metadata; provide --geog-root with this static cache")
+        if water_statics is None:
+            # LOUD, and the coherent receipt is NOT printed: a prebuilt static
+            # NPZ is numeric fields only, so with no geog root there is no
+            # land-use table to read ISLAKE from, and the assembly would have to
+            # guess a category number.  Run the historical selector, say so, and
+            # name the one argument that restores the default treatment.
+            water_temperature_policy = "wrf_compat"
+            print(
+                "water temperature: the prebuilt static cache carries no "
+                "land-use metadata, so this run cannot tell an inland body from "
+                "the ocean and falls back to the historical per-cell selector "
+                "(lakes stay blocky).  Pass --geog-root, which is read only for "
+                "the land-use index, to get the default class-coherent "
+                "treatment.",
+                file=sys.stderr)
+
+        return (static, root_static_receipt, landuse_attrs, root_static_provider,
+                exp, vertical_adaptation, cfg, source_terrain, water_temperature_policy,
+                water_statics)
+
+    def read_analysis(_parallel):
+        return cached_era5_snapshots(
+            paths["grib"], paths["vtable"], bridge=paths["bridge"])
+
+    setup, snapshots, decode_seconds = geography_and_decode(
+        geography, read_analysis, workers=host_step_workers(preprocess),
+        cells=cfg.nx * cfg.ny, source_bytes=paths["grib"].stat().st_size,
+        independent=static_input is None)
+    (static, root_static_receipt, landuse_attrs, root_static_provider,
+     exp, vertical_adaptation, cfg, source_terrain, water_temperature_policy,
+     water_statics) = setup
     snapshots = tuple(sorted(snapshots, key=lambda value: value.valid_time))
     if not snapshots:
         raise ValueError(
@@ -819,8 +851,8 @@ def prepare_era5_wrf(
         workers=preprocess_workers)
     preprocess_receipt = preprocess.receipt()
     initialize_started = time.perf_counter()
-    # ONE forcing time is ever resident.  A single domain builds the start
-    # time FIRST, publishes it in the prepared head and releases it, then
+    # A single domain builds the start time first, publishes it in the
+    # prepared head and releases it. The ordered stream then
     # writes each boundary interval as soon as its two times exist
     # (gpuwm.ingest.boundary_stream).  Otherwise the start time is built
     # LAST (start_last_forcing_order) and is the only met/state this loop
@@ -865,44 +897,55 @@ def prepare_era5_wrf(
         output_root, exp, times, static=static, landuse_attrs=landuse_attrs,
         grid=grid, route="ERA5", water_overlay=water_temperature_overlay)
 
-    def build_forcing_time(index):
+    pending_archive = None
+
+    def build_forcing_time(index, *, backend=preprocess, defer_surface=None):
         # One forcing time's build, unchanged.  A single domain calls it
         # start first (gpuwm.ingest.boundary_stream).
+        nonlocal pending_archive
         source = snapshots[index]
-        met = interpolate_era5_to_lambert(
-            source, grid,
+        from gpuwm.ingest.boundary_real import map_direct_time
+        met = map_direct_time(
+            interpolate_era5_to_lambert, source, grid, cfg=cfg, forcing=forcing,
+            boundary_species=boundary_species,
+            compact=index != 0 and nudging_writer is None,
             source_orography_catalog=source_orography_catalog,
-            backend=preprocess,
+            backend=backend,
             target_landmask=np.asarray(static["LANDMASK"]) >= 0.5,
             water_temperature_statics=water_statics,
             snow_statics=snow_statics)
         terrain_blend.before_initialize(
             source_terrain if source_terrain is not None
             else met.fields.get("SOURCE_OROGRAPHY"))
+        if index == 0 and start_first and nudging_writer is None:
+            pending_archive = start_archive(output_root, static, grid, cfg, backend)
         coord = make_vertical_coord(
             cfg.nz, hybrid_opt=cfg.hybrid_opt, etac=cfg.etac,
             eta_levels=exp.vertical.eta_levels)
-        initialized = initialize_real(
-            met, cfg, coord, static["HGT_M"], grid=grid,
-            landmask=static["LANDMASK"],
+        from gpuwm.ingest.boundary_real import initialize_direct_time
+        initialized = initialize_direct_time(
+            initialize_real, met, cfg, coord, static, grid=grid,
+            forcing=forcing, need_whole=nudging_writer is not None,
             source_orography=source_terrain,
             p_top=exp.vertical.p_top, sfcp_to_sfcp=case_policy["sfcp_to_sfcp"],
-            preprocess_backend=preprocess,
+            preprocess_backend=backend,
             state_backend="preprocess", boundary_only=index != 0,
             boundary_species=boundary_species,
             **({"experimental_dry": True} if experimental_dry else {}))
-        initialized.state.set_map_coriolis(
-            static["MAPFAC_M"], static["MAPFAC_U"], static["MAPFAC_V"],
-            static["F"], static["E"], sina=static["SINALPHA"],
-            cosa=static["COSALPHA"])
         if nudging_writer is not None:
             nudging_writer.write(index, initialized)
         if surface_writer is not None and index != 0:
             # This time's sea temperature and ice (gpuwm/surface_series.py),
             # from the same assembly as the start's, written before the
             # boundary interval ending on it is published.
-            surface_writer.write(index, met.fields, water_temperature=getattr(
-                met, "water_temperature", None))
+            def publish_surface():
+                surface_writer.write(index, met.fields, water_temperature=getattr(
+                    met, "water_temperature", None))
+
+            if defer_surface is None:
+                publish_surface()
+            else:
+                defer_surface.append(publish_surface)
         return met, initialized
 
     # START FIRST when the head can be published before the last time
@@ -1064,8 +1107,11 @@ def prepare_era5_wrf(
         prepared_cache = staging / "prepared-cache"
         wrf_output = staging / "wrf-native-input"
         shutil.copy2(Path(input_manifest), portable_source_manifest)
-        _write_static_cache(static_cache, static)
-        _write_geometry_receipt(geometry_receipt, grid, cfg, static_cache)
+        if pending_archive is None:
+            _write_static_cache(static_cache, static)
+            staged_geometry = _write_geometry_receipt(geometry_receipt, grid, cfg, static_cache)
+        else:
+            staged_geometry = place_archive(pending_archive, static_cache, geometry_receipt)
         # Refused HERE rather than left to the hierarchy call, because the
         # hierarchy call is exactly what does not happen on a single-domain
         # preparation: without this the flag would be accepted, silently
@@ -1209,7 +1255,7 @@ def prepare_era5_wrf(
         identity = prepared_cache_identity(
             bridge_manifest_sha256=input_manifest_digest,
             source_manifest_sha256=input_manifest_digest,
-            static_cache_sha256=_sha256(static_cache),
+            static_cache_sha256=_staged_static_sha256(static_cache, staged_geometry),
             namelist_sha256=_sha256(paths["experiment_config"]),
             domain_config=exp.root,
             forcing_hours=forcing_hours,
@@ -1271,7 +1317,9 @@ def prepare_era5_wrf(
             device_bytes=producer_device_bytes(str(preprocess_receipt["backend"])),
             urban_columns=prepared_head_urban_columns(exp, static))
         cache_started = time.perf_counter()
-        writer.write_head(
+        build_forcing_time = write_direct_head(
+            writer, build_forcing_time, preprocess,
+            independent=boundaries is None and nudging_writer is None,
             initial_result=initial_result, met=initial_met,
             surface=_canonical_surface(soil),
             metadata={
@@ -1305,9 +1353,12 @@ def prepare_era5_wrf(
         if boundaries is not None:
             writer.write_intervals(boundaries.intervals)
         else:
+            build, workers = direct_forcing_plan(
+                build_forcing_time, len(snapshots), preprocess, writer,
+                independent=nudging_writer is None)
             writer.stream_forcing_times(
-                count=len(snapshots), build_forcing_time=build_forcing_time,
-                forcing=forcing, times=times,
+                count=len(snapshots), build_forcing_time=build,
+                forcing=forcing, times=times, workers=workers,
                 release=lambda: release_backend_memory(preprocess))
             initialize_seconds += time.perf_counter() - boundaries_started
         cache_started = time.perf_counter()

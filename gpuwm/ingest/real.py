@@ -827,6 +827,20 @@ class _AssembledVerticalPlan:
         return getattr(self.plan, name)
 
 
+def _interpolate_once(plan, field, surface, **options):
+    """Use the checked single-pass CPU entry when no replay needs a plan.
+
+    A staggered wind field is alone on its grid. Constructing its complete
+    native stencil, retaining three snapshots and checking their bytes
+    again at apply time buys no reuse. Keep every assembly option, and
+    leave CUDA and other backends on their original apply.
+    """
+    if isinstance(plan, _AssembledVerticalPlan):
+        options = {**plan.options, **options}
+        plan = plan.plan
+    return getattr(plan, "apply_once", plan.apply)(field, surface, **options)
+
+
 def _assembled_plan(plan, assembly):
     """``plan`` itself under real.exe's assembly (every plan's default)."""
     options = column_assembly_options(assembly)
@@ -2102,6 +2116,9 @@ def _receipt_nonnegative_finite(value):
     valid = getattr(value, "receipt_valid", None)
     if valid is not None:
         return bool(valid)
+    if isinstance(value, np.ndarray) and value.dtype == np.float32:
+        # The receipt needs a refusal, not extrema and their locations.
+        return not host_arrays.outside(value, 0.0, float(np.finfo(np.float32).max))
     found = host_arrays.scan(value)
     return found.non_finite == 0 and found.negative == 0
 
@@ -4142,17 +4159,26 @@ def _make_real_base(coord: VerticalCoord, terrain: np.ndarray, p_top: float,
                 coord, terrain, p_top, base_temp, hypsometric_opt,
                 column_workers=column_workers)
         if key not in owner.base:
-            owner.base.clear()
+            # A boundary frame visits two thin grids in alternation. Retain
+            # both when small, without doubling the whole-domain allowance.
+            # One base holds four f64 volumes plus three planes.
+            needed = terrain.size * (4 * coord.dnw.size + 3) * 8
+            oldest = next(iter(owner.base.values()), None)
+            if (oldest is not None and
+                    (len(owner.base) >= 2 or
+                     needed + sum(a.nbytes for a in vars(oldest).values()
+                                  if isinstance(a, np.ndarray)) > 128 * 1024**2)):
+                owner.base.clear()
             owner.base[key] = _make_real_base_uncached(
                 coord, terrain, p_top, base_temp, hypsometric_opt,
                 column_workers=column_workers)
         cached = owner.base[key]
-        # Result callers keep independently writable arrays, as before.
-        # Only the private analytic state is reused between forcing times.
-        return BaseState(**{
-            name: np.array(value, copy=True, order="K")
-            if isinstance(value, np.ndarray) else value
-            for name, value in vars(cached).items()})
+    # Keep public results independently writable. A local reference keeps
+    # this immutable entry alive even if another grid evicts it mid-copy.
+    return BaseState(**{
+        name: np.array(value, copy=True, order="K")
+        if isinstance(value, np.ndarray) else value
+        for name, value in vars(cached).items()})
 
 
 def _make_real_base_uncached(coord: VerticalCoord, terrain: np.ndarray, p_top: float,
@@ -4537,13 +4563,18 @@ def _wif_grid_latlon_from(grid, state):
         longitude = getattr(candidate, "longitude_deg", None)
         if latitude is not None and longitude is not None:
             return (latitude, longitude)
+        # The pair goes before the mapping: ``in`` on a pair of arrays
+        # compares each array with the name.
+        if isinstance(candidate, (tuple, list)):
+            if len(candidate) == 2:
+                return (candidate[0], candidate[1])
+            continue
         try:
-            names = ("XLAT_M", "XLONG_M") if "XLAT_M" in candidate                 else ("XLAT", "XLONG")
+            names = ("XLAT_M", "XLONG_M") if "XLAT_M" in candidate \
+                else ("XLAT", "XLONG")
             return (candidate[names[0]], candidate[names[1]])
         except (TypeError, KeyError, IndexError):
             pass
-        if isinstance(candidate, (tuple, list)) and len(candidate) == 2:
-            return (candidate[0], candidate[1])
     return None
 
 
@@ -4822,9 +4853,21 @@ def initialize_real(snapshot: HorizontalSnapshot, cfg: RunConfig,
                   else getattr(preprocess_backend, "name", None))
     bounded_cuda = bool(getattr(preprocess_backend, "bounded_cuda", False))
     state_route = state_backend.strip().lower() if isinstance(state_backend, str) else None
+    # The pressure-level route used to transfer full volumes to the host
+    # for the FP64 setup either side of FP32 device interpolation. The
+    # exact assembly has device twins throughout (including both RH2 and
+    # D2). The optional near-ground correction uses different host math.
+    from gpuwm import numerics
+    from gpuwm.ingest.preprocess_backend import device_rh_enabled
+    selection = getattr(preprocess_backend, "selection", None) or {}
+    device_rh = (route_name == "cuda" and not bounded_cuda and not experimental_dry
+                 and selection.get("device_fit", {}).get("pressure_level_real", False)
+                 and device_rh_enabled()
+                 and "RH" in snapshot.fields and "PRES" not in snapshot.fields
+                 and (_physics_mode_of(cfg) == "exact" or numerics.is_strict()))
     device_route = (
         route_name == "cuda" and state_route in ("cuda", "preprocess")
-        and {"PRES", "SPFH", "Q2"}.issubset(snapshot.fields)
+        and (device_rh or {"PRES", "SPFH", "Q2"}.issubset(snapshot.fields))
         and initial_perturbation is None and cfg.mp_physics not in THOMPSON_AEROSOL_FAMILY
         and bool(sfcp_to_sfcp))
     release_completed_host = bounded_cuda or route_name == "cpu"
@@ -5139,7 +5182,8 @@ def initialize_real(snapshot: HorizontalSnapshot, cfg: RunConfig,
     # and every receipt is taken on the assembled whole arrays.
     block_rows = _initialization_block_rows(
         cfg, column_block_rows, eligible=(
-            route_name == "cpu" and not bounded_cuda and not device_route
+            ((route_name == "cpu" and not device_route)
+             or (bounded_cuda and state_route == "preprocess"))
             and state_route in ("cpu", "preprocess")
             and initial_perturbation is None and scratch_arena is None
             and dycore_state_workspace is None), workers=column_workers,
@@ -5380,6 +5424,8 @@ def initialize_real(snapshot: HorizontalSnapshot, cfg: RunConfig,
         if isinstance(value, host_numpy.ndarray):
             return _host_arrays.finite_and_positive(value, workers=column_workers)
         return bool(np.isfinite(value).all()) and not bool(np.any(value <= 0.0))
+
+    from functools import partial
 
     def initialize_columns(start, stop, owned_start=0, owned_stop=None):
         """Every column-local field of rows ``start:stop`` (all rows, whole).
@@ -5635,7 +5681,14 @@ def initialize_real(snapshot: HorizontalSnapshot, cfg: RunConfig,
                 interp_in_logp=True, extrap="constant")
             qv = None
         # With no water loading the dry pressure is also the total pressure.
-        total_pressure = dry_pressure if dry else mass_vertical_plan.apply(
+        # Total pressure is the sole linear-in-p field on a simple RH
+        # analysis. Replaying hydrometeors or vertical velocity still
+        # warrants retaining the native pressure geometry.
+        single_pressure = not (has_specific_humidity or decoded_species
+                               or decoded_numbers or vertical_velocity_source)
+        apply_pressure = (partial(_interpolate_once, mass_vertical_plan)
+                          if single_pressure else mass_vertical_plan.apply)
+        total_pressure = dry_pressure if dry else apply_pressure(
             plan_float32(pressure),
             plan_float32(fields_b["PSFC"]),
             interp_in_logp=False, extrap="temperature")
@@ -5922,6 +5975,9 @@ def initialize_real(snapshot: HorizontalSnapshot, cfg: RunConfig,
             total_pressure_h = _ops._rebalance_moist_pressure(
                 total_pressure_h, moist_total(qv_h), dry_mass, base, coord,
                 column_workers=column_workers)
+        elif device_route and device_rh:
+            total_pressure_h, qv_h = _ops.balance_relative_humidity(
+                theta_h, rh_h, qv_h, condensate_h, dry_mass, base, coord)
         elif not dry:
             # WRF diagnoses qv from interpolated RH, then recomputes a
             # hydrostatic pressure and diagnoses qv once more from that pressure.
@@ -5977,7 +6033,8 @@ def initialize_real(snapshot: HorizontalSnapshot, cfg: RunConfig,
             plan_float32(target_pd_v)), column_assembly)
         def wind(plan, name, axis, source_pd_at, surface_pd_at, target_pd_at):
             ordered, ten_metre = backend_ordered_levels(fields_b[name]), plan_float32(fields_b[name[0] + "10"])
-            column = plan.apply(ordered, ten_metre, interp_in_logp=True, extrap="constant")
+            column = _interpolate_once(
+                plan, ordered, ten_metre, interp_in_logp=True, extrap="constant")
             if not precipitation_reaches_ground(column_assembly):
                 return column
             # On the card route ``np`` is CuPy here: only NumPy itself says that the column lies in main memory.
@@ -7082,9 +7139,9 @@ def initialize_real(snapshot: HorizontalSnapshot, cfg: RunConfig,
         state.w[...] = state_xp.asarray(w_interfaces, dtype=state_xp.float32)
         del w_interfaces, w_mass_h
     mark_timing("vertical_velocity_upload")
-    total_phi = None if boundary_only else (
+    total_phi = None if boundary_only else _setup(
         _host_arrays.plus(state.phb, state.php) if isinstance(state.phb, host_numpy.ndarray)
-        else _setup(state.phb + state.php))
+        else state.phb + state.php)
     mark_timing("remaining_state_upload_and_geopotential_readback")
     # The ONE place a surface mixing ratio is published rather than
     # consumed: everything above has had WRF's raw value, and this is what

@@ -3,7 +3,7 @@ import hashlib
 import json
 from pathlib import Path
 
-SOURCE_EXTENSION_SHA = '5794d312e87deedf2dd29271c0a7a0b5f4c08f94f8c75f98041226ce52b3472f'
+SOURCE_EXTENSION_SHA = '76616980c0129fbb8509305a909f498f70708ed207ad2358ef5a0c88fbe64299'
 DIFFUSION_CACHE_EXTENSION_SHA = "2fc371e924a1eec1199f9d6e511fd2ca1e6e9e6870fc8ebabfad8c97a28f8225"
 
 PROOF_SHAS = {
@@ -376,7 +376,11 @@ def _source_extension(root, name, before, after, schema=None):
         # seal's after-pins) against 57d11aed91, RTX 5090 (compute 12.0), CuPy 14.3.0, NVRTC 13.4, GPUWM_NUMERICS=strict, zero
         # differing words in all three families; dycore.py re-earned as a moved source here and in the two-source replay from
         # the same six captures; no pin changes.  Previously 049369044d.
-        assert replay["base"] == "856ba96daaab93985731c8722d2bda32e571c97d"
+        # Re-measured for 3.1.3 (the combined acoustic stage, the grouped mixing and the radiation tiers in the loader;
+        # dycore.py): base 57d11aed91 (the tip of the previous seal) against 02daa8a760, RTX 5090 (compute 12.0), CuPy
+        # 14.3.0, NVRTC 13.4, GPUWM_NUMERICS=strict, zero differing words in all three families; dycore.py re-earned as a
+        # moved source; no pin changes.  Previously 856ba96daa.
+        assert replay["base"] == "57d11aed915001dfce4b1a8b58ef9bc3f397affc"
         assert replay["measurements"] == measured["measurements"]
         assert replay["numerics"] == "strict"
         assert replay["generator"] == "tools/assembled_legacy_replay.py"

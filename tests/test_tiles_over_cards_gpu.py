@@ -92,3 +92,38 @@ def test_several_cards_sweep_one_plan_bit_for_bit(devices):
     assert differ == []
     assert many_clock == one_clock
     assert one_clock["call_counts"]["radiation"] > clock["call_counts"]["radiation"]
+
+
+@pytest.mark.skipif(_cards() < 1, reason="needs a card")
+def test_a_write_to_the_store_between_sweeps_is_read_by_the_next_one():
+    """``write_mode = "shadow"``: every second sweep read the shadow store, so
+    a reset of the maxima after a history frame, or a restored checkpoint,
+    was lost.  The ring mode is the reference."""
+    from tilestream import driver, gather, harness, test_gate
+    from tilestream import physics_inventory as physinv
+
+    cp.cuda.Device(0).use()
+    nx, ny, nz = 96, 64, 30
+    cfg = test_gate.physics_cfg("full fast cadence", nx, ny, nz)
+    state, _drv = physinv.default_builder(cfg, harness.DEFAULT_SEED)
+    harness.run_steps(state, cfg, 1)
+    start = {k: (v.get() if hasattr(v, "get") else np.asarray(v)).copy()
+             for k, v in physinv.carrier_inventory(state).items()}
+    clock = physinv.carrier_scalars(state)
+    del state, _drv
+    final = {}
+    for mode in ("ring", "shadow"):
+        store = {k: gather.pinned_copy(v) for k, v in start.items()}
+        run = driver.TiledRun(
+            store, cfg, 48, 32, harness.halo_radius(cfg), 2, write_mode=mode,
+            tile_state_factory=driver.make_physics_tile_state, periodic_x=True, periodic_y=True,
+            inventory_fn=physinv.carrier_inventory, nz=nz, scalars=dict(clock))
+        try:
+            for _ in range(3):
+                run.sweep(1)
+                run.store["state/qv"][...] *= np.float32(0.5)
+            final[mode] = {k: np.array(v) for k, v in run.store.items()}
+        finally:
+            run.close()
+    assert sorted(k for k, v in final["ring"].items()
+                  if not np.array_equal(v, final["shadow"][k], equal_nan=True)) == []

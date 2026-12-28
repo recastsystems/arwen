@@ -60,8 +60,10 @@ def test_shared_loader_is_pinned_after_qualified_port_merges():
     # loader; 0 of 32,170,352 words differ between 049369044d and 1e534bcd47 (source-extension.json).
     # Re-pinned for 3.1.2: the severe fields and the forecast's options moved the loader; 0 of 32,170,352 words differ
     # between 856ba96daa and 57d11aed91 (slimming-loader-source-replay.json).
+    # Re-pinned for 3.1.3: the combined acoustic stage, the grouped mixing and the radiation tiers moved the loader; 0 of
+    # 32,170,352 words differ between 57d11aed91 and 02daa8a760 (slimming-loader-source-replay.json).
     root = Path(__file__).resolve().parents[1]
-    assert hashlib.sha256((root / "gpuwm/core/kernels/__init__.py").read_bytes()).hexdigest() == "222ba30ff4c00c7d7e287b3744f34792f654f71d4a8d05ed1445385841903a8a"
+    assert hashlib.sha256((root / "gpuwm/core/kernels/__init__.py").read_bytes()).hexdigest() == "5dae92f0d1ad9117cc406f56113ad7b4aee39b84f0ec7bcf5293a4c9f0aca11e"
 
 
 def test_fast_transcendentals_leave_the_strict_replay_image_unchanged(monkeypatch):

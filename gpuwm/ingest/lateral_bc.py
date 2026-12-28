@@ -1626,6 +1626,10 @@ def _band_rates(u, v, msft, columns, dx, sides=None):
 
 def _band_columns(state, plan, width) -> int:
     ny, nx = (int(n) for n in state.mup.shape[-2:])
+    return _band_columns_for_shape(ny, nx, plan, width)
+
+
+def _band_columns_for_shape(ny, nx, plan, width):
     return max(int(width), min(int(plan.columns), ny // 2 - 1, nx // 2 - 1))
 
 
@@ -2926,6 +2930,15 @@ def start_last_forcing_order(count: int) -> tuple[int, ...]:
     return (*range(1, n), 0)
 
 
+@dataclass(frozen=True)
+class CoupledBoundaryFrame:
+    """A boundary-only REAL build, already coupled on its source backend."""
+    sides: Mapping[str, Mapping[str, np.ndarray]]
+    bands: Mapping
+    width: int
+    motion: RingMotionPlan | None
+
+
 class StateBoundaryFrames:
     """One-state-at-a-time accumulator for :class:`LateralBoundaries`.
 
@@ -2990,6 +3003,11 @@ class StateBoundaryFrames:
         if self._inventory is None:
             raise ValueError("no boundary frame has been added yet")
         return tuple(sorted(self._inventory))
+
+    @property
+    def motion(self):
+        """The plan a boundary-only builder must use for this sequence."""
+        return self._motion
 
     @property
     def retained_bytes(self) -> int:
@@ -3093,6 +3111,21 @@ class StateBoundaryFrames:
         position in the forcing sequence when the caller is not building
         them in time order.
         """
+        if isinstance(state, CoupledBoundaryFrame):
+            if state.width != self.spec_bdy_width or state.motion != self._motion:
+                raise ValueError("boundary frame geometry or motion plan differs")
+            names = frozenset(state.sides["west"])
+            if not names or any(frozenset(state.sides[side]) != names for side in _RING_SIDES):
+                raise ValueError("boundary side field inventories differ")
+            if self._inventory is None:
+                self._inventory = names
+            elif names != self._inventory:
+                raise ValueError("boundary snapshot field inventories differ")
+            position = self._position(index)
+            self._frames[position] = MappingProxyType(dict(state.sides))
+            if state.bands:
+                self._bands[position] = MappingProxyType(dict(state.bands))
+            return
         # ONE coupled field at a time: each whole-domain coupled field is
         # cut to its four perimeter frames and released before the next is
         # formed.  THE BREAKAGE: forming them all at once held seven or

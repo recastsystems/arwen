@@ -1833,6 +1833,15 @@ PINNED_HEADERS = {
 #: tools/transcribe_urban_bem.py and compiled by gpuwm/core/urban_bem.py
 #: (04118fa24) into the BEP+BEM unit.
 COMPOSED_HEADERS = {
+    # Ordered horizontal mixing in the dry MP28 child. The assembled
+    # source and compiler options match the six-window word comparison
+    # (493,240,230 words) and the saved 40-step child run.
+    "mixing_ordered.cuh": "f77805a0f8a0f5f45c65c98d18f8a21f8b619e8e4c03d75b747819e1480c7a43",
+    "mixing_uv.cuh": "96a576bd0e0a88a275d5c2a3d8558e78e603cdd822089cbdf5de5c5f2e561922",
+    "mixing_w.cuh": "924233122b4fbc580eb107c1a00c11149050848ac4b91d0905804348108e6469",
+    # Optional pressure-level humidity setup. Combined with real_init_math
+    # this is the unit checked against the original split on GFS inputs.
+    "real_rh_balance.cuh": "d6ddd6d09232d71342372011d691cc7cce744df7eaccd1abb2957863f3bbe01e",
     # The heat step of RUC's soil, snow and sea ice (ruc_tier.heat_books): one text in both engines, and the same pin in
     # gpuwm-hex (tests/test_ruc_heat.py).
     "ruc_heat.cuh": "0b7ae48d1429fb5f4461fad2b2e7d6422465c485481c50028343f635a2687ea2",

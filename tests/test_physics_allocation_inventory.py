@@ -1517,6 +1517,44 @@ def _inventory(source: str, rel: str) -> dict[str, int]:
     return counts
 
 
+@pytest.mark.parametrize("cloud", [False, True])
+def test_rh_setup_allocates_two_target_volumes_and_one_status_word(monkeypatch, cloud):
+    from types import SimpleNamespace
+    from gpuwm.ingest import real_device
+
+    shape = (7, 3, 5)
+    q = np.ones(shape, dtype=np.float64)
+    mu = np.ones(shape[1:], dtype=q.dtype)
+    base = SimpleNamespace(mub=mu, pb=q)
+    levels = np.ones(shape[0] + 1, dtype=q.dtype)
+    coord = SimpleNamespace(c1f=levels, c2f=levels, rdnw=levels, rdn=levels)
+    outputs, status, launches = [], [], []
+
+    def empty_like(a):
+        outputs.append(np.empty_like(a))
+        return outputs[-1]
+
+    def zeros(*args, **kwargs):
+        status.append(np.zeros(*args, **kwargs))
+        return status[-1]
+
+    api = SimpleNamespace(asarray=np.asarray, ascontiguousarray=np.ascontiguousarray,
+                          float64=np.float64, float32=np.float32, uint32=np.uint32,
+                          empty_like=empty_like, zeros=zeros)
+    monkeypatch.setattr(real_device, "_cp", lambda: api)
+    monkeypatch.setattr(real_device, "_launch", lambda *args: launches.append(args))
+    p, v = real_device.balance_relative_humidity(q, q, q, q if cloud else None, mu, base, coord)
+    assert len(outputs) == 2 and p is outputs[0] and v is outputs[1]
+    assert all(a.shape == shape and a.dtype == q.dtype for a in outputs)
+    assert not np.shares_memory(p, v) and all(not np.shares_memory(q, a) for a in outputs)
+    assert len(status) == 1 and status[0].dtype == np.uint32 and status[0].nbytes == 4
+    assert len(launches) == 1
+    unit, name, count, args = launches[0]
+    assert unit == name == "real_rh_balance" and count == mu.size
+    assert args[4] == int(cloud)
+    assert args[12] is p and args[13] is v and args[14] is status[0]
+
+
 def test_real_device_helper_allocation_inventory():
     # Setup helpers selected by initialize_real's device column route.
     # Each output is caller-shaped FP64, except the split's FP32 full levels;
@@ -1536,6 +1574,8 @@ def test_real_device_helper_allocation_inventory():
         "_pressure_at": 1,
         "dry_pressure_ladder": 1,
         "_rebalance_moist_pressure": 1,
+        # Two FP64 target volumes within the 18-plane real_columns charge.
+        "balance_relative_humidity": 2,
         "_fp32_geopotential_split": 1,
         "_thermo": 1,
         "surface_pressure_from_surface": 1,
@@ -2259,3 +2299,72 @@ _PHYSICS_ALLOCATION_INVENTORY['gpuwm/core/shinhong.py'].update(launch_shinhong_4
 # 3.1.2: the gusts of a start frame are made band by band, at most START_COLUMNS columns at a time; the band's work planes
 # (gust.memory_plan) go with the frame
 _PHYSICS_ALLOCATION_INVENTORY['gpuwm/core/severe_diagnostics.py']['fill_start'] = 1
+
+# RRTMGP host overlap retains one right and one bottom strip per output
+# (ny*w + h*domain_nx) * (3*nz + 24) * 4 <= 44 MiB. The third site is
+# the restored full tile of that field, live alongside the cropped result.
+# test_rrtmgp_fast_form measures reuse, the returned cells and the cap.
+_PHYSICS_ALLOCATION_INVENTORY["gpuwm/core/rrtmgp.py"]["restore"] = 3
+
+
+
+def test_shin_column_storage_uses_only_the_available_tail(monkeypatch):
+    import numpy as np
+    from gpuwm.core import shinhong
+
+    monkeypatch.setattr(shinhong, "cp", np)
+    slab = np.full((16, 3, 2, 7), 11, np.float32)
+    tail = slab[11:]
+    used = shinhong._column_workspace(slab, tail.size)
+    assert np.shares_memory(used, tail)
+    used.fill(19)
+    assert np.all(tail == 19) and np.all(slab[:11] == 11)
+    for storage in (slab, None):
+        extra = shinhong._column_workspace(storage, tail.size + 1)
+        assert extra.shape == (tail.size + 1,)
+        assert extra.dtype == slab.dtype
+        assert not np.shares_memory(extra, slab)
+
+
+def test_initial_gust_workspace_follows_the_actual_strip(monkeypatch):
+    import sys
+    from types import SimpleNamespace
+    import numpy as np
+    from gpuwm.core import severe_diagnostics as severe
+    from gpuwm.ensemble import gust
+
+    seen = []
+    def diagnose(inputs, *, workspace, array_module, ground, scheme):
+        ny, nx = inputs["U10"].shape
+        assert scheme == (None, 0.0)
+        assert len(ground) == 3
+        assert all(a.shape == (ny, nx) and np.isfinite(a).all() for a in ground)
+        actual = sum(a.nbytes for a in workspace.values())
+        # 20 wind and input planes (U and V staggered), one status,
+        # six double and four single planes, one scalar count.
+        assert actual == 4 * (37 * ny * nx + ny + nx + 1)
+        assert inputs["V"].shape[-2:] == (ny + 1, nx)
+        seen.append((ny, nx))
+        return np.full((ny, nx), len(seen), np.float32)
+
+    monkeypatch.setattr(severe, "_ran_before", False)
+    monkeypatch.setattr(severe, "START_COLUMNS", 10)
+    monkeypatch.setitem(sys.modules, "cupy", SimpleNamespace(
+        empty=np.empty, asarray=np.asarray, float32=np.float32, hypot=np.hypot,
+        fmax=np.fmax, asnumpy=np.asarray, pad=np.pad, float64=np.float64,
+        maximum=np.maximum, sqrt=np.sqrt, ones_like=np.ones_like))
+    monkeypatch.setattr(gust, "diagnose", diagnose)
+    for width in (4, 11):
+        seen.clear()
+        frame = {name: np.zeros((5, width), np.float32)
+                 for name in (*gust.INPUTS, "GUST10", "MAX_GUST10", "HFX", "QFX")}
+        frame["PSFC"].fill(100000)
+        frame["T2"].fill(290)
+        frame["V"] = np.zeros((2, 6, width), np.float32)
+        made = severe.fill_start(frame)
+        heights = [2, 2, 1] if width == 4 else [1] * 5
+        assert seen == [(n, width) for n in heights]
+        expected = np.repeat(np.arange(1, len(heights) + 1), heights)
+        for key in ("GUST10", "MAX_GUST10"):
+            assert np.all(made[key] == expected[:, None])
+            assert not frame[key].any()
