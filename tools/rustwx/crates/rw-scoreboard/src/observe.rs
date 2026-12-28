@@ -868,13 +868,8 @@ pub fn run(request: &Value) -> Result<Value> {
             if !bytes.starts_with(b"WFSBOBS1") {
                 return Err(fail("normalized observation archive magic mismatch"));
             }
-            let mut decoded = vec![];
-            zstd::stream::read::Decoder::new(&bytes[8..])?
-                .take(512 * 1024 * 1024 + 1)
-                .read_to_end(&mut decoded)?;
-            if decoded.len() > 512 * 1024 * 1024 {
-                return Err(fail("observation archive exceeds bounded expansion"));
-            }
+            let decoded = rw_zstd::decompress_within(&bytes[8..], 512 * 1024 * 1024)?
+                .ok_or_else(|| fail("observation archive exceeds bounded expansion"))?;
             let archive: ObservationArchive = serde_json::from_slice(&decoded)?;
             if archive.schema != "woof.scoreboard.observation-archive.v1"
                 || archive.method_id != METHOD
@@ -902,10 +897,7 @@ pub fn run(request: &Value) -> Result<Value> {
             reports: reports.clone(),
         };
         let mut encoded = b"WFSBOBS1".to_vec();
-        encoded.extend(zstd::stream::encode_all(
-            serde_json::to_vec(&archive)?.as_slice(),
-            3,
-        )?);
+        encoded.extend(rw_zstd::compress(&serde_json::to_vec(&archive)?));
         archive_receipt = Some(
             json!({"archive_path":path,"archive_sha256":digest(&encoded),"archive_bytes":encoded.len(),"archive_reports":reports.len(),"archive_source_sha256":source_sha256}),
         );

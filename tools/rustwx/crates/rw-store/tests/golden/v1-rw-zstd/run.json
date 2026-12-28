@@ -1,0 +1,26 @@
+{
+  "schema": "rw-store.run.v1",
+  "model": "golden",
+  "run": "20260101_00z",
+  "grid_hash": "cdaa7e1cd4c2815c8f105e1ee49716ad605f574cbc12c9995b350a64197d2960",
+  "nx": 20,
+  "ny": 300,
+  "hours": {
+    "0": {
+      "file": "f000.rws",
+      "written_unix": 1770000000,
+      "encode_ms": 1,
+      "variables": [
+        "t2m",
+        "mask_demo",
+        "const_demo",
+        "temp_iso"
+      ]
+    }
+  },
+  "writer": {
+    "name": "rw-store",
+    "version": "0.1.0",
+    "build": "golden-v1"
+  }
+}

@@ -60,7 +60,7 @@ fn minimum(a: f32, b: f32) -> f32 {
     if a.is_nan() || b.is_nan() { f32::NAN } else { a.min(b) }
 }
 
-fn rain_seed(v: f32, t: f32, c: &[f64]) -> f32 {
+pub(crate) fn rain_seed(v: f32, t: f32, c: &[f64]) -> f32 {
     let n0 = if t <= 271.15_f32 { 8.0e8_f32 as f64 }
         else if t < 273.15_f32 { (8.0_f32 * powf(10.0, 279.15_f32 - t)) as f64 }
         else { 8.0e6_f32 as f64 };
@@ -68,7 +68,7 @@ fn rain_seed(v: f32, t: f32, c: &[f64]) -> f32 {
     (((v / c[1] as f32) as f64) * lam * lam * lam / c[0]) as f32
 }
 
-fn ice_seed(v: f32, t: f32, c: &[f64], retab: &[f32]) -> f32 {
+pub(crate) fn ice_seed(v: f32, t: f32, c: &[f64], retab: &[f32]) -> f32 {
     let raw = (t - 179.0_f32).trunc();
     // NumPy's float-to-int64 conversion yields INT64_MIN on an invalid
     // conversion, including a large positive finite temperature. Rust's
@@ -83,7 +83,7 @@ fn ice_seed(v: f32, t: f32, c: &[f64], retab: &[f32]) -> f32 {
     (v as f64 * lam * lam * lam / c[2]) as f32
 }
 
-fn cloud_seed(v: f32, aerosol_volume: f32, xland: f32, c: &[f64], ratios: &[f32]) -> f32 {
+pub(crate) fn cloud_seed(v: f32, aerosol_volume: f32, xland: f32, c: &[f64], ratios: &[f32]) -> f32 {
     if aerosol_volume.is_nan() { return f32::NAN; }
     let (diameter, nu) = if aerosol_volume <= 0.0 {
         if xland - 1.5_f32 > 0.0 { (17.0e-6_f32, 12usize) }
@@ -100,7 +100,7 @@ fn cloud_seed(v: f32, aerosol_volume: f32, xland: f32, c: &[f64], ratios: &[f32]
     ((v / ratios[nu - 1]) as f64 * lam * lam * lam / c[0]) as f32
 }
 
-fn rain_entry(mass: f32, initial: f32, c: &[f64]) -> f32 {
+pub(crate) fn rain_entry(mass: f32, initial: f32, c: &[f64]) -> f32 {
     let mut number = maximum(c[5] as f32, initial);
     let pref = c[7] as f32 * mass;
     if number <= c[5] as f32 {
@@ -114,7 +114,7 @@ fn rain_entry(mass: f32, initial: f32, c: &[f64]) -> f32 {
     number
 }
 
-fn ice_entry(mass: f32, initial: f32, c: &[f64]) -> f32 {
+pub(crate) fn ice_entry(mass: f32, initial: f32, c: &[f64]) -> f32 {
     let mut number = maximum(c[5] as f32, initial);
     let pref = (c[7] as f32 * mass) / c[15] as f32;
     let raw_small = pref as f64 * c[17];

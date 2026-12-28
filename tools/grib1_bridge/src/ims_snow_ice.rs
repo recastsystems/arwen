@@ -115,7 +115,7 @@ pub struct ImsSampleReceipt {
 }
 
 /// A gzip member's header length, or a refusal naming what is wrong.
-fn gzip_header_len(bytes: &[u8]) -> Result<usize, ImsError> {
+pub(crate) fn gzip_header_len(bytes: &[u8]) -> Result<usize, ImsError> {
     if bytes.len() < 10 || bytes[0] != 0x1f || bytes[1] != 0x8b || bytes[2] != 8 {
         return Err(format_error("not a gzip (deflate) file"));
     }

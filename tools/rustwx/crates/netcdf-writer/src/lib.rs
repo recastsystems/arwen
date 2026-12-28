@@ -79,22 +79,32 @@
 
 pub mod netcdf4;
 pub mod netcdf4_stream;
+pub mod deflate_fast;
+mod sink;
 mod hdf_checksum;
+mod build;
+mod build_capi;
+pub mod append;
 mod capi;
+mod change;
 mod error;
 mod header;
 mod layout;
+mod npz;
 mod patch;
+pub mod read;
 mod scan;
 mod schema;
 mod types;
 mod writer;
 
 pub use capi::NCWRITE_ABI_VERSION;
+pub use build::{Build, BuildAttr, BuildDim, BuildValue, BuildVar, Kind, Shape, Spare, Values};
+pub use change::{change, Change};
 pub use error::{NcWriteError, Result};
 pub use patch::{NcPatcher, PatchVar};
 pub use scan::scan_nonfinite;
 pub use schema::{name_is_valid, Attr, Dim, Schema, VarDef};
 pub use types::{AttrValue, NcFormat, NcType, VarData};
-pub use netcdf4_stream::{Nc4Options, Nc4Writer};
+pub use netcdf4_stream::{Layout, Nc4Codec, Nc4Options, Nc4Writer, WordConv};
 pub use writer::NcWriter;

@@ -47,7 +47,7 @@ serde_json.workspace = true
 sha2 = "0.10"
 static-fields = { path = "../static-fields" }
 wrf-core = { git = "https://github.com/FahrenheitResearch/wrf-rust.git", rev = "93bd2ca670c13fec35bcfc27a58108e6fd71c627", package = "wrf-core", default-features = false, features = ["pure-rust-reader"] }
-zstd = "0.13"
+rw-zstd = { path = "../rw-zstd" }
 
 # Test scope only: the round-trip and refusal tests write small wrfout-shaped
 # files with the workspace's classic NetCDF writer.

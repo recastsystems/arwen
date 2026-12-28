@@ -9,8 +9,11 @@ codec decoding, netcrust owns NetCDF reads, and ArWen's existing NetCDF writer
 and mapped engine supply writes and meteorological derivations.
 
 Build from this directory with `cargo build --release --locked --offline`.
-Linux selects vendored OpenSSL for zarrs_http's native TLS transport, avoiding
-a runtime dependency on the build host's libssl ABI. The release build still
+No C library is linked. `[patch.crates-io]` puts crates of this repository in
+the place of `bzip2-sys`, `blosc-src` (Blosc with LZ4, Snappy, zlib and
+Zstandard), `zstd` and `libz-sys`, and TLS is rustls, as in `rw_fetch`; it
+trusts Mozilla's roots and the ones the machine is set up with. `cargo update`
+must keep the four `+rust` versions in the lock. The release build still
 checks every ELF dependency and symbol version against its glibc 2.28 policy.
 The new reader must pass that check before a Linux release is sealed.
 

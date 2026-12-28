@@ -53,8 +53,8 @@ use crate::schema::Schema;
 use crate::types::{AttrValue, NcType};
 use crate::{NcWriteError, Result};
 use std::collections::{BTreeMap, VecDeque};
-use std::fs::File;
-use std::io::{Seek, SeekFrom, Write};
+use crate::sink::Sink;
+use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Condvar, Mutex};
 
@@ -65,11 +65,27 @@ const CHUNK_TARGET_BYTES: u64 = 4 << 20;
 /// version 0 superblock stores none.
 const CHUNK_BTREE_K: usize = 32;
 
+/// The deflate encoder of a compressed file. Either way a chunk carries HDF5
+/// filter 1 (deflate, zlib wrapper) after the shuffle and inflates to the same
+/// bytes; only the compressed stream differs.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum Nc4Codec {
+    /// zlib-rs at `Nc4Options::deflate`'s level.
+    #[default]
+    Zlib,
+    /// `deflate_fast` (Rust alone): made for byte-shuffled fields, the hex
+    /// history codec `deflate-fast`. It has one setting; the level goes into
+    /// the filter's client value only.
+    Fast,
+}
+
 /// How a frame is compressed.
 #[derive(Clone, Debug)]
 pub struct Nc4Options {
     /// zlib level 1-9; `None` stores chunks unfiltered.
     pub deflate: Option<u32>,
+    /// Which encoder writes the deflate stream.
+    pub codec: Nc4Codec,
     /// Byte shuffle before deflate.
     pub shuffle: bool,
     /// Worker threads of the process-wide pool (fixed by the first writer;
@@ -77,15 +93,24 @@ pub struct Nc4Options {
     pub threads: usize,
     /// Raw bytes a writer may hold in flight before `write_*` waits.
     pub inflight_bytes: usize,
+    /// Write the chunks past the page cache (`sink::Sink`): 8 MiB blocks, several
+    /// in flight. The file's bytes are the same either way.
+    pub direct: bool,
+    /// The classic data model (`_nc3_strict`: readers report NETCDF4_CLASSIC, no 64-bit integers); false: NETCDF4,
+    /// with a schema of `NcFormat::Cdf5` types.
+    pub strict: bool,
 }
 
 impl Default for Nc4Options {
     fn default() -> Self {
         Self {
             deflate: Some(4),
+            codec: Nc4Codec::Zlib,
             shuffle: true,
             threads: 0,
             inflight_bytes: 1 << 30,
+            direct: false,
+            strict: true,
         }
     }
 }
@@ -182,11 +207,13 @@ pub fn pool_threads() -> usize {
 
 // ------------------------------------------------------------------ writer
 
-struct Stored {
+pub(crate) struct Stored {
     /// Chunk origin, dataset coordinates (record axis included).
-    offsets: Vec<u64>,
-    address: u64,
-    size: u32,
+    pub(crate) offsets: Vec<u64>,
+    pub(crate) address: u64,
+    pub(crate) size: u32,
+    /// Bit `i` set: filter `i` was skipped for this chunk.
+    pub(crate) mask: u32,
 }
 
 /// A compressed chunk waiting for the chunks handed over before it.
@@ -198,7 +225,8 @@ struct Finished {
 }
 
 struct FileState {
-    file: File,
+    /// The file, taken by the one drainer while it appends.
+    sink: Option<Sink>,
     end: u64,
     stored: Vec<Vec<Stored>>,
     /// Sequence number of the next chunk to append.
@@ -210,6 +238,8 @@ struct FileState {
     pending_jobs: usize,
     appending: bool,
     inflight: usize,
+    /// Compressed bytes waiting for their turn or for the disk.
+    queued: usize,
     /// Raw and stored bytes, for the receipt.
     raw_bytes: u64,
     stored_bytes: u64,
@@ -255,6 +285,8 @@ pub struct Nc4Writer {
     /// Sequence number of the next chunk handed to the pool.
     next_chunk: u64,
     finished: bool,
+    /// Second names of variables: (varid, name).
+    aliases: Vec<(usize, String)>,
 }
 
 /// Bytes counted against a writer's in-flight budget until the last job
@@ -288,13 +320,41 @@ impl SlabBytes {
 enum Payload<'a> {
     Borrowed(&'a [u8]),
     Owned(OwnedSlab),
+    Laid(OwnedSlab, Layout),
+}
+
+/// How a word of the caller's storage becomes a word of the file. None of
+/// these can fail: a conversion that can (a wide integer into a narrow one) is
+/// the caller's, before the hand-over.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum WordConv {
+    Same,
+    F64ToF32,
+    F32ToF64,
+    I32ToF32,
+    I64ToF32,
+    U8ToF32,
+}
+
+/// Where a variable's words lie in the caller's storage, so that a chunk is
+/// gathered straight from it: no transposed copy of the whole variable.
+#[derive(Clone, Debug)]
+pub struct Layout {
+    /// Words from the start of the storage to the variable's first word.
+    pub origin: usize,
+    /// For every non-record axis of the variable, in file order: the distance
+    /// in input words between two neighbours along it.
+    pub strides: Vec<usize>,
+    /// Bytes of an input word.
+    pub input_size: usize,
+    pub conv: WordConv,
 }
 
 impl Payload<'_> {
     fn len(&self) -> usize {
         match self {
             Self::Borrowed(raw) => raw.len(),
-            Self::Owned(raw) => (**raw).as_ref().len(),
+            Self::Owned(raw) | Self::Laid(raw, _) => (**raw).as_ref().len(),
         }
     }
 }
@@ -305,6 +365,26 @@ impl Drop for Slab {
         state.inflight = state.inflight.saturating_sub(self.bytes.get().len());
         drop(state);
         self.shared.done.notify_all();
+    }
+}
+
+fn plan_of(schema: &Schema, var: &crate::schema::VarDef) -> VarPlan {
+    let record = matches!((var.dimids.first(), schema.record_dim), (Some(&d), Some(r)) if d == r);
+    let inner: Vec<u64> = var.dimids[usize::from(record)..]
+        .iter()
+        .map(|&d| schema.dims[d].len as u64)
+        .collect();
+    let elem = var.ty.size();
+    VarPlan {
+        name: var.name.clone(),
+        ty: var.ty,
+        elem,
+        dimids: var.dimids.clone(),
+        record,
+        chunk: chunk_extents(&inner, elem),
+        inner,
+        filtered: var.ty != NcType::Char && !var.dimids.is_empty(),
+        written: Vec::new(),
     }
 }
 
@@ -334,7 +414,7 @@ fn chunk_extents(inner: &[u64], elem: usize) -> Vec<u64> {
 /// thread gathered, shuffled and deflated each (three copies of 20.7 GB in memory at once) and the stored chunk
 /// passed HDF5's 4 GiB chunk limit, so the frame could not be written or read. A 1-D variable (every surface field of
 /// a history frame, (Time, nCells)) was one chunk of 54 MB there (161 MB on nEdges), deflated on one thread.
-fn bound_leading_axes(chunk: &mut [u64], elem: usize) {
+pub(crate) fn bound_leading_axes(chunk: &mut [u64], elem: usize) {
     let rank = chunk.len();
     let leading = if rank >= 2 { rank - 2 } else { rank };
     for axis in 0..leading {
@@ -401,7 +481,98 @@ fn shuffle(bytes: &[u8], elem: usize) -> Vec<u8> {
     out
 }
 
-fn deflate(bytes: &[u8], level: u32) -> std::io::Result<Vec<u8>> {
+/// Gather the chunk at `origin` from storage laid out as `layout` says, a word
+/// at a time, padding the part past the edge with zeros.
+fn gather_laid(slab: &[u8], layout: &Layout, inner: &[u64], chunk: &[u64], origin: &[u64], elem: usize) -> Vec<u8> {
+    let rank = inner.len();
+    let total: usize = chunk.iter().product::<u64>() as usize * elem;
+    let mut out = vec![0u8; total];
+    macro_rules! run {
+        ($n:literal, $m:literal, $convert:expr) => {{
+            let convert = $convert;
+            // Two axes at a time: the outer loop follows the axis with the
+            // smaller input stride last, so a (level, cell) source is read
+            // along its cells.
+            let extents: Vec<usize> = (0..rank).map(|a| (inner[a] - origin[a]).min(chunk[a]) as usize).collect();
+            let mut out_strides = vec![1usize; rank];
+            for a in (0..rank.saturating_sub(1)).rev() {
+                out_strides[a] = out_strides[a + 1] * chunk[a + 1] as usize;
+            }
+            let base: usize = layout.origin
+                + (0..rank).map(|a| origin[a] as usize * layout.strides[a]).sum::<usize>();
+            if extents.iter().any(|&e| e == 0) {
+                return out;
+            }
+            let mut axes: Vec<usize> = (0..rank).collect();
+            axes.sort_by_key(|&a| std::cmp::Reverse(layout.strides[a]));
+            let (rest, last) = match axes.split_last() {
+                Some((&last, rest)) => (rest.to_vec(), Some(last)),
+                None => (Vec::new(), None),
+            };
+            let (count, in_step, out_step) = match last {
+                Some(a) => (extents[a], layout.strides[a], out_strides[a]),
+                None => (1, 1, 1),
+            };
+            let mut index = vec![0usize; rest.len()];
+            loop {
+                let from: usize = base + rest.iter().zip(&index).map(|(&a, &i)| i * layout.strides[a]).sum::<usize>();
+                let to: usize = rest.iter().zip(&index).map(|(&a, &i)| i * out_strides[a]).sum::<usize>();
+                if in_step == 1 {
+                    let source = &slab[from * $n..(from + count) * $n];
+                    for (i, word) in source.chunks_exact($n).enumerate() {
+                        let at = (to + i * out_step) * $m;
+                        out[at..at + $m].copy_from_slice(&convert(word));
+                    }
+                } else {
+                    for i in 0..count {
+                        let f = (from + i * in_step) * $n;
+                        let at = (to + i * out_step) * $m;
+                        out[at..at + $m].copy_from_slice(&convert(&slab[f..f + $n]));
+                    }
+                }
+                let mut axis = rest.len();
+                loop {
+                    if axis == 0 {
+                        return out;
+                    }
+                    axis -= 1;
+                    index[axis] += 1;
+                    if index[axis] < extents[rest[axis]] {
+                        break;
+                    }
+                    index[axis] = 0;
+                }
+            }
+        }};
+    }
+    macro_rules! word {
+        ($t:ty) => { |w: &[u8]| <$t>::from_ne_bytes(w.try_into().unwrap()) };
+    }
+    match (layout.conv, elem) {
+        (WordConv::Same, 1) => run!(1, 1, |w: &[u8]| [w[0]]),
+        (WordConv::Same, 2) => run!(2, 2, |w: &[u8]| [w[0], w[1]]),
+        (WordConv::Same, 4) => run!(4, 4, |w: &[u8]| [w[0], w[1], w[2], w[3]]),
+        (WordConv::Same, _) => run!(8, 8, |w: &[u8]| <[u8; 8]>::try_from(w).unwrap()),
+        (WordConv::F64ToF32, _) => run!(8, 4, |w: &[u8]| (word!(f64)(w) as f32).to_ne_bytes()),
+        (WordConv::F32ToF64, _) => run!(4, 8, |w: &[u8]| (word!(f32)(w) as f64).to_ne_bytes()),
+        (WordConv::I32ToF32, _) => run!(4, 4, |w: &[u8]| (word!(i32)(w) as f32).to_ne_bytes()),
+        (WordConv::I64ToF32, _) => run!(8, 4, |w: &[u8]| (word!(i64)(w) as f32).to_ne_bytes()),
+        (WordConv::U8ToF32, _) => run!(1, 4, |w: &[u8]| (w[0] as f32).to_ne_bytes()),
+    }
+}
+
+fn deflate(bytes: &[u8], level: u32, codec: Nc4Codec, elem: usize) -> std::io::Result<Vec<u8>> {
+    if codec == Nc4Codec::Fast {
+        use std::cell::RefCell;
+        thread_local! {
+            static ENCODER: RefCell<crate::deflate_fast::Encoder> = RefCell::new(crate::deflate_fast::Encoder::new());
+        }
+        return Ok(ENCODER.with(|encoder| {
+            let mut out = Vec::with_capacity(bytes.len() * 3 / 4 + 1024);
+            encoder.borrow_mut().zlib(bytes, (bytes.len() / elem.max(1)).max(1), &mut out);
+            out
+        }));
+    }
     let mut encoder = flate2::write::ZlibEncoder::new(
         Vec::with_capacity(bytes.len() / 2 + 64),
         flate2::Compression::new(level.min(9)),
@@ -410,44 +581,43 @@ fn deflate(bytes: &[u8], level: u32) -> std::io::Result<Vec<u8>> {
     encoder.finish()
 }
 
-fn write_at(file: &mut File, offset: u64, bytes: &[u8]) -> std::io::Result<()> {
-    file.seek(SeekFrom::Start(offset))?;
-    file.write_all(bytes)
-}
-
 /// Append every waiting chunk whose turn has come, in handing-over order.
 fn append_in_order<'a>(shared: &'a Shared, mut state: std::sync::MutexGuard<'a, FileState>) {
     if state.appending {
         return;
     }
     state.appending = true;
+    let mut sink = state.sink.take().expect("one drainer holds the file");
     loop {
         let next = state.next_append;
         let Some(entry) = state.waiting.remove(&next) else {
+            state.sink = Some(sink);
             state.appending = false;
             return;
         };
         state.next_append += 1;
         let Some(chunk) = entry else { continue };
+        state.queued = state.queued.saturating_sub(chunk.bytes.len());
         if state.error.is_some() {
             continue;
         }
         let address = state.end;
         // Only this drainer appends. Keep disk I/O outside the queue lock so
         // compression workers and the producer can continue on a slow disk.
-        let file = state.file.try_clone();
         drop(state);
-        let result = file.and_then(|mut file| write_at(&mut file, address, &chunk.bytes));
+        let result = sink.append(&chunk.bytes);
         state = shared.lock();
         match result {
             Ok(()) => {
                 state.end += chunk.bytes.len() as u64;
+                shared.done.notify_all();
                 state.raw_bytes += chunk.raw_len;
                 state.stored_bytes += chunk.bytes.len() as u64;
                 state.stored[chunk.varid].push(Stored {
                     offsets: chunk.offsets,
                     address,
                     size: chunk.bytes.len() as u32,
+                    mask: 0,
                 });
             }
             Err(err) => {
@@ -461,32 +631,13 @@ impl Nc4Writer {
     /// Create the file and plan every variable's chunks.
     pub fn create(path: impl AsRef<Path>, schema: Schema, options: Nc4Options) -> Result<Self> {
         let path = path.as_ref().to_path_buf();
-        let mut plans = Vec::with_capacity(schema.vars.len());
-        for var in &schema.vars {
-            let record = matches!((var.dimids.first(), schema.record_dim), (Some(&d), Some(r)) if d == r);
-            let inner: Vec<u64> = var.dimids[usize::from(record)..]
-                .iter()
-                .map(|&d| schema.dims[d].len as u64)
-                .collect();
-            let elem = var.ty.size();
-            plans.push(VarPlan {
-                name: var.name.clone(),
-                ty: var.ty,
-                elem,
-                dimids: var.dimids.clone(),
-                record,
-                chunk: chunk_extents(&inner, elem),
-                inner,
-                filtered: var.ty != NcType::Char && !var.dimids.is_empty(),
-                written: Vec::new(),
-            });
-        }
-        let mut file = File::create(&path)?;
+        let plans: Vec<VarPlan> = schema.vars.iter().map(|var| plan_of(&schema, var)).collect();
         // The superblock is written at finish; until then the file has no root.
-        file.write_all(&[0u8; 96])?;
+        let mut sink = Sink::create(&path, options.direct)?;
+        sink.append(&[0u8; 96])?;
         let shared = Arc::new(Shared {
             state: Mutex::new(FileState {
-                file,
+                sink: Some(sink),
                 end: 96,
                 stored: (0..plans.len()).map(|_| Vec::new()).collect(),
                 next_append: 0,
@@ -495,6 +646,7 @@ impl Nc4Writer {
                 pending_jobs: 0,
                 appending: false,
                 inflight: 0,
+                queued: 0,
                 raw_bytes: 0,
                 stored_bytes: 0,
             }),
@@ -511,7 +663,64 @@ impl Nc4Writer {
             numrecs: 0,
             next_chunk: 0,
             finished: false,
+            aliases: Vec::new(),
         })
+    }
+
+    /// Define a dimension after the file was created (metadata is written at `finish`).
+    pub fn def_dim(&mut self, name: &str, len: usize) -> Result<usize> {
+        self.schema.def_dim(name, len, false)
+    }
+
+    /// Set a global attribute (metadata is written at `finish`).
+    pub fn put_global_attr(&mut self, name: &str, value: AttrValue) -> Result<()> {
+        self.schema.put_global_attr(name, value).map(|_| ())
+    }
+
+    /// Define a variable after the file was created, its attributes with it.
+    pub fn def_var(&mut self, name: &str, ty: NcType, dimids: &[usize], attrs: Vec<(String, AttrValue)>) -> Result<usize> {
+        let id = self.schema.def_var(name, ty, dimids)?;
+        for (key, value) in attrs {
+            self.schema.put_var_attr(id, &key, value)?;
+        }
+        let plan = plan_of(&self.schema, &self.schema.vars[id]);
+        self.plans.push(plan);
+        self.shared.lock().stored.push(Vec::new());
+        Ok(id)
+    }
+
+    /// Give variable `varid` a second name: both open the same dataset (an HDF5
+    /// hard link), whose data is in the file once. Listed after every variable.
+    pub fn alias(&mut self, varid: usize, name: &str) -> Result<()> {
+        if varid >= self.plans.len() {
+            return Err(NcWriteError::Usage(format!("varid {varid} is not defined")));
+        }
+        let taken = self.schema.vars.iter().any(|v| v.name == name)
+            || self.schema.dims.iter().any(|d| d.name == name)
+            || self.aliases.iter().any(|(_, n)| n == name);
+        if taken || !crate::schema::name_is_valid(name) {
+            return Err(NcWriteError::Schema(format!("'{name}' cannot be a second name: it is taken or not a valid name")));
+        }
+        self.aliases.push((varid, name.to_owned()));
+        Ok(())
+    }
+
+    /// `write_var_owned` / `write_record_owned` of storage in another layout or
+    /// type: every chunk is gathered straight from it.
+    pub fn write_laid(&mut self, recno: Option<u64>, varid: usize, nc_type: NcType, raw: OwnedSlab, layout: Layout) -> Result<()> {
+        let plan = self.plan(varid, nc_type)?;
+        if plan.record != recno.is_some() {
+            return Err(NcWriteError::Usage(format!("variable '{}': record given for a fixed variable, or none for a record variable", plan.name)));
+        }
+        if layout.strides.len() != plan.inner.len() {
+            return Err(NcWriteError::Usage(format!("variable '{}': {} strides for {} axes", plan.name, layout.strides.len(), plan.inner.len())));
+        }
+        let words = plan.inner.iter().product::<u64>();
+        let last = layout.origin + plan.inner.iter().zip(&layout.strides).map(|(&n, &s)| (n.max(1) as usize - 1) * s).sum::<usize>();
+        if words > 0 && (last + 1) * layout.input_size > (*raw).as_ref().len() {
+            return Err(NcWriteError::Usage(format!("variable '{}': its layout passes the end of the storage", plan.name)));
+        }
+        self.submit(varid, recno, Payload::Laid(raw, layout))
     }
 
     pub fn path(&self) -> &Path {
@@ -602,7 +811,7 @@ impl Nc4Writer {
             (plan.elem, plan.inner.clone(), plan.chunk.clone(), plan.filtered, plan.name.clone())
         };
         let elems: u64 = inner.iter().product();
-        if raw.len() as u64 != elems * elem as u64 {
+        if !matches!(raw, Payload::Laid(..)) && raw.len() as u64 != elems * elem as u64 {
             return Err(NcWriteError::Usage(format!(
                 "variable '{name}' needs {} bytes per slab, got {}",
                 elems * elem as u64,
@@ -631,7 +840,9 @@ impl Nc4Writer {
         // Wait for room, then take one copy of the caller's bytes (none of a slab handed over).
         {
             let mut state = self.shared.lock();
-            while state.inflight > 0 && state.inflight + raw.len() > self.options.inflight_bytes {
+            while state.inflight + state.queued > 0
+                && state.inflight + state.queued + raw.len() > self.options.inflight_bytes
+            {
                 if state.error.is_some() {
                     break;
                 }
@@ -642,11 +853,13 @@ impl Nc4Writer {
             }
             state.inflight += raw.len();
         }
+        let (bytes, layout) = match raw {
+            Payload::Borrowed(raw) => (SlabBytes::Copied(raw.to_vec()), None),
+            Payload::Owned(raw) => (SlabBytes::Owned(raw), None),
+            Payload::Laid(raw, layout) => (SlabBytes::Owned(raw), Some(Arc::new(layout))),
+        };
         let slab = Arc::new(Slab {
-            bytes: match raw {
-                Payload::Borrowed(raw) => SlabBytes::Copied(raw.to_vec()),
-                Payload::Owned(raw) => SlabBytes::Owned(raw),
-            },
+            bytes,
             shared: self.shared.clone(),
         });
         let rank = inner.len();
@@ -666,12 +879,17 @@ impl Nc4Writer {
             let inner = inner.clone();
             let chunk = chunk.clone();
             let level = self.options.deflate;
+            let codec = self.options.codec;
+            let layout = layout.clone();
             let shuffle_on = self.options.shuffle;
             {
                 self.shared.lock().pending_jobs += 1;
             }
             self.pool.submit(Box::new(move || {
-                let raw_chunk = gather(slab.bytes.get(), &inner, &chunk, &origin, elem);
+                let raw_chunk = match &layout {
+                    Some(layout) => gather_laid(slab.bytes.get(), layout, &inner, &chunk, &origin, elem),
+                    None => gather(slab.bytes.get(), &inner, &chunk, &origin, elem),
+                };
                 drop(slab);
                 let raw_len = raw_chunk.len() as u64;
                 let result = if filtered {
@@ -681,7 +899,7 @@ impl Nc4Writer {
                         raw_chunk
                     };
                     match level {
-                        Some(level) => deflate(&shuffled, level),
+                        Some(level) => deflate(&shuffled, level, codec, elem),
                         None => Ok(shuffled),
                     }
                 } else {
@@ -713,6 +931,7 @@ impl Nc4Writer {
                         None
                     }
                 };
+                state.queued += finished.as_ref().map_or(0, |f| f.bytes.len());
                 state.waiting.insert(seq, finished);
                 state.pending_jobs -= 1;
                 append_in_order(&shared, state);
@@ -819,14 +1038,12 @@ impl Nc4Writer {
         end = (end + 7) & !7;
         let meta_start = end;
         let (meta, root_address, eof) = self.metadata(meta_start, numrecs, &btree_roots, &contiguous)?;
-        let mut file = state.file.try_clone()?;
+        let mut sink = state.sink.take().expect("no drainer runs once the writer is idle");
         drop(state);
-        write_at(&mut file, index_start, &index_bytes)?;
-        let pad = (meta_start - index_start - index_bytes.len() as u64) as usize;
-        if pad > 0 {
-            file.write_all(&vec![0u8; pad])?;
-        }
-        write_at(&mut file, meta_start, &meta)?;
+        sink.append(&index_bytes)?;
+        sink.append(&vec![0u8; (meta_start - index_start - index_bytes.len() as u64) as usize])?;
+        sink.append(&meta)?;
+        let mut file = sink.finish()?;
         file.set_len(eof)?;
         // Superblock v0 last: base 0, no free space, EOF, no driver, root.
         let mut sb = b"\x89HDF\r\n\x1a\n".to_vec();
@@ -839,7 +1056,8 @@ impl Nc4Writer {
         }
         sb.extend_from_slice(&[0; 24]);
         debug_assert_eq!(sb.len(), 96);
-        write_at(&mut file, 0, &sb)?;
+        std::io::Seek::seek(&mut file, std::io::SeekFrom::Start(0))?;
+        file.write_all(&sb)?;
         file.flush()?;
         file.sync_all()?;
         Ok(())
@@ -1049,18 +1267,29 @@ impl Nc4Writer {
         let root_for = |addresses: &[u64]| -> Result<Vec<u8>> {
             // Link info: creation order tracked (definition order), compact links.
             let mut li = vec![0, 1];
-            u64v(&mut li, objects.len() as u64);
+            u64v(&mut li, (objects.len() + self.aliases.len()) as u64);
             u64v(&mut li, UNDEF);
             u64v(&mut li, UNDEF);
             let mut m = vec![(2, li), (10, vec![0, 0])];
             m.extend(attr_messages(&globals)?);
-            m.push((12, scalar_int_attr("_nc3_strict", 1)?));
+            if self.options.strict {
+                m.push((12, scalar_int_attr("_nc3_strict", 1)?));
+            }
             for (j, o) in objects.iter().enumerate() {
                 let mut b = vec![1, 5];
                 u64v(&mut b, j as u64);
                 u16v(&mut b, o.name.len())?;
                 b.extend_from_slice(o.name.as_bytes());
                 u64v(&mut b, addresses[j]);
+                m.push((6, b));
+            }
+            // Second names: hard links to objects already listed (variables are the first objects, by varid).
+            for (i, (varid, name)) in self.aliases.iter().enumerate() {
+                let mut b = vec![1, 5];
+                u64v(&mut b, (objects.len() + i) as u64);
+                u16v(&mut b, name.len())?;
+                b.extend_from_slice(name.as_bytes());
+                u64v(&mut b, addresses[*varid]);
                 m.push((6, b));
             }
             object(m)
@@ -1160,7 +1389,7 @@ fn borrow_attrs(owned: &[OwnedAttr]) -> Vec<Attribute<'_>> {
 /// from `base`. Returns the root's address and the node bytes. Keys follow
 /// the HDF5 library: a child's key is its first chunk's offsets, the last key
 /// one chunk past the last chunk.
-fn encode_btree(chunks: &[Stored], chunk: &[u64], elem: u64, base: u64) -> (u64, Vec<u8>) {
+pub(crate) fn encode_btree(chunks: &[Stored], chunk: &[u64], elem: u64, base: u64) -> (u64, Vec<u8>) {
     let rank = chunk.len();
     let key_size = 8 + 8 * (rank + 1);
     let node_size = 24 + 2 * CHUNK_BTREE_K * 8 + (2 * CHUNK_BTREE_K + 1) * key_size;
@@ -1203,9 +1432,9 @@ fn encode_btree(chunks: &[Stored], chunk: &[u64], elem: u64, base: u64) -> (u64,
         level_nodes = parents;
     }
     let address = |i: usize| base + (i * node_size) as u64;
-    let push_key = |out: &mut Vec<u8>, size: u32, offsets: &[u64], tail: u64| {
+    let push_key = |out: &mut Vec<u8>, size: u32, mask: u32, offsets: &[u64], tail: u64| {
         out.extend_from_slice(&size.to_le_bytes());
-        out.extend_from_slice(&0u32.to_le_bytes());
+        out.extend_from_slice(&mask.to_le_bytes());
         for o in offsets {
             out.extend_from_slice(&o.to_le_bytes());
         }
@@ -1233,7 +1462,7 @@ fn encode_btree(chunks: &[Stored], chunk: &[u64], elem: u64, base: u64) -> (u64,
             } else {
                 (nodes[child].first, address(child))
             };
-            push_key(&mut out, chunks[first].size, &chunks[first].offsets, 0);
+            push_key(&mut out, chunks[first].size, chunks[first].mask, &chunks[first].offsets, 0);
             out.extend_from_slice(&child_address.to_le_bytes());
         }
         let past: Vec<u64> = chunks[node.last]
@@ -1242,7 +1471,7 @@ fn encode_btree(chunks: &[Stored], chunk: &[u64], elem: u64, base: u64) -> (u64,
             .zip(chunk)
             .map(|(o, c)| o + c)
             .collect();
-        push_key(&mut out, 0, &past, elem);
+        push_key(&mut out, 0, 0, &past, elem);
         out.resize(start + node_size, 0);
     }
     let root = address(nodes.len() - 1);
@@ -1283,6 +1512,65 @@ mod tests {
                 assert!(chunk.iter().zip(&shape).all(|(c, d)| *c >= 1 && c <= d), "{shape:?} {elem}");
             }
         }
+    }
+
+    /// A field handed over level by level in another type, a dimension and a variable defined after the first data,
+    /// a second name: the file equals one written the plain way with everything known before, but for that name.
+    #[test]
+    fn laid_out_late_and_named_twice() {
+        let (cells, levels) = (150_001usize, 55usize);
+        let mut path = std::env::temp_dir();
+        path.push(format!("gpuwm-nc4-laid-{}.nc", std::process::id()));
+        let value = |c: usize, l: usize| ((c * 7 + l * 131) % 9973) as f64 * 0.125;
+        let options = || Nc4Options { deflate: Some(1), codec: Nc4Codec::Fast, direct: true, ..Nc4Options::default() };
+        let plain: Vec<u8> = (0..cells * levels).flat_map(|i| (value(i / levels, i % levels) as f32).to_ne_bytes()).collect();
+        let by_level: Vec<u8> = (0..levels * cells).flat_map(|i| value(i % cells, i / cells).to_ne_bytes()).collect();
+        let ids_file: Vec<u8> = (1..=cells as i32).flat_map(|i| i.to_ne_bytes()).collect();
+        let units = || vec![("units".to_string(), AttrValue::Text("K".into()))];
+        let base = |late: bool| {
+            let mut schema = Schema::new(NcFormat::Offset64);
+            let time = schema.def_dim("Time", 0, true).unwrap();
+            let cell = schema.def_dim("nCells", cells, false).unwrap();
+            if !late {
+                let level = schema.def_dim("nVertLevels", levels, false).unwrap();
+                let id = schema.def_var("indexToCellID", NcType::Int, &[cell]).unwrap();
+                let v = schema.def_var("theta", NcType::Float, &[time, cell, level]).unwrap();
+                schema.put_var_attr(v, "units", AttrValue::Text("K".into())).unwrap();
+                assert_eq!((id, v), (0, 1));
+            }
+            (schema, time, cell)
+        };
+        let (schema, _, _) = base(false);
+        let mut writer = Nc4Writer::create(&path, schema, options()).unwrap();
+        writer.write_var(0, NcType::Int, &ids_file).unwrap();
+        writer.write_record(0, 1, NcType::Float, &plain).unwrap();
+        writer.finish().unwrap();
+        let expected = std::fs::read(&path).unwrap();
+        let mut sizes = Vec::new();
+        for alias in [false, true] {
+            let (schema, time, cell) = base(true);
+            let mut writer = Nc4Writer::create(&path, schema, options()).unwrap();
+            let level = writer.def_dim("nVertLevels", levels).unwrap();
+            let id = writer.def_var("indexToCellID", NcType::Int, &[cell], vec![]).unwrap();
+            writer.write_laid(None, id, NcType::Int, Box::new(ids_file.clone()),
+                Layout { origin: 0, strides: vec![1], input_size: 4, conv: WordConv::Same }).unwrap();
+            let v = writer.def_var("theta", NcType::Float, &[time, cell, level], units()).unwrap();
+            writer.write_laid(Some(0), v, NcType::Float, Box::new(by_level.clone()),
+                Layout { origin: 0, strides: vec![1, cells], input_size: 8, conv: WordConv::F64ToF32 }).unwrap();
+            if alias {
+                assert!(writer.alias(v, "indexToCellID").is_err());
+                writer.alias(v, "theta_m").unwrap();
+                assert!(writer.alias(v, "theta_m").is_err());
+            }
+            writer.finish().unwrap();
+            let bytes = std::fs::read(&path).unwrap();
+            sizes.push(bytes.len());
+            if !alias {
+                assert!(bytes == expected, "the late, laid-out file differs from the plain one");
+            }
+        }
+        assert!(sizes[1] > sizes[0] && sizes[1] < sizes[0] + 64, "the second name wrote its data again: {sizes:?}");
+        std::fs::remove_file(&path).ok();
     }
 
     /// A variable whose leading axis is split reads back word for word through netCDF-C where ncdump is installed

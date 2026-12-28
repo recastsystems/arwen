@@ -55,9 +55,22 @@ start in bold at the top right of every picture (e.g. 'WOOF Hex · Global
 120 km · Init GFS 22 Oct 2026 00Z'); without it the top right names the
 model and its start ('WOOF Hex · Init 22 Oct 2026 00Z').  A
 point off a limited-area mesh is refused by name rather than drawn from the
-boundary ring.";
+boundary ring.
 
-const ABI: &str = "gpuwm-rw-hex-points-v1\tPOINT\tSOUNDING\tMETEOGRAM\tFINISHED\tCOLUMNS-JSON";
+       rw_hex_points --series SERIES.wser --points 'Name@LAT,LON;...' --out-dir DIR
+                     [--member NAME] [--simulation-start STAMP] [--model-label NAME]
+                     [--grid-label TEXT] [--brand TEXT] [--json FILE] [--table-only]
+
+draws the same meteogram from a run's point-forecast time series (rw-store
+rw-store.series.v1: an ArWen run's <run>/columns/<domain>/series.wser), the
+place found on the grid from the file alone, and prints every stored plane at
+every time: one FIELDS line (name:unit), then a ROW line per point and time.
+A point off the grid is an OFF line, and a point whose meteogram cannot be
+drawn (a plane it reads not stored) a NOT-DRAWN line after its rows; the other
+points are drawn.  --member picks
+an ensemble member (default det, else the first); --table-only draws nothing.";
+
+const ABI: &str = "gpuwm-rw-hex-points-v1\tPOINT\tSOUNDING\tMETEOGRAM\tFINISHED\tCOLUMNS-JSON\tSERIES";
 
 /// `GPUWM_BRIDGE_SOURCE_REV=<40-hex commit>`: the source revision this
 /// binary was built from (the crate's `build.rs` injects it), so the release
@@ -1305,7 +1318,9 @@ fn draw_meteogram(
         if amount <= 0.0 {
             continue;
         }
-        let half = ((xs[i] - xs[i - 1]) * 0.35).max(2.0);
+        // Never wider than the inset: with few times (three hours of a run) the last bar ran over the frame and off the
+        // picture.
+        let half = ((xs[i] - xs[i - 1]) * 0.35).clamp(2.0, LEAD_INSET - 4.0);
         let ring = vec![
             (xs[i] - half, p.y(0.0)),
             (xs[i] + half, p.y(0.0)),
@@ -1825,6 +1840,292 @@ fn run() -> Result<(), String> {
     Ok(())
 }
 
+// ---------------------------------------------------------------------------
+// The meteogram and table from a run's point-forecast series (`--series`).
+// ---------------------------------------------------------------------------
+//
+// THE GAP THIS CLOSES (item 395): every ArWen run folds its hourly column files into
+// <run>/columns/<domain>/series.wser, the file a meteogram at any place is three small reads of, and nothing read it:
+// no command printed a point forecast from a run, and the meteogram was drawn for hex's MPAS history only.
+
+struct SeriesArgs {
+    series: PathBuf,
+    out_dir: PathBuf,
+    points: Vec<PointSpec>,
+    member: Option<String>,
+    simulation_start: Option<Timestamp>,
+    model_label: String,
+    grid_label: Option<String>,
+    brand: Option<String>,
+    json: Option<PathBuf>,
+    table_only: bool,
+}
+
+fn parse_series(argv: &[String]) -> Result<SeriesArgs, String> {
+    let (mut series, mut out_dir, mut points, mut member) = (None, None, None, None);
+    let (mut simulation_start, mut grid_label, mut brand, mut json) = (None, None, None, None);
+    let mut model_label = "ArWen".to_string();
+    let mut table_only = false;
+    let mut raw = argv.iter();
+    while let Some(flag) = raw.next() {
+        let mut value = || raw.next().cloned().ok_or_else(|| format!("{flag} needs a value"));
+        match flag.as_str() {
+            "--series" => series = Some(PathBuf::from(value()?)),
+            "--out-dir" => out_dir = Some(PathBuf::from(value()?)),
+            "--points" => points = Some(parse_points(&value()?).map_err(|e| e.to_string())?),
+            "--member" => member = Some(value()?),
+            "--simulation-start" => simulation_start = Some(Timestamp::parse(&value()?).map_err(|e| e.to_string())?),
+            "--model-label" => model_label = value()?,
+            "--grid-label" => grid_label = Some(value()?),
+            "--brand" => {
+                let text = value()?.split_whitespace().collect::<Vec<_>>().join(" ");
+                if text.chars().count() > 120 || text.chars().any(|ch| ch.is_control()) {
+                    return Err("--brand takes at most 120 printable characters".to_string());
+                }
+                brand = Some(text).filter(|t| !t.is_empty());
+            }
+            "--json" => json = Some(PathBuf::from(value()?)),
+            "--table-only" => table_only = true,
+            "--mesh" | "--init" | "--history" | "--columns-json" | "--soundings-only" | "--sounding-every-hours" => {
+                return Err(format!("{flag} reads MPAS history; --series draws from a series file alone"));
+            }
+            other => return Err(format!("unknown flag {other}")),
+        }
+    }
+    let points: Vec<PointSpec> = points.ok_or("--points is required")?;
+    if points.is_empty() {
+        return Err("--points names no point".to_string());
+    }
+    Ok(SeriesArgs {
+        series: series.ok_or("--series needs a file")?,
+        out_dir: out_dir.ok_or("--out-dir is required")?,
+        points,
+        member,
+        simulation_start,
+        model_label,
+        grid_label,
+        brand,
+        json,
+        table_only,
+    })
+}
+
+/// The top-right label of a series meteogram without `--brand`: "WOOF ArWen · Init 28 Nov 2024 00Z" (a label that
+/// already names WOOF is kept as it is).
+fn series_brand(model_label: &str, init: &Timestamp) -> String {
+    const MONTHS: [&str; 12] = ["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"];
+    let label = model_label.trim();
+    let model = if label.starts_with("WOOF") { label.to_string() } else { format!("WOOF {label}") };
+    let month = MONTHS.get(init.month.saturating_sub(1) as usize).copied().unwrap_or("?");
+    format!("{model} · Init {} {month} {} {:02}Z", init.day, init.year, init.hour)
+}
+
+/// A grid spacing as the headline prints it: "3 km", "1.5 km", "13 km".
+fn spacing_text(km: f64) -> String {
+    if km >= 9.95 {
+        format!("{km:.0} km")
+    } else {
+        let t = format!("{km:.1}");
+        format!("{} km", t.trim_end_matches(".0"))
+    }
+}
+
+/// The planes a meteogram reads, by their series names.
+const METEOGRAM_PLANES: [&str; 8] = ["t2_c", "td2_c", "u10_ms", "v10_ms", "psfc_hpa", "orog_m", "mslp_hpa", "precip_mm"];
+
+/// A point's meteogram series from its sampled planes (`value(name)` gives the plane's series, `None` when the file
+/// does not store it). A time a member's file is missing for (NaN in the 2 m temperature, dewpoint, wind or surface
+/// pressure) is left out, as it is from the table's drawing; a plane the meteogram needs and the file lacks is an
+/// error naming it.
+fn series_from_planes(
+    valid: &[Timestamp],
+    init: &Timestamp,
+    value: &dyn Fn(&str) -> Option<Vec<f64>>,
+) -> Result<Series, String> {
+    let mut planes = Vec::with_capacity(METEOGRAM_PLANES.len());
+    for name in METEOGRAM_PLANES {
+        planes.push(value(name).ok_or_else(|| format!("the series stores no {name}, which the meteogram draws"))?);
+    }
+    let [t2, td2, u10, v10, psfc, orog, mslp, precip] = <[Vec<f64>; 8]>::try_from(planes).unwrap();
+    let mut s = Series {
+        leads_h: vec![],
+        valid: vec![],
+        t2_f: vec![],
+        td2_f: vec![],
+        wind_kt: vec![],
+        u10_kt: vec![],
+        v10_kt: vec![],
+        mslp_hpa: vec![],
+        precip_in: vec![],
+        psfc_hpa: vec![],
+        terrain_m: orog.iter().copied().find(|v| v.is_finite()).unwrap_or(f64::NAN),
+    };
+    for (i, t) in valid.iter().enumerate() {
+        if ![t2[i], td2[i], u10[i], v10[i], psfc[i], mslp[i], precip[i]].iter().all(|v| v.is_finite()) {
+            continue;
+        }
+        s.leads_h.push(t.seconds_since(init) as f64 / 3600.0);
+        s.valid.push(*t);
+        s.t2_f.push(c_to_f(t2[i]));
+        s.td2_f.push(c_to_f(td2[i].min(t2[i])));
+        s.u10_kt.push(u10[i] * KNOTS);
+        s.v10_kt.push(v10[i] * KNOTS);
+        s.wind_kt.push((u10[i] * u10[i] + v10[i] * v10[i]).sqrt() * KNOTS);
+        s.mslp_hpa.push(mslp[i]);
+        s.precip_in.push(precip[i] / 25.4);
+        s.psfc_hpa.push(psfc[i]);
+    }
+    if s.leads_h.len() < 2 {
+        return Err(format!("{} complete time(s) at this point: a meteogram needs two", s.leads_h.len()));
+    }
+    Ok(s)
+}
+
+/// A table value: four decimals, `nan` where the file holds none.
+fn table_num(v: f64) -> String {
+    if v.is_finite() { format!("{v:.4}") } else { "nan".to_string() }
+}
+
+fn run_series(argv: &[String]) -> Result<(), String> {
+    let args = parse_series(argv)?;
+    let started = std::time::Instant::now();
+    let file = rw_store::series::SeriesFile::open(&args.series).map_err(|e| e.to_string())?;
+    let h = &file.header;
+    let member = match &args.member {
+        Some(m) => h.member(m).ok_or_else(|| {
+            format!("{} holds no member {m}; its members: {}", args.series.display(), h.members.join(", "))
+        })?,
+        None => h.member("det").unwrap_or(0),
+    };
+    let valid: Vec<Timestamp> = h
+        .times
+        .iter()
+        .map(|t| Timestamp::parse(t).map_err(|e| e.to_string()))
+        .collect::<Result<_, _>>()?;
+    let init = args.simulation_start.or_else(|| valid.first().copied()).ok_or("the series holds no time")?;
+    let shown: Vec<usize> = (0..h.fields.len()).filter(|&f| h.fields[f] != "lat" && h.fields[f] != "lon").collect();
+    println!(
+        "SERIES\t{}\tdomain={}\tmember={}\tmembers={}\ttimes={}\tfields={}",
+        args.series.display(),
+        h.domain,
+        h.members[member],
+        h.members.len(),
+        h.times.len(),
+        shown.len()
+    );
+    println!(
+        "FIELDS\tvalid\tlead_h\t{}",
+        shown.iter().map(|&f| format!("{}:{}", h.fields[f], h.units[f])).collect::<Vec<_>>().join("\t")
+    );
+    let brand = Some(args.brand.clone().unwrap_or_else(|| series_brand(&args.model_label, &init)));
+    let mut drawn = 0usize;
+    let mut off = 0usize;
+    let mut meteograms_json: Vec<String> = Vec::new();
+    for p in &args.points {
+        let Some(place) = file.locate(p.lat, p.lon).map_err(|e| e.to_string())? else {
+            println!("OFF\t{}\t{}\tnot on the {} grid of {}", p.slug(), latlon_text(p), h.domain, args.series.display());
+            off += 1;
+            continue;
+        };
+        println!(
+            "POINT\t{}\t{}\tnearest_km={:.2}\tlocal_dx_km={:.2}\tgrid={:.3},{:.3}",
+            p.slug(),
+            latlon_text(p),
+            place.nearest_km,
+            place.spacing_km,
+            place.fx,
+            place.fy
+        );
+        let block = file.block_at(place.fx, place.fy).map_err(|e| e.to_string())?;
+        let sample = |f: usize| block.sample(member, f, place.fx, place.fy, h.nx, h.ny);
+        let columns: Vec<Vec<f64>> = shown.iter().map(|&f| sample(f)).collect();
+        for (t, when) in valid.iter().enumerate() {
+            println!(
+                "ROW\t{}\t{}\t{}\t{}",
+                p.slug(),
+                when.iso(),
+                table_num(when.seconds_since(&init) as f64 / 3600.0),
+                columns.iter().map(|c| table_num(c[t])).collect::<Vec<_>>().join("\t")
+            );
+        }
+        if args.table_only {
+            continue;
+        }
+        let value = |name: &str| h.field(name).map(|f| sample(f));
+        // The table is out; a meteogram this point cannot have is said, and the other points are drawn.
+        let series = match series_from_planes(&valid, &init, &value) {
+            Ok(s) => s,
+            Err(why) => {
+                println!("NOT-DRAWN\t{}\t{why}", p.slug());
+                continue;
+            }
+        };
+        let headline = args
+            .grid_label
+            .clone()
+            .unwrap_or_else(|| format!("{} {} {}", args.model_label, h.domain, spacing_text(place.spacing_km)));
+        let path = args.out_dir.join(p.slug()).join(format!(
+            "meteogram_{}_{:04}{:02}{:02}_{:02}.png",
+            p.slug(),
+            init.year,
+            init.month,
+            init.day,
+            init.hour
+        ));
+        let png = draw_meteogram(&path, &series, p, &headline, brand.as_deref(), &init)?;
+        if let Some(parent) = path.parent() {
+            std::fs::create_dir_all(parent).map_err(|e| format!("create {}: {e}", parent.display()))?;
+        }
+        write_png_file(&path, &png)?;
+        println!("METEOGRAM\t{}\t{}\tframes={}", p.slug(), path.display(), series.leads_h.len());
+        let list = |v: &[f64]| v.iter().map(|x| json_num(*x)).collect::<Vec<_>>().join(", ");
+        meteograms_json.push(format!(
+            "{{\"point\": {}, \"name\": {}, \"lat\": {}, \"lon\": {}, \"nearest_km\": {}, \"local_dx_km\": {}, \"png\": {}, \"lead_hours\": [{}], \"t2_f\": [{}], \"td2_f\": [{}], \"wind10_kt\": [{}], \"mslp_hpa\": [{}], \"precip_total_in\": [{}], \"units_drawn\": {}}}",
+            json_str(&p.slug()),
+            json_str(&p.name),
+            p.lat,
+            p.lon,
+            json_num(place.nearest_km),
+            json_num(place.spacing_km),
+            json_str(&path.display().to_string()),
+            list(&series.leads_h),
+            list(&series.t2_f),
+            list(&series.td2_f),
+            list(&series.wind_kt),
+            list(&series.mslp_hpa),
+            list(&series.precip_in),
+            json_str(if point_units(p) == UnitSystem::Metric { "metric" } else { "us" })
+        ));
+        drawn += 1;
+    }
+    if let Some(path) = &args.json {
+        let body = format!(
+            "{{\n  \"schema\": \"gpuwm.points-series/v1\",\n  \"engine\": \"rw_hex_points --series (rust)\",\n  \"series\": {},\n  \"domain\": {},\n  \"member\": {},\n  \"interpolation\": \"bilinear in the grid's index space from the four stored corners (rw-store SeriesBlock::sample)\",\n  \"init\": {},\n  \"meteograms\": [\n    {}\n  ]\n}}\n",
+            json_str(&args.series.display().to_string()),
+            json_str(&h.domain),
+            json_str(&h.members[member]),
+            json_str(&init.iso()),
+            meteograms_json.join(",\n    ")
+        );
+        if let Some(parent) = path.parent() {
+            std::fs::create_dir_all(parent).map_err(|e| e.to_string())?;
+        }
+        std::fs::write(path, body).map_err(|e| e.to_string())?;
+    }
+    println!(
+        "FINISHED\tpoints={}\tframes={}\tsoundings=0\tmeteograms={}\toff={}\telapsed_s={:.3}",
+        args.points.len() - off,
+        valid.len(),
+        drawn,
+        off,
+        started.elapsed().as_secs_f64()
+    );
+    if off == args.points.len() {
+        return Err(format!("no point is on the {} grid of {}", h.domain, args.series.display()));
+    }
+    Ok(())
+}
+
 fn main() -> ExitCode {
     let _ = std::hint::black_box(GPUWM_BRIDGE_SOURCE_REV_STAMP);
     let argv: Vec<String> = std::env::args().skip(1).collect();
@@ -1836,7 +2137,8 @@ fn main() -> ExitCode {
         println!("{ABI}");
         return ExitCode::SUCCESS;
     }
-    match run() {
+    let outcome = if argv.iter().any(|a| a == "--series") { run_series(&argv) } else { run() };
+    match outcome {
         Ok(()) => ExitCode::SUCCESS,
         Err(m) => {
             eprintln!("rw_hex_points: {m}");
@@ -2141,5 +2443,116 @@ mod tests {
         assert_eq!(parsed["linear"]["contained"], 3);
         assert!(body.starts_with("{\n  \"schema\": \"gpuwm-hex.points/v1\",\n  \"engine\""));
         assert!(body.ends_with("  ],\n  \"meteograms\": [\n    \n  ]\n}\n"));
+    }
+
+    /// A run's column store with a surface section, as rw_soundings writes it: lat 35 + row * 0.03, lon -98 +
+    /// column * 0.03, the planes the meteogram reads, two hours a member.
+    fn series_store(dir: &Path, nx: usize, ny: usize, hours: &[i64]) -> PathBuf {
+        use rw_store::columns::{self as cs, ColumnsWrite, Field2, Field3, SurfaceWrite, Values, FIELDS_2D, FIELDS_3D, QUANTA_3D, UNITS_2D, UNITS_3D};
+        let n = nx * ny;
+        let nz = 3;
+        let lat: Vec<f64> = (0..n).map(|i| 35.0 + (i / nx) as f64 * 0.03).collect();
+        let lon: Vec<f64> = (0..n).map(|i| -98.0 + (i % nx) as f64 * 0.03).collect();
+        let v3: Vec<Vec<f64>> = (0..7).map(|f| (0..nz * n).map(|i| f as f64 + i as f64 * 1e-3).collect()).collect();
+        for &h in hours {
+            let t = h as f64;
+            let plane = |base: f64, per_hour: f64| -> Vec<f64> { (0..n).map(|i| base + per_hour * t + (i % nx) as f64 * 0.01).collect() };
+            let (psfc, orog, t2, td2, u10, v10) = (plane(1000.0, -1.0), plane(120.0, 0.0), plane(20.0, 2.0), plane(10.0, 1.0), plane(5.0, 1.0), plane(-3.0, 0.5));
+            let (precip, mslp) = (plane(0.0, 4.0), plane(1012.0, -1.0));
+            let v2 = [&psfc, &orog, &t2, &td2, &u10, &v10];
+            let w = ColumnsWrite {
+                nx,
+                ny,
+                nz,
+                lat: Values::F64(&lat),
+                lon: Values::F64(&lon),
+                fields3: (0..7)
+                    .map(|i| Field3 { name: FIELDS_3D[i], units: UNITS_3D[i], quantum: Some(QUANTA_3D[i]), data: Values::F64(&v3[i]), scale: 1.0, offset: 0.0, affine: None })
+                    .collect(),
+                fields2: (0..6).map(|i| Field2 { name: FIELDS_2D[i + 2], units: UNITS_2D[i + 2], data: Values::F64(v2[i]), scale: 1.0, offset: 0.0 }).collect(),
+                domain: "d01",
+                member: "det",
+                valid_unix: 1_732_752_000 + h * 3600,
+                tile: 16,
+                meta: serde_json::json!({}),
+            };
+            let mut fields: Vec<Field2> = (0..6).map(|i| Field2 { name: FIELDS_2D[i + 2], units: UNITS_2D[i + 2], data: Values::F64(v2[i]), scale: 1.0, offset: 0.0 }).collect();
+            fields.push(Field2 { name: "precip_mm", units: "mm", data: Values::F64(&precip), scale: 1.0, offset: 0.0 });
+            fields.push(Field2 { name: "mslp_hpa", units: "hPa", data: Values::F64(&mslp), scale: 1.0, offset: 0.0 });
+            let s = SurfaceWrite { lat: w.lat, lon: w.lon, fields, notes: serde_json::json!({}) };
+            let raw = cs::finish(cs::encode_main(&w).unwrap(), Some(&s)).unwrap();
+            let stamp = cs::iso_time(1_732_752_000 + h * 3600).replace(['-', ':'], "");
+            cs::write_bytes(&dir.join("d01").join(format!("{stamp}.wcol")), &raw).unwrap();
+        }
+        rw_store::series::write_series(dir, "d01", 4).unwrap().path.unwrap()
+    }
+
+    /// Item 395: `rw_hex_points --series` reads a run's point-forecast series at a place and draws the meteogram;
+    /// a place off the grid is said and the others drawn; a place on no grid at all is an error.
+    #[test]
+    fn a_series_draws_the_meteogram_at_a_place() {
+        let dir = std::env::temp_dir().join(format!("hex-points-series-{}", std::process::id()));
+        std::fs::remove_dir_all(&dir).ok();
+        let series = series_store(&dir.join("columns"), 37, 21, &[0, 3, 6]);
+        let out = dir.join("out");
+        let argv: Vec<String> = [
+            "--series", series.to_str().unwrap(), "--out-dir", out.to_str().unwrap(),
+            "--points", "Here@35.15,-97.85;Paris@48.85,2.35", "--json", out.join("r.json").to_str().unwrap(),
+        ]
+        .iter()
+        .map(|s| s.to_string())
+        .collect();
+        run_series(&argv).unwrap();
+        let png = out.join("here").join("meteogram_here_20241128_00.png");
+        let img = image::open(&png).expect("the meteogram is drawn").to_rgba8();
+        assert_eq!((img.width(), img.height()), (1400, 1300));
+        // Three times: the rain bars are drawn, and stay inside the panel frame (110 to 1350).
+        let bar = |x: std::ops::Range<u32>| img.enumerate_pixels().filter(|(at, _, p)| x.contains(at) && p.0[..3] == [70, 150, 90]).count();
+        assert!(bar(110..1350) > 1000 && bar(1350..1400) == 0, "{} {}", bar(110..1350), bar(1350..1400));
+        let receipt: serde_json::Value = serde_json::from_str(&std::fs::read_to_string(out.join("r.json")).unwrap()).unwrap();
+        let m = &receipt["meteograms"][0];
+        assert_eq!(m["lead_hours"], serde_json::json!([0.0, 3.0, 6.0]));
+        // Column 5 of the store at row 5: t2 = 20 + 2 h + 0.05 C, drawn in F; precipitation 4 mm an hour, in inches.
+        let t2: Vec<f64> = m["t2_f"].as_array().unwrap().iter().map(|v| v.as_f64().unwrap()).collect();
+        for (k, h) in [0.0, 3.0, 6.0].iter().enumerate() {
+            assert!((t2[k] - c_to_f(20.0 + 2.0 * h + 0.05)).abs() < 1e-3, "{t2:?}");
+        }
+        let precip = m["precip_total_in"].as_array().unwrap()[2].as_f64().unwrap();
+        assert!((precip - (24.0 + 0.05) / 25.4).abs() < 1e-4, "{precip}");
+        assert!(receipt["meteograms"].as_array().unwrap().len() == 1, "Paris is on no grid here");
+        let off: Vec<String> = ["--series", series.to_str().unwrap(), "--out-dir", out.to_str().unwrap(), "--points", "Paris@48.85,2.35"]
+            .iter()
+            .map(|s| s.to_string())
+            .collect();
+        assert!(run_series(&off).unwrap_err().contains("no point is on the d01 grid"));
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn a_series_meteogram_leaves_out_a_missing_hour_and_names_a_missing_plane() {
+        let valid: Vec<Timestamp> = ["2024-11-28T00:00:00Z", "2024-11-28T01:00:00Z", "2024-11-28T02:00:00Z"]
+            .iter()
+            .map(|t| Timestamp::parse(t).unwrap())
+            .collect();
+        let full = |name: &str| -> Option<Vec<f64>> {
+            Some(match name {
+                "t2_c" => vec![10.0, f64::NAN, 12.0],
+                "td2_c" => vec![12.0, 5.0, 4.0],
+                _ => vec![1.0, 2.0, 3.0],
+            })
+        };
+        let s = series_from_planes(&valid, &valid[0], &full).unwrap();
+        assert_eq!(s.leads_h, vec![0.0, 2.0]);
+        // The dewpoint is never above the temperature.
+        assert_eq!(s.td2_f, vec![c_to_f(10.0), c_to_f(4.0)]);
+        let no_mslp = |name: &str| -> Option<Vec<f64>> { if name == "mslp_hpa" { None } else { full(name) } };
+        assert!(series_from_planes(&valid, &valid[0], &no_mslp).err().unwrap().contains("no mslp_hpa"));
+        assert!(ABI.split('\t').any(|w| w == "SERIES"));
+        assert_eq!(series_brand("ArWen", &valid[0]), "WOOF ArWen \u{b7} Init 28 Nov 2024 00Z");
+        assert_eq!(spacing_text(3.0004), "3 km");
+        assert_eq!(spacing_text(1.52), "1.5 km");
+        assert_eq!(spacing_text(13.2), "13 km");
+        let mpas: Vec<String> = ["--series", "x.wser", "--mesh", "m.nc"].iter().map(|s| s.to_string()).collect();
+        assert!(parse_series(&mpas).err().unwrap().contains("--mesh reads MPAS history"));
     }
 }

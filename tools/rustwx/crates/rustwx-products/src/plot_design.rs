@@ -816,8 +816,20 @@ pub fn operational_fill_scale_for_recipe_in(
         return ColorScale::Discrete(ten_meter_wind_speed_scale());
     }
 
-    if recipe.slug == "10m_wind_gusts" {
+    if recipe.slug == "10m_wind_gusts"
+        || matches!(filled_selector.field, CanonicalField::StormGust | CanonicalField::StormGustMax)
+    {
         return ColorScale::Discrete(strong_wind_scale());
+    }
+    if let Some(levels) = match filled_selector.field {
+        CanonicalField::LightningPotential => Some(vec![1.0, 5.0, 10.0, 25.0, 50.0, 100.0, 150.0, 200.0, 300.0, 400.0, 600.0]),
+        CanonicalField::LightningJump => Some(vec![1.0, 2.0, 3.0, 4.0, 5.0, 6.0, 8.0, 10.0, 12.0]),
+        _ => None,
+    } {
+        let mask_below = levels.first().copied();
+        return ColorScale::Discrete(DiscreteColorScale {
+            levels, colors: weather_palette(WeatherPalette::Uh), extend: ExtendMode::Max, mask_below,
+        });
     }
 
     if recipe.slug == "10m_wind_speed_and_direction" {
@@ -935,12 +947,14 @@ pub fn operational_fill_scale_for_recipe_in(
             // The low-level layers (WOOF uh-layers, 2026-11-02) run far weaker
             // than 2-5 km UH: on the 2024-05-06 outbreak 0-1 km peaked near 20
             // and 0-2 km near 135 m2/s2, so on the 0-400 bar their swaths were
-            // near-white. 0-1 km takes the same palette over 0-100, 0-2 km over
-            // 0-200; 0-3 km and 2-5 km keep 0-400.
+            // near-white. 0-2 km takes the same palette over 0-200; 0-3 km and
+            // 2-5 km keep 0-400. 0-1 km ends at 50, above its highest limit (40):
+            // to 100, a day with a peak of 16 used the bar's first sixth
+            // (a ten-member ensemble, 22 Dec 2026).
             levels: match filled_selector.vertical {
                 VerticalSelector::HeightAboveGroundLayerMeters { bottom_m: 0, top_m: 1000 } => {
-                    let mut levels = range_step(0.0, 50.0, 1.25);
-                    levels.extend(range_step(50.0, 100.25, 2.5).into_iter().skip(1));
+                    let mut levels = range_step(0.0, 25.0, 0.625);
+                    levels.extend(range_step(25.0, 50.125, 1.25).into_iter().skip(1));
                     levels
                 }
                 VerticalSelector::HeightAboveGroundLayerMeters { bottom_m: 0, top_m: 2000 } => {

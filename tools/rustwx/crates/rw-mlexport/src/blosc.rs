@@ -64,7 +64,7 @@ fn shuffle(block: &[u8], typesize: usize, out: &mut Vec<u8>) {
 }
 
 /// Compress `data` (elements of `typesize` bytes) into one Blosc frame.
-pub fn compress(data: &[u8], typesize: usize, clevel: i32) -> std::io::Result<Vec<u8>> {
+pub fn compress(data: &[u8], typesize: usize) -> std::io::Result<Vec<u8>> {
     assert!(typesize >= 1 && typesize <= 255);
     let nbytes = data.len();
     if nbytes > (u32::MAX as usize) - HEADER {
@@ -90,7 +90,7 @@ pub fn compress(data: &[u8], typesize: usize, clevel: i32) -> std::io::Result<Ve
                 } else {
                     block
                 };
-                let packed = zstd::bulk::compress(source, clevel)?;
+                let packed = rw_zstd::compress(source);
                 let mut stream = Vec::with_capacity(4 + packed.len().min(source.len()));
                 if packed.len() >= source.len() {
                     stream.extend_from_slice(&(source.len() as i32).to_le_bytes());
@@ -165,7 +165,7 @@ pub fn decompress(frame: &[u8]) -> std::io::Result<Vec<u8>> {
         let raw = if clen == neblock {
             payload.to_vec()
         } else {
-            zstd::bulk::decompress(payload, neblock)?
+            rw_zstd::decompress(payload, neblock, 27)?
         };
         if raw.len() != neblock {
             return Err(bad("block length"));
@@ -200,7 +200,7 @@ mod tests {
     #[test]
     fn round_trips_multi_block_and_leftover() {
         let data = floats(BLOCK_BYTES / 4 * 3 + 17);
-        let frame = compress(&data, 4, 3).unwrap();
+        let frame = compress(&data, 4).unwrap();
         assert!(frame.len() < data.len());
         assert_eq!(frame[2], FLAG_SHUFFLE | FLAG_DONT_SPLIT | CODEC_ZSTD);
         assert_eq!(decompress(&frame).unwrap(), data);
@@ -209,7 +209,7 @@ mod tests {
     #[test]
     fn header_says_what_blosc_d_reads() {
         let data = floats(1000);
-        let frame = compress(&data, 4, 3).unwrap();
+        let frame = compress(&data, 4).unwrap();
         assert_eq!(&frame[0..2], &[2, 1]);
         assert_eq!(frame[3], 4);
         assert_eq!(u32::from_le_bytes(frame[4..8].try_into().unwrap()), 4000);
@@ -229,7 +229,7 @@ mod tests {
                 x as u8
             })
             .collect();
-        let frame = compress(&data, 1, 3).unwrap();
+        let frame = compress(&data, 1).unwrap();
         assert_eq!(frame[2] & FLAG_MEMCPYED, FLAG_MEMCPYED);
         assert_eq!(frame.len(), data.len() + 16);
         assert_eq!(decompress(&frame).unwrap(), data);
@@ -238,7 +238,7 @@ mod tests {
     #[test]
     fn one_byte_elements_are_not_shuffled() {
         let data = vec![0u8, 1, 1, 0, 1, 1, 1, 0].repeat(512);
-        let frame = compress(&data, 1, 3).unwrap();
+        let frame = compress(&data, 1).unwrap();
         assert_eq!(frame[2] & FLAG_SHUFFLE, 0);
         assert_eq!(decompress(&frame).unwrap(), data);
     }
@@ -246,9 +246,9 @@ mod tests {
     #[test]
     fn frames_are_deterministic_across_thread_counts() {
         let data = floats(BLOCK_BYTES / 2 + 1000);
-        let a = compress(&data, 4, 3).unwrap();
+        let a = compress(&data, 4).unwrap();
         let pool = rayon::ThreadPoolBuilder::new().num_threads(1).build().unwrap();
-        let b = pool.install(|| compress(&data, 4, 3).unwrap());
+        let b = pool.install(|| compress(&data, 4).unwrap());
         assert_eq!(a, b);
     }
 }

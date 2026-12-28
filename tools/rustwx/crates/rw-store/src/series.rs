@@ -178,6 +178,141 @@ impl<S: columns::RangeSource> SeriesFile<S> {
         let (tx, ty) = h.block_of(fx.floor() as usize, fy.floor() as usize);
         self.read_block(tx, ty)
     }
+
+    /// Where a latitude and longitude fall on this grid, read from the file alone: the header's locator gives the
+    /// nearest sampled point, a walk over the stored `lat`/`lon` planes (a few blocks, each read once) the nearest
+    /// grid point, and the grid store's own inverse-bilinear locator, on the 5 x 5 points around it, the fractional
+    /// position. `None` off the grid: a point farther than three quarters of a cell from the bilinear surface (beyond
+    /// a limited-area grid's edge, or on another continent), never the edge column's series.
+    pub fn locate(&self, lat: f64, lon: f64) -> RwResult<Option<SeriesPlace>> {
+        let h = &self.header;
+        if !lat.is_finite() || !lon.is_finite() || h.nx < 2 || h.ny < 2 {
+            return Ok(None);
+        }
+        let (Some(ilat), Some(ilon)) = (h.field("lat"), h.field("lon")) else {
+            return Err(fmt("the series carries no lat/lon planes"));
+        };
+        let weight = lat.to_radians().cos().abs().max(0.05);
+        let d2 = |plat: f64, plon: f64| {
+            let a = lat - plat;
+            let b = wrap_dlon(lon - plon) * weight;
+            a * a + b * b
+        };
+        // (a) The header's locator: lat/lon every `step` points, row-major over (iy, ix).
+        let loc = &h.locator;
+        let mut best: Option<(f64, usize, usize)> = None;
+        for (j, &y) in loc.iy.iter().enumerate() {
+            for (i, &x) in loc.ix.iter().enumerate() {
+                let k = j * loc.ix.len() + i;
+                let (plat, plon) = (loc.lat.get(k).copied().unwrap_or(f64::NAN), loc.lon.get(k).copied().unwrap_or(f64::NAN));
+                if !plat.is_finite() || !plon.is_finite() || x >= h.nx || y >= h.ny {
+                    continue;
+                }
+                let d = d2(plat, plon);
+                if best.is_none_or(|(bd, _, _)| d < bd) {
+                    best = Some((d, x, y));
+                }
+            }
+        }
+        let Some((_, mut cx, mut cy)) = best else { return Ok(None) };
+        // (b) Downhill over the full grid, one point at a time among the eight around it.
+        let mut blocks: std::collections::HashMap<(usize, usize), SeriesBlock> = std::collections::HashMap::new();
+        let mut at = |x: usize, y: usize| -> RwResult<(f64, f64)> {
+            let key = h.block_of(x, y);
+            if !blocks.contains_key(&key) {
+                blocks.insert(key, self.read_block(key.0, key.1)?);
+            }
+            let b = &blocks[&key];
+            // The planes are the same at every time; a member's missing hour is NaN, so take the first stored one.
+            for m in 0..h.members.len() {
+                for t in 0..h.times.len() {
+                    let (a, o) = (f64::from(b.value(m, ilat, t, x, y)), f64::from(b.value(m, ilon, t, x, y)));
+                    if a.is_finite() && o.is_finite() {
+                        return Ok((a, o));
+                    }
+                }
+            }
+            Ok((f64::NAN, f64::NAN))
+        };
+        let (a, o) = at(cx, cy)?;
+        let mut dcur = if a.is_finite() { d2(a, o) } else { f64::INFINITY };
+        for _ in 0..h.nx + h.ny {
+            let mut next = None;
+            for y in cy.saturating_sub(1)..=(cy + 1).min(h.ny - 1) {
+                for x in cx.saturating_sub(1)..=(cx + 1).min(h.nx - 1) {
+                    let (a, o) = at(x, y)?;
+                    if a.is_finite() && o.is_finite() && d2(a, o) < dcur {
+                        dcur = d2(a, o);
+                        next = Some((x, y));
+                    }
+                }
+            }
+            match next {
+                Some((x, y)) => (cx, cy) = (x, y),
+                None => break,
+            }
+        }
+        if !dcur.is_finite() {
+            return Ok(None);
+        }
+        // (c) The fractional position: the grid store's locator on the points around the nearest one.
+        let (x0, x1) = (cx.saturating_sub(2), (cx + 2).min(h.nx - 1));
+        let (y0, y1) = (cy.saturating_sub(2), (cy + 2).min(h.ny - 1));
+        let (wnx, wny) = (x1 - x0 + 1, y1 - y0 + 1);
+        let mut wlat = Vec::with_capacity(wnx * wny);
+        let mut wlon = Vec::with_capacity(wnx * wny);
+        for y in y0..=y1 {
+            for x in x0..=x1 {
+                let (a, o) = at(x, y)?;
+                wlat.push(a as f32);
+                wlon.push(o as f32);
+            }
+        }
+        let corner = |x: usize, y: usize| (f64::from(wlat[(y - y0) * wnx + x - x0]), f64::from(wlon[(y - y0) * wnx + x - x0]));
+        let window = crate::grid::GridFile { nx: wnx, ny: wny, lat: wlat.clone(), lon: wlon.clone(), projection: None, hash: String::new() };
+        let Some((wx, wy)) = crate::grid::GridLocator::build(&window).locate(lat, lon) else { return Ok(None) };
+        let (fx, fy) = ((x0 as f64 + wx).clamp(0.0, (h.nx - 1) as f64), (y0 as f64 + wy).clamp(0.0, (h.ny - 1) as f64));
+        // (d) Off the grid: the bilinear surface at (fx, fy) misses the point by more than three quarters of a cell.
+        let (gx, gy) = ((fx.floor() as usize).min(h.nx - 2), (fy.floor() as usize).min(h.ny - 2));
+        let (ax, ay) = (fx - gx as f64, fy - gy as f64);
+        let (c00, c10, c01, c11) = (corner(gx.max(x0), gy.max(y0)), corner((gx + 1).min(x1), gy.max(y0)), corner(gx.max(x0), (gy + 1).min(y1)), corner((gx + 1).min(x1), (gy + 1).min(y1)));
+        let unwrap = |v: f64| c00.1 + wrap_dlon(v - c00.1);
+        let blat = (c00.0 * (1.0 - ax) + c10.0 * ax) * (1.0 - ay) + (c01.0 * (1.0 - ax) + c11.0 * ax) * ay;
+        let blon = (c00.1 * (1.0 - ax) + unwrap(c10.1) * ax) * (1.0 - ay) + (unwrap(c01.1) * (1.0 - ax) + unwrap(c11.1) * ax) * ay;
+        let (nlat, nlon) = corner(cx, cy);
+        let neighbour = corner(if cx + 1 <= x1 { cx + 1 } else { cx - 1 }, cy);
+        let spacing_km = great_circle_km(nlat, nlon, neighbour.0, neighbour.1)
+            .max(great_circle_km(nlat, nlon, corner(cx, if cy + 1 <= y1 { cy + 1 } else { cy - 1 }).0, corner(cx, if cy + 1 <= y1 { cy + 1 } else { cy - 1 }).1));
+        let miss_km = great_circle_km(lat, lon, blat, blon);
+        if !(miss_km <= 0.75 * spacing_km) {
+            return Ok(None);
+        }
+        Ok(Some(SeriesPlace { fx, fy, nearest_km: great_circle_km(lat, lon, nlat, nlon), spacing_km }))
+    }
+}
+
+/// Where a point falls on a series' grid ([`SeriesFile::locate`]).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct SeriesPlace {
+    /// Fractional grid position (integers on grid points), for [`SeriesFile::block_at`] and [`SeriesBlock::sample`].
+    pub fx: f64,
+    pub fy: f64,
+    /// Distance from the point to the nearest grid point, km.
+    pub nearest_km: f64,
+    /// The grid's spacing there, km.
+    pub spacing_km: f64,
+}
+
+fn wrap_dlon(d: f64) -> f64 {
+    (d + 180.0).rem_euclid(360.0) - 180.0
+}
+
+/// Great-circle distance, km, on a 6371 km sphere.
+fn great_circle_km(lat_a: f64, lon_a: f64, lat_b: f64, lon_b: f64) -> f64 {
+    let (pa, pb) = (lat_a.to_radians(), lat_b.to_radians());
+    let dl = wrap_dlon(lon_b - lon_a).to_radians();
+    let s = ((pb - pa) / 2.0).sin().powi(2) + pa.cos() * pb.cos() * (dl / 2.0).sin().powi(2);
+    2.0 * 6371.0 * s.sqrt().min(1.0).asin()
 }
 
 pub fn decode_block(h: &SeriesHeader, tx: usize, ty: usize, blob: &[u8]) -> RwResult<SeriesBlock> {
@@ -613,6 +748,34 @@ mod tests {
         store_file(&dir, "det", "d04", 1_720_976_400, nx + 1, ny, 0.0, true);
         assert!(write_series(&dir, "d04", 4).unwrap().skipped.unwrap().contains("moves"));
         assert_eq!(grids(&dir), vec!["d02", "d03", "d04"]);
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    /// A latitude and longitude find their place on the grid from the series file alone (item 395: `gpuwm point`
+    /// reads a run's series at a place, and nothing read one at a place before): inside the grid the fractional
+    /// position, within a cell's thousandth; beyond the edge or far away, nothing.
+    #[test]
+    fn a_place_is_located_on_the_series_grid() {
+        let dir = std::env::temp_dir().join(format!("rw-series-locate-{}", std::process::id()));
+        std::fs::remove_dir_all(&dir).ok();
+        let (nx, ny) = (37, 21);
+        for h in 0..2 {
+            store_file(&dir, "det", "d01", 1_720_972_800 + h * 3600, nx, ny, h as f64, true);
+        }
+        let w = write_series(&dir, "d01", 4).unwrap();
+        let f = SeriesFile::open(w.path.as_ref().unwrap()).unwrap();
+        // The store's grid: lat 35 + row * 0.03, lon -98 + column * 0.03.
+        for (fx, fy) in [(5.3, 7.9), (0.0, 0.0), (36.0, 20.0), (17.5, 3.25), (31.2, 18.6), (16.0, 16.0)] {
+            let p = f.locate(35.0 + fy * 0.03, -98.0 + fx * 0.03).unwrap().expect("inside the grid");
+            assert!((p.fx - fx).abs() < 1e-3 && (p.fy - fy).abs() < 1e-3, "({fx},{fy}) located at ({},{})", p.fx, p.fy);
+            assert!(p.spacing_km > 2.5 && p.spacing_km < 3.5, "{}", p.spacing_km);
+        }
+        // Three cells south of the first row, and another continent: off the grid.
+        assert_eq!(f.locate(35.0 - 0.09, -98.0 + 10.0 * 0.03).unwrap(), None);
+        assert_eq!(f.locate(48.85, 2.35).unwrap(), None);
+        // A third of a cell beyond the east edge is the edge column.
+        let p = f.locate(35.0 + 10.0 * 0.03, -98.0 + 36.33 * 0.03).unwrap().expect("within a cell of the edge");
+        assert!((p.fx - 36.0).abs() < 1e-9 && (p.fy - 10.0).abs() < 1e-3, "({},{})", p.fx, p.fy);
         std::fs::remove_dir_all(&dir).ok();
     }
 }

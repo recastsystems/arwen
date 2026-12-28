@@ -22,6 +22,14 @@ pub fn scan(config: &Config) -> Result<Value, String> {
     let samples = native.beam_integration.pulse_volume_sample_count() as u64;
     let polar = rays.checked_mul(gates).and_then(|n| n.checked_mul(cuts))
         .ok_or("radar sampling dimensions overflow the work estimate")?;
+    // A WSR-88D's rotations differ in rays and gates: the widest are named,
+    // the bins are counted.
+    let (rays, gates, cuts, samples, polar) = if config.wsr88d() {
+        let t = crate::receiver::totals()?;
+        (t.widest_rays, t.widest_gates, t.cuts, t.beam_points, t.bins)
+    } else {
+        (rays, gates, cuts, samples, polar)
+    };
     let evaluations = polar.checked_mul(samples)
         .ok_or("radar pulse samples overflow the work estimate")?;
     let catalog: Vec<Value> = serde_json::from_str(include_str!("../data/sites.json"))
@@ -73,11 +81,17 @@ pub fn output_bound(config: &Config) -> Result<Value, String> {
         Fields::Auto(_) => 6,
     };
     let overflow = || "radar output dimensions overflow the disk estimate".to_string();
-    let rays_written = rays.checked_mul(cuts).ok_or_else(overflow)?;
-    let values = rays_written
-        .checked_mul(gates)
-        .and_then(|n| n.checked_mul(moments))
-        .ok_or_else(overflow)?;
+    let (rays_written, values) = if config.wsr88d() {
+        let t = crate::receiver::totals()?;
+        (t.rays, t.values)
+    } else {
+        let rays_written = rays.checked_mul(cuts).ok_or_else(overflow)?;
+        let values = rays_written
+            .checked_mul(gates)
+            .and_then(|n| n.checked_mul(moments))
+            .ok_or_else(overflow)?;
+        (rays_written, values)
+    };
     let mut formats = serde_json::Map::new();
     let mut total: u64 = 0;
     for format in &config.formats {
@@ -127,7 +141,7 @@ pub fn estimate(request: &Request) -> Result<Value, String> {
     let mut largest = 0;
     for path in &request.history_paths {
         let header = WrfFile::open(path).map_err(|e| e.to_string())?;
-        let bytes = atmosphere_bytes(header.nx, header.ny, header.nz)?.checked_mul(request.config.atmosphere_factor()).ok_or("radar band memory estimate overflow")?;
+        let bytes = atmosphere_bytes(header.nx, header.ny, header.nz)?.checked_mul(request.config.scene_factor()).ok_or("radar band memory estimate overflow")?;
         largest = largest.max(bytes);
         shapes.push(json!({"path":path,"nx":header.nx,"ny":header.ny,"nz":header.nz,
                            "atmosphere_working_bytes":bytes}));
@@ -138,7 +152,7 @@ pub fn estimate(request: &Request) -> Result<Value, String> {
         if *nx == 0 || *ny == 0 || *nz == 0 {
             return Err("scene_shapes entries need positive nx, ny and nz".into());
         }
-        let bytes = atmosphere_bytes(*nx, *ny, *nz)?.checked_mul(request.config.atmosphere_factor()).ok_or("radar band memory estimate overflow")?;
+        let bytes = atmosphere_bytes(*nx, *ny, *nz)?.checked_mul(request.config.scene_factor()).ok_or("radar band memory estimate overflow")?;
         largest = largest.max(bytes);
         shapes.push(json!({"path":null,"nx":nx,"ny":ny,"nz":nz,
                            "atmosphere_working_bytes":bytes}));

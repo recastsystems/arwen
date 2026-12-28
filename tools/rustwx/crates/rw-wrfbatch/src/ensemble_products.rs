@@ -1201,6 +1201,9 @@ pub fn render(path: &Path, out: &Path, fields: &[String], domain: &str,
         } else { None };
         let rim = gaps.as_ref().and_then(|counts| coverage_rim(counts, members, ny, nx));
         let subtitles = subtitles_of(&roster, members, gaps.is_some(), &valid, source);
+        // The below-freezing chance shares its values with the 2 m temperature: its mean, spread, largest, smallest and
+        // stamps are that field's again. THE COST THIS PREVENTS: 25 of a run's 2,202 maps were the same to the last byte.
+        let drawn_already = field == "temperature2_below_freezing" && file.variable("temperature2_mean").is_some();
         // The statistics, then the percentile planes (experimental, opt-in): each level drawn as the mean is (the
         // field's own scale, bar and units), slug ens_pct<NN>_<field>.
         let percentile_planes = if products.iter().any(|p| p == "percentile") && !is_ptype(&field) {
@@ -1209,7 +1212,8 @@ pub fn render(path: &Path, out: &Path, fields: &[String], domain: &str,
         let statistics = ["mean", "spread", "min", "max", "pmm", "lpmm"].into_iter().map(|kind| (kind, None));
         for (kind, percentile) in statistics.chain(percentile_planes.into_iter().map(|plane| ("percentile", Some(plane)))) {
             if percentile.is_none()
-                && (!products.iter().any(|p| p == kind) || file.variable(&format!("{field}_{kind}")).is_none()) { continue; }
+                && (drawn_already || !products.iter().any(|p| p == kind)
+                    || file.variable(&format!("{field}_{kind}")).is_none()) { continue; }
             // A type flag (0/1 per member): the chance of the type is its probability map (>= 0.5, the share of
             // members) with the paintball and postage stamps; its mean is that same map again, and its spread, min,
             // max and matched mean say nothing the chance does not (winter products check, 24 Nov 2026: 16 such maps a
@@ -1265,17 +1269,18 @@ pub fn render(path: &Path, out: &Path, fields: &[String], domain: &str,
         // A field asked for its lines and not its stamps has its members' values here for the lines alone.
         let stamps = file.variable(&format!("{field}_members")).is_some_and(|values| values.attribute("ensemble_product")
             .and_then(|a| a.as_string()).is_none_or(|word| word != SPAGHETTI_SOURCE));
-        if products.iter().any(|p| p == "postage") && stamps {
+        if products.iter().any(|p| p == "postage") && stamps && !drawn_already {
             let member_name = format!("{field}_members"); let member_dim = format!("{field}_member");
             typed_shape(&file, &member_name, &[&member_dim, "south_north", "west_east"], &[members, ny, nx])?;
             let values = file.read_array::<f32>(&member_name).map_err(|e| e.to_string())?;
             let values = values.as_slice().ok_or("member diagnostic is not contiguous")?;
-            let member_titles = member_stamp_identities(&file, &member_name, members);
+            let member_titles = member_stamp_identities(&file, &member_name, members, &valid);
             let drawn = value_map(&field, &units, is_s2s, style.as_ref());
             let mut look = down_to_the_lowest_pressure(drawn.look, &field, is_s2s, values);
+            let mut fitted = false;
             if style.is_some() {
                 let all: Vec<f32> = values.iter().map(|v| drawn.convert.apply(*v)).collect();
-                if let Some(shared) = stamp_scale(&field, &look.scale, &all) { look.scale = shared; }
+                if let Some(shared) = stamp_scale(&field, &look.scale, &all) { look.scale = shared; fitted = true; }
             }
             let display_units = stamp_units(&drawn.units);
             for first in (0..members).step_by(16) {
@@ -1301,8 +1306,9 @@ pub fn render(path: &Path, out: &Path, fields: &[String], domain: &str,
                 let target = layout_path(out, domain, &slug, valid.get(..10).unwrap_or(&valid),
                     &format!("{slug}_{}", safe_component(&valid, "valid")));
                 if let Some(parent) = target.parent() { std::fs::create_dir_all(parent).map_err(|e| e.to_string())?; }
-                postage_sheet(columns, rows, &stamps).ok_or("a postage page drew no member")?
-                    .save(&target).map_err(|e| e.to_string())?;
+                let page = postage_sheet(columns, rows, &stamps).ok_or("a postage page drew no member")?;
+                let page = if fitted { with_footer(page, FITTED_COLOURS) } else { page };
+                page.save(&target).map_err(|e| e.to_string())?;
                 for part in parts {
                     std::fs::remove_file(&part).map_err(|e| e.to_string())?;
                     // A stamp was the only file of its <slug>/<day>/ folders: leave no empty product folder behind.
@@ -1397,7 +1403,7 @@ pub fn render(path: &Path, out: &Path, fields: &[String], domain: &str,
                         width: 2, labels: false, show_extrema: false, pattern: Default::default(), major_every: None, major_width: None, rules: None,
                     })).collect();
                 let slug = format!("ens_{contour_product}_{}_{}_{}", safe_component(&field, "field"), comparison, safe_component(&threshold_label, "threshold"));
-                let key_labels: Vec<String> = member_stamp_identities(&file, &format!("{field}_members"), members)
+                let key_labels: Vec<String> = member_stamp_identities(&file, &format!("{field}_members"), members, &valid)
                     .into_iter().enumerate()
                     .map(|(i, (label, _))| label.unwrap_or_else(|| format!("Member {}", i + 1))).collect();
                 let (target, geo) = plane_geo_keyed(out, domain, &valid,
@@ -1693,7 +1699,7 @@ fn parse_string_list_attr(raw: Option<String>, members: usize) -> Option<Vec<Str
     (parsed.len() == members).then_some(parsed)
 }
 
-fn member_stamp_identities(file: &File, member_var: &str, members: usize) -> Vec<(Option<String>, Option<String>)> {
+fn member_stamp_identities(file: &File, member_var: &str, members: usize, valid: &str) -> Vec<(Option<String>, Option<String>)> {
     let var = file.variable(member_var);
     let read_str = |key: &str| -> Option<String> {
         var.as_ref()
@@ -1714,7 +1720,7 @@ fn member_stamp_identities(file: &File, member_var: &str, members: usize) -> Vec
     if let Some(meta_raw) = file.attribute("ensemble_member_metadata").and_then(|a| a.as_string().map(str::to_string)) {
         if let Ok(rows) = serde_json::from_str::<Vec<serde_json::Value>>(&meta_raw) {
             if rows.len() == members {
-                return record_stamp_identities(&rows, &member_numbers(file, members));
+                return record_stamp_identities(&rows, &member_numbers(file, members), valid);
             }
         }
     }
@@ -1754,14 +1760,14 @@ fn unequal_weights(file: &File) -> bool {
 ///   member's place in the run's order ([`stamp_order_numbers`]);
 /// - the family line names only what tells the members apart: the member's family ([`record_family`], else its start
 ///   source) where families differ, its source member where those differ, and its start cycle where cycles differ
-///   ("17Z", or "7 Dec 18Z" when the cycles fall on more than one day and nothing else is on the line; "Init 17Z"
+///   ("17Z", or "7 Dec 18Z" when a cycle falls on another day than the valid time or than another cycle; "Init 17Z"
 ///   alone). With nothing to tell apart there is no family line.
 ///
 /// THE BREAKAGE THIS CLOSES (fold check of the ensemble map shape, a 10-member time-lagged HRRR run, 14 Dec 2026):
 /// read here, `parent_family` came before `family` and was then dropped as "physics", so members of families
 /// "hrrr" and "rrfs" under parent family "physics" had no family line where Python's name HRRR and RRFS; and the
 /// time-lagged members, which Python tells apart by start cycle ("Init 17Z", "Init 16Z"), were not told apart.
-fn record_stamp_identities(rows: &[serde_json::Value], numbers: &[usize]) -> Vec<(Option<String>, Option<String>)> {
+fn record_stamp_identities(rows: &[serde_json::Value], numbers: &[usize], valid: &str) -> Vec<(Option<String>, Option<String>)> {
     let line = |value: Option<&serde_json::Value>| {
         value.and_then(|v| v.as_str()).map(str::trim).filter(|text| display_text(text)).map(str::to_string)
     };
@@ -1781,7 +1787,10 @@ fn record_stamp_identities(rows: &[serde_json::Value], numbers: &[usize]) -> Vec
         starts.iter().map(part).collect::<std::collections::HashSet<_>>().len()
     };
     let differ = [distinct(|s| &s.0) > 1, distinct(|s| &s.1) > 1, distinct(|s| &s.2) > 1];
-    let whole_date = distinct(|s| s.2.get(..10).unwrap_or(s.2.as_str())) > 1 && !(differ[0] || differ[1]);
+    // The day is written whenever a start's day is not the valid time's, or not another start's: a member started at
+    // 22 Dec 00Z read "Init 00Z | Valid Wed 23 Dec 01Z", a 25 h forecast that looks one hour old (as in Python).
+    let days: std::collections::HashSet<&str> = starts.iter().filter_map(|s| s.2.get(..10)).collect();
+    let whole_date = days.len() > 1 || valid.get(..10).is_some_and(|today| days.iter().any(|day| *day != today));
     let families: Vec<String> = starts
         .iter()
         .map(|(family, member, cycle)| {
@@ -1923,6 +1932,27 @@ fn postage_sheet(columns: usize, rows: usize, stamps: &[image::RgbaImage]) -> Op
         image::imageops::overlay(&mut page, stamp, i64::from(x), i64::from(y));
     }
     Some(page)
+}
+
+/// What a stamp page says when its colours are fitted to the members ([`stamp_scale`]). THE BREAKAGE THIS PREVENTS (22 Dec
+/// 2026): 40 °F was purple on the temperature stamps, the colour of 1 °F on the mean map of the same hour, and nothing on
+/// the page said that the two keys differ.
+const FITTED_COLOURS: &str =
+    "Colours fitted to these members at this hour: read each stamp by its own bar. The full-size maps use other colours.";
+
+/// `page` with one line of words in a strip under its stamps.
+fn with_footer(page: image::RgbaImage, words: &str) -> image::RgbaImage {
+    // As large as the stamps' own second line where the page is wide enough for it.
+    let scale = (1..=3).rev().find(|&size| rustwx_render::text_width(words, size) + 32 <= page.width()).unwrap_or(1);
+    let strip = 14 * scale + 8;
+    let corner = page.get_pixel(0, 0).0;
+    let mut whole = image::RgbaImage::from_pixel(page.width(), page.height() + strip,
+                                                 image::Rgba([corner[0], corner[1], corner[2], 255]));
+    image::imageops::overlay(&mut whole, &page, 0, 0);
+    let dark = corner[..3].iter().map(|c| u32::from(*c)).sum::<u32>() < 384;
+    let ink = if dark { rustwx_render::Color::rgba(225, 230, 236, 255) } else { rustwx_render::Color::rgba(55, 62, 72, 255) };
+    rustwx_render::draw_text(&mut whole, words, 16, (page.height() + 2 * scale) as i32, ink.into(), scale);
+    whole
 }
 
 fn compose_family_sheet(args: &[String]) -> Result<(), String> {
@@ -2201,6 +2231,18 @@ mod title_tests {
     }
 
     #[test]
+    fn a_stamp_page_with_fitted_colours_says_so_under_the_stamps() {
+        let page = image::RgbaImage::from_pixel(3 * STAMP.0, 2 * STAMP.1, image::Rgba([246, 248, 250, 255]));
+        let whole = with_footer(page.clone(), FITTED_COLOURS);
+        assert_eq!(whole.width(), page.width());
+        assert!(whole.height() > page.height() && whole.height() < page.height() + 60);
+        assert!((0..page.height()).all(|y| (0..page.width()).step_by(97).all(|x| whole.get_pixel(x, y) == page.get_pixel(x, y))));
+        let inked: Vec<u32> = (0..whole.width()).filter(|&x| (page.height()..whole.height())
+            .any(|y| whole.get_pixel(x, y).0 != [246, 248, 250, 255])).collect();
+        assert!(inked.len() > 200 && *inked.last().unwrap() < whole.width() - 8, "the words are drawn, whole");
+    }
+
+    #[test]
     fn point_probabilities_read_plainly_in_percent() {
         // A storm-scale-8 pooled run (11 Dec 2026): "P(composite reflectivity >= 35 dBZ)" over a 0-1 fraction bar.
         let (title, values, units, scale, tick) = point_probability_plane("refl", ">=", "35", "dBZ", &[0.0, 0.125, 1.0]);
@@ -2352,7 +2394,7 @@ mod tests {
             w.finish().unwrap();
         }
         let f = File::open(&labelled_path).unwrap();
-        let labels = member_stamp_identities(&f, "refl_members", 2);
+        let labels = member_stamp_identities(&f, "refl_members", 2, "2026-12-14_18:00:00");
         assert_eq!(labels, vec![(Some("m01".into()), Some("RRFS".into())), (Some("m05".into()), Some("HRRR".into()))]);
 
         let plain_path = dir.join("plain.nc");
@@ -2367,7 +2409,7 @@ mod tests {
             w.finish().unwrap();
         }
         let fp = File::open(&plain_path).unwrap();
-        assert_eq!(member_stamp_identities(&fp, "refl_members", 2), vec![(None, None), (None, None)]);
+        assert_eq!(member_stamp_identities(&fp, "refl_members", 2, ""), vec![(None, None), (None, None)]);
 
         // Lineage rows whose own "label" is their canonical JSON identity (14 Dec 2026): no label is
         // drawn from it, so the paintball key and stamps say "Member N"; a later plain key is still read.
@@ -2391,7 +2433,7 @@ mod tests {
         let fl = File::open(&lineage_path).unwrap();
         // Both are HRRR members (family "hrrr" under parent_family "physics") from one start: nothing tells them
         // apart, so there is no family line, as in Python (record_stamp_identities).
-        assert_eq!(member_stamp_identities(&fl, "refl_members", 2), vec![(None, None), (Some("m02".into()), None)]);
+        assert_eq!(member_stamp_identities(&fl, "refl_members", 2, ""), vec![(None, None), (Some("m02".into()), None)]);
 
         // Maps from part of the members (23 Dec 2026): members 6, 7 and 10 of ten keep their numbers and their colours,
         // from the records or, without records, from the order; and their unequal weights are read.
@@ -2413,7 +2455,7 @@ mod tests {
             w.finish().unwrap();
             let file = File::open(&path).unwrap();
             assert_eq!(member_numbers(&file, 3), vec![6, 7, 10], "{case}");
-            assert_eq!(member_stamp_identities(&file, "refl_members", 3).into_iter().map(|(l, _)| l).collect::<Vec<_>>(),
+            assert_eq!(member_stamp_identities(&file, "refl_members", 3, "").into_iter().map(|(l, _)| l).collect::<Vec<_>>(),
                        ["Member 6", "Member 7", "Member 10"].map(|l| Some(l.to_string())), "{case}");
             assert_eq!(unequal_weights(&file), records, "{case}");
         }
@@ -2469,8 +2511,20 @@ mod tests {
             let from_attributes = drawn((0..rows.len())
                 .map(|i| stamp_identity(families.as_ref().map(|f| f[i]), Some(labels[i])))
                 .collect());
-            assert_eq!(drawn(record_stamp_identities(&rows, &stamp_order_numbers(&rows, None))), from_attributes, "{name}");
+            // The valid time of the cases' own day (the "days" case has two of them).
+            let valid = if name == "days" { "2026-12-08_01:00:00" } else { "2026-12-14_20:00:00" };
+            assert_eq!(drawn(record_stamp_identities(&rows, &stamp_order_numbers(&rows, None), valid)), from_attributes, "{name}");
         }
+        // A map of the next day names the start's day. THE BREAKAGE THIS CLOSES (22 Dec 2026): a member started at 22 Dec 00Z
+        // read "Init 00Z | Valid Wed 23 Dec 01Z". Python writes the same (tests/test_ensemble_stamp_labels.py).
+        let next_day = |rows: Vec<serde_json::Value>| -> Vec<Option<String>> {
+            record_stamp_identities(&rows, &stamp_order_numbers(&rows, None), "2026-12-15_01:00:00")
+                .into_iter().map(|(_, family)| family).collect()
+        };
+        assert_eq!(next_day(vec![lagged("17"), lagged("00")]),
+                   vec![Some("Init 14 Dec 17Z".to_string()), Some("Init 14 Dec 00Z".to_string())]);
+        assert_eq!(next_day(vec![json!({"family": "hrrr", "cycle": "2026-12-14T17"}), json!({"family": "rrfs", "cycle": "2026-12-14T16"})]),
+                   vec![Some("HRRR 14 Dec 17Z".to_string()), Some("RRFS 14 Dec 16Z".to_string())]);
     }
     #[test] fn a_member_records_family_is_read_as_python_reads_it() {
         // _member_stamp_metadata: family, provenance family, parent_family, provenance parent_family, the first

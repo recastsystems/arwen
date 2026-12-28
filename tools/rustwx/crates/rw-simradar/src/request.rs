@@ -13,8 +13,9 @@ use std::path::PathBuf;
 /// door refuses that binary before the forecast starts, not at its first
 /// scan-timing history.
 /// `bands=v1` prevents an older catalog/operator being admitted for a
-/// C-band site and failing only after the forecast's first history.
-pub const ABI: &str = "rw_simradar --request REQUEST.json schema=simulated-radar.request/v1 manifest=simulated-radar.manifest/v1 volume_paths=v1 scene_shapes=v1 bands=v1";
+/// C-band site and failing only after the forecast's first history;
+/// `receiver=v1` does the same for a table that asks for `receiver`.
+pub const ABI: &str = "rw_simradar --request REQUEST.json schema=simulated-radar.request/v1 manifest=simulated-radar.manifest/v1 volume_paths=v1 scene_shapes=v1 bands=v1 receiver=v1";
 
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -35,6 +36,10 @@ pub struct Request {
     /// real history headers instead and refuses this key.
     #[serde(default)]
     pub scene_shapes: Vec<[usize; 3]>,
+    /// The command that holds the card for `receiver = "wsr88d"`: gpuwm's own
+    /// Python and module (`crate::receiver`).
+    #[serde(default)]
+    pub receiver_command: Vec<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -96,6 +101,16 @@ pub struct Config {
     pub band: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub wavelength_mm: Option<f64>,
+    /// `ideal`: the atmosphere sampled by the beam, nothing added. `wsr88d`:
+    /// what a WSR-88D's receiver makes of it, computed on the card
+    /// (`crate::receiver`). Left out of the serialized config when `ideal`, so
+    /// a request that does not name it keeps the identity it had.
+    #[serde(skip_serializing_if = "is_ideal")]
+    pub receiver: String,
+}
+
+fn is_ideal(name: &String) -> bool {
+    name == "ideal"
 }
 
 fn is_standard_color_tables(name: &String) -> bool {
@@ -121,6 +136,7 @@ impl Default for Config {
             color_tables: "standard".into(),
             band: None,
             wavelength_mm: None,
+            receiver: "ideal".into(),
         }
     }
 }
@@ -304,6 +320,37 @@ impl Config {
             _ => return Err("fields must be auto or a list of supported radar moments".into()),
         }
         self.color_set()?;
+        self.validate_receiver()
+    }
+
+    pub fn wsr88d(&self) -> bool {
+        self.receiver == "wsr88d"
+    }
+
+    /// `gpuwm.simulated_radar_config.receiver_refusal` says the same sentences.
+    fn validate_receiver(&self) -> Result<(), String> {
+        if !matches!(self.receiver.as_str(), "ideal" | "wsr88d") {
+            return Err("receiver must be ideal or wsr88d".into());
+        }
+        if !self.wsr88d() {
+            return Ok(());
+        }
+        let plain = Self::default();
+        if self.scan_strategy != "vcp212"
+            || self.gate_spacing_m != plain.gate_spacing_m
+            || self.azimuth_step_deg != plain.azimuth_step_deg
+        {
+            return Err("receiver wsr88d scans VCP 212 with that radar's own rays and gates (0.5 or 1 degree, 250 m); leave scan_strategy, gate_spacing_m and azimuth_step_deg out, or use receiver ideal".into());
+        }
+        if self.timing != "history" {
+            return Err("receiver wsr88d scans one saved history; use timing history, or receiver ideal for timing scan".into());
+        }
+        if resolve_band(self.band.as_deref(), self.wavelength_mm)?.is_some_and(|b| b != "S") {
+            return Err("receiver wsr88d is an S-band radar; C and X band use receiver ideal".into());
+        }
+        if matches!(&self.fields, Fields::List(v) if v.iter().any(|f| f == "kdp")) {
+            return Err("receiver wsr88d writes the moments that radar sends (reflectivity, velocity, spectrum_width, zdr, rhohv, phidp); kdp is derived from phidp by the display".into());
+        }
         Ok(())
     }
 
@@ -316,6 +363,11 @@ impl Config {
     /// Memory needed for polar working rows, retained moments, writer copies,
     /// and the PPI canvas. Checked arithmetic rejects impossible allocations.
     pub fn scan_memory_bytes(&self) -> Result<u64, String> {
+        if self.wsr88d() {
+            // Two bytes a value from the card, in the volume and in the
+            // writers' copy, and the writers' own output.
+            return Ok(crate::receiver::totals()?.values * 16 + 128 * 1024 * 1024);
+        }
         let rays = (360.0 / self.azimuth_step_deg).round() as u64;
         let gates = (self.range_km * 1000.0 / self.gate_spacing_m).ceil() as u64;
         let cuts = self.native().physical_scan_legs().len() as u64;
@@ -383,7 +435,8 @@ impl Config {
         c.ref_gate_texture = false;
         c.vel_gate_texture = false;
         c.ref_floor_dbz = -30.0;
-        c.dual_pol = self.wants_dual_pol();
+        // The card stage scatters from the hydrometeors itself.
+        c.dual_pol = self.wants_dual_pol() && !self.wsr88d();
         // Opt-in: automatic/default requests keep their existing moments.
         c.spectrum_width = matches!(&self.fields, Fields::List(v) if v.iter().any(|f| f == "spectrum_width"));
         c.emit_quality_fields = false;
@@ -462,6 +515,12 @@ impl Config {
 
     /// Additional live arrays for exact elevation-dependent scattering and
     /// the PSD inputs. Default S requests keep their previous admission.
+    /// Atmospheres one scene holds in host memory. `wsr88d` keeps the planes it
+    /// hands to the card beside the fields it read them from.
+    pub fn scene_factor(&self) -> u64 {
+        self.atmosphere_factor() * if self.wsr88d() { 2 } else { 1 }
+    }
+
     pub fn atmosphere_factor(&self) -> u64 {
         if self.band.as_deref().is_some_and(|b|b.eq_ignore_ascii_case("S")) || self.wavelength_mm==Some(107.068735) {return 1;}
         if self.band.is_some() || self.wavelength_mm.is_some() {return 6;}

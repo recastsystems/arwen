@@ -270,6 +270,16 @@ dependencies = [
 ]
 
 [[package]]
+name = "blosc-src"
+version = "0.3.8+rust"
+dependencies = [
+ "flate2",
+ "lz4_flex",
+ "rw-zstd",
+ "snap",
+]
+
+[[package]]
 name = "bowecho_simradar"
 version = "0.35.0"
 dependencies = [
@@ -353,12 +363,9 @@ dependencies = [
 
 [[package]]
 name = "bzip2-sys"
-version = "0.1.13+1.0.8"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "225bff33b2141874fe80d71e07d6eec4f85c5c216453dd96388240f96e1acc14"
+version = "0.1.13+rust"
 dependencies = [
- "cc",
- "pkg-config",
+ "libbz2-rs-sys",
 ]
 
 [[package]]
@@ -2003,6 +2010,12 @@ dependencies = [
 ]
 
 [[package]]
+name = "libbz2-rs-sys"
+version = "0.2.8"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "1d7ec35daa100c021d93d843dffb47767f7a042751403fccb254424fb4ba9252"
+
+[[package]]
 name = "libc"
 version = "0.2.189"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -2010,11 +2023,9 @@ checksum = "3eaf3ede3fee6db1a4c2ee091bf8a8b4dccdc6d17f656fb07896ee72867612f2"
 
 [[package]]
 name = "libdeflate-sys"
-version = "1.26.1"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "d7870e5fbd2766179a937c725fb11f4ca0ef025d982beb61bd3ce755425bd19c"
+version = "1.26.1+rust"
 dependencies = [
- "cc",
+ "flate2",
 ]
 
 [[package]]
@@ -2054,6 +2065,10 @@ dependencies = [
  "plain",
  "redox_syscall 0.9.4",
 ]
+
+[[package]]
+name = "libz-sys"
+version = "1.1.29+rust"
 
 [[package]]
 name = "linebender_resource_handle"
@@ -2343,6 +2358,8 @@ dependencies = [
  "ndarray 0.17.2",
  "netcdf-reader 0.3.0",
  "netcrust",
+ "ruzstd",
+ "sha2",
 ]
 
 [[package]]
@@ -3924,6 +3941,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "ruzstd"
+version = "0.8.3"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "a7c1c839d570d835527c9a5e4db7cb2198683a988cb9d7293fc8674e6bd58fc8"
+dependencies = [
+ "twox-hash",
+]
+
+[[package]]
 name = "rw-atms"
 version = "0.1.0"
 dependencies = [
@@ -3986,11 +4012,11 @@ dependencies = [
  "reqwest",
  "rustwx-core",
  "rustwx-models",
+ "ruzstd",
  "serde",
  "serde_json",
  "sha2",
  "wx-core 0.3.10",
- "zstd",
 ]
 
 [[package]]
@@ -4155,12 +4181,12 @@ dependencies = [
  "rayon",
  "rw-host-memory",
  "rw-isobaric",
+ "rw-zstd",
  "serde",
  "serde_json",
  "sha2",
  "static-fields",
  "wrf-core",
- "zstd",
 ]
 
 [[package]]
@@ -4168,7 +4194,6 @@ name = "rw-mpas"
 version = "0.1.0"
 dependencies = [
  "flate2",
- "libloading 0.9.0",
  "libm",
  "memmap2",
  "netcdf-reader 0.3.0",
@@ -4347,10 +4372,10 @@ dependencies = [
  "obs-score",
  "rustwx-core",
  "rustwx-io",
+ "rw-zstd",
  "serde",
  "serde_json",
  "sha2",
- "zstd",
 ]
 
 [[package]]
@@ -4418,11 +4443,11 @@ dependencies = [
  "memmap2",
  "rayon",
  "rustwx-core",
+ "rw-zstd",
  "serde",
  "serde_json",
  "sha2",
  "thiserror 2.0.19",
- "zstd",
 ]
 
 [[package]]
@@ -4494,6 +4519,14 @@ dependencies = [
  "rw-mpas",
  "serde_json",
  "sha2",
+]
+
+[[package]]
+name = "rw-zstd"
+version = "0.1.0"
+dependencies = [
+ "ruzstd",
+ "zstd 0.13.3",
 ]
 
 [[package]]
@@ -4788,6 +4821,12 @@ checksum = "dd538fb6910ac1099850255cf94a94df6551fbdd602454387d0adb2d1ca6dead"
 dependencies = [
  "serde",
 ]
+
+[[package]]
+name = "snap"
+version = "1.1.2"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "199905e6153d6405f9728fe44daace35f8f837bbf830bb6e85fbd5828709a886"
 
 [[package]]
 name = "socket2"
@@ -6384,6 +6423,13 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "e91ee311a569c327171651566e07972200e76fcfe2242a4fa446149a3881c08a"
 dependencies = [
  "zstd-safe",
+]
+
+[[package]]
+name = "zstd"
+version = "0.13.3+rust"
+dependencies = [
+ "rw-zstd",
 ]
 
 [[package]]

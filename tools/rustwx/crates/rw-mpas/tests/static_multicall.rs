@@ -43,7 +43,7 @@ fn copy_as(dir: &Path, name: &str) -> PathBuf {
 }
 
 fn run(program: &Path, args: &[&str]) -> Output {
-    Command::new(program).args(args).env_remove("RW_MPAS_NETCDF_LIBRARY").output().unwrap()
+    Command::new(program).args(args).output().unwrap()
 }
 
 fn text(output: &Output) -> String {
@@ -97,12 +97,12 @@ fn every_former_binary_name_and_subcommand_reaches_its_tool() {
 }
 
 #[test]
-fn the_comparator_answers_its_abi_without_the_netcdf_library() {
+fn the_comparator_answers_its_abi() {
     let dir = scratch("abi");
     let legacy = alias(&dir, "rw_mpas_verify");
     for output in [
-        Command::new(BIN).args(["verify", "--abi"]).env("RW_MPAS_NETCDF_LIBRARY", dir.join("absent.so")).output().unwrap(),
-        Command::new(&legacy).arg("--abi").env("RW_MPAS_NETCDF_LIBRARY", dir.join("absent.so")).output().unwrap(),
+        Command::new(BIN).args(["verify", "--abi"]).output().unwrap(),
+        Command::new(&legacy).arg("--abi").output().unwrap(),
     ] {
         assert!(output.status.success(), "{}", text(&output));
         assert_eq!(String::from_utf8(output.stdout).unwrap(), "gpuwm-rw-mpas-verify-v1\n");
@@ -111,28 +111,29 @@ fn the_comparator_answers_its_abi_without_the_netcdf_library() {
 }
 
 #[test]
-fn an_unloadable_netcdf_library_is_a_named_refusal() {
+fn a_cut_off_stream_is_a_named_refusal() {
     let dir = scratch("refusal");
-    let absent = dir.join("libnetcdf-absent.so");
     let stream = dir.join("stream.nc");
     std::fs::write(&stream, b"CDF\x01").unwrap();
-    let output = Command::new(BIN)
-        .args(["verify", "--describe", stream.to_str().unwrap()])
-        .env("RW_MPAS_NETCDF_LIBRARY", &absent)
-        .output()
-        .unwrap();
+    let output = Command::new(BIN).args(["verify", "--describe", stream.to_str().unwrap()]).output().unwrap();
     assert_eq!(output.status.code(), Some(2), "{}", text(&output));
     let message = text(&output);
-    assert!(message.contains("rw_mpas_verify: the netCDF C library is not loadable"), "{message}");
-    assert!(message.contains("RW_MPAS_NETCDF_LIBRARY"), "{message}");
-    assert!(message.contains("libnetcdf-absent.so"), "{message}");
+    assert!(message.contains("rw_mpas_verify: ") && message.contains("stream.nc"), "{message}");
     std::fs::remove_dir_all(dir).unwrap();
 }
 
-/// On a host that has the library, the loaded comparator reads a real
-/// classic stream. Skipped (and said so) where no libnetcdf is installed.
+/// The program carries no netCDF library and names none to load.
 #[test]
-fn the_loaded_comparator_describes_a_classic_stream_when_the_library_exists() {
+fn the_program_names_no_netcdf_library() {
+    let program = std::fs::read(BIN).unwrap();
+    for word in ["nc_open", "nc_strerror", "libnetcdf.so", "H5Dread"] {
+        assert!(!program.windows(word.len()).any(|w| w == word.as_bytes()), "{word}");
+    }
+}
+
+/// The comparator reads a real classic stream.
+#[test]
+fn the_comparator_describes_a_classic_stream() {
     use rw_store::netcdf_classic::{NcClassicWriter, NcData, NcDim, NcFormat, NcType, NcVarDef};
     let dir = scratch("describe");
     let stream = dir.join("history.nc");
@@ -148,12 +149,7 @@ fn the_loaded_comparator_describes_a_classic_stream_when_the_library_exists() {
     }
     file.finish().unwrap();
     let output = Command::new(BIN).args(["verify", "--describe", stream.to_str().unwrap()])
-        .env_remove("RW_MPAS_NETCDF_LIBRARY").output().unwrap();
-    if text(&output).contains("the netCDF C library is not loadable") {
-        eprintln!("SKIPPED: no loadable libnetcdf on this host");
-        std::fs::remove_dir_all(dir).unwrap();
-        return;
-    }
+        .output().unwrap();
     assert!(output.status.success(), "{}", text(&output));
     let value: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
     assert_eq!(value["records"], 2);

@@ -43,9 +43,73 @@ const MAP_POINT_COLOR: Color32 = Color32::from_rgb(0xFF, 0xDA, 0x00);
 
 /// Geometry + transforms (port of `backgroundHodo.initUI` with the
 /// SHARPpy-Reimagined zoom, widened ~12% per field feedback).
-/// Default hodograph window (kts across); SHARPpy-Reimagined uses 200,
-/// widened 25% per field feedback. Scroll-zoomable in `SoundingView`.
-pub(crate) const DEFAULT_ZOOM_KTS: f64 = 250.0;
+/// A window of zero (or less) knots across is sized to the winds: see
+/// [`window_kts`]. This is the default; a positive width is a fixed window
+/// (the `hodo_zoom` option, or a scroll in `SoundingView`).
+/// THE BREAKAGE THIS PREVENTS: a fixed 250-kt window drew an ordinary
+/// hodograph (winds to 40 or 50 kt) in the middle fifth of its panel.
+pub const FIT_TO_WINDS: f64 = 0.0;
+pub(crate) const DEFAULT_ZOOM_KTS: f64 = FIT_TO_WINDS;
+/// The window a profile with no wind gets (the old fixed width).
+const NO_WIND_WINDOW_KTS: f64 = 250.0;
+/// The narrowest and widest window, as for a scroll.
+pub const MIN_WINDOW_KTS: f64 = 80.0;
+pub const MAX_WINDOW_KTS: f64 = 500.0;
+/// The trace is drawn to this height (m AGL); a fitted window holds it.
+const TRACE_TOP_M: f64 = 12000.0;
+/// Heights (km AGL) marked on the trace with a dot and their number.
+pub const HEIGHT_MARKS_KM: [f64; 5] = [0.5, 1.0, 3.0, 6.0, 9.0];
+
+/// The window (kts across) the hodograph of `prof` is drawn in, in a panel of
+/// `rect`: `zoom_kts` when it is positive (clamped to 80-500), else the
+/// narrowest window, in steps of 20 kt with a 10-kt ring to spare, that holds
+/// the trace from the ground to 12 km AGL, both storm motions, the Corfidi
+/// vectors and the LCL-EL mean wind with the origin at its centre, in both
+/// directions of the panel.
+pub fn window_kts(rect: Rect, prof: &Profile, dv: &DerivedParams, zoom_kts: f64) -> f64 {
+    if zoom_kts > 0.0 {
+        return zoom_kts.clamp(MIN_WINDOW_KTS, MAX_WINDOW_KTS);
+    }
+    let (mut half_u, mut half_v, mut any) = (0.0f64, 0.0f64, false);
+    let mut hold = |u: f64, v: f64| {
+        if qc(u) && qc(v) && u.is_finite() && v.is_finite() {
+            half_u = half_u.max(u.abs());
+            half_v = half_v.max(v.abs());
+            any = true;
+        }
+    };
+    let inner = &prof.inner;
+    let n = inner.u.len().min(inner.v.len()).min(inner.hght.len());
+    let mut winds = 0;
+    for i in 0..n {
+        if inner.u[i].is_finite() && inner.v[i].is_finite() && inner.hght[i].is_finite()
+            && inner.to_agl(inner.hght[i]) <= TRACE_TOP_M
+        {
+            hold(inner.u[i], inner.v[i]);
+            winds += 1;
+        }
+    }
+    if winds < 2 {
+        return NO_WIND_WINDOW_KTS;
+    }
+    let (rstu, rstv, lstu, lstv) = prof.srwind;
+    hold(rstu, rstv);
+    hold(lstu, lstv);
+    hold(dv.corfidi_up.0, dv.corfidi_up.1);
+    hold(dv.corfidi_dn.0, dv.corfidi_dn.1);
+    let (mw_dir, mw_spd) = dv.mean_lcl_el;
+    if qc(mw_dir) && qc(mw_spd) {
+        let (mu, mv) = vec2comp(mw_dir, mw_spd);
+        hold(mu, mv);
+    }
+    if !any {
+        return NO_WIND_WINDOW_KTS;
+    }
+    let (w, h) = (rect.width().max(1.0) as f64, rect.height().max(1.0) as f64);
+    // Across is the panel's width; the panel's height holds across * h / w.
+    let across = (2.0 * (half_u + 10.0)).max(2.0 * (half_v + 10.0) * w / h);
+    ((across / 20.0).ceil() * 20.0).clamp(MIN_WINDOW_KTS, MAX_WINDOW_KTS)
+}
 
 struct Geom {
     rect: Rect,
@@ -61,7 +125,7 @@ impl Geom {
     fn with_zoom(rect: Rect, zoom_kts: f64) -> Geom {
         let wid = rect.width() as f64;
         let hgt = rect.height() as f64;
-        let hodomag = zoom_kts.clamp(80.0, 500.0);
+        let hodomag = zoom_kts.clamp(MIN_WINDOW_KTS, MAX_WINDOW_KTS);
         Geom {
             rect,
             wid,
@@ -125,12 +189,163 @@ mod typography_tests {
     }
 }
 
+#[cfg(test)]
+mod window_and_height_tests {
+    use super::*;
+    use crate::{SoundingData, SoundingLayout};
+
+    /// A plains warm-season column, ground at 400 m: westerly shear to 45 kt
+    /// at 9 km, the speeds of an ordinary severe-weather hodograph.
+    fn ordinary_column() -> Profile {
+        let pres: Vec<f64> = (0..=40).map(|i| 970.0 - 21.0 * i as f64).collect();
+        let (z0, t0) = (400.0_f64, 30.0_f64);
+        let mut hght = vec![z0];
+        let mut tmpc = vec![t0];
+        for i in 1..pres.len() {
+            let dz = 287.04 * (tmpc[i - 1] + 273.15) / 9.80665 * (pres[i - 1] / pres[i]).ln();
+            let z = hght[i - 1] + dz;
+            hght.push(z);
+            tmpc.push(t0 - 6.8 * (z.min(13_000.0) - z0) / 1000.0);
+        }
+        let agl: Vec<f64> = hght.iter().map(|z| z - z0).collect();
+        let n = pres.len();
+        let data = SoundingData {
+            dwpc: tmpc.iter().map(|t| t - 8.0).collect(),
+            // veering from 160 degrees at the ground to 260 at 6 km, 10 kt to 45 kt by 9 km
+            wdir: agl.iter().map(|a| 160.0 + 100.0 * (a / 6000.0).min(1.0)).collect(),
+            wspd: agl.iter().map(|a| 10.0 + 35.0 * (a / 9000.0).min(1.0)).collect(),
+            omeg: None,
+            pres,
+            hght,
+            tmpc,
+            latitude: Some(35.2),
+            longitude: Some(-97.4),
+            missing: None,
+        };
+        assert_eq!(data.wdir.len(), n);
+        Profile::new(data).expect("column analyses")
+    }
+
+    fn square() -> Rect {
+        Rect::from_min_size(Pos2::new(0.0, 0.0), Vec2::new(440.0, 440.0))
+    }
+
+    #[test]
+    fn the_default_window_is_sized_to_the_winds() {
+        let prof = ordinary_column();
+        let dv = DerivedParams::compute(&prof);
+        let default = SoundingLayout::default().hodo_zoom_kts;
+        let across = window_kts(square(), &prof, &dv, default);
+        // Every point of the trace below 12 km and every marker is inside the window...
+        let inner = &prof.inner;
+        let mut most: f64 = 0.0;
+        for i in 0..inner.u.len() {
+            if inner.u[i].is_finite() && inner.to_agl(inner.hght[i]) <= 12000.0 {
+                most = most.max(inner.u[i].abs()).max(inner.v[i].abs());
+            }
+        }
+        let (ru, rv, lu, lv) = prof.srwind;
+        for c in [ru, rv, lu, lv] {
+            if qc(c) {
+                most = most.max(c.abs());
+            }
+        }
+        assert!(most > 30.0 && most < 60.0, "the column's winds: {most}");
+        assert!(across / 2.0 >= most + 10.0, "{across} kt across does not hold {most} kt");
+        // ...and the window is no wider than the winds need, not the old fixed 250 kt.
+        assert!(across / 2.0 <= most + 30.0, "{across} kt across for winds of {most} kt");
+        assert!(across < 250.0);
+    }
+
+    #[test]
+    fn a_wide_panel_is_widened_so_its_height_holds_the_winds() {
+        let prof = ordinary_column();
+        let dv = DerivedParams::compute(&prof);
+        let wide = Rect::from_min_size(Pos2::new(0.0, 0.0), Vec2::new(600.0, 300.0));
+        let across = window_kts(wide, &prof, &dv, FIT_TO_WINDS);
+        let high = across * 300.0 / 600.0;
+        let mut most_v: f64 = 0.0;
+        for i in 0..prof.inner.v.len() {
+            if prof.inner.v[i].is_finite() && prof.inner.to_agl(prof.inner.hght[i]) <= 12000.0 {
+                most_v = most_v.max(prof.inner.v[i].abs());
+            }
+        }
+        assert!(high / 2.0 >= most_v + 10.0, "the panel's height holds {high} kt, the winds {most_v}");
+    }
+
+    #[test]
+    fn a_chosen_window_is_kept_and_no_wind_gets_the_old_one() {
+        let prof = ordinary_column();
+        let dv = DerivedParams::compute(&prof);
+        assert_eq!(window_kts(square(), &prof, &dv, 137.5), 137.5);
+        assert_eq!(window_kts(square(), &prof, &dv, 9000.0), MAX_WINDOW_KTS);
+        let mut calm = prof.clone();
+        for u in calm.inner.u.iter_mut() {
+            *u = f64::NAN;
+        }
+        assert_eq!(window_kts(square(), &calm, &dv, FIT_TO_WINDS), 250.0);
+    }
+
+    #[test]
+    fn the_trace_is_marked_at_half_one_three_six_and_nine_km() {
+        let prof = ordinary_column();
+        let dv = DerivedParams::compute(&prof);
+        let g = Geom::with_zoom(square(), window_kts(square(), &prof, &dv, FIT_TO_WINDS));
+        let marks = height_marks(&g, &prof);
+        let kms: Vec<f64> = marks.iter().map(|m| m.0).collect();
+        assert_eq!(kms, vec![0.5, 1.0, 3.0, 6.0, 9.0]);
+        // Each mark is where the wind of that height is drawn.
+        for (km, x, y) in marks {
+            let pres = prof.inner.pres_at_height(prof.inner.to_msl(km * 1000.0));
+            let (u, v) = prof.inner.interp_wind(pres);
+            let (ex, ey) = g.uv_to_pix(u, v);
+            assert!((x - ex).abs() < 2.0 && (y - ey).abs() < 2.0, "{km} km at ({x}, {y}), wind at ({ex}, {ey})");
+        }
+    }
+
+    #[test]
+    fn the_marks_and_their_numbers_are_painted() {
+        let prof = ordinary_column();
+        let dv = DerivedParams::compute(&prof);
+        let ctx = egui::Context::default();
+        let mut shapes = Vec::new();
+        crate::install_fonts(&ctx);
+        let output = ctx.run_ui(egui::RawInput::default(), |ui| {
+            draw(ui.painter(), square(), &prof, &dv, &SkewTStyle::default());
+        });
+        for clipped in output.shapes {
+            shapes.push(clipped.shape);
+        }
+        let mut texts = Vec::new();
+        let mut dots = 0;
+        let walk = |s: &Shape, texts: &mut Vec<String>, dots: &mut usize| match s {
+            Shape::Text(t) => texts.push(t.galley.text().to_owned()),
+            Shape::Circle(c) if c.radius == 3.0 && c.fill != Color32::TRANSPARENT => *dots += 1,
+            _ => {}
+        };
+        for s in &shapes {
+            if let Shape::Vec(v) = s {
+                for inner in v {
+                    walk(inner, &mut texts, &mut dots);
+                }
+            } else {
+                walk(s, &mut texts, &mut dots);
+            }
+        }
+        assert_eq!(dots, 5, "one dot for each of 0.5, 1, 3, 6 and 9 km");
+        for want in ["0.5", "1", "3", "6", "9"] {
+            assert!(texts.iter().any(|t| t == want), "no {want} km label among {texts:?}");
+        }
+    }
+}
+
 /// Draw this panel into `rect`.
 pub fn draw(painter: &Painter, rect: Rect, prof: &Profile, dv: &DerivedParams, style: &SkewTStyle) {
     draw_zoomed(painter, rect, prof, dv, style, DEFAULT_ZOOM_KTS)
 }
 
-/// `draw` with an explicit hodograph window width in knots.
+/// `draw` with an explicit hodograph window width in knots (zero or less:
+/// sized to the winds, [`window_kts`]).
 pub(crate) fn draw_zoomed(
     painter: &Painter,
     rect: Rect,
@@ -143,7 +358,7 @@ pub(crate) fn draw_zoomed(
         return;
     }
     let p = painter.with_clip_rect(rect);
-    let g = Geom::with_zoom(rect, zoom_kts);
+    let g = Geom::with_zoom(rect, window_kts(rect, prof, dv, zoom_kts));
     let fonts = Fonts::new(g.hgt, style);
 
     p.rect_filled(rect, 0.0, style.bg_color);
@@ -359,10 +574,91 @@ fn draw_data(
         return;
     }
     reserve_markers(g, prof, dv, book);
+    let marks = height_marks(g, prof);
+    for (_, x, y) in &marks {
+        let c = g.pt(*x, *y);
+        book.take(Rect::from_center_size(c, Vec2::splat(8.0)));
+        p.circle(c, 3.0, style.fg_color, Stroke::new(1.0, style.bg_color));
+    }
     draw_smv(p, g, fonts, prof, style, book);
     draw_corfidi(p, g, fonts, dv, book);
     draw_lcl_to_el_mw(p, g, fonts, dv, book);
     draw_critical_angle(p, g, fonts, prof, dv, style, book);
+    draw_height_labels(p, g, fonts, style, book, &marks);
+}
+
+/// The trace's points that are drawn: (height m AGL, x, y) of every level
+/// with a finite wind and height, from the ground up.
+fn trace_points(g: &Geom, prof: &Profile) -> (Vec<f64>, Vec<f64>, Vec<f64>) {
+    let inner = &prof.inner;
+    let n = inner.u.len().min(inner.v.len()).min(inner.hght.len());
+    let (mut z, mut xs, mut ys) = (Vec::new(), Vec::new(), Vec::new());
+    for i in 0..n {
+        if inner.u[i].is_finite() && inner.v[i].is_finite() && inner.hght[i].is_finite() {
+            let (x, y) = g.uv_to_pix(inner.u[i], inner.v[i]);
+            z.push(inner.to_agl(inner.hght[i]));
+            xs.push(x);
+            ys.push(y);
+        }
+    }
+    (z, xs, ys)
+}
+
+/// Where the trace passes 0.5, 1, 3, 6 and 9 km AGL: (km, x, y) of each mark
+/// the profile reaches, interpolated along the trace as the trace is drawn.
+/// THE BREAKAGE THIS PREVENTS: the trace changed colour at 0.5, 3, 6 and
+/// 9 km but named no height, so 1 km (where low-level shear is read) and
+/// the other bands could not be told on a printed sounding.
+fn height_marks(g: &Geom, prof: &Profile) -> Vec<(f64, f64, f64)> {
+    let (z, xs, ys) = trace_points(g, prof);
+    if z.len() < 2 {
+        return Vec::new();
+    }
+    let zmin = z.iter().cloned().fold(f64::INFINITY, f64::min);
+    let zmax = z.iter().cloned().fold(f64::NEG_INFINITY, f64::max);
+    HEIGHT_MARKS_KM
+        .iter()
+        .map(|km| km * 1000.0)
+        .filter(|m| *m >= zmin && *m <= zmax)
+        .map(|m| (m / 1000.0, interp_z(&z, &xs, m), interp_z(&z, &ys, m)))
+        .collect()
+}
+
+/// The numbers of the height marks (km AGL), beside their dots.
+fn draw_height_labels(
+    p: &Painter,
+    g: &Geom,
+    fonts: &Fonts,
+    style: &SkewTStyle,
+    book: &mut LabelBook,
+    marks: &[(f64, f64, f64)],
+) {
+    for (km, x, y) in marks {
+        let text = if km.fract() == 0.0 { format!("{km:.0}") } else { format!("{km:.1}") };
+        let size = measure(p, &text, &fonts.label);
+        let (w, h) = (size.x, size.y);
+        let slides = [
+            Vec2::new(-(w + 10.0), 0.0),
+            Vec2::new(0.0, h + 6.0),
+            Vec2::new(-(w + 10.0), h + 6.0),
+            Vec2::new(0.0, -(h / 2.0 + 3.0)),
+            Vec2::new(-(w + 10.0), -(h / 2.0 + 3.0)),
+        ];
+        book.put(
+            p,
+            g.rect.shrink(2.0),
+            Label {
+                pos: g.pt(x + 5.0, y - 3.0),
+                anchor: Align2::LEFT_BOTTOM,
+                text: &text,
+                font: &fonts.label,
+                color: style.fg_color,
+                slides: &slides,
+                must: true,
+                backing: Some((style.bg_color, Vec2::splat(1.0))),
+            },
+        );
+    }
 }
 
 /// Linear interpolation of `f` at `zt` over ascending `z`
@@ -386,19 +682,7 @@ fn interp_z(z: &[f64], f: &[f64], zt: f64) -> f64 {
 /// The height-colored trace (SHARPpy-Reimagined `draw_hodo` override: band
 /// edges at 0/0.5/3/6/9/12 km AGL). Returns false when there is no wind data.
 fn draw_hodo_trace(p: &Painter, g: &Geom, prof: &Profile) -> bool {
-    let inner = &prof.inner;
-    let n = inner.u.len().min(inner.v.len()).min(inner.hght.len());
-    let mut z: Vec<f64> = Vec::new();
-    let mut xs: Vec<f64> = Vec::new();
-    let mut ys: Vec<f64> = Vec::new();
-    for i in 0..n {
-        if inner.u[i].is_finite() && inner.v[i].is_finite() && inner.hght[i].is_finite() {
-            let (x, y) = g.uv_to_pix(inner.u[i], inner.v[i]);
-            z.push(inner.to_agl(inner.hght[i]));
-            xs.push(x);
-            ys.push(y);
-        }
-    }
+    let (z, xs, ys) = trace_points(g, prof);
     if z.len() < 2 {
         return false;
     }
@@ -715,11 +999,12 @@ pub(crate) fn cursor_marker(
     painter: &Painter,
     rect: Rect,
     prof: &Profile,
+    dv: &DerivedParams,
     style: &SkewTStyle,
     h_agl: f64,
     zoom_kts: f64,
 ) {
-    let g = Geom::with_zoom(rect, zoom_kts);
+    let g = Geom::with_zoom(rect, window_kts(rect, prof, dv, zoom_kts));
     let inner = &prof.inner;
     let pres = inner.pres_at_height(inner.to_msl(h_agl));
     if !pres.is_finite() {

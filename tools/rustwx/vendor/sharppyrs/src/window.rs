@@ -173,7 +173,8 @@ pub struct SoundingLayout {
     /// full-height columns. This keeps SHIP and the scalar severe indices
     /// independently movable without changing the familiar board silhouette.
     pub bottom: [PanelKind; 6],
-    /// Hodograph window width (kts across).
+    /// Hodograph window width (kts across); zero, the default, sizes the
+    /// window to the winds of the profile drawn (`panels::hodo::window_kts`).
     pub hodo_zoom_kts: f64,
     /// Height occupied by the upper (skew-T + right diagnostic grid) row,
     /// expressed as a fraction of the complete sounding board.
@@ -340,6 +341,26 @@ fn normalize_track_fractions<const N: usize>(fractions: &mut [f32; N]) {
     }
 }
 
+/// The zoom section of a layout's tokens: `auto` for a window sized to the winds.
+fn zoom_token(zoom_kts: f64) -> String {
+    if zoom_kts > 0.0 { zoom_kts.to_string() } else { "auto".to_owned() }
+}
+
+/// The zoom section read back: `auto`, zero or less, and 250 (the fixed width
+/// every layout was saved with before the window was sized to the winds) are a
+/// window sized to the winds; any other width is kept, clamped to 80-500 kt.
+fn parse_zoom(section: &str) -> Option<f64> {
+    let section = section.trim();
+    if section.eq_ignore_ascii_case("auto") {
+        return Some(panels::hodo::FIT_TO_WINDS);
+    }
+    let zoom: f64 = section.parse().ok()?;
+    if !zoom.is_finite() {
+        return None;
+    }
+    Some(if zoom <= 0.0 || zoom == 250.0 { panels::hodo::FIT_TO_WINDS } else { zoom.clamp(80.0, 500.0) })
+}
+
 impl SoundingLayout {
     /// Serialize to a compact, dependency-free token string a host can stash
     /// in its own settings (JSON, ini, ...). Format — five `|`-separated
@@ -350,9 +371,9 @@ impl SoundingLayout {
     /// ```
     ///
     /// e.g. the default layout is
-    /// `"speed,advection|hodograph|slinky,thetae,srwinds,locationmap|convectiveindices,kinematics,ship,severeindices,streamwiseness,hidden|250"`.
+    /// `"speed,advection|hodograph|slinky,thetae,srwinds,locationmap|convectiveindices,kinematics,ship,severeindices,streamwiseness,hidden|auto"`.
     /// Panel tokens come from [`PanelKind::token`]; the zoom is a plain
-    /// decimal in knots. A non-default geometry appends a sixth, versioned
+    /// decimal in knots, or `auto` for a window sized to the winds. A non-default geometry appends a sixth, versioned
     /// section: `g2:` followed by the three major split fractions, the three
     /// right-column fractions, four inset fractions, five bottom-band column
     /// fractions, and the split-column height fraction (groups are separated
@@ -381,7 +402,7 @@ impl SoundingLayout {
             layout.main.token(),
             csv(&layout.insets),
             csv(&layout.bottom),
-            layout.hodo_zoom_kts,
+            zoom_token(layout.hodo_zoom_kts),
         );
         if !layout.has_default_geometry() {
             tokens.push('|');
@@ -405,7 +426,8 @@ impl SoundingLayout {
 
     /// Parse a [`SoundingLayout::to_tokens`] string. Whitespace around
     /// tokens is tolerated; the zoom is clamped to the interactive range
-    /// (80–500 kts). Returns `None` for wrong section/panel counts,
+    /// (80–500 kts), and `auto` (or 250, the fixed width every layout saved
+    /// before the window was sized to the winds) is a window sized to the winds. Returns `None` for wrong section/panel counts,
     /// unknown panel tokens, malformed geometry, or non-finite numbers. Old
     /// three-cell bottom sections are migrated: a leading historical combined
     /// index board expands into the new convective, kinematic, SHIP, and
@@ -443,7 +465,7 @@ impl SoundingLayout {
             let (bottom, _) = migrate_legacy_bottom(legacy, LEGACY_DEFAULT_BOTTOM_COLUMN_FRACTIONS);
             (bottom, Some(legacy))
         };
-        let zoom: f64 = sections.next()?.trim().parse().ok()?;
+        let zoom = parse_zoom(sections.next()?)?;
         let geometry = sections.next();
         if sections.next().is_some() || !zoom.is_finite() {
             return None;
@@ -453,7 +475,7 @@ impl SoundingLayout {
             main,
             insets,
             bottom,
-            hodo_zoom_kts: zoom.clamp(80.0, 500.0),
+            hodo_zoom_kts: zoom,
             ..SoundingLayout::default()
         };
         if let Some(legacy) = legacy_bottom {
@@ -980,7 +1002,9 @@ impl Widget for SoundingView<'_> {
             let scroll = ui.ctx().input(|i| i.smooth_scroll_delta.y);
             if scroll.abs() > 0.0 {
                 let factor = (-scroll as f64 / 400.0).exp();
-                layout.hodo_zoom_kts = (layout.hodo_zoom_kts * factor).clamp(80.0, 500.0);
+                // A window sized to the winds is zoomed from the width it has.
+                let from = panels::hodo::window_kts(main_rect, self.prof, self.derived, layout.hodo_zoom_kts);
+                layout.hodo_zoom_kts = (from * factor).clamp(80.0, 500.0);
             }
         }
 
@@ -1055,7 +1079,7 @@ impl Widget for SoundingView<'_> {
         {
             let h_agl = self.prof.inner.to_agl(self.prof.inner.interp_hght(pres));
             if h_agl.is_finite() {
-                panels::hodo::cursor_marker(&painter, hodo_rect, self.prof, st, h_agl, zoom);
+                panels::hodo::cursor_marker(&painter, hodo_rect, self.prof, dv, st, h_agl, zoom);
             }
         }
 
@@ -1306,9 +1330,13 @@ mod tests {
         assert_eq!(
             tokens,
             "speed,advection|hodograph|slinky,thetae,srwinds,locationmap|\
-             convectiveindices,kinematics,ship,severeindices,streamwiseness,hidden|250"
+             convectiveindices,kinematics,ship,severeindices,streamwiseness,hidden|auto"
         );
         assert_eq!(SoundingLayout::from_tokens(&tokens), Some(layout));
+        // A layout saved with the old fixed 250-kt window reads as one sized to the winds.
+        let saved = "speed,advection|hodograph|slinky,thetae,srwinds,locationmap|\
+             convectiveindices,kinematics,ship,severeindices,streamwiseness,hidden|250";
+        assert_eq!(SoundingLayout::from_tokens(saved), Some(SoundingLayout::default()));
     }
 
     #[test]

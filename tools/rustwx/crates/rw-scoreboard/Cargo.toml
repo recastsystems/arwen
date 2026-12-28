@@ -22,7 +22,7 @@ rustwx-io = { path = "../rustwx-io" }
 serde.workspace = true
 serde_json = { workspace = true, features = ["float_roundtrip"] }
 sha2 = "0.10"
-zstd = "0.13"
+rw-zstd = { path = "../rw-zstd" }
 grib-core = { path = "../../../grib1_bridge/vendor/grib-core" }
 
 [dev-dependencies]

@@ -33,7 +33,9 @@ name = "netcdf_writer"
 crate-type = ["cdylib", "rlib"]
 
 [features]
-default = []
+default = ["zstd"]
+# Reading zstd chunks.  The workspaces outside tools/rustwx, which only write, take the crate without it.
+zstd = ["dep:ruzstd"]
 # The wrfout rewrite harness (src/bin/nc_rewrite.rs).  Read side only.
 #
 # netcrust supplies the STRUCTURE (its NetCDF-4 metadata reconstruction is
@@ -48,6 +50,10 @@ rewrite = ["dep:netcrust", "dep:netcdf-reader", "dep:ndarray"]
 # Lossless deflate for NetCDF-4 history frames (src/netcdf4_stream.rs), the
 # default"). zlib-rs is the pure-Rust zlib the workspace already locks.
 flate2 = { version = "1", default-features = false, features = ["zlib-rs"] }
+# The digest of a restart file, taken while it is written (src/npz.rs); pure Rust, already locked by the workspace.
+sha2 = "0.10"
+# Reads the zstd chunks of files other models write (src/read/slab.rs): pure Rust, MIT.
+ruzstd = { version = "0.8", default-features = false, features = ["std", "hash"], optional = true }
 netcrust = { path = "../../vendor/netcrust", optional = true }
 netcdf-reader = { version = "0.3", optional = true }
 ndarray = { version = "0.17", optional = true }

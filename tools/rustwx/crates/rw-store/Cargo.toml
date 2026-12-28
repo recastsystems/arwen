@@ -15,7 +15,7 @@ serde.workspace = true
 serde_json.workspace = true
 sha2 = "0.10"
 thiserror.workspace = true
-zstd = "0.13"
+rw-zstd = { path = "../rw-zstd" }
 rustwx-core = { path = "../rustwx-core" }
 
 [target.'cfg(target_os = "linux")'.dependencies]

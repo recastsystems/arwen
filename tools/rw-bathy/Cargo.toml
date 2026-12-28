@@ -15,7 +15,7 @@ path = "src/main.rs"
 
 [dependencies]
 netcrust = { path = "../rustwx/vendor/netcrust" }
-netcdf-writer = { path = "../rustwx/crates/netcdf-writer" }
+netcdf-writer = { path = "../rustwx/crates/netcdf-writer", default-features = false }
 rayon = "1"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"

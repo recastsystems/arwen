@@ -59,7 +59,7 @@ data:
         path.write_text(text)
         argv = ["ncgen", "-4", "-o", str(root / (name + ".nc")), str(path)]
         start = time.perf_counter()
-        subprocess.run(argv, check=True, capture_output=True)
+        subprocess.run(argv, check=True, stdout=subprocess.PIPE)
         generated.append(dict(argv=argv, seconds=time.perf_counter() - start))
     results = []
     for name, row, accepted in (("reference", "decoded-canonical-grid", True),

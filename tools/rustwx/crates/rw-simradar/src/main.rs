@@ -5,7 +5,9 @@ mod input_contract;
 mod loops;
 mod manifest;
 mod ppi;
+mod receiver;
 mod request;
+mod serve;
 mod resources;
 
 use bowecho_simradar::radar_core::{MomentType, RadarVolume};
@@ -114,7 +116,7 @@ fn field_name(moment: &MomentType) -> &str {
     }
 }
 
-fn select_fields(volume: &mut RadarVolume, fields: &Fields) -> Result<(), String> {
+fn select_fields(volume: &mut RadarVolume, fields: &Fields, wsr88d: bool) -> Result<(), String> {
     if let Fields::List(wanted) = fields {
         for name in wanted {
             if !volume
@@ -131,7 +133,8 @@ fn select_fields(volume: &mut RadarVolume, fields: &Fields) -> Result<(), String
             cut.moments
                 .retain(|moment, _| wanted.iter().any(|f| f == field_name(moment)));
         }
-    } else {
+    } else if !wsr88d {
+        // A WSR-88D's volume keeps every moment that radar sends.
         for cut in &mut volume.cuts {
             cut.moments.retain(|moment, _| {
                 matches!(
@@ -266,10 +269,13 @@ fn process(request: Request) -> Result<PathBuf, String> {
     #[cfg(not(target_os = "linux"))]
     let executable = std::env::current_exe().map_err(|e| e.to_string())?;
     let binary_hash = manifest::file_hash(&executable)?.0;
-    let implementation = serde_json::json!({"bowecho_source_commit":provenance["source_commit"],
+    let mut implementation = serde_json::json!({"bowecho_source_commit":provenance["source_commit"],
         "bowecho_extraction_commit":extraction,"writer_source_commit":"c206a2495c36341caa2a62ff7be3025320dbb028",
         "contract":request::ABI,"native_source_sha256":env!("SIMRADAR_IMPLEMENTATION_SHA256"),
         "native_binary_sha256":binary_hash});
+    if request.config.wsr88d() {
+        implementation["receiver"] = serde_json::json!(receiver::REVISION);
+    }
     if !request.config.enabled {
         manifest.save(&request.outdir)?;
         return Ok(manifest::Manifest::path(&request.outdir));
@@ -278,6 +284,11 @@ fn process(request: Request) -> Result<PathBuf, String> {
         manifest::digest(&serde_json::to_vec(&request.config).map_err(|e| e.to_string())?);
     let base = request.config.native();
     base.validate_science_contract()?;
+    let card = request
+        .config
+        .wsr88d()
+        .then(|| receiver::Card::new(&request.receiver_command, &request.outdir))
+        .transpose()?;
     let mut processed = 0usize;
     let groups = inventory.inventory.groups;
     // Plan every volume before reading any atmosphere, so the next volume's
@@ -359,7 +370,7 @@ fn process(request: Request) -> Result<PathBuf, String> {
         let scene = &groups[*group_index].scenes[*index];
         {
             let started = Instant::now();
-            let scene_bytes = scene_atmosphere_bytes(&scene.path)?.checked_mul(request.config.atmosphere_factor()).ok_or("radar band memory estimate overflow")?;
+            let scene_bytes = scene_atmosphere_bytes(&scene.path)?.checked_mul(request.config.scene_factor()).ok_or("radar band memory estimate overflow")?;
             let resident_scenes = if plan.outcome == TemporalSamplingOutcome::LinearAdjacent {2} else {1};
             let resident_bytes = scene_bytes.checked_mul(resident_scenes).ok_or("radar memory estimate overflow")?;
             request.config.check_memory(resident_bytes)?;
@@ -438,6 +449,20 @@ fn process(request: Request) -> Result<PathBuf, String> {
             } else {
                 None
             };
+            if let Some(site) = sites.iter().find(|s| card.is_some() && s.band != "S") {
+                return Err(format!("receiver wsr88d is an S-band radar and {} is {}-band; use receiver ideal for it", site.id, site.band));
+            }
+            let atmosphere = card
+                .as_ref()
+                .map(|card| {
+                    receiver::Scene::read(
+                        &locator.path,
+                        locator.time_index,
+                        &fields,
+                        card.scene_directory(),
+                    )
+                })
+                .transpose()?;
             let read_seconds = started.elapsed().as_secs_f64();
             let pending: Vec<_> = sites
                 .into_iter()
@@ -513,7 +538,9 @@ fn process(request: Request) -> Result<PathBuf, String> {
                     } else {
                         (&fields, neighbor.as_ref())
                     };
-                    let mut volume = if let Some(site_neighbor) = site_neighbor {
+                    let mut volume = if let (Some(card), Some(atmosphere)) = (&card, &atmosphere) {
+                        receiver::scan(card, atmosphere, site_fields, plan.anchor_time, &config, site.beamwidth_deg)?
+                    } else if let Some(site_neighbor) = site_neighbor {
                         build_synthetic_volume_reporting_temporal(
                             site_fields,
                             site_neighbor,
@@ -525,7 +552,7 @@ fn process(request: Request) -> Result<PathBuf, String> {
                     } else {
                         try_build_synthetic_volume(site_fields, plan.anchor_time, &config)?
                     };
-                    select_fields(&mut volume, &request.config.fields)?;
+                    select_fields(&mut volume, &request.config.fields, card.is_some())?;
                     // Producer labels are consumer metadata; the forward operator remains unchanged.
                     volume.site.name = Some("WOOF simulated radar".into());
                     let mut fm301 = adapter::to_fm301(&volume)?;
@@ -567,7 +594,7 @@ fn process(request: Request) -> Result<PathBuf, String> {
                                 .collect::<Result<Vec<_>, String>>()
                         },
                         || {
-                            ppi::render(
+                            ppi::render_labeled(
                                 &request.outdir,
                                 &domain,
                                 &generation,
@@ -575,6 +602,10 @@ fn process(request: Request) -> Result<PathBuf, String> {
                                 PPI_TILTS,
                                 PPI_WIDTH,
                                 PPI_HEIGHT,
+                                "WOOF simulated",
+                                // The files reach as far as that radar does
+                                // (460 km); the pictures as far as range_km.
+                                card.is_some().then_some(request.config.range_km * 1000.0),
                             )
                         },
                     );
@@ -634,7 +665,11 @@ fn process(request: Request) -> Result<PathBuf, String> {
                         tilts_deg: volume.cuts.iter().map(|c| c.elevation_deg).collect(),
                         fields: fields_present,
                         config_sha256: config_hash.clone(),
-                        reflectivity_source: site_fields.ref_source.into(),
+                        reflectivity_source: if atmosphere.as_ref().is_some_and(|a| !a.own_reflectivity) {
+                            "hydrometeors".into()
+                        } else {
+                            site_fields.ref_source.into()
+                        },
                         dual_pol_status: site_fields.dual_pol_status.clone(),
                         writer_reports,
                         files,
@@ -655,6 +690,9 @@ fn process(request: Request) -> Result<PathBuf, String> {
                     Ok(())
                 },
             )?;
+            if let Some(atmosphere) = atmosphere {
+                atmosphere.discard();
+            }
         }
     }
     let _ = processed;
@@ -695,6 +733,8 @@ fn run() -> Result<(), String> {
             "ppi_fields":ppi::PPI_FIELDS,
             "color_tables":rustwx_render::RadarColorSet::NAMES,
             "bands":["S","C","X"],
+            "receivers":["ideal","wsr88d"],
+            "receiver_revision":receiver::REVISION,
             "band_wavelengths_mm":{"S":107.068735,"C":53.5,"X":33.3},
             "attenuation_bands":["C","X"],
             "finite_particle_microphysics":[8,9,18,50,51],
@@ -727,10 +767,14 @@ fn run() -> Result<(), String> {
         println!("{}", rw_awips::export::list());
         return Ok(());
     }
+    if args.len() == 4 && args[0] == "--serve" && args[2] == "--listen" {
+        return serve::run(Path::new(&args[1]), &args[3].to_string_lossy());
+    }
     if args.len() == 1 && (args[0] == "--help" || args[0] == "-h") {
         println!(
-            "{}\nrw_simradar --capabilities\nrw_simradar --estimate REQUEST.json schema=simulated-radar.resources/v1\nrw_simradar --canonical-atmosphere SOURCE.nc --out OUTPUT.nc schema=native-atmosphere.columns/v1",
-            request::ABI
+            "{}\n{}\nrw_simradar --capabilities\nrw_simradar --estimate REQUEST.json schema=simulated-radar.resources/v1\nrw_simradar --canonical-atmosphere SOURCE.nc --out OUTPUT.nc schema=native-atmosphere.columns/v1",
+            request::ABI,
+            serve::USAGE
         );
         return Ok(());
     }

@@ -39,8 +39,6 @@ pub const GRID_SUPPORTED_VERSIONS: &[u32] = &[1];
 /// Schema identifier embedded in grid-file metadata.
 pub const SCHEMA_GRID: &str = "rw-store.grid.v1";
 
-/// zstd compression level for coordinate arrays (cheap, they compress well).
-const ZSTD_LEVEL: i32 = 1;
 /// Maximum JSON metadata block accepted from a grid file. Projection metadata
 /// is normally only a few hundred bytes; one MiB leaves ample forward room
 /// without allowing a sparse file to make serde scan gigabytes.
@@ -239,8 +237,8 @@ pub fn encode_grid_bytes(
 
     let lat_raw = f32s_to_le_bytes(&grid.lat_deg);
     let lon_raw = f32s_to_le_bytes(&grid.lon_deg);
-    let lat_comp = zstd::stream::encode_all(&lat_raw[..], ZSTD_LEVEL)?;
-    let lon_comp = zstd::stream::encode_all(&lon_raw[..], ZSTD_LEVEL)?;
+    let lat_comp = rw_zstd::compress(&lat_raw);
+    let lon_comp = rw_zstd::compress(&lon_raw);
 
     let meta = RwsGridMeta {
         schema: SCHEMA_GRID.to_string(),
@@ -388,25 +386,8 @@ impl GridFile {
 /// Decompress one coordinate section (capacity-capped at `raw_len`) and
 /// decode it as little-endian f32s.
 fn decompress_coords(comp: &[u8], raw_len: usize, name: &str) -> RwResult<Vec<f32>> {
-    let mut raw = try_zeroed_bytes(raw_len, &format!("grid {name} coordinate bytes"))?;
-    let mut decoder = zstd::stream::read::Decoder::with_buffer(comp)
+    let raw = rw_zstd::decompress(comp, raw_len, MAX_GRID_WINDOW_LOG)
         .map_err(|err| RwStoreError::Format(format!("grid {name} array decompress: {err}")))?;
-    decoder
-        .window_log_max(MAX_GRID_WINDOW_LOG)
-        .map_err(|err| RwStoreError::Format(format!("grid {name} zstd window limit: {err}")))?;
-    decoder
-        .read_exact(&mut raw)
-        .map_err(|err| RwStoreError::Format(format!("grid {name} array decompress: {err}")))?;
-    let mut extra = [0u8; 1];
-    if decoder
-        .read(&mut extra)
-        .map_err(|err| RwStoreError::Format(format!("grid {name} array decompress: {err}")))?
-        != 0
-    {
-        return Err(RwStoreError::Format(format!(
-            "grid {name} array decompressed beyond the expected {raw_len} bytes"
-        )));
-    }
 
     let value_count = raw_len / size_of::<f32>();
     let mut values = Vec::new();

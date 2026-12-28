@@ -1,6 +1,7 @@
 //! Golden-fixture tests that pin the rw-store v1 on-disk format FOREVER.
 //!
-//! The committed fixture files in `tests/golden/v1/` are the ground truth.
+//! The committed fixture files are the ground truth: `tests/golden/v1/` as the C zstd library packed them, which must
+//! be read for ever, and `tests/golden/v1-rw-zstd/`, the same store as this repository's encoder packs it.
 //! Any change to what the writer emits — byte layout, encoding, JSON schema —
 //! will make `golden_v1_bytes_are_stable` fail. Any change to how the reader
 //! decodes those bytes will make `golden_v1_reader_values_match_expected` fail.
@@ -190,8 +191,13 @@ fn build_golden_store(store_root: &Path) -> PathBuf {
     store_root.join(MODEL).join(RUN)
 }
 
-/// Path to the committed golden fixture directory.
+/// The committed fixture as the writer packs it now.
 fn committed_dir() -> PathBuf {
+    PathBuf::from(concat!(env!("CARGO_MANIFEST_DIR"), "/tests/golden/v1-rw-zstd"))
+}
+
+/// The committed fixture as the C zstd library packed it: files of every release before `rw-zstd`.
+fn committed_by_c_zstd() -> PathBuf {
     PathBuf::from(concat!(env!("CARGO_MANIFEST_DIR"), "/tests/golden/v1"))
 }
 
@@ -300,7 +306,12 @@ fn golden_v1_bytes_are_stable() {
 
 #[test]
 fn golden_v1_reader_values_match_expected() {
-    let committed = committed_dir();
+    for committed in [committed_by_c_zstd(), committed_dir()] {
+        reader_values_match_expected(&committed);
+    }
+}
+
+fn reader_values_match_expected(committed: &Path) {
     let hour_path = committed.join("f000.rws");
     let grid_path = committed.join("grid.rwg");
     let expected_path = committed.join("expected.json");
@@ -523,7 +534,7 @@ fn regen_golden_v1() {
     });
 
     // ---- Write the fixture files ----
-    let fixture_dir = PathBuf::from(concat!(env!("CARGO_MANIFEST_DIR"), "/tests/golden/v1"));
+    let fixture_dir = committed_dir();
     fs::create_dir_all(&fixture_dir).expect("create fixture dir");
 
     // Copy f000.rws

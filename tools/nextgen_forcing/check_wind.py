@@ -78,7 +78,7 @@ def main():
         argv = ['ncgen', '-4' if args.netcdf_format == 'netcdf4' else '-3',
                 '-o', str(root / (label + '.nc')), str(cdl)]
         start = time.perf_counter()
-        subprocess.run(argv, capture_output=True, check=True)
+        subprocess.run(argv, stdout=subprocess.PIPE, check=True)
         generated.append(dict(argv=argv, seconds=time.perf_counter() - start))
     header = 'time,' + ','.join(fields)
     for label, extra in (('earth', ''), ('zero-angle', ',native_basis'), ('missing-angle', '')):

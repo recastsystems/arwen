@@ -38,8 +38,6 @@ use crate::format::{
 use crate::header::RwsHeader;
 use crate::index::ChunkRecord;
 
-/// zstd compression level for dense tile payloads (matches CODEC_2D name).
-const ZSTD_LEVEL: i32 = 1;
 
 /// One encoded chunk staged for assembly; `record.offset` is assigned in
 /// [`HourWriter::finish`] once the global chunk order is known. The
@@ -267,7 +265,7 @@ impl HourWriter {
                 let compressed = if chunk.payload.is_empty() {
                     Vec::new()
                 } else {
-                    zstd::stream::encode_all(&chunk.payload[..], ZSTD_LEVEL)?
+                    rw_zstd::compress(&chunk.payload)
                 };
                 Ok(StagedChunk {
                     record: ChunkRecord {
@@ -453,7 +451,7 @@ impl HourWriter {
                 let compressed = if chunk.payload.is_empty() {
                     Vec::new()
                 } else {
-                    zstd::stream::encode_all(&chunk.payload[..], ZSTD_LEVEL)?
+                    rw_zstd::compress(&chunk.payload)
                 };
                 Ok(StagedChunk {
                     record: ChunkRecord {
@@ -835,7 +833,7 @@ mod tests {
             .find(|r| r.var_id == 1 && r.tile_y == 1 && r.tile_x == 2)
             .expect("record for var 1 tile (1,2)");
         let compressed = &bytes[spot.offset as usize..spot.offset as usize + spot.len as usize];
-        let raw = zstd::stream::decode_all(compressed).unwrap();
+        let raw = rw_zstd::decompress_all(compressed).unwrap();
         assert_eq!(raw.len(), spot.raw_len as usize);
         let grid = grid_b();
         let mut expected = Vec::with_capacity(244 * 88 * 4);

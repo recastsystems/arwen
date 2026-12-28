@@ -57,7 +57,7 @@ data:
         argv = ["ncgen", "-k", "4" if args.netcdf_format == "netcdf4" else "1",
                 "-o", str(root / (filename + ".nc")), str(cdl)]
         start = time.perf_counter()
-        subprocess.run(argv, check=True, capture_output=True)
+        subprocess.run(argv, check=True, stdout=subprocess.PIPE)
         generated.append(dict(argv=argv, seconds=time.perf_counter() - start))
     base = dict(source_profile=str(table), profile_row="decoded-canonical-grid",
                 time_origin="2015-12-01T00:00:00Z", interval_seconds=3600,

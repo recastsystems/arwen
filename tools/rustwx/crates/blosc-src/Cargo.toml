@@ -1,0 +1,24 @@
+[package]
+name = "blosc-src"
+# The version the crate that asks for it accepts (0.3.8); `+rust` says whose code it is.
+version = "0.3.8+rust"
+edition.workspace = true
+license.workspace = true
+publish = false
+description = "The names of blosc-src a Zarr reader uses, answered in Rust: Blosc 1 frames with every codec, no C library"
+
+[lib]
+name = "blosc_src"
+
+# The names a crate may ask for.  Every codec is always there.
+[features]
+lz4 = []
+snappy = []
+zlib = []
+zstd = []
+
+[dependencies]
+flate2 = { version = "1", default-features = false, features = ["zlib-rs"] }
+lz4_flex = { version = "0.11", default-features = false, features = ["std", "safe-decode", "safe-encode"] }
+rw-zstd = { path = "../rw-zstd" }
+snap = "1"

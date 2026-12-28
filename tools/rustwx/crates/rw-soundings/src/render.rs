@@ -540,7 +540,8 @@ fn draw_sounding(ui: &mut egui::Ui, s: &SoundingScene) {
     if let Some(ov) = &s.overlay {
         draw_overlay(ui, skew, ov, &s.style);
         if let Some(h) = hodo {
-            draw_hodo_overlay(ui, h, s.layout.hodo_zoom_kts, ov);
+            let across = sharppyrs::panels::hodo::window_kts(h, &s.analysis.prof, &s.analysis.derived, s.layout.hodo_zoom_kts);
+            draw_hodo_overlay(ui, h, across, ov);
         }
     }
     let mut legend: Vec<&str> = s.overlay.iter().map(|ov| ov.legend.as_str()).collect();
@@ -664,9 +665,10 @@ fn hodo_rect(l: &SoundingLayout, rect: Rect) -> Option<Rect> {
     None
 }
 
-fn draw_hodo_overlay(ui: &mut egui::Ui, r: Rect, zoom_kts: f64, ov: &Overlay) {
+/// `across_kts`: the window the hodograph panel was drawn in (`window_kts`).
+fn draw_hodo_overlay(ui: &mut egui::Ui, r: Rect, across_kts: f64, ov: &Overlay) {
     let painter = ui.painter().with_clip_rect(r);
-    let scale = r.width() as f64 / zoom_kts.clamp(80.0, 500.0);
+    let scale = r.width() as f64 / across_kts.clamp(80.0, 500.0);
     let (cx, cy) = (r.width() as f64 / 2.0, r.height() as f64 / 2.0);
     let pt = |u: f64, v: f64| {
         Pos2::new(

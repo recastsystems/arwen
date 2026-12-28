@@ -1,0 +1,8 @@
+[package]
+name = "libz-sys"
+# The version the crate that asks for it accepts (1.1.20 or later); `+rust` says whose code it is.
+version = "1.1.29+rust"
+edition.workspace = true
+license.workspace = true
+publish = false
+description = "An empty crate: zarrs names libz-sys only to fix its version, and no C zlib is built"

@@ -588,39 +588,150 @@ pub fn draw_wrapped_plan_header(
     }
 }
 
-/// A tick label shortened to fit `span` pixels: thousands as `k`.
-fn compact_label(label: &str, value: f64, span: u32, size: f32) -> String {
-    if text::text_width_px(label, size, false) <= span || value.abs() < 1000.0 {
-        return label.to_string();
+/// The smallest size a tick label beside a bar is drawn at when its column is too narrow for the bar's labels at
+/// the plan's size: the floor the band names keep too.
+const TICK_MIN_PX: f32 = 10.0;
+
+/// `label` in thousands, exactly: the decimal point moved three places, so `12000` is `12k`, `1500` is `1.5k`,
+/// `−2500` is `−2.5k` and `1004` is `1.004k`. `None` for a label under a thousand or one that is not a plain
+/// number.
+fn thousands_label(label: &str) -> Option<String> {
+    let sign_len = if label.starts_with(['-', '\u{2212}']) { label.chars().next().map_or(0, char::len_utf8) } else { 0 };
+    let (sign, number) = label.split_at(sign_len);
+    let (whole, places) = number.split_once('.').unwrap_or((number, ""));
+    let digits = |part: &str| part.bytes().all(|byte| byte.is_ascii_digit());
+    if whole.len() < 4 || whole.starts_with('0') || !digits(whole) || !digits(places) {
+        return None;
     }
-    let thousands = value / 1000.0;
-    let compact = if (thousands - thousands.round()).abs() < 1e-9 {
-        format!("{}k", thousands.round() as i64)
-    } else {
-        format!("{thousands:.1}k")
-    };
-    signed_label(&compact)
+    let (thousands, rest) = whole.split_at(whole.len() - 3);
+    let rest = format!("{rest}{places}");
+    let rest = rest.trim_end_matches('0');
+    Some(if rest.is_empty() { format!("{sign}{thousands}k") } else { format!("{sign}{thousands}.{rest}k") })
 }
 
-/// The labels of a bar's ticks: thousands as `k` where a label is wider than `span` ([`compact_label`]), and every number in
-/// full on a bar where that would change one.
+/// The labels a planned bar draws, one per tick, and the size it draws them at. `texts` are the ticks as
+/// [`text::format_tick_labels`] spells them.
 ///
-/// THE BREAKAGE THIS CLOSES (a typhoon's sea-level pressure, 24 Dec 2026): 1000, 1010, 1020, 1030 and 1040 hPa stood
-/// under the bar as `1k`, `1.0k`, `1.0k`, `1.0k`, `1.0k`.
-fn bar_labels(ticks: &[f64], texts: &[String], lo: f64, hi: f64, span: u32, size: f32) -> Vec<String> {
-    let full: Vec<String> = texts.iter().map(|text| signed_label(text)).collect();
-    let short: Vec<String> =
-        full.iter().zip(ticks).map(|(label, value)| compact_label(label, *value, span, size)).collect();
-    // One place of thousands holds whole hundreds.
-    let changed = ticks.iter().zip(full.iter().zip(&short)).any(|(value, (full, short))| {
-        (lo..=hi).contains(value) && full != short && (value / 100.0 - (value / 100.0).round()).abs() > 1e-6
-    });
-    if changed { full } else { short }
+/// THE BREAKAGE THIS CLOSES (WeatherNext 2 maps on the default canvas, 18 Dec 2026; a typhoon's sea-level pressure, 24
+/// Dec 2026): every label of a bar under a map that was wider than the label row is tall was cut to thousands at one
+/// place, so a sea-level pressure bar read `990, 1k, 1.0k, 1.0k, ...`: several ticks printed the same text and none of
+/// them could be read. The room under a bar is across, between neighbouring labels, and the thinning in
+/// [`place_bar_ticks`] keeps them apart, so a label under a bar is drawn whole. Beside a bar the room is the label
+/// column's width (`span`): labels wider than that are written in thousands where that is exact and narrower for every
+/// one of them (`−12000` as `−12k`, never `1004` as `1.0k`), and a set that would still run past the canvas edge
+/// (`edge` pixels from the labels' left side) is drawn smaller, down to [`TICK_MIN_PX`]. Every label says its own tick.
+fn bar_tick_labels(
+    ticks: &[f64], texts: &[String], side: BarSide, lo: f64, hi: f64, span: u32, edge: u32, size: f32,
+) -> (Vec<String>, f32) {
+    let full: Vec<String> = texts.iter().map(|label| signed_label(label)).collect();
+    if side == BarSide::Bottom {
+        return (full, size);
+    }
+    let width = |label: &str, size: f32| text::text_width_px(label, size, false);
+    let mut one_stays_whole = false;
+    let short: Vec<String> = full
+        .iter()
+        .zip(ticks)
+        .map(|(label, value)| {
+            let whole = width(label, size);
+            if whole <= span {
+                return label.clone();
+            }
+            match thousands_label(label).filter(|short| width(short, size) < whole) {
+                Some(short) => short,
+                None => {
+                    one_stays_whole |= value.abs() >= 1000.0 && (lo..=hi).contains(value);
+                    label.clone()
+                }
+            }
+        })
+        .collect();
+    // One bar has one way of writing its thousands.
+    let labels = if one_stays_whole { full } else { short };
+    let widest = |size: f32| labels.iter().map(|label| width(label, size)).max().unwrap_or(0);
+    let mut drawn = size;
+    while widest(drawn) > edge && drawn > TICK_MIN_PX {
+        drawn = (drawn - 0.5).max(TICK_MIN_PX);
+    }
+    (labels, drawn)
+}
+
+/// One tick of a planned colour bar: its value, its mark's pixel along the bar (a row beside a right bar, a column
+/// under a bottom one) and, unless thinning dropped it, its label and the label's top-left corner.
+#[derive(Debug, Clone, PartialEq)]
+pub(crate) struct PlacedTick {
+    pub value: f64,
+    pub mark: u32,
+    pub label: Option<(String, i32, i32)>,
+}
+
+/// Where a planned bar's tick marks and labels go on a `canvas` (width, height) and the size the labels are drawn
+/// at: a label is thinned when it would stand closer to the last drawn one than the table's spacing.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn place_bar_ticks(
+    canvas: (u32, u32),
+    plan: &CanvasPlan,
+    bar: PlanRect,
+    side: BarSide,
+    cmap: &LeveledColormap,
+    ticks: &[f64],
+    texts: &[String],
+    lo: f64,
+    hi: f64,
+) -> (f32, Vec<PlacedTick>) {
+    let range = hi - lo;
+    let (canvas_w, canvas_h) = (canvas.0 as i32, canvas.1 as i32);
+    let edge = canvas.0.saturating_sub(bar.right() + plan.bar_tick_gap + 2);
+    let (labels, size) = bar_tick_labels(ticks, texts, side, lo, hi, plan.bar_label_span, edge, plan.tick_px);
+    let line_h = text::line_height_px(size, false) as i32;
+    let min_spacing = (plan.tick_spacing_px as f64 * 0.6).max(line_h as f64 + 4.0);
+    let mut last: Option<f64> = None;
+    let mut last_right = i32::MIN / 4;
+    // An end label may stand a little past its bar, never against the canvas edge.
+    let overhang = if plan.header.x >= 8 { 8 } else { plan.header.x.saturating_sub(2) as i32 };
+    let mut placed = Vec::with_capacity(ticks.len());
+    for (value, label) in ticks.iter().zip(labels) {
+        let frac = (value - lo) / range;
+        if !frac.is_finite() || !(-1e-9..=1.0 + 1e-9).contains(&frac) {
+            continue;
+        }
+        let frac = crate::render::legend_tick_position(cmap, *value, lo, range).clamp(0.0, 1.0);
+        let label_w = text::text_width_px(&label, size, false) as i32;
+        match side {
+            BarSide::Right => {
+                let y = bar.y as f64 + (1.0 - frac) * (bar.h.saturating_sub(1)) as f64;
+                let mut tick = PlacedTick { value: *value, mark: y.round() as u32, label: None };
+                if !last.is_some_and(|previous| (previous - y).abs() < min_spacing) {
+                    last = Some(y);
+                    let top = (y.round() as i32 - line_h / 2).min(canvas_h - line_h).max(0);
+                    tick.label = Some((label, (bar.right() + plan.bar_tick_gap) as i32, top));
+                }
+                placed.push(tick);
+            }
+            BarSide::Bottom => {
+                let x = bar.x as f64 + frac * (bar.w.saturating_sub(1)) as f64;
+                let mut tick = PlacedTick { value: *value, mark: x.round() as u32, label: None };
+                let left = (x.round() as i32 - label_w / 2)
+                    .max(bar.x as i32 - overhang)
+                    .min(bar.right() as i32 + overhang - label_w)
+                    .max(0)
+                    .min(canvas_w - label_w);
+                let spaced = last.is_none_or(|previous| (x - previous) >= min_spacing);
+                if spaced && left >= last_right + (8.0 * plan.scale) as i32 {
+                    last = Some(x);
+                    last_right = left + label_w;
+                    tick.label = Some((label, left, (bar.bottom() + plan.bar_tick_gap) as i32));
+                }
+                placed.push(tick);
+            }
+        }
+    }
+    (size, placed)
 }
 
 /// The colour bar for a planned canvas: the swatches, a tick mark on the
-/// label side, and the labels, thinned so neighbours keep the table's
-/// spacing.
+/// label side, and the labels ([`place_bar_ticks`]), thinned so neighbours
+/// keep the table's spacing.
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn draw_plan_colorbar(
     img: &mut RgbaImage,
@@ -656,70 +767,17 @@ pub(crate) fn draw_plan_colorbar(
     } else {
         presentation.tick_color
     };
-    let size = plan.tick_px;
-    let line_h = text::line_height_px(size, false) as i32;
     let tick_len = (4.0 * plan.scale).round().max(2.0) as u32;
-    let min_spacing = (plan.tick_spacing_px as f64 * 0.6).max(line_h as f64 + 4.0);
-    let mut last: Option<f64> = None;
-    let mut last_right = i32::MIN / 4;
-    // An end label may stand a little past its bar, never against the canvas edge.
-    let overhang = if plan.header.x >= 8 { 8 } else { plan.header.x.saturating_sub(2) as i32 };
-    let labels = bar_labels(ticks, texts, lo, hi, plan.bar_label_span, size);
-    for (value, label) in ticks.iter().zip(labels.iter()) {
-        let frac = (value - lo) / range;
-        if !frac.is_finite() || !(-1e-9..=1.0 + 1e-9).contains(&frac) {
-            continue;
+    let (size, placed) = place_bar_ticks((img.width(), img.height()), plan, bar, side, cmap, ticks, texts, lo, hi);
+    for tick in &placed {
+        for along in 0..tick_len {
+            match side {
+                BarSide::Right => put(img, bar.right() + along, tick.mark, tick_color),
+                BarSide::Bottom => put(img, tick.mark, bar.bottom() + along, tick_color),
+            }
         }
-        let frac = crate::render::legend_tick_position(cmap, *value, lo, range).clamp(0.0, 1.0);
-        let label_w = text::text_width_px(label, size, false) as i32;
-        match side {
-            BarSide::Right => {
-                let y = bar.y as f64 + (1.0 - frac) * (bar.h.saturating_sub(1)) as f64;
-                let py = y.round() as u32;
-                for dx in 0..tick_len {
-                    put(img, bar.right() + dx, py, tick_color);
-                }
-                if last.is_some_and(|previous| (previous - y).abs() < min_spacing) {
-                    continue;
-                }
-                last = Some(y);
-                let top = (y.round() as i32 - line_h / 2)
-                    .clamp(0, img.height() as i32 - line_h);
-                text::draw_text_px(
-                    img,
-                    label,
-                    (bar.right() + plan.bar_tick_gap) as i32,
-                    top,
-                    presentation.label_color,
-                    size,
-                    false,
-                );
-            }
-            BarSide::Bottom => {
-                let x = bar.x as f64 + frac * (bar.w.saturating_sub(1)) as f64;
-                let px = x.round() as u32;
-                for dy in 0..tick_len {
-                    put(img, px, bar.bottom() + dy, tick_color);
-                }
-                let left = (x.round() as i32 - label_w / 2)
-                    .clamp(bar.x as i32 - overhang, bar.right() as i32 + overhang - label_w)
-                    .clamp(0, img.width() as i32 - label_w);
-                let spaced = last.is_none_or(|previous| (x - previous) >= min_spacing);
-                if !spaced || left < last_right + (8.0 * plan.scale) as i32 {
-                    continue;
-                }
-                last = Some(x);
-                last_right = left + label_w;
-                text::draw_text_px(
-                    img,
-                    label,
-                    left,
-                    (bar.bottom() + plan.bar_tick_gap) as i32,
-                    presentation.label_color,
-                    size,
-                    false,
-                );
-            }
+        if let Some((label, x, y)) = &tick.label {
+            text::draw_text_px(img, label, *x, *y, presentation.label_color, size, false);
         }
     }
     draw_band_names(img, plan, bar, side, cmap, presentation, texts);
@@ -898,17 +956,155 @@ mod tests {
     }
 
     #[test]
-    fn a_large_tick_label_is_compacted_to_fit_its_gutter() {
-        assert_eq!(compact_label("12000", 12000.0, 20, 14.0), "12k");
-        assert_eq!(compact_label("1500", 1500.0, 20, 14.0), "1.5k");
-        assert_eq!(compact_label("120", 120.0, 20, 14.0), "120");
+    fn a_label_in_thousands_says_exactly_what_the_label_says() {
+        assert_eq!(thousands_label("12000").as_deref(), Some("12k"));
+        assert_eq!(thousands_label("1500").as_deref(), Some("1.5k"));
+        assert_eq!(thousands_label("1004").as_deref(), Some("1.004k"));
+        assert_eq!(thousands_label("1012.5").as_deref(), Some("1.0125k"));
+        assert_eq!(thousands_label("\u{2212}2500").as_deref(), Some("\u{2212}2.5k"));
+        assert_eq!(thousands_label("-12000").as_deref(), Some("-12k"));
+        assert_eq!(thousands_label("120"), None);
+        assert_eq!(thousands_label("999.5"), None);
+        assert_eq!(thousands_label("1e5"), None);
+    }
+}
+
+#[cfg(test)]
+mod bar_label_tests {
+    use super::*;
+    use crate::colormap::{ColormapBuildOptions, Extend, LegendControls};
+    use crate::layout_plan::{LayoutTable, SizeClass};
+
+    /// A tick label's value: `k` is thousands and U+2212 is a minus.
+    fn read_back(label: &str) -> Option<f64> {
+        let plain = label.replace('\u{2212}', "-");
+        match plain.strip_suffix('k') {
+            Some(thousands) => thousands.parse::<f64>().ok().map(|value| value * 1000.0),
+            None => plain.parse().ok(),
+        }
+    }
+
+    fn bar_for(levels: &[f64]) -> LeveledColormap {
+        let palette: Vec<Rgba> =
+            (0..levels.len() - 1).map(|band| Rgba::new((band * 7 % 256) as u8, 90, 200)).collect();
+        LeveledColormap::from_palette_with_options(&palette, levels, Extend::Both, None, ColormapBuildOptions {
+            legend: LegendControls { mode: LegendMode::Thresholds, ..LegendControls::default() },
+            ..ColormapBuildOptions::default()
+        })
+    }
+
+    /// THE BREAKAGE THIS PREVENTS (WeatherNext 2 maps, 18 Dec 2026): on the default canvas a sea-level pressure bar
+    /// under the map read `990, 1k, 1.0k, 1.0k, ...`, so several ticks printed the same text and none of them said
+    /// its value. On every canvas the layout plans (both bar sides, every size class, a range of user scales, a
+    /// sheet's frame), every label a bar draws reads back to its own tick, no two drawn labels are the same, a label
+    /// beside a bar ends inside the canvas, and labels under a bar do not touch. Large values still fit.
+    #[test]
+    fn every_drawn_tick_label_says_its_own_tick_on_every_canvas() {
+        let bars: [(&str, f64, f64, f64); 9] = [
+            ("sea-level pressure (hPa)", 960.0, 1050.0, 4.0),
+            ("sea-level pressure, 2 hPa steps", 980.0, 1040.0, 2.0),
+            ("sea-level pressure (Pa)", 96000.0, 105000.0, 400.0),
+            ("500 hPa height (m)", 4800.0, 6000.0, 60.0),
+            ("500 hPa geopotential (m2 s-2)", 47000.0, 59000.0, 600.0),
+            ("250 hPa geopotential (m2 s-2)", 92000.0, 108000.0, 800.0),
+            ("event precipitation (mm)", 0.0, 2000.0, 100.0),
+            ("CAPE (J/kg)", 0.0, 8000.0, 500.0),
+            ("height difference (m2 s-2)", -12000.0, 12000.0, 1500.0),
+        ];
+        let table = LayoutTable::builtin();
+        let mut plans = Vec::new();
+        for class in [SizeClass::Standard, SizeClass::Phone, SizeClass::Large] {
+            for scale in [0.6, 1.0, 1.7] {
+                for aspect in [0.45, 1.0, 1.6, 2.0, 2.6] {
+                    plans.push((format!("{class:?} x{scale} map {aspect}"), table.plan_map(aspect, class, scale)));
+                    let sheet = table.plan_sheet(4, aspect, class, scale);
+                    let mut frame = sheet.frame;
+                    frame.bar = sheet.bar;
+                    frame.bar_side = sheet.bar_side;
+                    frame.canvas_w = sheet.canvas_w;
+                    frame.canvas_h = sheet.canvas_h;
+                    plans.push((format!("{class:?} x{scale} sheet {aspect}"), frame));
+                }
+            }
+        }
+        // Canvases the caller sizes (`--width` / `--height`, `--size WxH`): one map, a pair, a sheet of four.
+        let header = PlanHeaderText::compose(
+            Some("Mean sea-level pressure"), Some("hPa"), Some("Init 12/08 00Z | F120 | Valid 12/13 00Z"), None, None);
+        let names: Vec<String> = ["A=run +120 h", "B=reference +120 h", "C", "D"].map(String::from).to_vec();
+        for (w, h) in [(640, 480), (1200, 900), (1600, 900), (2400, 1300), (3840, 2160)] {
+            for aspect in [0.6, 1.0, 2.0] {
+                for n in [1, 2, 4] {
+                    if let Ok(sheet) = table.plan_sheet_on(w, h, aspect, &header, &names[..n]) {
+                        let mut frame = sheet.frame;
+                        frame.bar = sheet.bar;
+                        frame.bar_side = sheet.bar_side;
+                        frame.canvas_w = sheet.canvas_w;
+                        frame.canvas_h = sheet.canvas_h;
+                        plans.push((format!("{w}x{h} {n} maps {aspect}"), frame));
+                    }
+                }
+            }
+        }
+        let mut sides = [0usize; 2];
+        for (what, lo, hi, step) in bars {
+            let ticks: Vec<f64> = (0..=((hi - lo) / step).round() as usize).map(|i| lo + step * i as f64).collect();
+            let cmap = bar_for(&ticks);
+            let texts = text::format_tick_labels(&ticks);
+            for (canvas, plan) in &plans {
+                let bar = plan.bar.expect("a planned map has a bar");
+                let (size, placed) =
+                    place_bar_ticks((plan.canvas_w, plan.canvas_h), plan, bar, plan.bar_side, &cmap, &ticks, &texts, lo, hi);
+                let drawn: Vec<(f64, &str, i32, i32)> = placed
+                    .iter()
+                    .filter_map(|tick| tick.label.as_ref().map(|(label, x, y)| (tick.value, label.as_str(), *x, *y)))
+                    .collect();
+                let say = format!("{what} on {canvas}: {:?}", drawn.iter().map(|d| d.1).collect::<Vec<_>>());
+                assert!(drawn.len() >= 2, "{say}");
+                assert!(size >= TICK_MIN_PX.min(plan.tick_px), "{say}");
+                for (value, label, x, _) in &drawn {
+                    let shown = read_back(label).unwrap_or(f64::NAN);
+                    assert!((shown - value).abs() <= step * 0.01, "{label} is not {value}: {say}");
+                    let width = text::text_width_px(label, size, false) as i32;
+                    assert!(*x >= 0 && x + width <= plan.canvas_w as i32, "{label} leaves the canvas: {say}");
+                }
+                for (index, (_, label, x, _)) in drawn.iter().enumerate() {
+                    for (_, other, other_x, _) in &drawn[index + 1..] {
+                        assert_ne!(label, other, "two ticks print the same text: {say}");
+                        if plan.bar_side == BarSide::Bottom {
+                            assert!(*other_x >= x + text::text_width_px(label, size, false) as i32, "{say}");
+                        }
+                    }
+                }
+                sides[usize::from(plan.bar_side == BarSide::Bottom)] += 1;
+            }
+        }
+        assert!(sides[0] > 0 && sides[1] > 0, "both bar sides were tried: {sides:?}");
+    }
+
+    /// A bar that never reaches a thousand draws exactly the labels format_tick_labels spells, at the plan's size.
+    #[test]
+    fn a_bar_under_a_thousand_keeps_its_labels() {
+        let ticks: Vec<f64> = (0..=14).map(|i| -40.0 + 10.0 * i as f64).collect();
+        for aspect in [0.6, 2.0] {
+            let plan = LayoutTable::builtin().plan_map(aspect, SizeClass::Standard, 1.0);
+            let (size, placed) = place_bar_ticks(
+                (plan.canvas_w, plan.canvas_h), &plan, plan.bar.unwrap(), plan.bar_side, &bar_for(&ticks), &ticks,
+                &text::format_tick_labels(&ticks), -40.0, 100.0);
+            assert_eq!(size, plan.tick_px);
+            let spelled: Vec<String> = text::format_tick_labels(&ticks).iter().map(|label| signed_label(label)).collect();
+            for (tick, want) in placed.iter().zip(&spelled) {
+                if let Some((label, _, _)) = &tick.label {
+                    assert_eq!(label, want);
+                }
+            }
+        }
     }
 
     #[test]
     fn no_number_on_a_bar_is_changed_by_shortening_it() {
         let labels = |ticks: &[f64]| {
             let texts: Vec<String> = ticks.iter().map(|value| text::format_tick(*value)).collect();
-            bar_labels(ticks, &texts, ticks[0], ticks[ticks.len() - 1], 20, 14.0)
+            bar_tick_labels(ticks, &texts, BarSide::Right, ticks[0], ticks[ticks.len() - 1], 20, 200, 14.0).0
         };
         assert_eq!(labels(&[980.0, 990.0, 1000.0, 1010.0, 1020.0]), ["980", "990", "1000", "1010", "1020"]);
         assert_eq!(labels(&[1000.0, 1250.0, 1500.0]), ["1000", "1250", "1500"]);

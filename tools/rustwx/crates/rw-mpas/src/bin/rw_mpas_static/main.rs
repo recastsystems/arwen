@@ -9,16 +9,9 @@
 //! each would carry its own copy of the netCDF, serde and static code. Here
 //! they share it, and a subcommand costs only its own code.
 //!
-//! WHY NO LINKED netCDF. `verify` reads native MPAS streams (netCDF-4/HDF5
-//! included) through the netCDF C library. Linked at build time, that one
-//! comparator made every build of this crate need `-lnetcdf`: the pinned
-//! manylinux_2_28 release container and the public CI runners have no
-//! libnetcdf, so the whole `tools/rustwx` workspace failed to link, and a
-//! wheel binary with `libnetcdf.so` in DT_NEEDED would fail the manylinux
-//! policy and refuse to start on any host without it -- taking the static
-//! builder `gpuwm mesh` runs down with it. [`netcdf_c`] loads the library at
-//! run time, only when a tool that reads through it starts, and refuses by
-//! name when it is absent.
+//! NO netCDF LIBRARY. Every tool reads classic and NetCDF-4 files through
+//! `netcdf-writer`'s reader: nothing is linked, and nothing is loaded at run
+//! time, so the program starts and `verify` works on any host.
 //!
 //! HOW A TOOL IS CHOSEN, first match wins:
 //! 1. the name the executable was invoked under: a link or copy named after
@@ -33,7 +26,6 @@ mod bounded;
 mod door;
 mod gwd_replace;
 mod gwd_review;
-mod netcdf_c;
 mod verify;
 mod words;
 

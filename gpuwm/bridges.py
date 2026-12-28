@@ -159,7 +159,7 @@ BRIDGE_ABI_MARKERS = {
         b"--causal\t--receipt\t--source-kind\t--package\t--revision"),
     "rw_simradar": (b"rw_simradar --request REQUEST.json "
                    b"schema=simulated-radar.request/v1 manifest=simulated-radar.manifest/v1 "
-                   b"volume_paths=v1 scene_shapes=v1"),
+                   b"volume_paths=v1 scene_shapes=v1 bands=v1 receiver=v1"),
     "rw_netcdf": b"dtype\t<f8\t|S1\twater_layer_conversion\tsource_soil_recovery",
     "gdt101_remap": b"arwen.gdt101-regional-remap.v1",
     # The reader's newest behaviour, not its record schema: two fixes
@@ -231,10 +231,10 @@ BRIDGE_ABI_MARKERS = {
     # record dimension was that capability (a build predating it exports
     # every other entry point, loads cleanly, answers the version probe
     # -- and then cannot write a `Times` variable), and it is now the
-    # read-back sweep, because the wrfinput export verifies every float
-    # variable for finiteness before it publishes.  Spelled to match
+    # reading and general writing face (gpuwm.io.ncdata), which every
+    # NetCDF file goes through.  Spelled to match
     # gpuwm.io.nc_writer_bridge.ABI_MARKER; a test binds the two.
-    "netcdf_writer": b"gpuwm_ncwrite_scan_nonfinite",
+    "netcdf_writer": b"gpuwm_ncbuild_write",
     # The mapped decode engine behind `gpuwm prep --source mapped`.  The
     # marker is a contract line rather than a usage line, and it carries
     # TWO contracts because this binary has two a stale build can break.
@@ -2470,7 +2470,9 @@ _REQUIRED_EXPORTS = {
         "gpuwm_masked_bilinear_blend_f64", "gpuwm_water_bodies_f64",
         "gpuwm_water_repair_f64", "gpuwm_component_owner_f64"),
     "netcdf_writer": ("gpuwm_ncwrite_write_record", "gpuwm_ncwrite_create_netcdf4",
-                      "gpuwm_ncwrite_nc4_write_record", "gpuwm_ncwrite_resume"),
+                      "gpuwm_ncwrite_nc4_write_record", "gpuwm_ncwrite_resume",
+                      "gpuwm_ncwrite_scan_nonfinite", "gpuwm_ncread_open", "gpuwm_ncread_slabs",
+                      "gpuwm_ncedit_slabs"),
     "arwen_dfi": ("aw_dfi_submit_compiled_pass", "aw_dfi_weights", "aw_dfi_lifecycle"),
     "rw_nextgen_output": ("rw_nextgen_output_call", "rw_nextgen_output_free"),
     "rw_cu99_launch": ("gpuwm_cu99_launch_tiles", "gpuwm_cu99_plan_step"),

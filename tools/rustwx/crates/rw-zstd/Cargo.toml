@@ -1,0 +1,16 @@
+[package]
+name = "rw-zstd"
+version = "0.1.0"
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+rust-version.workspace = true
+description = "Zstandard frames without the C library: a fast encoder of its own, and ruzstd's decoder"
+
+[dependencies]
+# The decoder only.  Its encoder writes a wrong length for a match of more than 65,538 bytes (0.8.1).
+ruzstd = { version = "0.8", default-features = false, features = ["std", "hash"] }
+
+[dev-dependencies]
+# The outside witness of the tests; no program links it.
+zstd = "0.13"

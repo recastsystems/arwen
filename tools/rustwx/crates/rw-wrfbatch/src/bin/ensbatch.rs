@@ -1794,7 +1794,7 @@ mod tests {
             *ladder.levels.last().unwrap()
         };
         assert_eq!((top("t2", "K"), top("wspd10", "m s-1"), top("refl", "dBZ")), (3.0, 10.0, 30.0));
-        assert_eq!((top("uh", "m2 s-2"), top("uh01", "m2 s-2"), top("fog_prob", "1")), (150.0, 75.0, 1.0));
+        assert_eq!((top("uh", "m2 s-2"), top("uh01", "m2 s-2"), top("fog_prob", "1")), (150.0, 20.0, 1.0));
     }
 
     struct Scratch(PathBuf);

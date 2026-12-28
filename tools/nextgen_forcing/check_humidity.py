@@ -58,7 +58,7 @@ def main():
                        + '\n'.join(declarations) + '\ndata:\n' + '\n'.join(assignments) + '\n}\n')
         argv = ['ncgen', '-4', '-o', str(root / (label + '.nc')), str(cdl)]
         start = time.perf_counter()
-        subprocess.run(argv, capture_output=True, check=True)
+        subprocess.run(argv, stdout=subprocess.PIPE, check=True)
         generated.append(dict(argv=argv, seconds=time.perf_counter() - start))
     header = 'time,' + ','.join(fields) + '\n'
     for label, q0, q1 in (('canonical', '.5', '.75'), ('mixing', '1000', '3000'),

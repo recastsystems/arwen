@@ -4,85 +4,34 @@ use serde::{Deserialize, Serialize};
 use rayon::prelude::*;
 use sha2::{Digest, Sha256};
 use std::{
-    ffi::{CStr, CString},
     fs,
     io::Write,
-    os::raw::{c_char, c_int},
     path::Path,
 };
-// Built only with the `system-netcdf` feature (Cargo.toml required-features),
-// which links the system netCDF C library; a default `cargo test -p rw-mpas`
-// builds neither this binary nor the link.
-#[cfg_attr(feature = "system-netcdf", link(name = "netcdf"))]
-unsafe extern "C" {
-    fn nc_open(p: *const c_char, m: c_int, id: *mut c_int) -> c_int;
-    fn nc_close(id: c_int) -> c_int;
-    fn nc_strerror(c: c_int) -> *const c_char;
-    fn nc_inq_varid(id: c_int, n: *const c_char, v: *mut c_int) -> c_int;
-    fn nc_inq_ndims(id: c_int, r: *mut c_int) -> c_int;
-    fn nc_inq_varndims(id: c_int, v: c_int, r: *mut c_int) -> c_int;
-    fn nc_inq_var(
-        id: c_int,
-        v: c_int,
-        n: *mut c_char,
-        k: *mut c_int,
-        r: *mut c_int,
-        d: *mut c_int,
-        a: *mut c_int,
-    ) -> c_int;
-    fn nc_inq_dim(id: c_int, d: c_int, n: *mut c_char, l: *mut usize) -> c_int;
-    fn nc_get_vara_float(
-        id: c_int,
-        v: c_int,
-        s: *const usize,
-        c: *const usize,
-        p: *mut f32,
-    ) -> c_int;
-    fn nc_get_vara_int(id: c_int, v: c_int, s: *const usize, c: *const usize, p: *mut i32)
-    -> c_int;
-    fn nc_get_vara_text(
-        id: c_int,
-        v: c_int,
-        s: *const usize,
-        c: *const usize,
-        p: *mut c_char,
-    ) -> c_int;
-}
-fn check(c: c_int) -> Result<(), String> {
-    if c == 0 {
-        Ok(())
-    } else {
-        Err(unsafe { CStr::from_ptr(nc_strerror(c)) }
-            .to_string_lossy()
-            .into_owned())
-    }
-}
+use netcdf_writer::read::{NcFile, SlabRequest};
+/// One source file, read through the engine's own library on every core.
 struct File {
-    id: c_int,
+    nc: NcFile,
     path: String,
 }
 impl File {
     fn open(path: &str) -> Result<Self, String> {
-        let mut id = 0;
-        check(unsafe {
-            nc_open(
-                CString::new(path).map_err(|e| e.to_string())?.as_ptr(),
-                0,
-                &mut id,
-            )
-        })?;
-        Ok(Self {
-            id,
-            path: path.into(),
-        })
+        Ok(Self { nc: NcFile::open(path).map_err(|e| e.to_string())?, path: path.into() })
     }
 }
-impl Drop for File {
-    fn drop(&mut self) {
-        unsafe {
-            nc_close(self.id);
+/// binary64 words as binary32, rounded to nearest; a finite value past binary32's range is refused.
+fn narrowed(name: &str, raw: &[u8], out: &mut [u8]) -> Result<(), String> {
+    const RUN: usize = 1 << 17;
+    out.par_chunks_mut(RUN * 4).zip(raw.par_chunks(RUN * 8)).try_for_each(|(out, raw)| {
+        for (to, from) in out.chunks_exact_mut(4).zip(raw.chunks_exact(8)) {
+            let wide = f64::from_ne_bytes(from.try_into().unwrap());
+            if wide.is_finite() && wide.abs() > f32::MAX as f64 {
+                return Err(format!("{name}: {wide} is outside binary32"));
+            }
+            to.copy_from_slice(&(wide as f32).to_le_bytes());
         }
-    }
+        Ok(())
+    })
 }
 #[derive(Deserialize)]
 struct Request {
@@ -129,42 +78,11 @@ fn read(
     kind: &str,
 ) -> Result<Option<(Vec<u8>, Vec<String>, Vec<usize>, String)>, String> {
     for f in files.iter().rev() {
-        let mut v = 0;
-        let n = CString::new(name).map_err(|e| e.to_string())?;
-        if unsafe { nc_inq_varid(f.id, n.as_ptr(), &mut v) } != 0 {
-            continue;
-        }
-        let (mut k, mut rank) = (0, 0);
-        check(unsafe { nc_inq_varndims(f.id, v, &mut rank) })?;
-        if !(0..=16).contains(&rank) {
-            return Err(format!("{name}: invalid rank {rank}"));
-        }
-        let mut ds = vec![0; rank as usize];
-        check(unsafe {
-            nc_inq_var(
-                f.id,
-                v,
-                std::ptr::null_mut(),
-                &mut k,
-                &mut rank,
-                ds.as_mut_ptr(),
-                std::ptr::null_mut(),
-            )
-        })?;
-        let mut dims = Vec::new();
-        let mut counts = Vec::new();
-        for d in &ds[..rank as usize] {
-            let mut label = [0 as c_char; 257];
-            let mut len = 0;
-            check(unsafe { nc_inq_dim(f.id, *d, label.as_mut_ptr(), &mut len) })?;
-            dims.push(
-                unsafe { CStr::from_ptr(label.as_ptr()) }
-                    .to_string_lossy()
-                    .into_owned(),
-            );
-            counts.push(len);
-        }
-        let starts = vec![0; counts.len()];
+        let Some(v) = f.nc.var(name) else { continue };
+        let var = &f.nc.vars[v];
+        let k = var.ty.code();
+        let mut dims: Vec<String> = var.dims.iter().map(|d| f.nc.dims[*d].name.clone()).collect();
+        let mut counts: Vec<usize> = var.shape.iter().map(|n| *n as usize).collect();
         if dims.first().map(String::as_str) == Some("Time") {
             if counts[0] == 0 {
                 return Err(format!("{name}: empty Time"));
@@ -172,51 +90,40 @@ fn read(
             counts[0] = 1;
         }
         let len: usize = counts.iter().product();
+        let (start, ones) = (vec![0u64; counts.len()], vec![1u64; counts.len()]);
+        let count: Vec<u64> = counts.iter().map(|n| *n as u64).collect();
+        let words = |out: &mut [u8]| {
+            f.nc.read(&mut [SlabRequest { var: v, start: &start, count: &count, stride: &ones, out }], 0)
+                .map_err(|e| e.to_string())
+        };
         let mut bytes = Vec::new();
         match kind {
             "real" => {
                 if k != 5 && k != 6 {
                     return Err(format!("{name}: expected NC_FLOAT/DOUBLE, got {k}"));
                 }
-                let mut b = vec![0f32; len];
-                check(unsafe {
-                    nc_get_vara_float(f.id, v, starts.as_ptr(), counts.as_ptr(), b.as_mut_ptr())
-                })?;
-                // Fixed-width stores the compiler turns into a plain copy on
-                // little-endian hosts: this thread is the reader for every
-                // worker, so it does no per-word appends.
                 bytes.resize(len * 4, 0);
-                for (word, x) in bytes.chunks_exact_mut(4).zip(&b) {
-                    word.copy_from_slice(&x.to_bits().to_le_bytes());
+                if k == 5 {
+                    words(&mut bytes)?;
+                } else {
+                    let mut wide = vec![0u8; len * 8];
+                    words(&mut wide)?;
+                    narrowed(name, &wide, &mut bytes)?;
                 }
             }
             "integer" => {
                 if k != 4 {
                     return Err(format!("{name}: expected NC_INT, got {k}"));
                 }
-                let mut b = vec![0i32; len];
-                check(unsafe {
-                    nc_get_vara_int(f.id, v, starts.as_ptr(), counts.as_ptr(), b.as_mut_ptr())
-                })?;
                 bytes.resize(len * 4, 0);
-                for (word, x) in bytes.chunks_exact_mut(4).zip(&b) {
-                    word.copy_from_slice(&x.to_le_bytes());
-                }
+                words(&mut bytes)?;
             }
             "character" => {
                 if k != 2 {
                     return Err(format!("{name}: expected NC_CHAR, got {k}"));
                 }
                 bytes.resize(len, 0);
-                check(unsafe {
-                    nc_get_vara_text(
-                        f.id,
-                        v,
-                        starts.as_ptr(),
-                        counts.as_ptr(),
-                        bytes.as_mut_ptr().cast(),
-                    )
-                })?;
+                words(&mut bytes)?;
             }
             _ => return Err(format!("unsupported kind {kind}")),
         }
@@ -513,20 +420,8 @@ fn run(request: &Path, out: &Path) -> Result<(), String> {
 // File metadata only; Registry allocation remains in the orchestration layer.
 fn inspect(path: &str) -> Result<(), String> {
     let f = File::open(path)?;
-    let mut rank = 0;
-    check(unsafe { nc_inq_ndims(f.id, &mut rank) })?;
-    let mut dims = std::collections::BTreeMap::new();
-    for d in 0..rank {
-        let mut label = [0 as c_char; 257];
-        let mut len = 0;
-        check(unsafe { nc_inq_dim(f.id, d, label.as_mut_ptr(), &mut len) })?;
-        dims.insert(
-            unsafe { CStr::from_ptr(label.as_ptr()) }
-                .to_string_lossy()
-                .into_owned(),
-            len,
-        );
-    }
+    let dims: std::collections::BTreeMap<&str, u64> =
+        f.nc.dims.iter().filter(|d| d.group == 0).map(|d| (d.name.as_str(), d.len)).collect();
     println!(
         "{}",
         serde_json::to_string(&dims).map_err(|e| e.to_string())?

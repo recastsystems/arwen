@@ -174,28 +174,6 @@ fn nearest_row(rows: &[(f64, usize)], azimuth: f64) -> Option<usize> {
     })
 }
 
-pub fn render(
-    root: &Path,
-    domain: &str,
-    generation: &str,
-    volume: &RadarVolume,
-    tilt_count: usize,
-    width: u32,
-    height: u32,
-) -> Result<Vec<Image>, String> {
-    render_labeled(
-        root,
-        domain,
-        generation,
-        volume,
-        tilt_count,
-        width,
-        height,
-        "WOOF simulated",
-        None,
-    )
-}
-
 pub fn render_labeled(
     root: &Path,
     domain: &str,

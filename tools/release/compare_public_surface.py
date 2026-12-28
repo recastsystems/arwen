@@ -51,7 +51,7 @@ from concurrent.futures import ThreadPoolExecutor
 from email.parser import Parser
 from pathlib import Path, PurePosixPath
 
-ENVIRONMENT = re.compile(r"\b(?:GPUWM|ARWEN|HEX|GPUWM_HEX|WOOF|RECAST|NAM|WPS|WRF)_[A-Z][A-Z0-9_]+\b")
+ENVIRONMENT = re.compile(r"\b(?:GPUWM|ARWEN|HEX|GPUWM_HEX|WOOF|NAM|WPS|WRF)_[A-Z][A-Z0-9_]+\b")
 WORD = re.compile(r"[A-Za-z][A-Za-z0-9]*(?:[_.-][A-Za-z0-9]+)*$")
 OPTION = re.compile(r"--?[A-Za-z][A-Za-z0-9_-]*$")
 DIGEST = re.compile(r"(?:[0-9a-f]{40}|[0-9a-f]{64})$")  # a sum in a table is a record, nobody types it
@@ -304,7 +304,10 @@ print("@@" + json.dumps({"rows": sorted(rows), "text": text.getvalue()}))
 
 
 def start(module, name, words):
-    environment = {**os.environ, "CUDA_VISIBLE_DEVICES": "", "GPUWM_NO_LOCAL_GPU": "1", "COLUMNS": "200"}
+    # PYTHONSAFEPATH: ``-c`` puts the folder it is started in before PYTHONPATH, so inside a checkout of the engine both
+    # releases would be read from that checkout and nothing could be missing.
+    environment = {**os.environ, "CUDA_VISIBLE_DEVICES": "", "GPUWM_NO_LOCAL_GPU": "1", "COLUMNS": "200",
+                   "PYTHONSAFEPATH": "1"}
     done = subprocess.run([sys.executable, "-c", STARTER, module, name, *words, "--help"], capture_output=True, text=True,
                           env=environment, stdin=subprocess.DEVNULL, timeout=300)
     line = next((line for line in done.stdout.splitlines() if line.startswith("@@")), None)

@@ -15,22 +15,18 @@ path = "src/main.rs"
 
 [dependencies]
 zarrs = { version = "=0.23.14", default-features = false, features = ["filesystem", "blosc", "gzip", "zstd", "transpose"] }
-zarrs_http = "=0.3.1"
-# The HTTP client the reader's own store (src/http_store.rs) builds, with a timeout sized for a chunk.
-reqwest = { version = "=0.12.28", default-features = false, features = ["blocking"] }
+# The HTTP client the reader's own store (src/http_store.rs) builds, with a timeout sized for a chunk.  Its TLS is rustls,
+# as in rw_fetch, so no OpenSSL is linked; it trusts Mozilla's roots and the ones the machine is set up with.  Without
+# http2 the range reads share several connections, not one.
+reqwest = { version = "=0.12.28", default-features = false, features = ["charset", "macos-system-configuration", "rustls-tls-webpki-roots", "rustls-tls-native-roots"] }
 bytes = "=1.12.1"
 tokio = { version = "1", features = ["rt-multi-thread", "time", "net"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = { version = "1", features = ["float_roundtrip"] }
 chrono = { version = "0.4", default-features = false, features = ["std", "alloc"] }
-netcdf-writer = { path = "../rustwx/crates/netcdf-writer" }
+netcdf-writer = { path = "../rustwx/crates/netcdf-writer", default-features = false }
 mapped-engine = { path = "../rw_wps/crates/mapped-engine" }
 netcrust = { path = "../rustwx/vendor/netcrust" }
-
-# zarrs_http enables reqwest's native TLS backend. Bundle that backend's
-# OpenSSL on Unix so a Linux release does not depend on a host libssl ABI.
-[target.'cfg(unix)'.dependencies]
-openssl = { version = "=0.10.81", features = ["vendored"] }
 
 # netcrust carries a self-contained path dependency chain for NetCDF/HDF5.
 
@@ -42,3 +38,10 @@ openssl = { version = "=0.10.81", features = ["vendored"] }
 lto = "thin"
 codegen-units = 1
 strip = "symbols"
+
+# bzip2, Blosc (with LZ4, Snappy and zlib) and Zstandard in Rust, for every crate that asks for the C libraries.
+[patch.crates-io]
+bzip2-sys = { path = "../rustwx/crates/bzip2-sys" }
+blosc-src = { path = "../rustwx/crates/blosc-src" }
+zstd = { path = "../rustwx/crates/zstd" }
+libz-sys = { path = "../rustwx/crates/libz-sys" }

@@ -3923,6 +3923,60 @@ const FIELD_HAILCASTRUN: GribFieldSpec = field_spec(
     GribLevelKind::Surface, None, Some(FieldSelector::surface(CanonicalField::HailcastRun)), &[],
 );
 
+// The severe weather planes of enable_severe_diagnostics (gpuwm/core/severe_diagnostics.py), read from the history.
+const FIELD_STORMUH25: GribFieldSpec = field_spec(
+    "storm_uh_2to5km", "Updraft Helicity 2-5 km, This Step", ProductFamily::Surface,
+    GribLevelKind::Surface, None, Some(FieldSelector::surface(CanonicalField::StormUh25)), &[],
+);
+const FIELD_STORMUH03: GribFieldSpec = field_spec(
+    "storm_uh_0to3km", "Updraft Helicity 0-3 km, This Step", ProductFamily::Surface,
+    GribLevelKind::Surface, None, Some(FieldSelector::surface(CanonicalField::StormUh03)), &[],
+);
+const FIELD_STORMUH25ANTICYCLONIC: GribFieldSpec = field_spec(
+    "storm_uh_2to5km_anticyclonic", "Maximum Anticyclonic Updraft Helicity 2-5 km", ProductFamily::Surface,
+    GribLevelKind::Surface, None, Some(FieldSelector::surface(CanonicalField::StormUh25Anticyclonic)), &[],
+);
+const FIELD_STORMUH03ANTICYCLONIC: GribFieldSpec = field_spec(
+    "storm_uh_0to3km_anticyclonic", "Maximum Anticyclonic Updraft Helicity 0-3 km", ProductFamily::Surface,
+    GribLevelKind::Surface, None, Some(FieldSelector::surface(CanonicalField::StormUh03Anticyclonic)), &[],
+);
+const FIELD_STORMUH02ANTICYCLONIC: GribFieldSpec = field_spec(
+    "storm_uh_0to2km_anticyclonic", "Maximum Anticyclonic Updraft Helicity 0-2 km", ProductFamily::Surface,
+    GribLevelKind::Surface, None, Some(FieldSelector::surface(CanonicalField::StormUh02Anticyclonic)), &[],
+);
+const FIELD_STORMGUST: GribFieldSpec = field_spec(
+    "storm_gust_10m", "Derived 10 m Wind Gust", ProductFamily::Surface,
+    GribLevelKind::Surface, None, Some(FieldSelector::surface(CanonicalField::StormGust)), &[],
+);
+const FIELD_STORMGUSTMAX: GribFieldSpec = field_spec(
+    "storm_gust_10m_max", "Maximum Derived 10 m Wind Gust", ProductFamily::Surface,
+    GribLevelKind::Surface, None, Some(FieldSelector::surface(CanonicalField::StormGustMax)), &[],
+);
+const FIELD_LIGHTNINGPOTENTIAL: GribFieldSpec = field_spec(
+    "lightning_potential_index", "Lightning Potential Index", ProductFamily::Surface,
+    GribLevelKind::Surface, None, Some(FieldSelector::surface(CanonicalField::LightningPotential)), &[],
+);
+const FIELD_LIGHTNINGRATE: GribFieldSpec = field_spec(
+    "lightning_rate", "Lightning Flash Rate", ProductFamily::Surface,
+    GribLevelKind::Surface, None, Some(FieldSelector::surface(CanonicalField::LightningRate)), &[],
+);
+const FIELD_LIGHTNINGRATEMAX: GribFieldSpec = field_spec(
+    "lightning_rate_max", "Maximum Lightning Flash Rate", ProductFamily::Surface,
+    GribLevelKind::Surface, None, Some(FieldSelector::surface(CanonicalField::LightningRateMax)), &[],
+);
+const FIELD_LIGHTNINGJUMP: GribFieldSpec = field_spec(
+    "lightning_jump", "Largest Lightning Jump", ProductFamily::Surface,
+    GribLevelKind::Surface, None, Some(FieldSelector::surface(CanonicalField::LightningJump)), &[],
+);
+const FIELD_STORMHAIL: GribFieldSpec = field_spec(
+    "storm_hail_size", "Largest Hail in the Column", ProductFamily::Surface,
+    GribLevelKind::Surface, None, Some(FieldSelector::surface(CanonicalField::StormHail)), &[],
+);
+const FIELD_STORMHAILMAX: GribFieldSpec = field_spec(
+    "storm_hail_size_max", "Maximum Size of the Largest Hail in the Column", ProductFamily::Surface,
+    GribLevelKind::Surface, None, Some(FieldSelector::surface(CanonicalField::StormHailMax)), &[],
+);
+
 const FIELD_GRAUPEL_COLUMN_MAX: GribFieldSpec = field_spec(
     "graupel_column_max",
     "Graupel Mixing Ratio, Column Maximum",
@@ -4228,19 +4282,19 @@ const FIELD_HAINESHIGH: GribFieldSpec = field_spec(
     GribLevelKind::Surface, None, Some(FieldSelector::surface(CanonicalField::HainesHigh)), &[],
 );
 const FIELD_LIGHTNINGTHREAT1: GribFieldSpec = field_spec(
-    "lightning_threat_1", "Lightning Threat From Graupel Flux", ProductFamily::Surface,
+    "lightning_threat_1", "Lightning Threat at This Minute, From Graupel Flux", ProductFamily::Surface,
     GribLevelKind::Surface, None, Some(FieldSelector::surface(CanonicalField::LightningThreat1)), &[],
 );
 const FIELD_LIGHTNINGTHREAT2: GribFieldSpec = field_spec(
-    "lightning_threat_2", "Lightning Threat From Column Ice", ProductFamily::Surface,
+    "lightning_threat_2", "Lightning Threat at This Minute, From Column Ice", ProductFamily::Surface,
     GribLevelKind::Surface, None, Some(FieldSelector::surface(CanonicalField::LightningThreat2)), &[],
 );
 const FIELD_LIGHTNINGTHREAT3: GribFieldSpec = field_spec(
-    "lightning_threat_3", "Lightning Threat, Combined", ProductFamily::Surface,
+    "lightning_threat_3", "Lightning Threat at This Minute", ProductFamily::Surface,
     GribLevelKind::Surface, None, Some(FieldSelector::surface(CanonicalField::LightningThreat3)), &[],
 );
 const FIELD_PR92FLASHRATE: GribFieldSpec = field_spec(
-    "pr92_flash_rate", "Lightning Flash Rate From Updraft Speed", ProductFamily::Surface,
+    "pr92_flash_rate", "Lightning Flash Rate at This Minute, From Updraft Speed", ProductFamily::Surface,
     GribLevelKind::Surface, None, Some(FieldSelector::surface(CanonicalField::Pr92FlashRate)), &[],
 );
 
@@ -4385,19 +4439,19 @@ const PLOT_RECIPES: &[PlotRecipe] = &[
         contours: None, barbs_u: None, barbs_v: None, style: RenderStyle::WeatherHaines,
     },
     PlotRecipe {
-        slug: "lightning_threat_1", title: "Lightning Threat From Graupel Flux", filled: FIELD_LIGHTNINGTHREAT1,
+        slug: "lightning_threat_1", title: "Lightning Threat at This Minute, From Graupel Flux", filled: FIELD_LIGHTNINGTHREAT1,
         contours: None, barbs_u: None, barbs_v: None, style: RenderStyle::WeatherLightningThreat,
     },
     PlotRecipe {
-        slug: "lightning_threat_2", title: "Lightning Threat From Column Ice", filled: FIELD_LIGHTNINGTHREAT2,
+        slug: "lightning_threat_2", title: "Lightning Threat at This Minute, From Column Ice", filled: FIELD_LIGHTNINGTHREAT2,
         contours: None, barbs_u: None, barbs_v: None, style: RenderStyle::WeatherLightningThreat,
     },
     PlotRecipe {
-        slug: "lightning_threat_3", title: "Lightning Threat, Combined", filled: FIELD_LIGHTNINGTHREAT3,
+        slug: "lightning_threat_3", title: "Lightning Threat at This Minute", filled: FIELD_LIGHTNINGTHREAT3,
         contours: None, barbs_u: None, barbs_v: None, style: RenderStyle::WeatherLightningThreat,
     },
     PlotRecipe {
-        slug: "pr92_flash_rate", title: "Lightning Flash Rate From Updraft Speed", filled: FIELD_PR92FLASHRATE,
+        slug: "pr92_flash_rate", title: "Lightning Flash Rate at This Minute, From Updraft Speed", filled: FIELD_PR92FLASHRATE,
         contours: None, barbs_u: None, barbs_v: None, style: RenderStyle::WeatherFlashRate,
     },
 
@@ -6517,6 +6571,58 @@ const PLOT_RECIPES: &[PlotRecipe] = &[
         contours: None, barbs_u: None, barbs_v: None, style: RenderStyle::WeatherHail,
     },
     PlotRecipe {
+        slug: "storm_uh_2to5km", title: "Updraft Helicity 2-5 km, This Step", filled: FIELD_STORMUH25,
+        contours: None, barbs_u: None, barbs_v: None, style: RenderStyle::WeatherUh,
+    },
+    PlotRecipe {
+        slug: "storm_uh_0to3km", title: "Updraft Helicity 0-3 km, This Step", filled: FIELD_STORMUH03,
+        contours: None, barbs_u: None, barbs_v: None, style: RenderStyle::WeatherUh,
+    },
+    PlotRecipe {
+        slug: "storm_uh_2to5km_anticyclonic", title: "Maximum Anticyclonic Updraft Helicity 2-5 km", filled: FIELD_STORMUH25ANTICYCLONIC,
+        contours: None, barbs_u: None, barbs_v: None, style: RenderStyle::WeatherUh,
+    },
+    PlotRecipe {
+        slug: "storm_uh_0to3km_anticyclonic", title: "Maximum Anticyclonic Updraft Helicity 0-3 km", filled: FIELD_STORMUH03ANTICYCLONIC,
+        contours: None, barbs_u: None, barbs_v: None, style: RenderStyle::WeatherUh,
+    },
+    PlotRecipe {
+        slug: "storm_uh_0to2km_anticyclonic", title: "Maximum Anticyclonic Updraft Helicity 0-2 km", filled: FIELD_STORMUH02ANTICYCLONIC,
+        contours: None, barbs_u: None, barbs_v: None, style: RenderStyle::WeatherUh,
+    },
+    PlotRecipe {
+        slug: "storm_gust_10m", title: "Derived 10 m Wind Gust", filled: FIELD_STORMGUST,
+        contours: None, barbs_u: None, barbs_v: None, style: RenderStyle::WeatherWindGust,
+    },
+    PlotRecipe {
+        slug: "storm_gust_10m_max", title: "Maximum Derived 10 m Wind Gust", filled: FIELD_STORMGUSTMAX,
+        contours: None, barbs_u: None, barbs_v: None, style: RenderStyle::WeatherWindGust,
+    },
+    PlotRecipe {
+        slug: "lightning_potential_index", title: "Lightning Potential Index", filled: FIELD_LIGHTNINGPOTENTIAL,
+        contours: None, barbs_u: None, barbs_v: None, style: RenderStyle::WeatherLightning,
+    },
+    PlotRecipe {
+        slug: "lightning_rate", title: "Lightning Flash Rate", filled: FIELD_LIGHTNINGRATE,
+        contours: None, barbs_u: None, barbs_v: None, style: RenderStyle::WeatherLightningThreat,
+    },
+    PlotRecipe {
+        slug: "lightning_rate_max", title: "Maximum Lightning Flash Rate", filled: FIELD_LIGHTNINGRATEMAX,
+        contours: None, barbs_u: None, barbs_v: None, style: RenderStyle::WeatherLightningThreat,
+    },
+    PlotRecipe {
+        slug: "lightning_jump", title: "Largest Lightning Jump", filled: FIELD_LIGHTNINGJUMP,
+        contours: None, barbs_u: None, barbs_v: None, style: RenderStyle::WeatherLightning,
+    },
+    PlotRecipe {
+        slug: "storm_hail_size", title: "Largest Hail in the Column", filled: FIELD_STORMHAIL,
+        contours: None, barbs_u: None, barbs_v: None, style: RenderStyle::WeatherHail,
+    },
+    PlotRecipe {
+        slug: "storm_hail_size_max", title: "Maximum Size of the Largest Hail in the Column", filled: FIELD_STORMHAILMAX,
+        contours: None, barbs_u: None, barbs_v: None, style: RenderStyle::WeatherHail,
+    },
+    PlotRecipe {
         slug: "graupel_column_max",
         title: "Graupel, Column Maximum",
         filled: FIELD_GRAUPEL_COLUMN_MAX,
@@ -6831,9 +6937,13 @@ const PLOT_RECIPES: &[PlotRecipe] = &[
         barbs_v: None,
         style: RenderStyle::WeatherUh,
     },
+    // The three low layers are always the largest value since the frame before (UP_HELI_MAX01/02/03; no source's momentary
+    // value is read for them), and their maps say so. THE BREAKAGE THIS PREVENTS (22 Dec 2026): the map named no period, so
+    // the largest value of an hour read as the value at the hour. 2-5 km keeps its bare title: some sources give a momentary
+    // value there, and the windowed map beside it names its hour ("2-5 km AGL (1 h max)").
     PlotRecipe {
         slug: "uh_0to1km",
-        title: "Updraft Helicity 0-1 km",
+        title: "Updraft Helicity 0-1 km (max since last frame)",
         filled: FIELD_UH_0TO1KM,
         contours: None,
         barbs_u: None,
@@ -6842,7 +6952,7 @@ const PLOT_RECIPES: &[PlotRecipe] = &[
     },
     PlotRecipe {
         slug: "uh_0to2km",
-        title: "Updraft Helicity 0-2 km",
+        title: "Updraft Helicity 0-2 km (max since last frame)",
         filled: FIELD_UH_0TO2KM,
         contours: None,
         barbs_u: None,
@@ -6851,7 +6961,7 @@ const PLOT_RECIPES: &[PlotRecipe] = &[
     },
     PlotRecipe {
         slug: "uh_0to3km",
-        title: "Updraft Helicity 0-3 km",
+        title: "Updraft Helicity 0-3 km (max since last frame)",
         filled: FIELD_UH_0TO3KM,
         contours: None,
         barbs_u: None,

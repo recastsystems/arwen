@@ -508,24 +508,6 @@
       ]
     },
     {
-      "name": "libdeflate-sys",
-      "version": "1.26.1",
-      "directory": "tools/rustwx/vendor/crates-io/libdeflate-sys-1.26.1",
-      "license": "Apache-2.0",
-      "grants": [
-        {
-          "path": "tools/rustwx/vendor/crates-io/libdeflate-sys-1.26.1/libdeflate/COPYING",
-          "sha256": "4ad69099cb4374836fd27583d9991e2838cd86b6e4666ab26b2d32582c91e73a",
-          "label": "RADAR-DEPS-027"
-        },
-        {
-          "path": "tools/rustwx/vendor/crates-io/libdeflate-sys-1.26.1/LICENSE",
-          "sha256": "a60eea817514531668d7e00765731449fe14d059d3249e0bc93b36de45f759f2",
-          "label": "RADAR-DEPS-001"
-        }
-      ]
-    },
-    {
       "name": "libloading",
       "version": "0.9.0",
       "directory": "tools/rustwx/vendor/crates-io/libloading-0.9.0",

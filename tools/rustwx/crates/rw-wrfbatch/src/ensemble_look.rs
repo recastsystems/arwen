@@ -74,7 +74,10 @@ pub fn spread_look(field: &str, stored_units: &str, style: Option<&StoreVariable
         "humidity2" => (40.0, 5.0),
         "refl" => (30.0, 2.5),
         "uh" => (150.0, 15.0),
-        "uh01" | "uh02" | "uh03" => (75.0, 7.5),
+        // 0-1 km rotation is far weaker than the deeper layers: a spread of 6 was the largest of a ten-member ensemble's
+        // five hours, and on a ramp to 75 every map of it was one dark sheet (22 Dec 2026).
+        "uh01" => (20.0, 2.0),
+        "uh02" | "uh03" => (75.0, 7.5),
         "visibility" => (10_000.0, 1_000.0),
         "sbcape" | "mlcape" | "mucape" => (1_000.0, 100.0),
         "srh_0_1km" | "srh_0_3km" => (150.0, 15.0),

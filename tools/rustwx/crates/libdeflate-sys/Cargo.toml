@@ -1,0 +1,14 @@
+[package]
+name = "libdeflate-sys"
+# The version the crate that asks for it accepts (1.25.2); `+rust` says whose code it is.
+version = "1.26.1+rust"
+edition.workspace = true
+license.workspace = true
+publish = false
+description = "The names of libdeflate-sys a radar reader uses, answered by zlib-rs through flate2: no C library"
+
+[lib]
+name = "libdeflate_sys"
+
+[dependencies]
+flate2 = { version = "1", default-features = false, features = ["zlib-rs"] }

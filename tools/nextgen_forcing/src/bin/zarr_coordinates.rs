@@ -5,7 +5,7 @@ use rayon::prelude::*;
 use serde::Deserialize;
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
-use std::{collections::BTreeSet, fs, io::Read, path::PathBuf, time::Instant};
+use std::{collections::BTreeSet, fs, path::PathBuf, time::Instant};
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -127,14 +127,11 @@ fn decode(request: &Request, metadata: &Value, axis: &Axis) -> Result<Decoded> {
         if sha != axis.chunk_sha256[i] {
             return fail(format!("{}: chunk {i} SHA256 mismatch", axis.name));
         }
-        let mut raw = Vec::new();
-        zstd::stream::read::Decoder::new(compressed.as_slice())?
-            .take((chunk * 8 + 1) as u64)
-            .read_to_end(&mut raw)?;
         // Zarr-v2 edge chunks retain the declared chunk extent, including padding.
-        if raw.len() != chunk * 8 {
-            return fail(format!("{}: chunk {i} decoded extent differs", axis.name));
-        }
+        let raw = match rw_zstd::decompress_within(&compressed, chunk as u64 * 8)? {
+            Some(raw) if raw.len() == chunk * 8 => raw,
+            _ => return fail(format!("{}: chunk {i} decoded extent differs", axis.name)),
+        };
         let count = chunk.min(n - i * chunk);
         centres.extend_from_slice(&raw[..count * 8]);
         inputs.push(json!({"key":format!("{}/{i}",axis.name), "sha256":sha,
@@ -356,7 +353,7 @@ mod tests {
             .enumerate()
             {
                 let raw: Vec<u8> = v.iter().flat_map(|v| v.to_le_bytes()).collect();
-                let packed = zstd::stream::encode_all(raw.as_slice(), 3).unwrap();
+                let packed = rw_zstd::compress(&raw);
                 chunks.push(hash(&packed));
                 fs::write(root.join("x").join(i.to_string()), packed).unwrap();
             }

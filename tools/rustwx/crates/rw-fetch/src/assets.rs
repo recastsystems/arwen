@@ -326,7 +326,7 @@ fn decoder(input: &Path, codec: &str) -> Result<Box<dyn Read>, String> {
     let file = io::BufReader::new(File::open(input).map_err(|e| format!("{name}: {e}"))?);
     let label = format!("{codec} refused {name}");
     Ok(match codec {
-        "zstd" => Box::new(Decoding { inner: zstd::stream::read::Decoder::with_buffer(file).map_err(|e| format!("{label}: {e}"))?, label }),
+        "zstd" => Box::new(Decoding { inner: crate::zst::Frames::new(file), label }),
         // Blocks decode on every core (bz2par); the output is byte-identical to
         // MultiBzDecoder, which took 4-5 minutes on one core for WPS greenfrac.
         "bz2" => { drop(file); Box::new(Decoding { inner: crate::bz2par::open(input).map_err(|e| format!("{label}: {e}"))?, label }) }
@@ -418,7 +418,9 @@ mod tests {
         let (first, second) = tar.split_at(1500);
         let bz2 = |part: &[u8]| { let mut e = bzip2::write::BzEncoder::new(Vec::new(), bzip2::Compression::default()); e.write_all(part).unwrap(); e.finish().unwrap() };
         let gz = |part: &[u8]| { let mut e = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::default()); e.write_all(part).unwrap(); e.finish().unwrap() };
-        let zst = |part: &[u8]| zstd::encode_all(part, 3).unwrap();
+        // A frame of one stored block: what an encoder writes for bytes it cannot shrink.
+        let zst = |part: &[u8]| [&[0x28, 0xB5, 0x2F, 0xFD, 0xA0][..], &(part.len() as u32).to_le_bytes(),
+                                 &((part.len() as u32) << 3 | 1).to_le_bytes()[..3], part].concat();
         // pzstd's layout: a skippable frame naming the next frame's size.
         let pzstd = |part: &[u8]| { let frame = zst(part); [&[0x50, 0x2A, 0x4D, 0x18, 4, 0, 0, 0][..], &(frame.len() as u32).to_le_bytes(), &frame].concat() };
         let base = std::env::temp_dir().join(format!("rw-assets-codecs-{}", std::process::id()));

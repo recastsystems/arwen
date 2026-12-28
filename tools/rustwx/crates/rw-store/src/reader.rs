@@ -67,26 +67,8 @@ fn try_filled_f32(len: usize, value: f32, what: &str) -> RwResult<Vec<f32>> {
 }
 
 fn decompress_chunk(comp: &[u8], raw_len: usize, what: &str) -> RwResult<Vec<u8>> {
-    let mut raw = try_zeroed_bytes(raw_len, what)?;
-    let mut decoder = zstd::stream::read::Decoder::with_buffer(comp)
-        .map_err(|err| RwStoreError::Chunk(format!("{what}: zstd decode failed: {err}")))?;
-    decoder
-        .window_log_max(MAX_CHUNK_WINDOW_LOG)
-        .map_err(|err| RwStoreError::Chunk(format!("{what}: zstd window limit: {err}")))?;
-    decoder
-        .read_exact(&mut raw)
-        .map_err(|err| RwStoreError::Chunk(format!("{what}: zstd decode failed: {err}")))?;
-    let mut extra = [0u8; 1];
-    if decoder
-        .read(&mut extra)
-        .map_err(|err| RwStoreError::Chunk(format!("{what}: zstd decode failed: {err}")))?
-        != 0
-    {
-        return Err(RwStoreError::Chunk(format!(
-            "{what}: decompressed beyond the expected {raw_len} bytes"
-        )));
-    }
-    Ok(raw)
+    rw_zstd::decompress(comp, raw_len, MAX_CHUNK_WINDOW_LOG)
+        .map_err(|err| RwStoreError::Chunk(format!("{what}: zstd decode failed: {err}")))
 }
 
 /// File bytes, mmap-first with a read-to-RAM fallback (same strategy as the

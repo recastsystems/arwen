@@ -5,55 +5,20 @@
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::collections::BTreeMap;
-use std::ffi::{CStr, CString};
-use std::os::raw::{c_char, c_int, c_void};
+use std::os::raw::c_int;
 use std::path::{Path, PathBuf};
 use std::io::Read;
 
+use netcdf_writer::read::{NcFile, SlabRequest};
+
 type Result<T> = std::result::Result<T, String>;
 
-// netCDF's unconverted typed storage API preserves float payloads and signed
-// zero. nc_get_vara returns stored values; it never applies CF scale/offset.
-// The library is loaded at run time (see netcdf_c); these keep its C names.
-unsafe fn nc_open(path: *const c_char, mode: c_int, id: *mut c_int) -> c_int {
-    unsafe { (crate::netcdf_c::api().nc_open)(path, mode, id) }
-}
-unsafe fn nc_close(id: c_int) -> c_int { unsafe { (crate::netcdf_c::api().nc_close)(id) } }
-unsafe fn nc_strerror(code: c_int) -> *const c_char {
-    unsafe { (crate::netcdf_c::api().nc_strerror)(code) }
-}
-unsafe fn nc_inq_nvars(id: c_int, n: *mut c_int) -> c_int {
-    unsafe { (crate::netcdf_c::api().nc_inq_nvars)(id, n) }
-}
-unsafe fn nc_inq_format(id: c_int, format: *mut c_int) -> c_int {
-    unsafe { (crate::netcdf_c::api().nc_inq_format)(id, format) }
-}
-unsafe fn nc_inq_grps(id: c_int, n: *mut c_int, ids: *mut c_int) -> c_int {
-    unsafe { (crate::netcdf_c::api().nc_inq_grps)(id, n, ids) }
-}
-unsafe fn nc_inq_var(id: c_int, var: c_int, name: *mut c_char, kind: *mut c_int,
-                     ndims: *mut c_int, dims: *mut c_int, atts: *mut c_int) -> c_int {
-    unsafe { (crate::netcdf_c::api().nc_inq_var)(id, var, name, kind, ndims, dims, atts) }
-}
-unsafe fn nc_inq_dim(id: c_int, dim: c_int, name: *mut c_char, len: *mut usize) -> c_int {
-    unsafe { (crate::netcdf_c::api().nc_inq_dim)(id, dim, name, len) }
-}
-unsafe fn nc_get_vara(id: c_int, var: c_int, start: *const usize, count: *const usize,
-                      data: *mut c_void) -> c_int {
-    unsafe { (crate::netcdf_c::api().nc_get_vara)(id, var, start, count, data) }
-}
-
-fn nc(code: c_int) -> Result<()> {
-    if code == 0 { Ok(()) } else {
-        Err(unsafe { CStr::from_ptr(nc_strerror(code)) }.to_string_lossy().into_owned())
-    }
-}
-
-struct File(c_int);
-impl Drop for File { fn drop(&mut self) { unsafe { nc_close(self.0); } } }
+// The reader hands over the stored values in the machine's own byte order: float payloads and signed zero are kept,
+// and no CF scale or offset is applied.
+struct File(NcFile);
 
 #[derive(Clone, Debug, PartialEq)]
-struct Variable { id: c_int, name: String, kind: c_int, dims: Vec<(String, usize)> }
+struct Variable { id: usize, name: String, kind: c_int, dims: Vec<(String, usize)> }
 impl Variable {
     fn time_axis(&self) -> Option<usize> { self.dims.iter().position(|d| d.0 == "Time") }
     fn width(&self) -> Result<usize> {
@@ -64,57 +29,28 @@ impl Variable {
 
 impl File {
     fn open(path: &Path) -> Result<Self> {
-        crate::netcdf_c::load()?;
-        let name = CString::new(path.as_os_str().as_encoded_bytes()).map_err(|e| e.to_string())?;
-        let mut id = 0;
-        nc(unsafe { nc_open(name.as_ptr(), 0, &mut id) })
-            .map_err(|e| format!("{}: {e}", path.display()))?;
-        Ok(Self(id))
+        NcFile::open(path).map(Self).map_err(|e| {
+            let (e, name) = (e.to_string(), path.display().to_string());
+            if e.contains(&name) { e } else { format!("{name}: {e}") }
+        })
     }
     fn variables(&self) -> Result<BTreeMap<String, Variable>> {
-        let mut format = 0;
-        nc(unsafe { nc_inq_format(self.0, &mut format) })?;
-        if format == 3 || format == 4 {
-            let mut groups = 0;
-            nc(unsafe { nc_inq_grps(self.0, &mut groups, std::ptr::null_mut()) })?;
-            if groups != 0 { return Err("grouped netCDF streams unsupported; refusing an incomplete field inventory".into()); }
-        }
-        let mut n = 0;
-        nc(unsafe { nc_inq_nvars(self.0, &mut n) })?;
-        let mut out = BTreeMap::new();
-        for id in 0..n {
-            let mut name = [0 as c_char; 257];
-            let (mut kind, mut rank, mut atts) = (0, 0, 0);
-            nc(unsafe { nc_inq_var(self.0, id, name.as_mut_ptr(), &mut kind, &mut rank,
-                                  std::ptr::null_mut(), &mut atts) })?;
-            let mut dimids = vec![0; rank as usize];
-            nc(unsafe { nc_inq_var(self.0, id, name.as_mut_ptr(), &mut kind, &mut rank,
-                                  dimids.as_mut_ptr(), &mut atts) })?;
-            let mut dims = Vec::new();
-            for dim in dimids {
-                let mut dname = [0 as c_char; 257];
-                let mut len = 0;
-                nc(unsafe { nc_inq_dim(self.0, dim, dname.as_mut_ptr(), &mut len) })?;
-                dims.push((unsafe { CStr::from_ptr(dname.as_ptr()) }.to_string_lossy().into_owned(), len));
-            }
-            let name = unsafe { CStr::from_ptr(name.as_ptr()) }.to_string_lossy().into_owned();
-            out.insert(name.clone(), Variable { id, name, kind, dims });
-        }
-        Ok(out)
+        if self.0.groups.len() > 1 { return Err("grouped netCDF streams unsupported; refusing an incomplete field inventory".into()); }
+        Ok(self.0.vars.iter().enumerate().map(|(id, v)| (v.name.clone(), Variable {
+            id, name: v.name.clone(), kind: v.ty.code() as c_int,
+            dims: v.dims.iter().map(|d| self.0.dims[*d].name.clone()).zip(v.shape.iter().map(|n| *n as usize)).collect(),
+        })).collect())
     }
     fn read(&self, var: &Variable, record: usize) -> Result<Vec<u8>> {
         let mut start = vec![0; var.dims.len()];
-        let mut count: Vec<usize> = var.dims.iter().map(|d| d.1).collect();
-        if let Some(axis) = var.time_axis() { start[axis] = record; count[axis] = 1; }
-        let elements = count.iter().try_fold(1usize, |a, b| a.checked_mul(*b))
-            .ok_or("variable shape overflow")?;
-        let bytes = elements.checked_mul(var.width()?).ok_or("variable size overflow")?;
-        // A u64 allocation guarantees sufficient alignment for every primitive
-        // netCDF type. Never hand the C library an under-aligned Vec<u8>.
-        let mut storage = vec![0u64; bytes.div_ceil(8).max(1)];
-        nc(unsafe { nc_get_vara(self.0, var.id, start.as_ptr(), count.as_ptr(),
-                               storage.as_mut_ptr().cast()) })?;
-        Ok(unsafe { std::slice::from_raw_parts(storage.as_ptr().cast::<u8>(), bytes) }.to_vec())
+        let mut count: Vec<u64> = var.dims.iter().map(|d| d.1 as u64).collect();
+        if let Some(axis) = var.time_axis() { start[axis] = record as u64; count[axis] = 1; }
+        let bytes = count.iter().try_fold(var.width()?, |a, b| a.checked_mul(*b as usize))
+            .ok_or("variable size overflow")?;
+        let mut out = vec![0u8; bytes];
+        self.0.read(&mut [SlabRequest { var: var.id, start: &start, count: &count, stride: &vec![1; start.len()], out: &mut out }], 0)
+            .map_err(|e| e.to_string())?;
+        Ok(out)
     }
     fn numbers(&self, vars: &BTreeMap<String, Variable>, field: &str, record: usize) -> Result<Vec<f64>> {
         let var = vars.get(field).ok_or_else(|| format!("diagnostic field missing: {field}"))?;
@@ -504,7 +440,7 @@ fn run(request: &Request) -> Result<Value> {
     for sample in &request.samples { compare_sample(sample,&mut rows)?; }
     let (spread,spread_error)=match spread(request) { Ok(v)=>(v,None),Err(e)=>(Vec::new(),Some(e)) };
     Ok(json!({"schema":"mpas-stream-compare-v1","fields":rows,"spread_samples":spread,
-              "spread_error":spread_error,"reader":"netCDF stored-type nc_get_vara; CF unpacking disabled"}))
+              "spread_error":spread_error,"reader":"stored words of the file; CF unpacking disabled"}))
 }
 
 fn inventory(root: &Path) -> Result<Vec<PathBuf>> {

@@ -1,0 +1,18 @@
+[package]
+name = "bzip2-sys"
+# The version the crates that ask for it accept (0.1.13); `+rust` says whose code it is.
+version = "0.1.13+rust"
+edition.workspace = true
+license.workspace = true
+publish = false
+description = "The names of bzip2-sys, answered by the Rust port of bzip2 (libbz2-rs-sys): no C library"
+
+[lib]
+name = "bzip2_sys"
+
+[features]
+# Asked for by bzip2's own `static` feature; there is no library to link either way.
+static = []
+
+[dependencies]
+libbz2-rs-sys = { version = "0.2.8", default-features = false, features = ["rust-allocator"] }

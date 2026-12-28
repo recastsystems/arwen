@@ -24,4 +24,4 @@ chrono = { version = "0.4", default-features = false, features = ["std", "clock"
 flate2 = "1"
 grib-core = { path = "../grib1_bridge/vendor/grib-core", features = ["jpeg2000", "png_codec"] }
 netcrust = { path = "../rustwx/vendor/netcrust" }
-netcdf-writer = { path = "../rustwx/crates/netcdf-writer" }
+netcdf-writer = { path = "../rustwx/crates/netcdf-writer", default-features = false }

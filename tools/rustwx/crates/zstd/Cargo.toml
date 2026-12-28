@@ -1,0 +1,16 @@
+[package]
+name = "zstd"
+# The version the crate that asks for it accepts (0.13.3); `+rust` says whose code it is.
+version = "0.13.3+rust"
+edition.workspace = true
+license.workspace = true
+publish = false
+description = "The names of zstd a Zarr reader uses, answered by rw-zstd: no C library"
+
+# The names a crate may ask for; they change nothing here.
+[features]
+experimental = []
+zstdmt = []
+
+[dependencies]
+rw-zstd = { path = "../rw-zstd" }

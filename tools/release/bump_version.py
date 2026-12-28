@@ -103,8 +103,9 @@ DATA_RECORD = "tools/release/gpuwm_data_version.json"
 
 #: The companions this release carries as they are published, by name and version: ``{}`` when every one moves with gpuwm.
 #: 3.1.1 changed the engine's extras alone, and its native programs and kernel images are 3.1.0's published files.
-#: ``--keep-companions`` writes it, a plain ``--to`` empties it, and the upload check holds a carried companion to the
-#: bytes the index already serves (tools/promote_prepared_release.py).
+#: ``--keep-companions`` writes it, for all of them or for those it names (3.1.2 has new kernel images and 3.1.0's native
+#: programs), a plain ``--to`` empties it, and the upload check holds a carried companion to the bytes the index already
+#: serves (tools/promote_prepared_release.py).
 CARRIED_RECORD = "tools/release/carried_companions.json"
 #: Which package a declaration states the version of, where it is not gpuwm itself.
 DECLARED_COMPANION = {
@@ -383,16 +384,24 @@ def open_changelog(root: Path, to: str) -> bool:
     return True
 
 
-def bump(root: Path, to: str, keep_companions: bool = False) -> list[str]:
+def bump(root: Path, to: str, keep_companions: bool | tuple[str, ...] = False) -> list[str]:
     if not VERSION.match(to):
         raise SystemExit(f"bump_version: --to wants MAJOR.MINOR.PATCH, got {to!r}")
     found = declared(root)  # refuses a tree whose declarations are not where this tool expects them
     touched = []
-    if keep_companions or carried_companions(root):
-        kept = {name: version for (_, version), name in zip(found, companions(root)) if name} if keep_companions else {}
+    owners = companions(root)
+    named = {name for name in owners if name} if keep_companions is True else set(keep_companions or ())
+    if named - set(owners):
+        raise SystemExit(f"bump_version: no companion is called {', '.join(sorted(named - set(owners)))}")
+    keep_native = "gpuwm-native" in named
+    if named or carried_companions(root):
+        kept = {name: version for (_, version), name in zip(found, owners) if name in named}
         (root / CARRIED_RECORD).write_bytes((json.dumps(kept, indent=2, sort_keys=True) + "\n").encode("utf-8"))
         touched.append(CARRIED_RECORD)
-    for relative, pattern, _ in DECLARATIONS[:1] if keep_companions else DECLARATIONS:
+    rows = iter(owners)
+    for relative, pattern, count in DECLARATIONS:
+        if {next(rows) for _ in range(count)} & named:
+            continue
         _rewrite(root / relative, pattern, to)
         if relative not in touched:
             touched.append(relative)
@@ -403,10 +412,10 @@ def bump(root: Path, to: str, keep_companions: bool = False) -> list[str]:
             text = path.read_bytes().decode("utf-8")
             path.write_bytes(TAG_LINK.sub(lambda m: m.group(1) + to + m.group(3), text).encode("utf-8"))
             touched.append(relative)
-    touched.extend(r for r in _move_pins(root, to, keep_companions) if r not in touched)
+    touched.extend(r for r in _move_pins(root, to, keep_native) if r not in touched)
     if open_changelog(root, to):
         touched.append(CHANGELOG)
-    if keep_companions:
+    if keep_native:
         return touched  # the terminal crate did not move, so neither did its notices and its lock's digest
     touched.extend(refresh_terminal_notices(root))
     touched.extend(repin_vendor_lock(root))
@@ -458,8 +467,9 @@ def refresh_terminal_notices(root: Path) -> list[str]:
 def main(argv=None) -> int:
     parser = argparse.ArgumentParser(description=__doc__.split("\n\n")[0])
     parser.add_argument("--to", help="the version every declaration moves to")
-    parser.add_argument("--keep-companions", action="store_true",
-                        help="with --to: native programs and kernel images stay the published ones, under their version")
+    parser.add_argument("--keep-companions", nargs="*", metavar="PACKAGE",
+                        help="with --to: native programs and kernel images stay the published ones, under their version; "
+                             "with names, only these packages do")
     parser.add_argument("--check", action="store_true", help="report declarations that disagree with pyproject.toml")
     parser.add_argument("--root", type=Path, default=Path(__file__).resolve().parents[2])
     args = parser.parse_args(argv)
@@ -477,7 +487,7 @@ def main(argv=None) -> int:
               f"gpuwm-data is {data_record(root)['version']}"
               + "".join(f"; {name} is {version}, carried" for name, version in sorted(carried_companions(root).items())))
         return 0
-    touched = bump(root, args.to, args.keep_companions)
+    touched = bump(root, args.to, args.keep_companions is not None and (tuple(args.keep_companions) or True))
     for relative in touched:
         print(f"bump_version: {relative} -> {args.to}")
     print(f"bump_version: gpuwm-data is {data_record(root)['version']}")

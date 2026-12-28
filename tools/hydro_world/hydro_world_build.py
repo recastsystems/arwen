@@ -99,7 +99,7 @@ def main():
     if admitted.returncode:
         sys.exit((admitted.stderr or admitted.stdout).strip())
     bbox = f"--bbox={a.bbox}"
-    tiles = json.loads(subprocess.run([a.exe, "tiles", "--sources", a.sources, "--row", a.row, bbox, "--data-root", a.data_root], check=True, capture_output=True, text=True).stdout)
+    tiles = json.loads(subprocess.run([a.exe, "tiles", "--sources", a.sources, "--row", a.row, bbox, "--data-root", a.data_root], check=True, stdout=subprocess.PIPE, text=True).stdout)
     todo = [t for t in tiles if not t["exists"]]
     absent_lists = {}
     for t in tiles:

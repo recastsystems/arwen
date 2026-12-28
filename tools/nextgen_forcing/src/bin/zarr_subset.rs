@@ -8,7 +8,6 @@ use serde_json::{json, Value};
 use std::{
     collections::{BTreeMap, BTreeSet},
     fs,
-    io::Read,
     path::{Path, PathBuf},
     time::Instant,
 };
@@ -158,13 +157,10 @@ fn decode(r: &Request, metadata: &Value, f: &Field) -> Result<Decoded> {
                     return fail(format!("{key}: oversized compressed chunk"));
                 }
                 let compressed = sealed(&path, expected)?;
-                let mut raw = Vec::new();
-                zstd::stream::read::Decoder::new(compressed.as_slice())?
-                    .take(raw_len as u64 + 1)
-                    .read_to_end(&mut raw)?;
-                if raw.len() != raw_len {
-                    return fail(format!("{key}: decoded extent differs"));
-                }
+                let raw = match rw_zstd::decompress_within(&compressed, raw_len as u64)? {
+                    Some(raw) if raw.len() == raw_len => raw,
+                    _ => return fail(format!("{key}: decoded extent differs")),
+                };
                 let base = [t * chunk[0], y * chunk[1], x * chunk[2]];
                 let lo: [usize; 3] = std::array::from_fn(|i| base[i].max(r.axes[i].start));
                 let hi: [usize; 3] =
@@ -465,7 +461,7 @@ mod tests {
                             }
                         }
                     }
-                    let compressed = zstd::stream::encode_all(raw.as_slice(), 3).unwrap();
+                    let compressed = rw_zstd::compress(&raw);
                     let key = format!("arbitrary_weather_731/{t}.{y}.{x}");
                     fs::write(root.join(&key), &compressed).unwrap();
                     seals.insert(key, sha256(&compressed));
@@ -538,7 +534,7 @@ mod tests {
             .iter()
             .flat_map(|v| v.to_le_bytes())
             .collect();
-        let compressed = zstd::stream::encode_all(raw.as_slice(), 3).unwrap();
+        let compressed = rw_zstd::compress(&raw);
         fs::write(root.join("arbitrary_weather_731/0.0.0"), &compressed).unwrap();
         let mut changed = r;
         changed["chunk_sha256"]["arbitrary_weather_731/0.0.0"] = json!(sha256(&compressed));

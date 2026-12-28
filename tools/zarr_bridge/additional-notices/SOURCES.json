@@ -30,5 +30,5 @@
       "sha256": "24a4eeee33afc227bd3e796f772741250b2c93eae1cdba65e775ef8005dfb4b1"
     }
   ],
-  "basis": "Upstream licence files omitted from crate packages. NetCDF readers share the 0.3.0 workspace revision recorded in both registry packages; Zarr plugin uses its .cargo_vcs_info revision; Blosc version1.21.6 is recorded in the vendored blosc.h. Vendor trees remain byte unchanged."
+  "basis": "Upstream licence files omitted from crate packages. NetCDF readers share the 0.3.0 workspace revision recorded in both registry packages; Zarr plugin uses its .cargo_vcs_info revision; Blosc 1.21.6 is the release whose block layout this repository's crates/blosc-src follows; none of its code is built. Vendor trees remain byte unchanged."
 }

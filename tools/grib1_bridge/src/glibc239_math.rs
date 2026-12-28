@@ -171,6 +171,95 @@ pub fn powf(base: f32, exponent: f32) -> f32 {
     exp2(ylogx, sign_bias) as f32
 }
 
+const LOG_TAB: [(f64, f64); 16] = [
+    (1.398907162146528, -0.33569133332882284),
+    (1.3403141896637998, -0.2929040563774074),
+    (1.286432210124115, -0.2518726580937369),
+    (1.2367150214269895, -0.21245868807117255),
+    (1.1906977166711752, -0.17453945183745634),
+    (1.1479821020556429, -0.1380057072319758),
+    (1.1082251448272158, -0.10275976698545139),
+    (1.0711297413057381, -0.06871392447020525),
+    (1.036437278977283, -0.0357891387398228),
+    (1.0, 0.0),
+    (0.9492859795739057, 0.05204517742929496),
+    (0.8951049428609004, 0.11081431298787942),
+    (0.8476821620351103, 0.1652495223695143),
+    (0.8050314851692001, 0.21687389031699977),
+    (0.7664671008843108, 0.2659635028121397),
+    (0.731428603316328, 0.3127556664073557),
+];
+const LN2: f64 = f64::from_bits(0x3fe62e42fefa39ef);
+const LOG_A: [f64; 3] = [-0.25089342214237154, 0.333456765744066, -0.4999997485802103];
+
+/// e_logf.c: 16-entry table and a cubic in f64, rounded once.
+#[inline]
+pub fn logf(x: f32) -> f32 {
+    let mut ix = x.to_bits();
+    if ix == 0x3f80_0000 { return 0.0; }
+    if ix.wrapping_sub(0x0080_0000) >= 0x7f80_0000 - 0x0080_0000 {
+        if ix.wrapping_mul(2) == 0 { return f32::NEG_INFINITY; }
+        if ix == 0x7f80_0000 { return x; }
+        if ix & 0x8000_0000 != 0 || ix.wrapping_mul(2) >= 0xff00_0000 { return f32::NAN; }
+        ix = (x * 8388608.0).to_bits().wrapping_sub(23 << 23);
+    }
+    let tmp = ix.wrapping_sub(0x3f33_0000);
+    let (invc, logc) = LOG_TAB[((tmp >> 19) % 16) as usize];
+    let k = (tmp as i32) >> 23;
+    let r = f32::from_bits(ix.wrapping_sub(tmp & 0xff80_0000)) as f64 * invc - 1.0;
+    let y0 = logc + k as f64 * LN2;
+    let r2 = r * r;
+    let y = LOG_A[1] * r + LOG_A[2];
+    let y = LOG_A[0] * r2 + y;
+    (y * r2 + (y0 + r)) as f32
+}
+
+const EXP_POLY: [f64; 3] = [1.6938359250920212e-06, 0.00023459809789509004, 0.021660849396613134];
+const EXP_SCALE: f64 = f64::from_bits(0x40471547652b82fe);
+
+/// e_expf.c: the 32-entry table of 2^(i/32) and a cubic in f64, rounded once.
+#[inline]
+pub fn expf(x: f32) -> f32 {
+    if x.is_nan() { return x + x; }
+    if x > f32::from_bits(0x42b1_7218) { return f32::INFINITY; }
+    if x < -f32::from_bits(0x42cf_f1b4) { return 0.0; }
+    const SHIFT: f64 = 6755399441055744.0;
+    let z = EXP_SCALE * x as f64;
+    let kd = z + SHIFT;
+    let ki = kd.to_bits();
+    let r = z - (kd - SHIFT);
+    let s = f64::from_bits(EXP2_TAB[(ki % 32) as usize].wrapping_add(ki << 47));
+    let z = EXP_POLY[0] * r + EXP_POLY[1];
+    let r2 = r * r;
+    let y = EXP_POLY[2] * r + 1.0;
+    ((z * r2 + y) * s) as f32
+}
+
+/// Elementwise logf (`which` 0) or expf (1).
+/// # Safety
+/// `input` and `output` hold `length` values and do not overlap.
+#[no_mangle]
+pub unsafe extern "C" fn gpuwm_glibc239_unary_array_f32(
+    which: u32, input: *const f32, output: *mut f32, length: usize, workers: usize) -> i32 {
+    catch_unwind(AssertUnwindSafe(|| {
+        if length == 0 { return OK; }
+        if input.is_null() || output.is_null() { return ERR_NULL; }
+        if workers == 0 || which > 1 { return ERR_DIMENSION; }
+        let (input, output) = (input as usize, output as usize);
+        crate::parallel::run_ranges(length, workers, |start, stop| {
+            // Safety: the ranges are disjoint.
+            let input = unsafe { std::slice::from_raw_parts((input as *const f32).add(start), stop - start) };
+            let output = unsafe { std::slice::from_raw_parts_mut((output as *mut f32).add(start), stop - start) };
+            if which == 0 {
+                for (out, &x) in output.iter_mut().zip(input) { *out = logf(x) }
+            } else {
+                for (out, &x) in output.iter_mut().zip(input) { *out = expf(x) }
+            }
+        });
+        OK
+    })).unwrap_or(ERR_PANIC)
+}
+
 /// Elementwise powf. Each input has either one element or `length`.
 /// # Safety
 /// All pointers must address the lengths declared; output is disjoint.

@@ -11,7 +11,7 @@ mod nightly;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
-use std::{collections::BTreeMap, error::Error, io::Read, path::Path};
+use std::{collections::BTreeMap, error::Error, path::Path};
 
 pub type Result<T> = std::result::Result<T, Box<dyn Error>>;
 pub const METHOD: &str = "scoreboard-v1";
@@ -153,16 +153,8 @@ pub fn read_artifact(p: &str) -> Result<Artifact> {
         return Err(fail("columnar metadata length exceeds artifact bytes"));
     }
     let bounded = |bytes: &[u8], limit: u64| -> Result<Vec<u8>> {
-        let mut out = vec![];
-        zstd::stream::read::Decoder::new(bytes)?
-            .take(limit + 1)
-            .read_to_end(&mut out)?;
-        if out.len() as u64 > limit {
-            return Err(fail(
-                "columnar expansion exceeds bounded metadata/payload capacity",
-            ));
-        }
-        Ok(out)
+        rw_zstd::decompress_within(bytes, limit)?
+            .ok_or_else(|| fail("columnar expansion exceeds bounded metadata/payload capacity"))
     };
     let meta: Value = serde_json::from_slice(&bounded(&bytes[16..16 + n], 64 * 1024 * 1024)?)?;
     let mut artifact: Artifact = serde_json::from_value(meta["artifact"].clone())?;
@@ -330,8 +322,8 @@ pub fn write_artifact(artifact: &Artifact, path: &str) -> Result<Value> {
     let meta = serde_json::to_vec(
         &json!({"schema":"woof.scoreboard.columns.v1","columns":names,"artifact":metadata}),
     )?;
-    let meta = zstd::encode_all(meta.as_slice(), 3)?;
-    let compressed = zstd::encode_all(raw.as_slice(), 3)?;
+    let meta = rw_zstd::compress(&meta);
+    let compressed = rw_zstd::compress(&raw);
     let column_path = format!("{path}.columns.zst");
     let mut output = b"WFSBCOL1".to_vec();
     output.extend_from_slice(&(meta.len() as u64).to_le_bytes());

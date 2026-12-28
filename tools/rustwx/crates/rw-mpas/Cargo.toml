@@ -25,8 +25,8 @@ native-init-composition-test = []
 # Render frames are lossless NetCDF-4 by default now, through netcdf-writer on
 # every core (src/render_netcdf4.rs); the name stays so recorded recipes resolve.
 render-netcdf4 = []
-# The hex tools rw_mpas_physics_pool and rw_mpas_stream link the system netCDF
-# C library, which the public CI runners do not carry; they build only with this.
+# Formerly gated rw_mpas_physics_pool and rw_mpas_stream, which linked the system netCDF C library. Both read and
+# write through netcdf-writer now and are always built; the name stays so recorded build recipes resolve.
 system-netcdf = []
 
 [dependencies]
@@ -48,7 +48,6 @@ serde_json = { workspace = true, features = ["float_roundtrip"] }
 sha2 = "0.10"
 # rw_mpas_static's stream comparator reads through the netCDF C library,
 # loaded at run time so no build or shipped binary needs it to link or start.
-libloading = "0.9"
 # Window coordinates and the nearest-cell map: pure IEEE `libm` (the same
 # vendored 0.2.16 static-fields pins), so they are the same bits on every
 # x86-64 CPU and C library. See the note at the top of src/window.rs.
@@ -134,9 +133,7 @@ path = "src/bin/rw_mpas_static/main.rs"
 [[bin]]
 name = "rw_mpas_stream"
 path = "src/bin/rw_mpas_stream.rs"
-required-features = ["system-netcdf"]
 
 [[bin]]
 name = "rw_mpas_physics_pool"
 path = "src/bin/rw_mpas_physics_pool.rs"
-required-features = ["system-netcdf"]

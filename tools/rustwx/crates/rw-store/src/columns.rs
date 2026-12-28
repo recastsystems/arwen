@@ -1441,7 +1441,7 @@ fn v1_affine(raw: &[u8], var_id: u16, nx: usize, ny: usize, levels: usize, block
             continue; // decoded from the flags alone; the codes stay 0
         }
         let comp = raw.get(off..off + len).ok_or_else(|| fmt(format!("v1 chunk ({cy},{cx}) runs past the file")))?;
-        let dense = zstd::bulk::decompress(comp, raw_len).map_err(|e| fmt(format!("v1 chunk ({cy},{cx}): {e}")))?;
+        let dense = rw_zstd::decompress(comp, raw_len, 27).map_err(|e| fmt(format!("v1 chunk ({cy},{cx}): {e}")))?;
         if dense.len() != rows * cols * levels * 2 {
             return Err(fmt(format!("v1 chunk ({cy},{cx}): {} bytes, expected {}", dense.len(), rows * cols * levels * 2)));
         }

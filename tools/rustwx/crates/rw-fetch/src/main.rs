@@ -26,6 +26,7 @@ mod record;
 mod stream;
 mod assets;
 mod bz2par;
+mod zst;
 mod objects;
 mod cyclone;
 mod resume;

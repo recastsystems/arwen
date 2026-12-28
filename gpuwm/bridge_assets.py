@@ -204,6 +204,10 @@ class BridgeAssetError(RuntimeError):
     """A refusal: wrong bytes, unfetchable bundle, or unusable source."""
 
 
+class AnotherBuildError(BridgeAssetError):
+    """The address holds a complete file under the pinned name that is not the pinned one."""
+
+
 # ---------------------------------------------------------------------------
 # What a bundle carries
 # ---------------------------------------------------------------------------
@@ -1619,6 +1623,8 @@ NATIVE_BUILD_INPUTS: dict[str, tuple[str, ...]] = {
     "tools/rw_wps": ("tools/rw_wps", "tools/rustwx/vendor/crates-io",
                      # wrf-surface writes through netcdf-writer by path.
                      "tools/rustwx/crates/netcdf-writer",
+                     # bzip2 in Rust in place of the C bindings ([patch.crates-io]).
+                     "tools/rustwx/crates/bzip2-sys",
                      "gpuwm/data/surface_analyses.json",
                      "tools/grib1_bridge/vendor/grib-core",
                      "tools/preparation_resources.rs",
@@ -1655,6 +1661,9 @@ NATIVE_BUILD_INPUTS: dict[str, tuple[str, ...]] = {
         "tools/zarr_bridge", "tools/rustwx/vendor/crates-io",
         "gpuwm/data/surface_analyses.json",
         "tools/rustwx/crates/netcdf-writer",
+        # The compression libraries in Rust in place of the C bindings ([patch.crates-io]).
+        "tools/rustwx/crates/bzip2-sys", "tools/rustwx/crates/blosc-src", "tools/rustwx/crates/zstd",
+        "tools/rustwx/crates/libz-sys", "tools/rustwx/crates/rw-zstd",
         "tools/rw_wps", "tools/grib1_bridge/vendor/grib-core",
         "tools/grib1_bridge/src/wps_intermediate.rs",
         "tools/preparation_resources.rs",
@@ -2140,12 +2149,19 @@ def download_bundle(url: str, dest: Path, *, expected_bytes: int,
         with urlopen_fn(request) as response:
             status = getattr(response, "status", None)
             declared = _declared_length(response)
+            if status == 200 and declared is not None and declared != expected_bytes:
+                # Said before the first byte: a process that finds another build under this name
+                # does not move tens of megabytes to learn it.
+                raise AnotherBuildError(
+                    f"{url} holds a complete file of {declared:,} B, not the pinned {expected_bytes:,} B: "
+                    "another build of this file, not an incomplete download; it was not downloaded")
             mode = "ab" if (offset and status == 206) else "wb"
             if offset and status != 206:
                 progress("gpuwm fetch-bridges: the server ignored the "
                          "resume range; restarting the download")
+            # 1 MiB at a time: a progress line on a slow connection moves every few seconds, not every 16.
             fetch_guard.receive(response, dest, mode,
-                                block_bytes=_BLOCK_BYTES,
+                                block_bytes=1024 * 1024,
                                 on_bytes=lambda count: received.__setitem__(0, count))
     except fetch_guard.LocalWriteFailed as failure:
         # Before the network handlers: a file this computer would not
@@ -2167,7 +2183,7 @@ def download_bundle(url: str, dest: Path, *, expected_bytes: int,
             # another size (another release's asset under this name, or a
             # mirror ahead of or behind this release), which a re-run fetches
             # again.  Calling it incomplete sent users to re-run for nothing.
-            raise BridgeAssetError(
+            raise AnotherBuildError(
                 f"{url} holds a complete file of {size:,} B, not the "
                 f"pinned {expected_bytes:,} B: another build of this file, "
                 "not an incomplete download; it was removed, and a re-run "

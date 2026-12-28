@@ -61,7 +61,7 @@ def as_int(x):
 
 def read_sections(path):
     p = ",".join(f"{k}:i" for k in KEYS)
-    out = subprocess.run(["grib_get", "-f", "-p", p, path], capture_output=True, text=True, check=True).stdout
+    out = subprocess.run(["grib_get", "-f", "-p", p, path], stdout=subprocess.PIPE, text=True, check=True).stdout
     return [dict(zip(KEYS, (as_int(v) for v in line.split()))) for line in out.splitlines()]
 
 

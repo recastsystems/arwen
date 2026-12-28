@@ -53,12 +53,12 @@ extern "C" {
     #[link_name = "pow"] fn host_c_pow(x: f64, y: f64) -> f64;
 }
 
-fn host_exp(x: f64) -> f64 { unsafe { host_c_exp(x) } }
-fn host_log(x: f64) -> f64 {
+pub(crate) fn host_exp(x: f64) -> f64 { unsafe { host_c_exp(x) } }
+pub(crate) fn host_log(x: f64) -> f64 {
     if x > 0.0 { unsafe { host_c_log(x) } }
     else if x == 0.0 { f64::NEG_INFINITY } else { f64::NAN }
 }
-fn host_log10(x: f64) -> f64 {
+pub(crate) fn host_log10(x: f64) -> f64 {
     if x > 0.0 { unsafe { host_c_log10(x) } }
     else if x == 0.0 { f64::NEG_INFINITY } else { f64::NAN }
 }

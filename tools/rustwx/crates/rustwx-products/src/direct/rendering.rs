@@ -69,7 +69,9 @@ pub(crate) fn direct_recipe_render_controls(
         (Some(LegendMode::Thresholds), None)
     } else if matches!(recipe.style, RenderStyle::WeatherHaines) {
         (Some(LegendMode::Categories), None)
-    } else if matches!(recipe.style, RenderStyle::WeatherLightningThreat | RenderStyle::WeatherFlashRate) {
+    } else if matches!(recipe.style, RenderStyle::WeatherLightningThreat | RenderStyle::WeatherFlashRate)
+        || matches!(filled_selector.field, CanonicalField::LightningPotential | CanonicalField::LightningJump)
+    {
         (Some(LegendMode::Thresholds), None)
     } else if matches!(recipe.style, RenderStyle::WeatherDewpoint) {
         let metric = crate::plot_design::active_unit_system()
@@ -867,7 +869,7 @@ fn us_fill_unit_conversion(
         (UnitConvert::PerSecondToE5PerSecond, Some("10^-5 s^-1"))
     } else if matches!(
         selector.field,
-        CanonicalField::WindSpeed | CanonicalField::WindGust
+        CanonicalField::WindSpeed | CanonicalField::WindGust | CanonicalField::StormGust | CanonicalField::StormGustMax
     ) || (recipe.style == RenderStyle::WeatherWindComponent
         && matches!(selector.field, CanonicalField::UWind | CanonicalField::VWind))
     {

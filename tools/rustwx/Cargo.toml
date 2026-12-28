@@ -55,6 +55,10 @@ members = [
     "crates/rw-href",
     "crates/rw-history-grib2",
     "crates/rw-store",
+    "crates/rw-zstd",
+    "crates/blosc-src",
+    "crates/zstd",
+    "crates/libz-sys",
     "crates/rw-soundings",
     "crates/rustwx-sounding",
     "crates/rw-superob",
@@ -117,6 +121,9 @@ ureq = { version = "3", default-features = false, features = ["rustls-no-provide
 # dependencies. The facade itself does not require a workspace patch.
 [patch.crates-io]
 cudarc = { path = "vendor/crates-io/cudarc-0.19.8" }
+# bzip2 in Rust for every crate that asks for the C library's bindings.
+bzip2-sys = { path = "crates/bzip2-sys" }
+libdeflate-sys = { path = "crates/libdeflate-sys" }
 hdf5-reader = { path = "vendor/netcrust/vendor/hdf5-reader" }
 netcdf-reader = { path = "vendor/netcrust/vendor/netcdf-reader" }
 

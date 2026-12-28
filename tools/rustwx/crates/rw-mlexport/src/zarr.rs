@@ -16,8 +16,8 @@ use serde_json::{json, Map, Value};
 use crate::blosc;
 use crate::error::{fail, Result};
 
-/// Zstandard level inside the Blosc frames.
-pub const CLEVEL: i32 = 3;
+/// The Zstandard level the metadata names: `rw-zstd` packs as level 1 does.
+pub const CLEVEL: i32 = 1;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Dtype {
@@ -121,7 +121,7 @@ pub fn write_chunk(
 ) -> Result<u64> {
     let dir = store.join(array);
     fs::create_dir_all(&dir)?;
-    let frame = blosc::compress(raw, dtype.size(), CLEVEL)?;
+    let frame = blosc::compress(raw, dtype.size())?;
     let path = dir.join(chunk_key(index));
     fs::write(&path, &frame)
         .map_err(|e| fail(format!("could not write {}: {e}", path.display())))?;
@@ -161,7 +161,7 @@ pub fn i32_bytes(values: &[i32]) -> Vec<u8> {
 pub fn write_scalar_chunk(store: &Path, array: &str, raw: &[u8], dtype: Dtype) -> Result<u64> {
     let dir = store.join(array);
     fs::create_dir_all(&dir)?;
-    let frame = blosc::compress(raw, dtype.size(), CLEVEL)?;
+    let frame = blosc::compress(raw, dtype.size())?;
     fs::write(dir.join("0"), &frame)?;
     Ok(frame.len() as u64)
 }

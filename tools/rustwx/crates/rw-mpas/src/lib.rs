@@ -48,6 +48,7 @@ mod earth_winds;
 pub mod error;
 pub mod execution;
 pub mod fieldmap;
+pub mod formula;
 pub mod geometry;
 pub mod history;
 pub mod hostprep;

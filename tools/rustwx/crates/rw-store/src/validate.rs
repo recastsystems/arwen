@@ -1180,14 +1180,14 @@ fn check_hour_file(data: &[u8], depth: ValidateDepth, report: &mut ValidationRep
             continue; // already reported in structural
         }
         let compressed = &data[rec.offset as usize..end as usize];
-        // Issue D: use rec.raw_len as the allocation cap for zstd::bulk::decompress.
+        // Issue D: use rec.raw_len as the allocation cap for rw_zstd::decompress.
         // Records that failed Check 8 (raw_len != expected_geometry) are excluded by
         // the raw_len_bad_records gate above, so raw_len here equals the geometry-
         // derived expected_raw_len which is bounded by the sanity checks. A crafted
         // zstd frame without an embedded content-size header will request allocation
         // of the cap argument; using the validated geometry-derived raw_len keeps
         // this bounded and prevents memory-DoS from a multi-GiB fake raw_len.
-        let raw = match zstd::bulk::decompress(compressed, rec.raw_len as usize) {
+        let raw = match rw_zstd::decompress(compressed, rec.raw_len as usize, 27) {
             Ok(r) => r,
             Err(err) => {
                 report.error(format!(
