@@ -29,6 +29,7 @@ from gpuwm.native_wrf_distribution import (  # noqa: E402
     BRIDGE_WORKSPACES,
     BUNDLED_BRIDGES,
     WINDOWS_CPU_BACKEND_LIBRARY,
+    WINDOWS_NETCDF_LIBRARY,
 )
 
 
@@ -116,6 +117,7 @@ def build_windows_release(args: argparse.Namespace) -> dict[str, object]:
         distribution_args = argparse.Namespace(
             wheel=wheels[0],
             cpu_backend=native / WINDOWS_CPU_BACKEND_LIBRARY,
+            netcdf_library=native / WINDOWS_NETCDF_LIBRARY,
             output_dir=output,
             archive=archive,
             **{bridge.dest: native / f"{bridge.name}.exe"

@@ -870,3 +870,62 @@ def test_the_radii_switch_of_madwrf_is_written(tmp_path):
     exp, paths = _emit(tmp_path, "radii", use_mp_re=0, aer_opt=0)
     for half in ("namelist_input", "stock_namelist_input"):
         assert parse_namelist(paths[half])["physics"]["use_mp_re"] == [0]
+
+
+def test_a_lake_state_chosen_at_the_command_prepares_a_nested_tree(tmp_path):
+    """``gpuwm go CONFIG --lake-state era5-land`` on this route with a nest.
+
+    The namelists have no word for where the lakes start from, so the
+    hierarchy stopped once the root was prepared: "native namelist d01
+    trajectory controls differ from the sealed root preparation:
+    run.lake_state_path, run.lake_state_source".  The same choice written
+    in the TOML was refused before the fetch.  The forecast binds the lakes
+    of every domain from the TOML, a nest born during the run included.
+    """
+
+    from types import SimpleNamespace
+
+    from gpuwm.go_cli import _at_flag_lake_state
+    from gpuwm.hrrr_hierarchy_direct import root_binding_differences
+    from gpuwm.hrrr_route_inputs import run_route_inputs
+    from gpuwm.ingest.prepared_cache import prepared_domain_config_identity
+
+    raw = tomllib.loads(NOAH_DEMO.read_text(encoding="utf-8"))
+    root = raw["domain"][0]
+    nest = {**{key: value for key, value in root.items()
+               if key in ("radt", "cu_physics", "cudt_minutes",
+                          "diff_6th_factor", "history_interval_s")},
+            "parent_id": 1, "parent_grid_ratio": 3,
+            "parent_time_step_ratio": 3, "nx": 60, "ny": 60,
+            "specified": False, "nested": True}
+    raw["domain"] += [
+        {**nest, "grid_id": 2, "i_parent_start": 20, "j_parent_start": 20},
+        {**nest, "grid_id": 3, "i_parent_start": 50, "j_parent_start": 50,
+         "spawn": {"trigger": "time", "at_s": 1800.0}}]
+    from gpuwm.toml_document import emit_experiment_toml
+
+    config = tmp_path / "nested.toml"
+    config.write_text(emit_experiment_toml(raw), encoding="utf-8")
+    lakes = tmp_path / "lakes.nc"
+    args = SimpleNamespace(
+        lake_state="era5-land", lake_state_path=lakes, prepared_root=None,
+        restart=None, outdir=tmp_path / "out", config=config, data_dir=None)
+    chosen, payload = _at_flag_lake_state(args, config, raw)
+
+    exp = load_experiment(chosen)
+    assert [(domain.run.lake_state_source, domain.run.lake_state_path)
+            for domain in exp.domains] == [("era5-land", str(lakes))] * 3
+    route = tmp_path / "route"
+    route.mkdir()
+    replay = _replay(run_route_inputs(chosen, exp, raw=payload, into=route))
+    assert root_binding_differences(
+        prepared_domain_config_identity(exp.root), replay.root) == set()
+    # Without a set beside it, as a TOML that states the choice itself.
+    for path in route_input_paths(chosen).values():
+        path.unlink(missing_ok=True)
+    assert run_route_inputs(chosen, exp, raw=payload, into=route)
+    # The control: a field the preparation reads still refuses.
+    other = replace(replay.root, run=replace(
+        replay.root.run, sf_surface_physics=3))
+    assert "run.sf_surface_physics" in root_binding_differences(
+        prepared_domain_config_identity(exp.root), other)

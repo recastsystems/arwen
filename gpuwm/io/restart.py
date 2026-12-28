@@ -193,7 +193,9 @@ from gpuwm.state_serialization_contract import (
     retain_feedback_geography,
     setup_core_fingerprint as _shared_setup_core_fingerprint,
     setup_fingerprint as _shared_setup_fingerprint,
+    setup_fingerprint_matches as _shared_setup_fingerprint_matches,
 )
+from gpuwm.io import npfiles
 
 #: Bump on any change to the key layout or classification tables; restores
 #: reject unknown versions instead of guessing.  v2 pinned the lateral-
@@ -649,6 +651,8 @@ STATE_INFRA_ATTRS = frozenset({
     # (gpuwm.core.state.adopt_wrf_theta_carrier): the prepared restore that
     # sets thb = 300 rebuilds it, and setup_fingerprint already binds it.
     "_setup_thb",
+    # That conversion's mark; the restored state was converted when built.
+    "_holds_wrf_theta",
     # Original preparation and the child positions that have restricted
     # its evolving base. Dedicated feedback_base members/header carry the
     # evolution; setup_fingerprint still binds the original preparation.
@@ -804,6 +808,11 @@ STATE_INFRA_ATTRS = frozenset({
     # carries the next force's round trip, and the run config it reads.
     "_wrf_frame_round_trip_due",
     "_wrf_round_trip_run",
+    # gpuwm.ingest.nest_init: that a nest of another microphysics scheme was
+    # filled from its parent at its birth or move, a count the edge's receipt
+    # reports.  Unclassified, a run whose move list moved such a nest stopped
+    # at its next checkpoint or state digest.
+    "_microphysics_transition_init_count",
 
 })
 
@@ -818,8 +827,10 @@ STATE_INFRA_ATTRS = frozenset({
 from gpuwm.core.hail import PERSISTENT as HAIL_PERSISTENT
 
 from gpuwm.core.output_diagnostics import PERSISTENT as OUTPUT_PERSISTENT
-
+from gpuwm.core.severe_diagnostics import PERSISTENT_SET as _SEVERE_SLOTS
 from gpuwm.avgflx_contract import PERSISTENT as AVGFLX_PERSISTENT
+
+_SEVERE_KEYS = frozenset("scratch/" + slot for slot in _SEVERE_SLOTS)
 
 SERIALIZED_SCRATCH_SLOTS = frozenset({
     *AVGFLX_PERSISTENT,
@@ -2005,6 +2016,52 @@ def header_written_mode(header) -> str | None:
     return mode if isinstance(mode, str) and mode else None
 
 
+#: A strict run's checkpoint says that its theta is WRF's t = theta - 300.
+#: Releases before this key did not, and some of their strict domains were
+#: integrated at a wrong temperature (:func:`refuse_wrong_strict_nests`,
+#: gpuwm.offline_child_resume.wrong_strict_child).
+STRICT_THETA_HEADER_KEY = "strict_theta"
+STRICT_THETA_FORM = "wrf-t-minus-300-v1"
+
+
+def strict_theta_header(manifest) -> dict:
+    """The mark both writers put in a strict checkpoint; nothing otherwise."""
+    return ({STRICT_THETA_HEADER_KEY: STRICT_THETA_FORM}
+            if "scratch/wrf_exact_muts" in manifest else {})
+
+
+def unmarked_strict_theta(header) -> bool:
+    """A strict run's checkpoint from a release that did not write the mark."""
+    return ("scratch/wrf_exact_muts" in (header.get("array_manifest") or {})
+            and STRICT_THETA_HEADER_KEY not in header)
+
+
+def refuse_wrong_strict_nests(lifecycle, model) -> None:
+    """Refuse an old strict checkpoint whose nests ran at a wrong temperature.
+
+    For the route that prepares its nests in the forecast's own process.
+    From 2.9.2 to 3.1.1 it converted d01 to WRF's t and left the nests on
+    their own base: 9 K too warm at the ground, 84 K too cold at the top.
+    Right in those releases: a nest that has not started, one born from its
+    live parent (the ``spawn`` record), and one in a tile store, whose
+    checkpoint does not say "resident".
+    """
+    born = {int(gid) for gid in ((lifecycle.spawn or {}).get("spawned") or {})}
+    nodes = {int(node.cfg.grid_id): node for node in model.walk_parent_first()}
+    nests = {gid for gid, node in nodes.items() if node.parent is not None and gid not in born}
+    if not nests:
+        return
+    paths = _tree_restart_paths(lifecycle.root_path, set(nodes))
+    for gid in sorted(nests):
+        header = read_restart_header(paths[gid])
+        if (unmarked_strict_theta(header) and header.get("domain_lifecycle") != "NOT_STARTED"
+                and header_written_mode(header) == RESIDENT_WRITTEN_MODE):
+            # Short: the run's last line shows its first 240 characters.
+            raise RestartMismatchError(
+                f"nest d{gid:02d} of this checkpoint ran at a wrong temperature in WRF-exact mode, a fault of the "
+                "version that wrote it. Start again without --restart: gpuwm run CONFIG.toml --outdir NEW-FOLDER")
+
+
 def _admissible_elapsed_seconds(value, where: str) -> float:
     """Model-clock seconds that arithmetic can survive.
 
@@ -2547,6 +2604,13 @@ def setup_fingerprint(state) -> str:
     """
     return _shared_setup_fingerprint(
         state, error_type=RestartManifestError)
+
+
+def setup_fingerprint_matches(state, stored) -> bool:
+    """Is a checkpoint's setup fingerprint the live state's, in this release's
+    form or, for a run on a parent strip, in that of 3.1.1 and older?"""
+    return _shared_setup_fingerprint_matches(
+        state, stored, error_type=RestartMismatchError)
 
 
 def setup_core_fingerprint(state) -> str:
@@ -3167,7 +3231,8 @@ _DIGEST_DROPPED_DIAGNOSTIC_FIELDS = frozenset(
      # already absent (checkpoint_identity.drop_default_output_controls), so
      # holding it at its default would put a 0 into the digest exactly when
      # it was switched on.  Dropped, both values digest as no switch.
-     "uh_layers"})
+     "uh_layers",
+     "enable_severe_diagnostics", "severe_diagnostics_start_minutes"})
 
 
 #: WRF's slope_rad / topo_shading / shadlen (gpuwm.core.topo_radiation),
@@ -5321,6 +5386,7 @@ def _restart_payload(path, state, cfg, *, run_trackers=None,
         manifest['trajectory/output_prefix'] = trajectory_payload[1]
     manifest.update(state_manifest(state))
     manifest.update(_scratch_manifest(state))
+    _require_severe_planes(manifest, cfg, getattr(cfg, "enable_severe_diagnostics", False))
     manifest.update(held_output_scratch_manifest(state))
     stochastic_header = None
     stochastic_binding = getattr(state, "_ensemble_stochastic", None)
@@ -5411,6 +5477,7 @@ def _restart_payload(path, state, cfg, *, run_trackers=None,
     if getattr(state, "_wrf_mass_carriers_cold", False):
         header["wrf_mass_carriers_cold"] = True
         validate_strict_mass_cold(header)
+    header.update(strict_theta_header(array_manifest))
     if "scratch/wrf_exact_muts" in array_manifest:
         header["strict_mass_carriers"] = {
             "ready": bool(getattr(state, "_wrf_mass_carriers_ready", True)),
@@ -5505,13 +5572,13 @@ def _publish_restart_payload(path: Path, payload: dict) -> Path:
         write_npz(temp, payload)
         compressor = os.environ.get("GPUWM_RESTART_ZIP_TOOL")
         if compressor:
-            import subprocess
+            from gpuwm.prep_output import run_tool
             workers = int(os.environ.get("GPUWM_RESTART_ZIP_THREADS", "6"))
             if workers < 1:
                 raise ValueError("GPUWM_RESTART_ZIP_THREADS must be positive")
             compressed = unique_temp_path(path)
-            result = subprocess.run([compressor, str(temp), str(compressed), str(workers)],
-                                    check=True, capture_output=True, text=True)
+            result = run_tool([compressor, str(temp), str(compressed), str(workers)],
+                              about=path, text=True)
             compression = json.loads(result.stdout)
             os.replace(compressed, temp)
             print(json.dumps({"restart_compression": compression}), flush=True)
@@ -5548,10 +5615,10 @@ def _load_restart(path, *, with_arrays: bool):
     if cached is not None:
         return cached
     try:
-        with np.load(path, allow_pickle=False) as data:
+        with npfiles.load(path, allow_pickle=False) as data:
             header = _decode_header(data, path)
-            stored = ({key: data[key] for key in data.files
-                       if key != _HEADER_KEY} if with_arrays else None)
+            stored = (data.read_many([key for key in data.files if key != _HEADER_KEY])
+                      if with_arrays else None)
     except RestartMismatchError:
         raise
     except FileNotFoundError:
@@ -6888,6 +6955,47 @@ def _validate_member_namespaces(stored, state, driver, path, format_version, *, 
                 f"restart file {path} carries {key} but this state has no PhysicsDriver")
 
 
+def _require_severe_planes(arrays, cfg, enabled, *, error=RestartManifestError):
+    """Check the complete severe inventory against its own run's switch."""
+    if type(enabled) is not bool:
+        raise error("restart enable_severe_diagnostics must be a bool")
+    present = _SEVERE_KEYS & arrays.keys()
+    if not enabled:
+        if present:
+            raise error("restart carries severe diagnostics with the switch off: "
+                        f"{sorted(present)}")
+        return
+    missing = sorted(_SEVERE_KEYS - present)
+    if missing:
+        raise error(f"restart with enable_severe_diagnostics=true is missing {missing}")
+    shape = (int(cfg.ny), int(cfg.nx))
+    for key in sorted(present):
+        a = arrays[key]
+        if tuple(a.shape) != shape or a.dtype != np.dtype(np.float32):
+            raise error(f"restart member {key} must be {shape}/float32")
+
+
+def _severe_restore(header, stored, live, cfg, path):
+    """Resolve optional output state before any mutation, on every store.
+
+    Only the file's config determines whether all the planes must
+    exist. An absent marker is the original disabled format. The live
+    config determines what to install. Return (drop, zero, note), deferring
+    both initialization and the message until the restore is committed.
+    """
+    was_on = header["config"].get("enable_severe_diagnostics", False)
+    now_on = getattr(cfg, "enable_severe_diagnostics", False)
+    _require_severe_planes(stored, cfg, was_on, error=RestartMismatchError)
+    _require_severe_planes(live, cfg, now_on, error=RestartMismatchError)
+    if was_on == now_on:
+        return (), (), None
+    if was_on:
+        return _SEVERE_KEYS, (), None
+    return (), tuple(sorted(_SEVERE_KEYS)), (
+        f"note: checkpoint {Path(path).name} had severe diagnostics off. "
+        "Severe weather maxima and lightning filters start at this restart.")
+
+
 def _validate_nssl2_stored_restart_state(
         header: dict, stored: dict[str, np.ndarray], state, cfg,
         path, elapsed: float) -> None:
@@ -6942,6 +7050,12 @@ def _validate_nssl2_stored_restart_state(
     # nwp_diagnostics = 1 and resumed under 0 reaches the generic
     # drop-with-a-note instead of refusing here on an inventory count.
     from gpuwm.core.streaming import REFL_STORE_KEY
+    # Compare the file with the diagnostic switch at write time. The
+    # freshly initialized destination may legitimately use the other mode.
+    if header["config"].get("enable_severe_diagnostics", False):
+        expected_scratch.update(_SEVERE_KEYS)
+    else:
+        expected_scratch.difference_update(_SEVERE_KEYS)
     optional_scratch = {key for key in stored_scratch
                         if (_is_tracker_window_slot(key[len("scratch/"):])
                             or key == REFL_STORE_KEY
@@ -7040,6 +7154,7 @@ class _ValidatedRestart:
     #: The HAILCAST generation the resumed run keeps
     #: (:func:`resume_hailcast_version`).
     hailcast_version: str | None = None
+    severe_note: str | None = None
 
 
 def require_tree_checkpoint_legal(model, *,
@@ -9615,10 +9730,12 @@ class _ReadyPrefixState:
 
     def __init__(self, state, intervals, count=None):
         count = int(intervals.ready_prefix() if count is None else count)
+        prefix = getattr(intervals, "prefix", None)
         object.__setattr__(self, "_state", state)
         object.__setattr__(self, "lateral_boundaries", dataclasses.replace(
             state.lateral_boundaries,
-            intervals=tuple(intervals[index] for index in range(count))))
+            intervals=(tuple(intervals[index] for index in range(count))
+                       if prefix is None else prefix(count))))
 
     def __getattr__(self, name):
         return getattr(object.__getattribute__(self, "_state"), name)
@@ -9783,7 +9900,7 @@ def _require_setup_match(header, state, cfg, *, path, elapsed,
                 "child")
     elif not (restart_continuation.longer(header, cfg)
               and restart_continuation.same_start_and_forcing(header, state, elapsed)) \
-            and header["setup_fingerprint"] != live_setup_fingerprint():
+            and not setup_fingerprint_matches(state, header["setup_fingerprint"]):
         raise RestartMismatchError(
             f"restart file {path} was written on a different model setup "
             "(base state / coordinates / map factors fingerprint "
@@ -9891,6 +10008,10 @@ def _validate_restart(path, state, cfg, *,
             raise RestartMismatchError(
                 f"restart member {key} does not match its manifest entry")
 
+    pool = getattr(state, "_scratch", {})
+    live_severe = {"scratch/" + slot: pool[slot]
+                   for slot in _SEVERE_SLOTS if slot in pool}
+    _, _, severe_note = _severe_restore(header, stored, live_severe, cfg, path)
     _validate_nssl2_stored_restart_state(
         header, stored, state, cfg, path, elapsed)
     _validate_thompson_aerosol_stored_restart_state(stored, state, cfg, path)
@@ -9984,7 +10105,7 @@ def _validate_restart(path, state, cfg, *,
     return _ValidatedRestart(
         path=path, header=header, stored=stored,
         format_version=format_version, elapsed=elapsed,
-        hailcast_version=hailcast_version)
+        hailcast_version=hailcast_version, severe_note=severe_note)
 
 
 def _grid_relocated(header, cfg, *, parent_by_grid=None) -> bool:
@@ -10137,6 +10258,8 @@ def _apply_validated_restart(validated: _ValidatedRestart,
             stored_scratch.add(slot)
             if slot in archive:
                 continue
+            if slot in _SEVERE_SLOTS and not getattr(cfg, "enable_severe_diagnostics", False):
+                continue
             if slot in OUTPUT_PERSISTENT and state.existing_scratch(slot) is None:
                 print(f"note: checkpoint carries inactive output bucket {slot!r}; dropped")
                 continue
@@ -10185,6 +10308,8 @@ def _apply_validated_restart(validated: _ValidatedRestart,
         if slot not in stored_scratch \
                 and state.existing_scratch(slot) is not None:
             state.existing_scratch(slot)[...] = 0.0
+            if slot in _SEVERE_SLOTS:
+                continue  # One message for the family, including the filters.
             print(f"note: checkpoint {validated.path.name} predates the "
                   f"serialized accumulator {slot!r}; restored "
                   "zero-initialized")
@@ -10220,6 +10345,8 @@ def _apply_validated_restart(validated: _ValidatedRestart,
     from gpuwm.core.lightning import invalidate_host_clock
     invalidate_host_clock(state)
     state.elapsed_seconds = elapsed
+    if validated.severe_note:
+        print(validated.severe_note)
     return RestartInfo(elapsed_seconds=elapsed,
                        run_trackers=header.get("run_trackers"),
                        header=header)
@@ -10544,7 +10671,8 @@ __all__ = [
     "read_restart_header", "require_tree_checkpoint_legal",
     "restart_filename", "restore_restart", "restore_tree_restart",
     "lateral_boundary_prefix_identity", "setup_core_fingerprint",
-    "setup_fingerprint", "state_manifest", "write_restart",
+    "setup_fingerprint", "setup_fingerprint_matches", "state_manifest",
+    "write_restart",
     "WRITTEN_MODE_HEADER_KEY", "RESIDENT_WRITTEN_MODE",
     "STREAMED_WRITTEN_MODE", "written_mode_note", "header_written_mode",
     "checkpoint_placements",

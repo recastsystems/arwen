@@ -1052,6 +1052,39 @@ def _explain_pointer_forgotten():
 
 
 @pytest.fixture(autouse=True)
+def _arwen_plus_settled_by_a_child_forgotten():
+    """Forget what a child's own settling of ArWen+ left once the test ends.
+
+    THE BREAKAGE THIS PREVENTS (the price of an offline child, 3.1.2): a test that ran the child runner without the scope of
+    ``gpuwm downscale`` left ARWEN_PLUS=0 behind, and test_child_workspace.py, next on the same worker, read the general price.
+    """
+    saved = os.environ.get("ARWEN_PLUS")
+    yield
+    os.environ.pop("ARWEN_PLUS", None)
+    if saved is not None:
+        os.environ["ARWEN_PLUS"] = saved
+    arwen_plus = sys.modules.get("gpuwm.core.arwen_plus")
+    if arwen_plus is not None:
+        arwen_plus._DOMAINS.clear()
+        arwen_plus._SETTLED.clear()
+        arwen_plus._RUN_OFF.clear()
+
+
+@pytest.fixture(autouse=True)
+def _numerics_mode_forgotten():
+    """The process's numerics mode as each test found it.
+
+    gpuwm.numerics fixes the mode at the first question, for a process runs one mode. Under pytest one process runs many
+    tests: one that asks under GPUWM_NUMERICS=strict left strict behind, and a later price or fast form read it."""
+    module = sys.modules.get("gpuwm.numerics")
+    before = getattr(module, "_mode", None)
+    yield
+    module = sys.modules.get("gpuwm.numerics")
+    if module is not None:
+        module._mode = before
+
+
+@pytest.fixture(autouse=True)
 def _automatic_worker_count_forgotten():
     """Forget the preparation's automatic thread count once the test ends.
 

@@ -134,14 +134,15 @@ def build_request(args) -> dict:
 def require_binary() -> Path:
     """The installed ``rw_simradar``, refused by name when it predates this export."""
     from gpuwm import rustwx
+    from gpuwm.prep_output import why_it_stopped
 
     binary = rustwx.require_simulated_radar_binary()
     probe = subprocess.run([str(binary), "--awips-abi"], capture_output=True, text=True, timeout=60,
                            env=rustwx.renderer_env())
     if probe.returncode or probe.stdout.strip() != ABI:
         raise rustwx.SimulatedRadarRefusal(
-            f"{binary} does not answer this release's radar-display export contract, so it cannot write these files. "
-            "Next: rebuild or re-stage rw_simradar.\n" + rustwx._simulated_radar_remedy())
+            f"{binary} does not answer this release's radar-display export contract, so it cannot write these files."
+            f"{why_it_stopped(probe, binary)} Next: rebuild or re-stage rw_simradar.\n" + rustwx._simulated_radar_remedy())
     return binary
 
 

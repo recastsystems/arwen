@@ -452,7 +452,7 @@ def test_prepared_runner_capability_query_is_side_effect_free_without_run_args(
     assert payload["output"]["configurable_cadence"] is True
     cadence = payload["output"]["history_interval_seconds"]
     assert cadence["must_equal_hash_bound_experiment"] is True
-    assert cadence["must_be_whole_model_steps"] is True
+    assert cadence["must_be_whole_model_steps"] is False
     assert cadence["must_evenly_divide_run"] is False
     assert cadence["last_scheduled_frame_may_precede_run_end"] is True
     assert payload["readiness"] \

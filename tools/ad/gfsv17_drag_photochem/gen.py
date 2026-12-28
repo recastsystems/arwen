@@ -39,6 +39,7 @@ KDIR = ROOT / "gpuwm" / "core" / "kernels"
 OUT = ROOT / "gpuwm" / "ad" / "gfsv17_drag_photochem" / "generated"
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
+from _fast_drag import fast_ngw, fast_psl, fast_tl_stress
 from _opt_drag_ad import optimize_drag_ad  # noqa: E402
 
 _DRAG_SPEC = {
@@ -160,11 +161,13 @@ def generate(generator: Path, out: Path) -> dict:
             subprocess.run(cmd, check=True, capture_output=True, text=True)
             if stem == "ugwpv1_gsldrag":
                 ad_path = out / f"{stem}_ad.cu"
-                _tl_p = out / f"{stem}_tl.cu"
-                if _tl_p.exists():
-                    _tl_p.write_text(fp32_taper(_tl_p.read_text(encoding="utf-8").replace(
-                        "typedef double real;", "typedef ad_scalar_t real;", 1)), encoding="utf-8")
-                ad_path.write_text(optimize_drag_ad(ad_path.read_text(encoding="utf-8")), encoding="utf-8")
+                tl_path = out / f"{stem}_tl.cu"
+                # the binary32 taper block (fp32_taper, 3.0.11), then the fast build's stress and wave passes
+                tl = fp32_taper(tl_path.read_text(encoding="utf-8").replace("typedef double real;", "typedef ad_scalar_t real;", 1))
+                tl = fast_tl_stress(tl)
+                ad = optimize_drag_ad(ad_path.read_text(encoding="utf-8"))
+                tl_path.write_text(fast_ngw(fast_psl(tl, tl=True), tl=True), encoding="utf-8")
+                ad_path.write_text(fast_ngw(fast_psl(ad, tl=False), tl=False), encoding="utf-8")
             manifest["entries"].append({"stem": stem, "forward": f"gpuwm/core/kernels/{fname}",
                                         "forward_sha256": sha256(src), "defines": defines, "kernels": list(keep)})
     (out / "MANIFEST.json").write_text(json.dumps(manifest, indent=2) + "\n", encoding="utf-8")

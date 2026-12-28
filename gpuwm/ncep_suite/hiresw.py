@@ -74,11 +74,10 @@ def _first(run: Path, pattern: str) -> Path | None:
 def model_dt(frame: Path) -> float | None:
     """The model time step a wrfout carries (global attribute DT), or None when it cannot be read."""
     try:
-        import netCDF4
+        from gpuwm.io import ncdata as netCDF4
     except ImportError:
         return None
-    from gpuwm.io.netcdf_serialization import netcdf4_session  # one thread in HDF5 at a time
-    with netcdf4_session(), netCDF4.Dataset(frame) as ds:
+    with netCDF4.Dataset(frame) as ds:
         return float(ds.getncattr("DT")) if "DT" in ds.ncattrs() else None
 
 

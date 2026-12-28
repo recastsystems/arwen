@@ -177,7 +177,7 @@ def _elvmax(lat, lon, dx, dem):
 
 
 def real(out: Path, wrfouts, static_grid, hrrr_geo, dem_path) -> None:
-    import netCDF4 as nc
+    from gpuwm.io import ncdata as nc
 
     dem = np.load(dem_path, mmap_mode="r")
     with nc.Dataset(static_grid) as g:

@@ -14,6 +14,10 @@ WORKSPACE = ROOT / "tools/zarr_bridge"
 TARGETS = ("x86_64-unknown-linux-gnu", "x86_64-pc-windows-msvc")
 COPIES = ("licenses/THIRD-PARTY-LICENSES-zarr-binary.txt",
           "tools/rustwx/assets/basemap/THIRD-PARTY-LICENSES-zarr-binary.txt")
+#: Registry crates that bind a C library; crates/bzip2-sys, blosc-src, zstd and libz-sys stand in for four of them.
+C_LIBRARIES = {"openssl-sys", "blosc-src", "zstd-sys", "lz4-sys", "libz-sys", "bzip2-sys", "snappy_src"}
+#: Crates of this repository without a licence file of their own.
+OWN = ("grib-core", "netcdf-writer", "bzip2-sys", "blosc-src", "zstd", "libz-sys", "rw-zstd")
 PREFIXES = ("LICENSE", "LICENCE", "COPYING", "COPYRIGHT", "NOTICE")
 
 
@@ -58,10 +62,9 @@ def selected_packages():
         counts[target] = len(packages)
         for package in packages:
             selected[package["id"]] = package
-        if target.endswith("linux-gnu"):
-            openssl = next(node for node in document["resolve"]["nodes"] if "#openssl-sys@" in node["id"])
-            if "vendored" not in openssl["features"]:
-                raise ValueError("Linux Zarr transport must link the vendored OpenSSL closure")
+        bound = sorted({package["name"] for package in packages if package["source"]} & C_LIBRARIES)
+        if bound:
+            raise ValueError(f"The Zarr reader for {target} would link C libraries again: {', '.join(bound)}")
     return sorted(selected.values(), key=lambda package: (package["name"], package["version"])), counts
 
 
@@ -94,6 +97,8 @@ def render(packages, counts):
                         and "target" not in path.relative_to(directory).parts
                         and ("vendor" not in path.relative_to(directory).parts or directory.is_relative_to(ROOT / "tools/rustwx/vendor/crates-io"))),
                        key=notice_order)
+        if package["name"] in OWN and package["source"] is None and not files:
+            files = [ROOT / "tools/rustwx/LICENSE"]
         for supplement in supplements:
             if package["name"] in supplement["packages"]:
                 path = supplement_root / supplement["file"]
@@ -102,8 +107,6 @@ def render(packages, counts):
                 files.append(path)
         if package["name"] == "rw-zarr" and not files:
             files = [ROOT / "LICENSE"]
-        if package["name"] in ("grib-core", "netcdf-writer") and not files:
-            files = [ROOT / "tools/rustwx/LICENSE"]
         if package["name"] == "mapped-engine" and not files:
             # This already shipped component remains covered by the original
             # bridge notice. Preserve that record, including its own source

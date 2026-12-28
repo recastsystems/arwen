@@ -39,6 +39,7 @@ import numpy as np
 from gpuwm.ad import gates
 from gpuwm.ad.revolve import optimal_advances, run_schedule, schedule
 from gpuwm.ad.tape import TapeOverflow
+from gpuwm.io import npfiles
 
 FIXTURE = Path(__file__).resolve().parent / "fixtures" / "selftest_states.npz"
 
@@ -117,11 +118,11 @@ def save_states(states: dict, path: Path) -> None:
     meta = dict(states["info"], coriolis_scalars=scalars, coriolis_grid=list(states["coriolis_grid"]),
                 coriolis_block=list(states["coriolis_block"]))
     Path(path).parent.mkdir(parents=True, exist_ok=True)
-    np.savez_compressed(path, qv=states["qv"], zf=states["zf"], meta=np.array(json.dumps(meta)), **arrays)
+    npfiles.savez_compressed(path, qv=states["qv"], zf=states["zf"], meta=np.array(json.dumps(meta)), **arrays)
 
 
 def load_states(path: Path = FIXTURE) -> dict:
-    with np.load(path, allow_pickle=False) as z:
+    with npfiles.load(path, allow_pickle=False) as z:
         meta = json.loads(str(z["meta"]))
         args = []
         for i, s in enumerate(meta.pop("coriolis_scalars")):

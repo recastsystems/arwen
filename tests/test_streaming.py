@@ -373,6 +373,21 @@ def test_a_pinned_tiling_consults_no_planner(monkeypatch):
     assert got.redundancy == spec.redundancy(256, 192, 512, 256, got.halo)
 
 
+def test_explicit_nssl_windows_do_not_import_the_planner(monkeypatch):
+    from gpuwm.core import regional_speed
+    from tilestream import spec
+
+    _hide_the_planner(monkeypatch)
+    monkeypatch.setattr(regional_speed, "fast_defaults_active", lambda: True)
+    monkeypatch.setattr(regional_speed, "_adjoint_attached", lambda: False)
+    cfg = dataclasses.replace(_cfg(), mp_physics=18, specified=True,
+                              nssl_2moment_on=True)
+    options = StreamingOptions(mode="on", tile_nx=128, tile_ny=96, nbuffers=2,
+                               store="host", write_mode="ring", resident_snapshot_bytes=1)
+    assert streaming._pinned_strip(cfg, options, 16) == (
+        spec.balanced_window(256, 2, 16), spec.balanced_window(192, 2, 16))
+
+
 def test_the_planner_and_a_pinned_tiling_share_one_redundancy():
     """One function, not a copy that could drift from the planner's."""
     from tilestream import autoplan, spec
@@ -3544,3 +3559,17 @@ def test_the_offline_setup_gate_can_see_the_derived_setup_arrays():
         assert name in seen, (
             f"{name} is invisible to setup_window_mismatches, so nothing "
             "checks that the tile's copy equals the domain's")
+
+
+@pytest.mark.parametrize("override", ["", "1"])
+def test_hmix_output_never_shares_live_tile_scratch(monkeypatch, override):
+    from gpuwm.core import regional_speed
+    from tilestream import physics_inventory
+
+    monkeypatch.setenv("GPUWM_SHARE_TILE_WORKSPACE", override)
+    monkeypatch.setattr(regional_speed, "fast_defaults_active", lambda: True)
+    monkeypatch.setattr(physics_inventory, "_standalone_mynn", lambda cfg: True)
+    cfg = dataclasses.replace(_cfg(), mp_physics=18, hmix_k_diag=True, diff_opt=1, km_opt=4)
+    opts = dict(store="host", write_mode="ring", nbuffers=2, window_cols=330 * 436)
+    assert not streaming.shared_tile_workspace_enabled(cfg, **opts)
+    assert streaming.shared_tile_workspace_enabled(dataclasses.replace(cfg, hmix_k_diag=False), **opts)

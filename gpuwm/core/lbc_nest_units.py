@@ -74,6 +74,92 @@ def one_pass_source(lbc_state_source: str) -> str:
             + kernel + "\n")
 
 
+_STRIP_BODY = r"""
+// A strip of 32 columns (or rows for W/E), up to seven active
+// distances, and one halo on each side. Form each coupled departure
+// once for all five points. Along W/E, neighbouring threads run along
+// the short, contiguous direction in both the table and the field.
+{
+    __shared__ real diff[8][34];
+    int k = blockIdx.z;
+    int side = blockIdx.y;
+    bool row = side < 2;
+    bool high = side & 1;
+    bool owned = (relax_sides & (1 << side)) != 0;
+    int along = row ? nx : ny;
+    int across = row ? ny : nx;
+    int base = 32 * blockIdx.x;
+    if (base >= along) return;
+    int lane = threadIdx.x;
+    int x = row ? (lane & 31) : (lane >> 3);
+    int d = row ? (lane >> 5) : (lane & 7);
+    const real* vals = row ? (high ? north : south) : (high ? east : west);
+    const real* rates = row ? (high ? north_t : south_t) : (high ? east_t : west_t);
+
+    // The first and last thread along a strip also load a halo.
+    for (int offset = 0; offset <= 1; ++offset) {
+        if (!owned || d > relax_zone || (offset && x != 0 && x != 31)) break;
+        int p = x + 1 + (offset ? (x == 0 ? -1 : 1) : 0);
+        int q = min(max(base + p - 1, 0), along - 1);
+        int r = high ? across - 1 - d : d;
+        int j = row ? r : q, i = row ? q : r;
+        size_t b = row ? ((size_t)k * width + d) * nx + i
+                       : ((size_t)k * ny + j) * width + d;
+        diff[d][p] = lbc_value(vals, rates, b, dtbc)
+                   - coupled_current(kind, k, j, i, mub2d, mup, u, v, w, thp, thb, php,
+                                     scalar, c1h, c2h, c1f, c2f, msft, msfu, msfv,
+                                     has_msf, thb_3d, ny, nx);
+    }
+    __syncthreads();
+    int q = base + x;
+    int trim = row ? d : d + 1;  // south and north own corners
+    // The outer specified ring still belongs to all four sides. For
+    // the relaxed rows an actual domain edge reaches all the way to a
+    // perpendicular seam's specified row. Where neither side is active
+    // use the original corner rule to add the zero held tendency once.
+    int lo = trim, hi = trim;
+    if (d >= spec_zone) {
+        int adjacent = row ? (relax_sides >> 2) : relax_sides;
+        if (owned) {
+            if (!(adjacent & 1)) lo = spec_zone;
+            if (!(adjacent & 2)) hi = spec_zone;
+        } else {
+            if (adjacent & 1) lo = relax_zone;
+            if (adjacent & 2) hi = relax_zone;
+        }
+    }
+    if (d >= relax_zone || q < lo || q >= along - hi) return;
+    int r = high ? across - 1 - d : d;
+    int j = row ? r : q, i = row ? q : r;
+    size_t idx = I3(k, j, i, ny, nx);
+    if (d < spec_zone) {
+        size_t b = row ? ((size_t)k * width + d) * nx + i
+                       : ((size_t)k * ny + j) * width + d;
+        field_tend[idx] = __fadd_rn(rates[b], 0.0f);
+        return;
+    }
+    if (!owned) {
+        real zero = divide_msf ? __fdiv_rn(0.0f, msft[(size_t)j * nx + i]) : 0.0f;
+        field_tend[idx] = __fadd_rn(field_tend[idx], zero);
+        return;
+    }
+    real f0 = diff[d][x+1];
+    real sum = diff[d][x] + diff[d][x+2] + diff[d-1][x+1] + diff[d+1][x+1];
+    real result = 0.0f;
+    result += fcx[d] * f0 - gcx[d] * (sum - 4.0f * f0);
+    if (divide_msf) result = __fdiv_rn(result, msft[(size_t)j * nx + i]);
+    field_tend[idx] = __fadd_rn(field_tend[idx], result);
+}
+
+"""
+
+
+def _strip_source(base: str) -> str:
+    start = base.index(_KERNEL_HEAD)
+    head = base[start:base.index("{", start)]
+    return head.replace("void state_specified_relaxation(", "void relax_dry_strip(") + _STRIP_BODY
+
+
 def unit_source() -> str:
     """The exact source of the composed unit."""
     from gpuwm.core.kernels import module_source
@@ -98,4 +184,40 @@ def get_kernel(func: str):
                 module = _load_module_preserving_subnormals(UNIT, unit_source(), OPTIONS)
                 _MODULES[key] = module
     from gpuwm.core import launch_observer
-    return launch_observer.observed(module.get_function(func), f"gpuwm.core.lbc_nest_units:{UNIT}", func)
+    ordinary = module.get_function(func)
+    if (func == "state_specified_relaxation_one_pass"
+            and launch_observer.OBSERVER is None and numerics.mode() == "fast"):
+        from gpuwm.core import arwen_plus
+        if arwen_plus.on("ARWEN_PLUS_ACOUSTIC"):
+            return _strip_launch(_strip_kernel(key), ordinary)
+    return launch_observer.observed(ordinary, f"gpuwm.core.lbc_nest_units:{UNIT}", func)
+
+
+def _strip_kernel(key):
+    """Use a separate module, keeping the ordinary kernel and tape source unchanged."""
+    key = (*key, "strip")
+    mod = _MODULES.get(key)
+    if mod is None:
+        with _LOCK:
+            mod = _MODULES.get(key)
+            if mod is None:
+                from gpuwm.core.kernels import _load_module_preserving_subnormals, module_source
+                base = module_source("lbc_state")
+                text = base[:base.index(_KERNEL_HEAD)] + _strip_source(base)
+                mod = _load_module_preserving_subnormals(UNIT + "_strip", text, OPTIONS)
+                _MODULES[key] = mod
+    return mod.get_function("relax_dry_strip")
+
+
+def _strip_launch(strip, ordinary):
+    """The original walker handles narrow tiles and wider relaxation zones."""
+    def launch(grid, block, args):
+        width, spec, relax, apply = map(int, args[-15:-11])
+        nz, ny, nx = map(int, args[-5:-2])
+        if (apply and 1 <= spec <= relax <= 7
+                and width > relax and min(nx, ny) > 2 * relax and nz <= 65535):
+            strip(((max(nx, ny) + 31) // 32, 4, nz), (256,), args)
+        else:
+            ordinary(grid, block, args)
+
+    return launch

@@ -155,7 +155,7 @@ def test_default_dmp_still_launches_the_original_module(shape):
         assert namespace["mynn_pbl_kernel"](*args, shape=shape) is original
     assert calls == [("mynn_pbl", "mynn_dmp_mf_columns", shape)] * 2
 
-    assert ('mynn_pbl_kernel("mynn_dmp_mf_columns", bl_mynn_version, (nz, 1, ncol),\n'
-            '                                 mynn_column_mass=mynn_column_mass)') in core
+    assert ('mynn_pbl_kernel(\n            "mynn_dmp_mf_columns", bl_mynn_version, (nz, 1, ncol),\n'
+            '            mynn_column_mass=mynn_column_mass,') in core
     assert ('get_kernel("mynn_dmp_sibling", "mynn_dmp_mf_columns", '
             '(nz, 1, ncol))') in core

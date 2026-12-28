@@ -294,7 +294,18 @@ def test_smag_w_stress_cache_and_rrtmgp_mcica_stay_untouched():
     assert "GPUWM_SMAG_W_STRESS_CACHE" in body
 
     rrtmgp_src = (REPO / "gpuwm/core/rrtmgp.py").read_text(encoding="utf-8")
-    assert "regional_speed" not in rrtmgp_src
+    # The cloud sampling and the solvers ask no speed switch.  One place asks: the
+    # scheme's entry, whether its columns may lie in the microphysics' idle
+    # work planes for this call (the same launches on other memory), and its
+    # _preflight, whether both host decisions of all slices cross in one read.
+    tree = ast.parse(rrtmgp_src)
+    asks = {(owner.name, node.name) for owner in ast.walk(tree) if isinstance(owner, ast.ClassDef)
+            for node in owner.body if isinstance(node, ast.FunctionDef)
+            and "regional_speed" in ast.get_source_segment(rrtmgp_src, node)}
+    assert asks == {("RRTMGPRadiation", "__call__"), ("RRTMGPRadiation", "_preflight")}
+    loose = [node.name for node in tree.body if isinstance(node, ast.FunctionDef)
+             and "regional_speed" in ast.get_source_segment(rrtmgp_src, node)]
+    assert not loose
 
     # Verify dycore._cached_unit_msf uses cuda_cache(ready=True) and guards stream.is_capturing()
     assert "@_cuda_cache(maxsize=24, ready=True)" in dycore_src

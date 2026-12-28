@@ -61,7 +61,7 @@ def run(tree, out, workers):
 def producers(tree):
     tree = Path(tree).resolve()
     files = subprocess.run(["git", "-C", str(tree), "ls-files", "-z", "gpuwm"], check=True,
-                           capture_output=True).stdout.decode().split("\0")
+                           stdout=subprocess.PIPE).stdout.decode().split("\0")
     names = sorted(f for f in files if f) + ["tools/health_field_census.py", "configs/real74_4dom.toml"]
     return {name: sha(tree / name) for name in names if (tree / name).is_file()}
 
@@ -69,7 +69,7 @@ def producers(tree):
 def seal(tree, out):
     record = {"result_sha256": sha(out), "sources": producers(tree),
               "commit": subprocess.run(["git", "-C", str(tree), "rev-parse", "HEAD"], check=True,
-                                       capture_output=True, text=True).stdout.strip()}
+                                       stdout=subprocess.PIPE, text=True).stdout.strip()}
     Path(str(out) + ".seal.json").write_text(json.dumps(record, indent=1, sort_keys=True) + "\n")
     print(f"sealed {len(record['sources'])} sources at {record['commit']}")
 

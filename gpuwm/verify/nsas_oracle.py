@@ -26,6 +26,8 @@ from pathlib import Path
 
 import numpy as np
 
+from gpuwm.io import npfiles
+
 F32 = np.float32
 I32 = np.int32
 
@@ -388,7 +390,7 @@ def read_outputs(path: Path, nz: int, ncolumns: int) -> dict[str, np.ndarray]:
     """Every output as an array of shape (ncolumns, length)."""
     layout = output_layout(nz)
     width = sum(n for _, n in layout)
-    raw = np.fromfile(path, dtype="<f4")
+    raw = npfiles.fromfile(path, dtype="<f4")
     if raw.size != width * ncolumns:
         raise ValueError(f"{path}: {raw.size} words, expected "
                          f"{width} x {ncolumns}")

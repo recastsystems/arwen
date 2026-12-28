@@ -1466,7 +1466,11 @@ def test_sase_moist_n2_is_not_exempt_from_the_restart_config_match(tmp_path):
     assert restart.CONFIG_DIAGNOSTIC_FIELDS == frozenset(
         {"nwp_diagnostics", "tke_budget", "sase_flux_diag", "hmix_k_diag",
          "surface_energy_diag", "thompson_cloud_surface_booking",
-         "hailcast_opt", "haildt", "hailcast_version", "uh_layers"}), (
+         "hailcast_opt", "haildt", "hailcast_version", "uh_layers",
+         "enable_severe_diagnostics", "severe_diagnostics_start_minutes"}), (
+        # tests/test_severe_restart.py verifies unchanged forecast fields
+        # across both transitions. Enabling the diagnostics starts new
+        # windows. A checkpoint written with them on must carry every plane.
         # hailcast_opt and haildt joined at 97e9a3ca06, hailcast_version at
         # 750066b249: HAILCAST (gpuwm/core/hail.py, a diagnostic in WRF,
         # module_diag_hailcast.F) writes only its own hail scratch and history

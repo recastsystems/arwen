@@ -22,7 +22,9 @@ import numpy as np
 
 
 def crop(src: Path, dst: Path, i0: int, i1: int, j0: int, j1: int) -> Path:
-    import netCDF4
+    import sys
+    sys.path.insert(0, str(Path(__file__).resolve().parents[1]))      # the gpuwm this tool belongs to
+    from gpuwm.io import ncdata as netCDF4
 
     nx, ny = i1 - i0, j1 - j0
     with netCDF4.Dataset(src) as a:
@@ -71,7 +73,9 @@ def crop(src: Path, dst: Path, i0: int, i1: int, j0: int, j1: int) -> Path:
 
 def window_from_lonlat(src: Path, lon: float, lat: float, half_km: float,
                        dx_km: float) -> tuple[int, int, int, int]:
-    import netCDF4
+    import sys
+    sys.path.insert(0, str(Path(__file__).resolve().parents[1]))      # the gpuwm this tool belongs to
+    from gpuwm.io import ncdata as netCDF4
 
     with netCDF4.Dataset(src) as a:
         xlat = np.asarray(a.variables["XLAT"][0])

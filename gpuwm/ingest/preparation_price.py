@@ -745,7 +745,9 @@ def price_downscale_interpolation(*, parent_nx: int, parent_ny: int,
                                   parent_nz: int, parent_fields: int,
                                   child_cfg, profile=None,
                                   vram_gib: float | None = None,
-                                  platform: str | None = None
+                                  platform: str | None = None,
+                                  own_terrain: bool = False,
+                                  converts: bool = True
                                   ) -> PreparationDevicePrice:
     """Price the offline child's parent-to-child interpolation on the card.
 
@@ -760,13 +762,23 @@ def price_downscale_interpolation(*, parent_nx: int, parent_ny: int,
     Itemized, with the mapped routes' residual and the ``downscale-child``
     route row's pool headroom; the route was run once on a card
     (:data:`MEASURED_ROUTE_PEAKS`) and peaked under half this price.
+
+    A child on its own terrain (``own_terrain``) is interpolated uncoupled,
+    one parent field after another, and its levels are remapped on the host,
+    so the card holds the child's fields at the parent's levels and one
+    parent field beside them, all of the parent's only where the
+    microphysics is converted on it (``converts``).  MEASURED on an RTX 4090
+    from a 396x360x49 parent: a 999x900 child held 4.38 GiB of pool where the
+    coupled price is 14.80 GiB, a 699x630 child 2.12 where it is 8.61.
     """
     row = PREPARATION_ROUTES["downscale-child"]
     parent_columns = int(parent_nx) * int(parent_ny)
     child_mass, _u, _v = _columns(child_cfg)
     fields = int(parent_fields)
-    parent = 4 * 2 * fields * int(parent_nz) * parent_columns
-    child = 4 * fields * child_mass * (int(parent_nz) + int(child_cfg.nz))
+    uploaded = fields if converts or not own_terrain else 1
+    parent = 4 * 2 * uploaded * int(parent_nz) * parent_columns
+    child = 4 * fields * child_mass * (
+        int(parent_nz) + (0 if own_terrain else int(child_cfg.nz)))
     residual = math.ceil((SETUP_RESIDUAL - 1.0) * (parent + child))
     live = parent + child + residual
     terms = {"parent_fields": parent, "child_fields": child,

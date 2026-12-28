@@ -417,6 +417,7 @@ def load_base(state, coord, host_base, base):
     for name in ("dnw", "rdnw", "dn", "rdn", "fnp", "fnm", "znu", "znw",
                  "c1h", "c2h", "c1f", "c2f", "c3h", "c4h", "c3f", "c4f"):
         getattr(state, name)[...] = cp.asarray(getattr(coord, name), dtype=cp.float32)
+    state._holds_wrf_theta = False   # as DomainState.load_base: thb is a base again
     for name in ("thb", "pb", "alb"):
         target, source = getattr(state, name), getattr(base, name)
         if source.ndim != target.ndim:

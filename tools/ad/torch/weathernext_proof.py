@@ -124,7 +124,7 @@ def main(argv=None):
         mu = mapping.mub + bgm["mup"].reshape(-1)
         phi_h = mapping._geopotential(mu, theta, col["qv"], col["p_half"])
         dphi = (phi_h - col["phi"]).abs().max().item() / 9.81
-        from netCDF4 import Dataset
+        from gpuwm.io.ncdata import Dataset
         with Dataset(str(case / "wrfinput_d01")) as d:
             psfc = torch.as_tensor(np.asarray(d["PSFC"][0], dtype=np.float64).reshape(-1), device=mdev)
         dps = (col["ps"] - psfc).abs()

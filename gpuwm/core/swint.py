@@ -278,9 +278,11 @@ _BLOCK = 256
 
 def _host(value):
     """A host float32 copy of a scalar, NumPy or CuPy value."""
+    from gpuwm.ingest import host_arrays
+
     if hasattr(value, "get") and hasattr(value, "device"):
-        return np.asarray(value.get(), np.float32)
-    return np.asarray(value, np.float32)
+        value = value.get()
+    return host_arrays.contiguous(value, np.float32)
 
 
 class ShortwaveInterpolation:
@@ -319,9 +321,9 @@ class ShortwaveInterpolation:
         self.shape = (ny, nx)
         self.ncol = ny * nx
         lat = np.ascontiguousarray(np.broadcast_to(
-            _host(latitude_deg).astype(np.float32), self.shape))
+            _host(latitude_deg), self.shape))
         lon = np.ascontiguousarray(np.broadcast_to(
-            _host(longitude_deg).astype(np.float32), self.shape))
+            _host(longitude_deg), self.shape))
         self.latitude_deg = cp.asarray(lat)
         self.longitude_deg = cp.asarray(lon)
         # (ny, nx), not flat: a leading ny*nx axis is the layout the tile

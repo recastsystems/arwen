@@ -6,7 +6,6 @@ import os
 from pathlib import Path
 import shutil
 import tempfile
-import subprocess
 import csv
 from io import StringIO
 
@@ -127,6 +126,7 @@ def declared_runtime_surface_fields(value, adapter=None):
 def extract_runtime_record(path, output, numeric_selector):
     """Select using Rust inventory metadata and copy its original Rust envelope."""
     from gpuwm import bridges
+    from gpuwm.prep_output import run_tool
     inventory = bridges.find_bridge("grib2_inventory")
     if inventory is None or EXTRACT_ABI not in inventory.read_bytes():
         raise RuntimeError("the GRIB2 inventory reader predates exact record "
@@ -136,8 +136,8 @@ def extract_runtime_record(path, output, numeric_selector):
                                env_var=bridges.BRIDGE_ENV["grib2_inventory"],
                                filename=bridges.executable_name("grib2_inventory"),
                                subject="the GRIB2 inventory reader"))
-    result = subprocess.run([os.fspath(inventory), os.fspath(path)],
-                            capture_output=True, text=True, check=True)
+    result = run_tool([os.fspath(inventory), os.fspath(path)],
+                      about=path, text=True)
     rows = csv.DictReader(StringIO("\n".join(line for line in result.stdout.splitlines()
                                              if not line.startswith("#"))), delimiter="\t")
     requested = dict(numeric_selector)
@@ -154,9 +154,9 @@ def extract_runtime_record(path, output, numeric_selector):
         raise ValueError(f"runtime surface selector {requested} found "
                          f"{len(candidates)} GRIB records; selecting any one "
                          "would leave its quantity ambiguous")
-    subprocess.run([os.fspath(inventory), os.fspath(path),
-                    f"--extract-index={candidates[0]}", f"--output={output}"],
-                   capture_output=True, text=True, check=True)
+    run_tool([os.fspath(inventory), os.fspath(path),
+              f"--extract-index={candidates[0]}", f"--output={output}"],
+             about=path, text=True)
 
 
 def recorded_runtime_surface_fallbacks(source_manifest):

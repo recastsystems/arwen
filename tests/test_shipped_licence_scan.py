@@ -106,11 +106,9 @@ _WHY_CRATES = ("Rust crate licence inventory for the shipped binaries: "
                "r-efi is MIT OR Apache-2.0 OR LGPL-2.1-or-later (MIT "
                "elected), aws-lc names GPLv2 only for its OpenSSL-compat "
                "alternative Amazon does not elect")
-_WHY_ZARR = (_WHY_CRATES + "; lz4-sys vendors the liblz4 repository whose "
-             "programs/, tests/ and examples/ are GPL-2.0-or-later, while "
-             "the crate compiles only lib/ (BSD-2-Clause) into the binary, "
-             "and the inventory reproduces every licence text the vendored "
-             "source carries")
+_WHY_ZARR = (_WHY_CRATES + "; it repeats the notice of the preparation "
+             "programs for the engine they share, with the GPL text of the "
+             "half of dual-licensed crates that is not elected")
 _WHY_RFMIP_DOC = ("records that the four RFMIP reference results are "
                   "CC-BY-NC-SA-4.0 and therefore fetched from upstream at "
                   "test time, never shipped (gpuwm/core/rfmip_upstream.py)")

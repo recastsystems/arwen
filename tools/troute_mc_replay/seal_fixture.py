@@ -24,7 +24,7 @@ def main():
     tool = str(args.tool.resolve())
     equivalent = subprocess.run([tool, "compare", str(args.clean_output),
                                 str(args.capture / "flowveldepth.pkl"), "1"],
-                               check=True, capture_output=True, text=True)
+                               check=True, stdout=subprocess.PIPE, text=True)
     nonperturbation = json.loads(equivalent.stdout)
     split = json.loads(subprocess.check_output(
         [tool, "split", str(args.capture / "calls.raw"), str(args.output)], text=True))

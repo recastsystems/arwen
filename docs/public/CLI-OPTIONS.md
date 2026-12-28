@@ -346,7 +346,7 @@ Takes no options of its own.
 
 | argument | what it does |
 |---|---|
-| `[CONFIG]` | experiment TOML (or legacy RunConfig TOML, wrapped as a one-domain experiment); omit only with --met-em DIR, or for gpuwm check --json context-free box inventory |
+| `[CONFIG]` | experiment TOML (or legacy RunConfig TOML, wrapped as a one-domain experiment, or a downscaled child's TOML, priced as the child it describes); omit only with --met-em DIR, or for gpuwm check --json context-free box inventory |
 
 | option | what it does |
 |---|---|
@@ -598,6 +598,7 @@ Takes no options of its own.
 | `--source SOURCE` | forcing source: when none is named, ERA5 for a past date; for --cycle latest or a date ERA5 has not published yet, HRRR inside its area and GFS elsewhere, on one 3 km grid. Any registered source id or alias -- hrrr, hrrr-prs, gem-gdps, gem-hrdps, gem-rdps, icon-global, icon-eu, icon-d2, hrrr-ak, gfs, gfs-pressure, hafs-a, hafs-b, gdas, gefs-v11-flat, gefs-reforecast, gefs-reforecast-weekly, gefs-v11, gefs, aigfs, aigefs, ecmwf-open-data, ecmwf-open-data-0p1, ecmwf-ens, aifs, earth2, rap-native, hrrr-native, nam218, rap, rap13, rap-native-na, nam, rrfs, rrfs-ens, rrfs-ens-ak, rrfs-ens-hi, rrfs-ens-pr, rrfs-public, era5, era5-l137, 20crv3, 20crv3-cf, earth2-fcn3, earth2-sfno, earth2-pangu, earth2-aurora, earth2-fengwu, earth2-aifs, earth2-fuxi, earth2-stormcast, earth2-atlas, earth2-atlas-si, earth2-aifs2, earth2-aifs-ens, earth2-aifs2-ens, earth2-aurora15, earth2-aurora15-6h, earth2-aurora15-ensemble, earth2-aurora15-ensemble-6h, earth2-gencast-mini, earth2-weathernext2, earth2-weathernext2-model2, earth2-weathernext2-model3, earth2-weathernext2-model4, earth2-weathernext2-mini, earth2-weathernext-cyclones, earth2-weathernext-cyclones-mini, earth2-ucast, earth2-graphcast-operational, earth2-graphcast-small, earth2-stormcast-conus, earth2-atlas-crps today, plus hex-global, mapped with --cadence naming the spacing of the history files it will be handed (`gpuwm prep --list-sources` lists the whole registry). It sets the boundary cadence written into the companion namelist.wps, bounds the domain by the source's own grid where that grid is regional, and (era5) declares [case_data]. A source `gpuwm fetch` cannot download still emits the same geometry: one whose registry row declares a local input contract gets a [fetch] table (source, cycle, hours and its staging source_root) with the staging step named beside it, and any other has the acquisition step named in place of the table |
 | `--source-parameters KEY=VALUE,...` | values for the parameters the source's published object names carry, as `gpuwm fetch --source-parameters` takes them (HAFS: STORM=<ATCF basin-coded storm id, e.g. 09l>); written into the [fetch] table and the printed fetch command |
 | `--spacing-km` | with --recipe: grid spacing in kilometres; required whenever --region or --polygon is given with --recipe |
+| `--sst-update {auto,on,off}` | sea temperature and sea ice through the run (WRF sst_update), taken from each forcing time the run already downloads and held until the next; a nest follows the outer grid's change from its own start. auto: on for a GFS or ERA5 run longer than 24 hours. on: any length (GFS and ERA5 only). off: the start's values all run. Default: auto |
 | `--target-host-memory-json` | selected target host-memory snapshot for an explicit --card or --vram-gib budget; no local RAM sizing |
 | `--terrain-smoothing SPEC` | WPS terrain smoothing per domain, in domain order, the last repeating: none, 1-2-1, smth-desmth or smth-desmth_special, each with an optional :PASSES (e.g. none or smth-desmth_special,none); default: WPS's one smth-desmth_special pass |
 | `--terrain-smoothing-precision {float64,wps-float32}` | arithmetic of every domain whose terrain smoother is WPS's default smth-desmth_special x1: wps-float32 reproduces geogrid.exe's HGT_M exactly; default float64, ArWen's own smoother. Every other smoother always runs WPS's float32 |
@@ -645,7 +646,7 @@ Takes no options of its own.
 
 ## `gpuwm downscale`
 
-`--parent-namelist` (with `--parent-namelist-domain`) is the entire stock-WRF-parent route this command's own summary advertises: without it, only a gpuwm parent run can be downscaled.  `--tiles {on,auto}` and `--child-size` are the only way to stream a `--point`-derived child, because this command authors the child TOML itself and a `[tiles]` table you wrote by hand would be overwritten.  A child builds its own terrain, land use and soil at its own spacing by default; `--parent-terrain` keeps its parent's, interpolated, and `--geog-root` names the WPS_GEOG tree the child is built from.
+`--parent-namelist` (with `--parent-namelist-domain`) is the entire stock-WRF-parent route this command's own summary advertises: without it, only a gpuwm parent run can be downscaled.  A child too big for the card runs in tiles by itself; `--tiles` says so for a `--point`-derived child, because this command authors the child TOML itself.  A child builds its own terrain, land use and soil at its own spacing by default; `--parent-terrain` keeps its parent's, interpolated, and `--geog-root` names the WPS_GEOG tree the child is built from.
 
 | argument | what it does |
 |---|---|
@@ -654,6 +655,7 @@ Takes no options of its own.
 | option | what it does |
 |---|---|
 | `--accept-parent-cadence` | accept the archive's own cadence as the ceiling (prints the 15-min guidance when coarser); mutually exclusive with --max-boundary-interval-seconds |
+| `--arwen-plus` | EXPERIMENTAL: ArWen+, the fused fast paths, on every domain whose configuration they hold; a run they hold no part of is refused by name before anything is fetched (docs/arwen-plus.md). The same as ARWEN_PLUS=1 |
 | `--auto-vram` | measure local total AND free GPU memory and price the child on it, which is what happens without --card or --vram-gib; stops when no card can be read |
 | `--card` | size the child for another machine's card (default: measure this one): a tier (12gb/16gb/24gb/32gb), a size ('10gb') or a model with a recorded size ('RTX 3080'), the same spellings `gpuwm domain` accepts; when given, it also bounds the run's [tiles] plan and admission |
 | `--child-config` | Child RunConfig TOML (specified=true, nested=false). Experimental [run] rain_mix6_off=true skips sixth-order rain filtering. Off by default. At 320 m it worsened 1 km reflectivity scores in one of two storms. |
@@ -675,7 +677,7 @@ Takes no options of its own.
 | `--follow-segment LAT,LON,LAT,LON` | --follow-target boundary: the dryline or front as drawn at the start |
 | `--follow-target {low,cape-shear,boundary,object,path}` | with --follow target: what the child follows, fixed on the parent's own frames: a surface low, the dominant MLCAPE x 0-6 km shear area, a dryline/front (--follow-segment), a thresholded feature (--follow-field), or the user's own timed path (--follow-path; not a tracker) |
 | `--follow-threshold` | the target's threshold (cape-shear index 0.25, boundary 4 K/100 km, object 35 dBZ, low 1 hPa) |
-| `--geog-root` | the WPS_GEOG tree the child's own static geography is built from (default: the child config's [static] geog_root, else the staged tree `gpuwm fetch-geog` installs) |
+| `--geog-root` | the WPS_GEOG tree the child's own static geography is built from (default: the child config's [static] geog_root, else the staged tree `gpuwm fetch-geog` installs; the tiles under the child that it lacks are fetched) |
 | `--health-interval-seconds` | model seconds between child health lines (CFL, w_max, NaN check; default 60) |
 | `--highres-cache` | the folder the child's high-resolution terrain tiles and land-cover rasters are read from and cached in (default: the child config's [static.highres] cache_root, else the engine's per-user cache). A child at 600 m or finer takes land cover and soil at source resolution (CGLC-MODIS-LCZ, SoilGrids) as well as Copernicus terrain, so point this at a cache that already holds the land-cover raster |
 | `--hours` | --point run window in hours (default: the full parent archive window) |
@@ -683,9 +685,9 @@ Takes no options of its own.
 | `--icechunk-store URL` | Output store base: local path or s3://bucket/prefix; domain and member paths are appended (default RUN/icechunk) |
 | `--j-parent-start` | 1-based south-north parent index of the child's southwest corner (WPS j_parent_start). Required with --child-config. Without --child-config, with --i-parent-start and --child-size, it is the explicit parent origin: the child is derived at exactly this corner (placement, strip matching, terrain). Refused with --point |
 | `--keep-checkpoints N` | how many complete checkpoint sets the child keeps in --out (default 1, the newest, which a downscale from this child binds to); 0 keeps every set |
-| `--lake-state {auto,forcing,glsea,era5-land,acspo-l3s,acspo-l3s-na,observed,stated}` | at the child's start, in place of the choice its config holds (a --point child holds its parent's): where the lakes start from at a cold start: auto (default) requests the analysis of an automatic source that covers the domain's lakes (the NOAA GLERL Great Lakes analysis), forcing keeps the input files' own lake surface and requests nothing, or a source-table row by id |
+| `--lake-state {auto,forcing,glsea,nos-great-lakes,era5-land,acspo-l3s,acspo-l3s-na,observed,stated}` | at the child's start, in place of the choice its config holds (a --point child holds its parent's): where the lakes start from at a cold start: auto (default) requests the analysis of an automatic source that covers the domain's lakes (the NOAA GLERL Great Lakes analysis), forcing keeps the input files' own lake surface and requests nothing, or a source-table row by id |
 | `--lake-state-path FILE` | at the child's start, in place of the choice its config holds (a --point child holds its parent's): the acquired CF NetCDF file a --lake-state row reads, for a row with no download address |
-| `--les-below-m METRES` | a --point child at or below this spacing runs the LES closure (PBL off, a 3-D closure, isotropic mixing) on top of its suite (default 250 m, the same rule `gpuwm domain` writes on nests; 0 never) |
+| `--les-below-m METRES` | a --point child at or below this spacing runs the LES closure (PBL off, a 3-D closure, diff_opt 2, isotropic mixing) on top of its suite (default 250 m, the same rule `gpuwm domain` writes on nests; 0 never) |
 | `--les-closure {smagorinsky,tke}` | the LES child's 3-D closure: smagorinsky (km_opt 3, default) or tke (km_opt 2) |
 | `--max-boundary-interval-seconds` | explicit ceiling on acceptable parent cadence (the scientific cadence contract); mutually exclusive with --accept-parent-cadence |
 | `--no-memory-gate` | run a child whose priced peak envelope exceeds this card's free memory anyway, as `gpuwm go --no-memory-gate` does: the envelope is an upper bound and the card's own allocation then decides; a child state too big to build at all is still refused |
@@ -710,7 +712,7 @@ Takes no options of its own.
 | `--strip-point LAT,LON,NX,NY,RATIO` | save a strip centred like downscale --point with a fixed --child-size |
 | `--strip-start-seconds` | start strip output this many seconds after the parent starts |
 | `--strip-steps` | write every N parent steps (default fits the remaining forecast in intervals up to 60 s, minimum one step; on a variable clock N counts the configured step) |
-| `--tiles {on,auto}` | write [tiles] mode into the config --point derives, so the child integrates out of a pinned host store instead of resident ('on' always, 'auto' when tilestream.autoplan says it does not fit) |
+| `--tiles {off,auto,on}` | run the child in tiles, one after another: 'auto' when the card cannot hold it whole, 'on' always, 'off' never, so a child too big for the card is refused with what it needs and what is free. Default: auto, unless the child config has its own [tiles] table |
 | `--units {auto,us,metric}` | the units of every map: us (F, inches), metric (C, mm, cm of snow), or auto (default): US units for a run in the United States and metric units everywhere else. Wind stays in knots |
 | `--until-strip-end` | allow a shorter child run ending at the last complete parent strip snapshot when the requested end is unavailable |
 | `--vram-gib` | explicit VRAM capacity for --point sizing; when given, it also bounds the run's [tiles] plan and admission on a larger card |
@@ -852,7 +854,7 @@ Takes no options of its own.
 | `--keep-checkpoints N` | how many complete checkpoint sets the run keeps in its folder (default 1, enough to resume); 0 keeps every hourly set, which a later branch or downscale from an earlier checkpoint needs |
 | `--keep-member-files` | also keep every member's full history files; without it an ensemble keeps each member's surface fields and any-point column store |
 | `--lake-ice {observed,wps}` | lake ice of the start: observed freezes lakes the IMS daily analysis sees frozen, fetched only when a domain has lakes (default; HRRR and RRFS keep their own ice and ask it only for lakes they hold below freezing without ice); wps keeps the source's ice and fetches nothing. Written as [ingest] lake_ice |
-| `--lake-state {auto,forcing,glsea,era5-land,acspo-l3s,acspo-l3s-na,observed,stated}` | WRF and met_em inputs: where the lakes start from at a cold start: auto (default) requests the analysis of an automatic source that covers the domain's lakes (the NOAA GLERL Great Lakes analysis), forcing keeps the input files' own lake surface and requests nothing, or a source-table row by id |
+| `--lake-state {auto,forcing,glsea,nos-great-lakes,era5-land,acspo-l3s,acspo-l3s-na,observed,stated}` | WRF and met_em inputs: where the lakes start from at a cold start: auto (default) requests the analysis of an automatic source that covers the domain's lakes (the NOAA GLERL Great Lakes analysis), forcing keeps the input files' own lake surface and requests nothing, or a source-table row by id |
 | `--lake-state-path FILE` | WRF and met_em inputs: the acquired CF NetCDF file a --lake-state row reads, for a row with no download address |
 | `--late-after-minutes MIN` | download routes only: how far past its scheduled time a lead may be before the run stops with exit 75; wins over the config's [fetch] late_after_minutes and the source row's budget |
 | `--levels` | model levels when creating a domain (default 49) |
@@ -928,7 +930,7 @@ Takes no options of its own.
 | `--strip-steps` | write every N parent steps (default fits the remaining forecast in intervals up to 60 s, minimum one step; on a variable clock N counts the configured step) |
 | `--supplement ROLE=PATH` | explicit preparation donor; repeat for multiple files. HRRR accepts PMSL=GRIB inside --data-dir and binds its bytes in the preparation source manifest |
 | `--thompson-version {wrf_461,wrf_44}` | WRF inputs: classic Thompson generation; default: the one the files' producer TITLE names |
-| `--tiles {off,auto,on}` | [tiles] mode for this launch's forecast: 'auto' streams a domain the card cannot hold through host memory, 'on' always streams, 'off' runs resident. A prepared bundle (--prepared-root, --restart) takes it as an execution control, never into its hash-bound config; a fetching launch runs a copy of the config with the mode re-stated, as --cycle does |
+| `--tiles {off,auto,on}` | [tiles] mode for this launch's forecast: 'auto' runs a domain the card cannot hold whole in tiles, 'on' always uses tiles, 'off' keeps it whole. A prepared bundle (--prepared-root, --restart) takes it as an execution control, never into its hash-bound config; a fetching launch runs a copy of the config with the mode re-stated, as --cycle does |
 | `--trajectories FILE` | the multi-model member list: a JSON or TOML file of {source, cycle[, member]} entries, one per member (selects --recipe multi-model) |
 | `--transport {auto,aws,dwd,ecmwf,gdex,google,msc,ncei,ncei-0p5,ncei-1p0,ncei-2020,nomads,s3,spring-2024,summer-2023,winter-2024}` | download routes only: pin the fetch stage to one host of the source's endpoint ladder, the value `gpuwm fetch --transport` takes; wins over the config's [fetch] transport, and the plan says which it used |
 | `--units {auto,us,metric}` | the units of every map: us (F, inches), metric (C, mm, cm of snow), or auto (default): US units for a run in the United States and metric units everywhere else. Wind stays in knots |
@@ -942,7 +944,7 @@ Takes no options of its own.
 | `--waves-options JSON` | wave source_pack, nf, nd, coarsening, interval_seconds, render_interval_seconds, roughness_feedback and stations |
 | `--when-late {stop,previous-cycle}` | download routes only: what a lead later than that does. 'stop' (the default) stops the run with exit 75, and the same command goes on from there once the lead posts. 'previous-cycle' finishes: the hour's edges come from the newest earlier cycle that holds it; also on the command that goes on with a stopped run. Wins over the config's [fetch] when_late |
 | `--whole-cycle` | download routes only: the fetch stage waits for the whole cycle (the old rule) instead of taking each lead as it posts; wins over the config's [fetch] as_posted |
-| `--wind-amplitude` | fill uniform U/V amplitude in m/s; 0 disables it |
+| `--wind-amplitude` | typical size in m/s of a fill member's own start change: a smooth turning wind, with temperature and vapour in balance; 0 disables it |
 | `--wind-farms uswtdb\|TABLE\|off` | opt-in Fitch turbine drag and TKE from USWTDB or a WRF/JSON turbine table |
 | `--wps-namelist PATH` | with --prepared-root: the exact WPS authority required by a single-domain portable bundle |
 | `--wrfinput DIR` | run a stock real.exe directory containing namelist.input, wrfinput_d0N and wrfbdy_d01 through the shared WRF forecast route |
@@ -1305,7 +1307,7 @@ Takes no options of its own.
 | `--keep-checkpoints N` | how many complete checkpoint sets the run keeps in its folder (default 1, enough to resume); 0 keeps every hourly set, which a later branch or downscale from an earlier checkpoint needs |
 | `--keep-member-files` | also keep every member's full history files; without it an ensemble keeps each member's surface fields and any-point column store |
 | `--lake-ice {observed,wps}` | lake ice of the start: observed freezes lakes the IMS daily analysis sees frozen, fetched only when a domain has lakes (default; HRRR and RRFS keep their own ice and ask it only for lakes they hold below freezing without ice); wps keeps the source's ice and fetches nothing. Written as [ingest] lake_ice |
-| `--lake-state {auto,forcing,glsea,era5-land,acspo-l3s,acspo-l3s-na,observed,stated}` | WRF and met_em inputs: where the lakes start from at a cold start: auto (default) requests the analysis of an automatic source that covers the domain's lakes (the NOAA GLERL Great Lakes analysis), forcing keeps the input files' own lake surface and requests nothing, or a source-table row by id |
+| `--lake-state {auto,forcing,glsea,nos-great-lakes,era5-land,acspo-l3s,acspo-l3s-na,observed,stated}` | WRF and met_em inputs: where the lakes start from at a cold start: auto (default) requests the analysis of an automatic source that covers the domain's lakes (the NOAA GLERL Great Lakes analysis), forcing keeps the input files' own lake surface and requests nothing, or a source-table row by id |
 | `--lake-state-path FILE` | WRF and met_em inputs: the acquired CF NetCDF file a --lake-state row reads, for a row with no download address |
 | `--late-after-minutes MIN` | download routes only: how far past its scheduled time a lead may be before the run stops with exit 75; wins over the config's [fetch] late_after_minutes and the source row's budget |
 | `--levels` | model levels when creating a domain (default 49) |
@@ -1381,7 +1383,7 @@ Takes no options of its own.
 | `--strip-steps` | write every N parent steps (default fits the remaining forecast in intervals up to 60 s, minimum one step; on a variable clock N counts the configured step) |
 | `--supplement ROLE=PATH` | explicit preparation donor; repeat for multiple files. HRRR accepts PMSL=GRIB inside --data-dir and binds its bytes in the preparation source manifest |
 | `--thompson-version {wrf_461,wrf_44}` | WRF inputs: classic Thompson generation; default: the one the files' producer TITLE names |
-| `--tiles {off,auto,on}` | [tiles] mode for this launch's forecast: 'auto' streams a domain the card cannot hold through host memory, 'on' always streams, 'off' runs resident. A prepared bundle (--prepared-root, --restart) takes it as an execution control, never into its hash-bound config; a fetching launch runs a copy of the config with the mode re-stated, as --cycle does |
+| `--tiles {off,auto,on}` | [tiles] mode for this launch's forecast: 'auto' runs a domain the card cannot hold whole in tiles, 'on' always uses tiles, 'off' keeps it whole. A prepared bundle (--prepared-root, --restart) takes it as an execution control, never into its hash-bound config; a fetching launch runs a copy of the config with the mode re-stated, as --cycle does |
 | `--trajectories FILE` | the multi-model member list: a JSON or TOML file of {source, cycle[, member]} entries, one per member (selects --recipe multi-model) |
 | `--transport {auto,aws,dwd,ecmwf,gdex,google,msc,ncei,ncei-0p5,ncei-1p0,ncei-2020,nomads,s3,spring-2024,summer-2023,winter-2024}` | download routes only: pin the fetch stage to one host of the source's endpoint ladder, the value `gpuwm fetch --transport` takes; wins over the config's [fetch] transport, and the plan says which it used |
 | `--units {auto,us,metric}` | the units of every map: us (F, inches), metric (C, mm, cm of snow), or auto (default): US units for a run in the United States and metric units everywhere else. Wind stays in knots |
@@ -1395,7 +1397,7 @@ Takes no options of its own.
 | `--waves-options JSON` | wave source_pack, nf, nd, coarsening, interval_seconds, render_interval_seconds, roughness_feedback and stations |
 | `--when-late {stop,previous-cycle}` | download routes only: what a lead later than that does. 'stop' (the default) stops the run with exit 75, and the same command goes on from there once the lead posts. 'previous-cycle' finishes: the hour's edges come from the newest earlier cycle that holds it; also on the command that goes on with a stopped run. Wins over the config's [fetch] when_late |
 | `--whole-cycle` | download routes only: the fetch stage waits for the whole cycle (the old rule) instead of taking each lead as it posts; wins over the config's [fetch] as_posted |
-| `--wind-amplitude` | fill uniform U/V amplitude in m/s; 0 disables it |
+| `--wind-amplitude` | typical size in m/s of a fill member's own start change: a smooth turning wind, with temperature and vapour in balance; 0 disables it |
 | `--wind-farms uswtdb\|TABLE\|off` | opt-in Fitch turbine drag and TKE from USWTDB or a WRF/JSON turbine table |
 | `--wps-namelist PATH` | with --prepared-root: the exact WPS authority required by a single-domain portable bundle |
 | `--wrfinput DIR` | run a stock real.exe directory containing namelist.input, wrfinput_d0N and wrfbdy_d01 through the shared WRF forecast route |
@@ -1747,7 +1749,7 @@ Takes no options of its own.
 | `--source NAME` | the model whose files start and drive the run (hrrr, rrfs, gfs; gpuwm sources lists them): writes the [fetch] table, so gpuwm go runs the file as it is |
 | `--static-cache-root DIR` | cache_root of the [static.highres] block a land-cover geog_data_res token (cglc_modis_lcz) imports as (default: the per-user high-resolution cache the engine's default terrain already uses); unused when the namelist names no such token |
 | `--terrain-smoothing-precision {float64,wps-float32}` | arithmetic of every domain whose terrain smoother is WPS's default smth-desmth_special x1: wps-float32 reproduces geogrid.exe's HGT_M exactly, float64 is ArWen's own smoother (default: the GEOGRID.TBL HGT_M smooth_precision, else float64); every other smoother always runs WPS's float32 |
-| `--tiles {on,auto}` | write a [tiles] table with this mode into the TOML, as gpuwm run --met-em --tiles and gpuwm downscale --tiles do: 'on' always streams each domain through host memory a tile at a time, 'auto' streams a domain only when the card cannot hold it. Absent: no [tiles] table |
+| `--tiles {on,auto}` | write a [tiles] table with this mode into the TOML, as gpuwm run --met-em --tiles and gpuwm downscale --tiles do: 'on' always runs each domain in tiles, one after another, 'auto' only a domain the card cannot hold whole. Absent: no [tiles] table |
 | `--tiles-vram-gib GIB` | with --tiles: the table's vram_budget_bytes, the card memory the tile planner may use |
 | `--urban-fvg` | vegetated ground fraction of the canyon, 0 to 1 (default: the table's); needs --urban-ucm-generation wrf_480 and does not by itself turn on the tree solve |
 | `--urban-table-dir` | folder of URBPARM tables to use in place of the bundled ones; their hashes bind the restart identity |
@@ -2358,6 +2360,25 @@ Takes no options of its own.
 | `--out NEW.toml` | with --into: write the result here, with the experiment's companion files (its namelist.wps) copied under the new name, instead of printing it |
 | `--preset` | print one preset row |
 | `--source` | price and default against this data source's default suite |
+
+## `gpuwm point`
+
+| argument | what it does |
+|---|---|
+| `run` | run folder, its column store (RUN/columns), or one series.wser |
+
+| option | what it does |
+|---|---|
+| `--all-fields` | print every stored plane, in its stored unit |
+| `--csv FILE` | also write every stored plane of every point here |
+| `--domain` | the grid to read (default: the finest that holds each point) |
+| `--explain` | print the full reasoning, alternate routes and per-item evidence behind this command's output, instead of the default one-line-per-item summary |
+| `--init` | the lead's start, e.g. 2026-10-22T00:00:00 (default the run's start_time) |
+| `--member` | an ensemble member's name (default det, else the first member) |
+| `--out` | meteogram folder (default RUN/render/points) |
+| `--point, --station` | LAT,LON, NAME=LAT,LON, an airport's ICAO or IATA code (KOUN, OUN), a sounding site's WMO number (72357), or an ID in --stations; repeat for multiple points |
+| `--stations` | JSON station catalogue: {"ID": [lat, lon]} |
+| `--table-only` | print the table and draw no meteogram |
 
 ## `gpuwm prep`
 
@@ -3070,7 +3091,7 @@ Takes no options of its own.
 | `--icechunk-store URL` | Output store base: local path or s3://bucket/prefix; domain and member paths are appended (default RUN/icechunk) |
 | `--keep-checkpoints N` | how many complete checkpoint sets the run keeps in its folder (default 1, enough to resume); 0 keeps every set, which a later branch or downscale from an earlier hour needs. Without it GPUWM_KEEP_CHECKPOINTS decides when it is set |
 | `--keep-member-files` | also keep every member's full history files; without it an ensemble keeps each member's surface fields and any-point column store |
-| `--lake-state {auto,forcing,glsea,era5-land,acspo-l3s,acspo-l3s-na,observed,stated}` | WRF and met_em inputs: where the lakes start from at a cold start: auto (default) requests the analysis of an automatic source that covers the domain's lakes (the NOAA GLERL Great Lakes analysis), forcing keeps the input files' own lake surface and requests nothing, or a source-table row by id |
+| `--lake-state {auto,forcing,glsea,nos-great-lakes,era5-land,acspo-l3s,acspo-l3s-na,observed,stated}` | WRF and met_em inputs: where the lakes start from at a cold start: auto (default) requests the analysis of an automatic source that covers the domain's lakes (the NOAA GLERL Great Lakes analysis), forcing keeps the input files' own lake surface and requests nothing, or a source-table row by id |
 | `--lake-state-path FILE` | WRF and met_em inputs: the acquired CF NetCDF file a --lake-state row reads, for a row with no download address |
 | `--member-pool` | EXPERIMENTAL, with --wrfinput: run this one forecast as a one-member ensemble that keeps its collector fields as a member pool (OUT/member-pool/) for gpuwm ensemble-products |
 | `--members N` | make an N-member ensemble with aggregate products |
@@ -3099,7 +3120,7 @@ Takes no options of its own.
 | `--strip-steps` | write every N parent steps (default fits the remaining forecast in intervals up to 60 s, minimum one step; on a variable clock N counts the configured step) |
 | `--supervisor-max-restarts N` | fresh-process recovery attempts (default 3) |
 | `--thompson-version {wrf_461,wrf_44}` | WRF inputs: override the classic Thompson generation selected from producer TITLE |
-| `--tiles {on,auto}` | met_em and WRF inputs: write [tiles] mode into the run's configuration, as gpuwm downscale --tiles does: 'on' always streams each domain through host memory a tile at a time, 'auto' streams a domain only when tilestream.autoplan says the card cannot hold it. Absent: no [tiles] table (a CONFIG carries its own) |
+| `--tiles {off,auto,on}` | run each domain in tiles, one after another: 'auto' when the card cannot hold it whole, 'on' always, 'off' never, so a domain too big for the card is refused with what it needs and what is free. Default: auto, unless CONFIG has its own [tiles] table, which this option replaces |
 | `--tiles-vram-gib GIB` | with --tiles: the card memory the tile planner may use ([tiles] vram_budget_bytes), for a card shared with other work; absent, all of its free memory |
 | `--trajectories FILE` | the multi-model member list: a JSON or TOML file of {source, cycle[, member]} entries, one per member (selects --recipe multi-model) |
 | `--units {auto,us,metric}` | the units of every map: us (F, inches), metric (C, mm, cm of snow), or auto (default): US units for a run in the United States and metric units everywhere else. Wind stays in knots |
@@ -3239,10 +3260,13 @@ Takes no options of its own.
 | `--describe` | inspect installed native capabilities, accepted inputs and routes as JSON |
 | `--estimate` | report native scan dimensions and memory admission without generating radar |
 | `--explain` | print the full reasoning, alternate routes and per-item evidence behind this command's output, instead of the default one-line-per-item summary |
+| `--follow` | scan each new history of the given run directories until Ctrl-C |
 | `--formats` | comma-separated output formats |
 | `--input-kind {wrf,native-columns}` | full WRF histories or native-atmosphere.columns/v1 transports |
 | `--list-sites` | show simulation sites and world reference rows with band metadata |
 | `--outdir` | run root receiving radar/manifest.json |
+| `--receiver {ideal,wsr88d}` | ideal samples the model with the beam; wsr88d adds that radar's noise, attenuation and range and velocity folding, on the card (default ideal) |
+| `--serve [HOST:]PORT` | serve the Level II volumes in --outdir as a GR2Analyst polling address and scan each new history of the given run directories until Ctrl-C; this computer only unless HOST is named (0.0.0.0:PORT opens it to the network) |
 | `--sites` | auto or comma-separated radar IDs |
 | `--timing {history,scan}` | history scans each saved snapshot; scan lets rays use neighboring history times (overrides the --config table; default history) |
 | `--wavelength-mm` | select legacy S at 107.068735 mm or a 53.5/33.3 mm C/X table |

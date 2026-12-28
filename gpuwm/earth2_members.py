@@ -507,11 +507,10 @@ def verify_handoff(hints, handoff, *, out):
     for role, entry in sorted(donor.get("bound_supplements", {}).items()):
         if f"{role}={entry['path']}" not in arguments:
             refuse(f"Generated handoff {role} differs from the batch receipt")
-    from netCDF4 import Dataset
+    from gpuwm.io.ncdata import Dataset
     index = selected.get("source_member", batch["identity"]["members"].index(member))
     for frame in expected:
-        from gpuwm.io.netcdf_serialization import netcdf4_session  # one thread in HDF5 at a time
-        with netcdf4_session(), Dataset(frame["path"]) as data:
+        with Dataset(frame["path"]) as data:
             if (int(data.getncattr("earth2_member")) != index or
                     int(data.getncattr("earth2_generation_seed")) != selected["seed"]):
                 refuse("Generated frame member/seed differs from the selected trajectory")

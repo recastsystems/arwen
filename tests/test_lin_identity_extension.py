@@ -38,8 +38,9 @@ def test_changed_established_edge_and_classification_are_not_ignored():
 def test_whole_registry_keeps_every_declared_transition():
     # 110 rows through 2.9.12, plus the 22 SBU-YLin (mp13) one-way rows the 3.0
     # port added, plus the 50 WSM5 (mp4) and WSM6R (mp106) rows of 3.0.10;
+    # plus the 58 Thompson graupel-hail (mp38) and TEMPO rows of 3.1.2;
     # every earlier row is unchanged (additive).
-    assert len(registry_physics_part_sources(physics_registry())['transitions']['microphysics-one-way-v1']['cross_options'])==182
+    assert len(registry_physics_part_sources(physics_registry())['transitions']['microphysics-one-way-v1']['cross_options'])==240
 
 
 def test_wsm5_and_wsm6r_rows_bind_only_when_selected():
@@ -55,13 +56,13 @@ def test_wsm5_and_wsm6r_rows_bind_only_when_selected():
                 == registry_physics_parts(old, options=selected(mp))['transitions'])
     parts = registry_physics_part_sources(current, options=selected('wsm6r-mp106'))
     rows = parts['transitions']['microphysics-one-way-v1']['cross_options']
-    # Selected, WSM6R binds each of its 26 rows (13 partners, both directions) except those whose other end is
-    # itself an unselected identity extension (WSM5, Lin, WSM7, SBU-YLin).
+    # Selected, WSM6R binds each of its 30 rows (15 partners, both directions) except those whose other end is
+    # itself an unselected identity extension (WSM5, Lin, WSM7, SBU-YLin, TEMPO, Thompson graupel-hail).
     others = {name for name, o in current['components']['microphysics']['options'].items()
               if o.get('physics_identity_extension', {}).get('transitions') and name != 'wsm6r-mp106'}
     full = current['transitions']['microphysics-one-way-v1']['cross_options']
     mine = [r for r in full if 'wsm6r-mp106' in (r['parent_option_id'], r['child_option_id'])]
-    assert len(mine) == 26
+    assert len(mine) == 30
     expected = sum(not others & {r['parent_option_id'], r['child_option_id']} for r in mine)
     assert sum('wsm6r-mp106' in (r['parent_option_id'], r['child_option_id']) for r in rows) == expected > 0
 

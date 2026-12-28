@@ -247,7 +247,42 @@ def _inject_fast_fp32_support(path: Path) -> None:
             )
         text = text[:idx] + new_block + text[call_end:]
 
+    if is_ad:
+        text = _inject_linear_sweep(text)
     path.write_text(text, encoding="utf-8", newline="\n")
+
+
+def _inject_linear_sweep(text: str) -> str:
+    """Give the fast pair a single recording kernel and two traversals of its edges."""
+    def replace_once(old: str, new: str) -> None:
+        nonlocal text
+        if text.count(old) != 1:
+            raise ValueError(f"noahmp_twin: missing or ambiguous AD anchor {old[:60]!r}")
+        text = text.replace(old, new, 1)
+
+    helper = Path(__file__).with_name("noahmp_sweep.cuh").read_text(encoding="utf-8")
+    entry = 'extern "C" __global__\nvoid noahmpdrv_run_flat_ad('
+    replace_once(entry, "#ifdef NMP_LINEAR_SWEEP\n" + helper + "#endif\n" + entry)
+    # These kernel arguments hold input directions (float) for TL and the
+    # per-input summation buffers (double) for AD. A leaf selects its own word.
+    leaf_type = ("#ifdef NMP_LINEAR_SWEEP\nusing nmp_leaf_t = void;\n#else\n"
+                 "using nmp_leaf_t = ad_scalar_t;\n#endif\n")
+    replace_once(entry, leaf_type + entry)
+    text, count = re.subn(r"ad_scalar_t\*( __restrict__)? (_ad_g(?:x)?_\w+)(?=,)",
+                          r"nmp_leaf_t*\1 \2", text)
+    if not count:
+        raise ValueError("noahmp_twin: no input derivative arrays in generated AD signature")
+    marker = "    ad::RevNode<ad_scalar_t>* _ad_tape_nodes,"
+    replace_once(marker, "#ifdef NMP_LINEAR_SWEEP\n    double* _nmp_work,\n#endif\n" + marker)
+    table = "    ad_scalar_t* _ad_grad_inputs["
+    replace_once(table, "    nmp_leaf_t* _ad_grad_inputs[")
+    guard = next(line for line in text.splitlines() if " _ad_guard{" in line)
+    replace_once(guard, "#ifndef NMP_LINEAR_SWEEP\n" + guard + "\n#endif")
+    sweep = "      _ad_tape.reverse_sweep(_ad_grad_inputs, _ad_use_atomic == 1, _ad_use_atomic == 2);"
+    replace_once(sweep, "#ifdef NMP_LINEAR_SWEEP\n"
+                 "      nmp_linear_sweep(_ad_tape, _ad_grad_inputs, _nmp_work, _ad_tape_max_threads, _ad_use_atomic == 3);\n"
+                 "#else\n" + sweep + "\n#endif")
+    return text
 
 
 def generate(out_dir: Path, generator: Path) -> None:

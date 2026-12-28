@@ -2,7 +2,6 @@
 from __future__ import annotations
 
 import argparse
-import contextlib
 import json
 import math
 import os
@@ -184,30 +183,12 @@ def point(text: str, stations=None) -> dict:
             "lat": lat, "lon": lon}
 
 
-@contextlib.contextmanager
-def _netcdf_locks():
-    """gpuwm's process-wide netCDF lock, and gpuwm-hex's first when hex is loaded.
-
-    THE BREAKAGE: gpuwm-hex draws each map view's column store from its own thread and holds its own lock
-    (``hexcore.netcdf_lock.NETCDF``, every hex since 0.4.4) around the netCDF calls it makes; this open took neither,
-    so two views of a global run were inside HDF5 at once and the process died (SIGSEGV in netCDF4's HDF5, a CUDA 12
-    and a CUDA 13 recording of 21 Dec 2026).  Hex releases already published cannot take gpuwm's lock, so gpuwm takes
-    theirs."""
-    from gpuwm.io.netcdf_serialization import netcdf4_session
-    hex_lock = getattr(sys.modules.get("hexcore.netcdf_lock"), "NETCDF", None)
-    with contextlib.ExitStack() as stack:
-        if hex_lock is not None:
-            stack.enter_context(hex_lock)
-        stack.enter_context(netcdf4_session())
-        yield
-
-
 def _carries_sounding_state(path: Path) -> bool:
     """Whether a netCDF history file holds every field a sounding is drawn from (the column writer's own list)."""
-    from netCDF4 import Dataset
+    from gpuwm.io.ncdata import Dataset
     from gpuwm.live_columns import STATE_FIELDS
     try:
-        with _netcdf_locks(), Dataset(path) as dataset:
+        with Dataset(path) as dataset:
             return all(name in dataset.variables for name in STATE_FIELDS)
     except OSError:  # not netCDF: the renderer reads it as it always did
         return True

@@ -2837,6 +2837,7 @@ KERNEL_MAX_LOCAL_SIZE_BYTES: dict[str, int] = {
     # same sm_120 target: a COMPILER-build move, not an architecture one.
     "nssl2_fused_gs": 216,
     "nssl2_nucond": 0,
+    "nssl2_prepare": 0,
     "nssl2_qvexcess": 0,
     "openbc": 0,
     "pd_advection": 0,
@@ -2997,6 +2998,9 @@ KERNEL_MAX_LOCAL_SIZE_BYTES: dict[str, int] = {
     "dudhia_sw": 0,
     "rrtmg_aer3": 24,  # sm_89 / NVRTC 13.4.92, 2026-10-22; 0 B on sm_120.
     "uh_diag": 0,
+    "severe_diagnostics": 0,
+    # The simulated radar's receiver runs in a process of its own, beside no forecast kernel.
+    "radar_receiver": 176,
     # The UW moist-turbulence PBL (bl_pbl_physics = 9): uwpbl_columns keeps
     # CAM's automatic arrays in a global per-column workspace
     # (:func:`uwpbl_column_workspace_bytes`), so what is left on the stack
@@ -4015,7 +4019,7 @@ _MICROPHYSICS_KERNEL_MODULES: dict[int, tuple[str, ...]] = {
     # tier frame (WDM7_TIER_FRAME) below.
     26: ("wdm7", "microphysics_validation"),
     18: ("nssl2", "nssl2_driver_support", "nssl2_diagnostics",
-         "nssl2_fused_gs", "nssl2_nucond", "nssl2_qvexcess"),
+         "nssl2_fused_gs", "nssl2_nucond", "nssl2_prepare", "nssl2_qvexcess"),
     # Thompson aerosol-aware.  ``thompson`` is genuinely launched: mp=28
     # reuses the frozen mp=8 ice/snow/graupel/rain sedimentation and classic
     # graupel-number launchers unchanged.  ``thompson_aerosol_probe`` is
@@ -4671,6 +4675,8 @@ def domain_kernel_modules(dc: DomainConfig, *,
         modules.update(("gsd_diagnostics", "gsd_helicity"))
     if dc.run.nwp_diagnostics:
         modules.update(("nwp_windows", "nwp_hail", "uh_diag"))
+    if getattr(dc.run, "enable_severe_diagnostics", False):
+        modules.add("severe_diagnostics")
     if dc.run.p_lev_diags or dc.run.z_lev_diags:
         modules.add("level_diagnostics")
     if dc.run.afwa_diag_opt:
@@ -7446,12 +7452,46 @@ def global_scratch_dtypes(cfg: RunConfig) -> dict[str, str]:
             if dtype != "float32"}
 
 
+def held_lateral_relaxation() -> bool:
+    """Whether a specified domain's relaxation can take the held two-call form.
+
+    The held form writes the stage-1 relaxation into the ``lbc_relax_u``,
+    ``_v``, ``_theta``, ``_phi`` (and, with ``relax_w``, ``_w``) slots and
+    adds it on every stage.  Fast numerics form it in the same pass that
+    applies it, with no held buffer
+    (:func:`gpuwm.ingest.lateral_bc.fused_relaxation_enabled`), so only
+    WRF-exact, strict numerics and an attached adjoint tape (a launch
+    observer) draw those slots; the batched ensemble asks for them itself
+    (``held_relaxation=True``).
+
+    THE BREAKAGE THIS NAMES: every specified domain held and priced four
+    full fields it never wrote on a default run, 0.316 GiB of the estimate
+    at 690 x 552 x 49.  A tape attached after the arena is built still gets
+    its slots: :meth:`gpuwm.core.state.DomainState.scratch` allocates a slot
+    the arena does not hold.
+    """
+    if WRF_EXACT:
+        return True
+    from gpuwm.core import launch_observer
+    if launch_observer.OBSERVER is not None:
+        return True
+    from gpuwm import numerics
+    return numerics.peek() == "strict"
+
+
 def scratch_slot_registry(cfg: RunConfig, *,
                           n_lbc_intervals: int = 0,
-                          tile_buffer: bool = False
+                          tile_buffer: bool = False,
+                          held_relaxation: bool | None = None
                           ) -> dict[str, tuple[int, ...]]:
     """Static registry: every named ``DomainState.scratch`` slot and its
     exact shape formula, keyed by the RunConfig features that create it.
+
+    ``held_relaxation`` declares the held lateral relaxation slots
+    (``lbc_relax_*``) of a specified domain; ``None`` asks
+    :func:`held_lateral_relaxation`, which says whether this process can take
+    that form.  The batched ensemble, whose boundaries always take it, passes
+    ``True``.
 
     The completeness test (tests/test_preflight.py) AST-scans every
     ``scratch(...)`` call site in ``gpuwm/`` against this registry -- an
@@ -8581,12 +8621,16 @@ def scratch_slot_registry(cfg: RunConfig, *,
         # lateral_bc.py resident attachment: held relax tendencies (:612),
         # Davies weights (:294), the MU boundary frame (:664), and the
         # packed eager forcing tables (:545) when interval count is known.
-        slots.update(lbc_relax_u=xs, lbc_relax_v=ys, lbc_relax_theta=m,
-                     lbc_relax_phi=fl)
-        if getattr(cfg, "relax_w", False) and not cfg.nested:
-            # The held w relaxation of a specified domain that relaxes w
-            # (lateral_bc.apply_state_lateral_boundaries, relax_w).
-            slots["lbc_relax_w"] = fl
+        # The held relax tendencies only where the held form runs
+        # (held_lateral_relaxation): fast numerics never ask for them.
+        if (held_lateral_relaxation() if held_relaxation is None
+                else held_relaxation):
+            slots.update(lbc_relax_u=xs, lbc_relax_v=ys, lbc_relax_theta=m,
+                         lbc_relax_phi=fl)
+            if getattr(cfg, "relax_w", False) and not cfg.nested:
+                # The held w relaxation of a specified domain that relaxes w
+                # (lateral_bc.apply_state_lateral_boundaries, relax_w).
+                slots["lbc_relax_w"] = fl
         if cfg.moist:
             from gpuwm.boundary_fields import potential_external_scalar_fields
             for name in potential_external_scalar_fields(cfg):
@@ -15945,7 +15989,8 @@ def _check_main(args) -> int:
     if getattr(getattr(exp, "devices", None), "enabled", False):
         from gpuwm.core.devices import probe_devices, validate_device_count
         from gpuwm.core.devices_memory import (devices_fit_advice, devices_gate,
-                                               include_preparation)
+                                               include_preparation,
+                                               include_streaming_over_cards)
         from gpuwm.free_threading import refuse_multi_card_under_gil
         refuse_multi_card_under_gil(exp.devices.count, "gpuwm preflight")
         if args.alloc:
@@ -15981,6 +16026,7 @@ def _check_main(args) -> int:
                 budgets=budgets)
         host_budget = host_available_bytes()
         gate = devices_gate(estimate, budgets=budgets, host_budget=host_budget)
+        include_streaming_over_cards(gate, exp, budgets=budgets, profiles=profiles)
         if prepared is None:
             include_preparation(
                 gate, exp, source=ingest_source, budgets=budgets, host_budget=host_budget,
@@ -17660,7 +17706,9 @@ def register_cli(subparsers) -> None:
              "budget; --alloc performs the enforced N0 allocation run")
     p.add_argument("config", type=Path, metavar="CONFIG", nargs="?",
                    help="experiment TOML (or legacy RunConfig TOML, "
-                        "wrapped as a one-domain experiment); omit only with "
+                        "wrapped as a one-domain experiment, or a downscaled "
+                        "child's TOML, priced as the child it describes); "
+                        "omit only with "
                         "--met-em DIR, or for gpuwm check --json context-free "
                         "box inventory")
     p.add_argument("--met-em", type=Path, default=None, metavar="DIR",

@@ -174,13 +174,14 @@ def test_cpu_reducer_transport_retains_words_and_checks_committed_hash(tmp_path,
             "shape": [2, 2], "member_weights": [.25, .75], "buffers": buffers}))
     monkeypatch.setattr(rustwx.subprocess, "run", native)
     if failure == "revision":
-        read = np.fromfile
+        from gpuwm.io import npfiles
+        read = npfiles.fromfile
         def changed(source, *args, **kwargs):
             values = read(source, *args, **kwargs)
             stat = Path(source.name).stat()
             os.utime(source.name, ns=(stat.st_atime_ns, stat.st_mtime_ns + 1_000_000))
             return values
-        monkeypatch.setattr(np, "fromfile", changed)
+        monkeypatch.setattr(npfiles, "fromfile", changed)
     def replay():
         return rustwx.reduce_ensemble_diagnostics(Path("rw_ensbatch"), packs=(),
             member_order=(19, 3), member_weights=(.25, .75), shape=(2, 2), valid_time="2026-10-04_00:00:00",

@@ -19,14 +19,23 @@ void wrf_smag_deform_fast(
     real cf1, real cf2, real cf3,
     int moist,
     real* __restrict__ d11, real* __restrict__ d22, real* __restrict__ d12,
-    int nz, int ny, int nx, int phb3d,
-    int boundary_x, int boundary_y)
+    int nz, int ny, int nx,
+#ifdef GPUWM_SMAG_MAPPED
+    int, int, int)
+#else
+    int phb3d, int boundary_x, int boundary_y)
+#endif
 {
     int i = blockIdx.x * blockDim.x + threadIdx.x;
     int j = blockIdx.y * blockDim.y + threadIdx.y;
     int k = blockIdx.z;
     if (i >= nx || j >= ny || k >= nz) return;
 
+#ifdef GPUWM_SMAG_MAPPED
+    // Both horizontal axes have physical boundaries, including the
+    // redundant velocity faces. Keep the original slope and FMA order.
+    constexpr int boundary_x = 1, boundary_y = 1, phb3d = 1;
+#endif
     const int nxf = nx + 1;
     const real invG = 1.0f / G;
     const real rdxG = rdx * invG;

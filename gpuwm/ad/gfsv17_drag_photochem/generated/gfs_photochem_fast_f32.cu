@@ -118,6 +118,18 @@ template <int K> __device__ __forceinline__ DF32<K> gp_log(const DF32<K>& x) {
     return r;
 }
 
+// Keep the forward's value expression and take the derivative of the factored tendency.
+__device__ __forceinline__ float gp_tendency(float updated, float old, float dt, float) {
+    return (updated - old) / dt;
+}
+template <int K> __device__ __forceinline__ DF32<K> gp_tendency(
+    const DF32<K>& updated, const DF32<K>& old, const DF32<K>& dt, DF32<K> rate) {
+    // The original dual quotient used its rounded value for both value and partials.
+    // Preserve that rounding now that only the primal observes the updated tracer.
+    rate.v = __fsub_rn(updated.v, old.v) * (1.0f / dt.v);
+    return rate;
+}
+
 // ---- Verbatim forward helpers from gpuwm/core/kernels/gfs_photochem.cu ----
 // setup_o3prog / h2ophys%setup: latitude bracket (1-based indices as the Fortran keeps them) and weight.
 template <typename R>
@@ -175,7 +187,7 @@ __device__ void gp_vertical(R wk1, const P* __restrict__ plog, const P* __restri
 }
 
 
-// ---- Verbatim per-level forward bodies instantiated on R (float or DF32<K>) ----
+// ---- Extracted per-level bodies with factored tracer tendencies (float or DF32<K>) ----
 template <typename R>
 __device__ __forceinline__ void gp_oz_level(
     const R& p_v, const R& dp_v, const R& t_v, const R& oz_v,
@@ -186,6 +198,7 @@ __device__ __forceinline__ void gp_oz_level(
     int oz_n1, int oz_n2, const R& oz_tx1, const R& oz_tx2)
 {
     R prod[6];
+    R factored_rate;
     const R wk1 = gp_log(p_v);
             gp_vertical<R, 6, float>(wk1, oz_plog, oz_data, oz_nlat, oz_nlev, oz_ncf, j1, j2, ddy, oz_n1, oz_n2,
                               oz_tx1, oz_tx2, prod);
@@ -197,7 +210,8 @@ __device__ __forceinline__ void gp_oz_level(
             const R tk = t_v;
             const R tem = prod[0] - prod[1] * prod[5] + prod[2] * (tk - prod[4]) + prod[3] * dcol;
             const R oznew = (ozi + tem * dt) / (R(1.0) - prod[1] * dt);
-            ten_oz_out = (oznew - ozi) / dt;
+            factored_rate = (tem + ozi * prod[1]) / (R(1.0) - prod[1] * dt);
+            ten_oz_out = gp_tendency(oznew, ozi, dt, factored_rate);
             
 }
 
@@ -210,6 +224,7 @@ __device__ __forceinline__ void gp_h2o_level(
     int h_n1, int h_n2, const R& h_tx1, const R& h_tx2)
 {
     R pltc[3];
+    R factored_rate = R(0.0);
     const R pk = p_v;
             const R wk1 = gp_log(pk);
             if (wk1 < pmaxl) {
@@ -223,8 +238,9 @@ __device__ __forceinline__ void gp_h2o_level(
             if (pk < prsmax && pltc[1] != R(0.0)) {
                 const R temp = R(1.0) / pltc[1];
                 h2o = (h2oi + (pltc[0] + pltc[2] * temp) * dt) / (R(1.0) + temp * dt);
+                factored_rate = ((pltc[0] + pltc[2] * temp) - h2oi * temp) / (R(1.0) + temp * dt);
             }
-            ten_q_out = (h2o - h2oi) / dt;
+            ten_q_out = gp_tendency(h2o, h2oi, dt, factored_rate);
             
 }
 
@@ -319,7 +335,7 @@ extern "C" __global__ void gfs_photochem_fast_f32_ad(
                                oz_plog, oz_data, oz_nlat, oz_nlev, oz_ncf, j1, j2, ddy,
                                oz_n1, oz_n2, oz_tx1, oz_tx2);
         }
-        // Reverse pass bottom-up: exact 5-input Jacobian per level via DF32<5> on the verbatim forward body
+        // Reverse pass bottom-up: exact 5-input Jacobian per level via DF32<5> on the factored level body
         float a_dcol = 0.0f;
         const DF32<5> dt_d(dt), c1g_d(con_1ovg), ddy_d(ddy), tx1_d(oz_tx1), tx2_d(oz_tx2);
         for (int k = 0; k < nlev; ++k) {

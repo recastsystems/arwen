@@ -376,7 +376,14 @@ REQUIREMENTS: tuple[Requirement, ...] = (
     PYPROJ,
     COMPANION_DATA,
     _base_dependency("numpy", "numpy", "every array in the product"),
-    _base_dependency("netCDF4", "netCDF4", "reading and writing wrfout files"),
+    Requirement(
+        module="netCDF4", distribution="netCDF4", extras=("netcdf4",),
+        unlocks=("the old Python NetCDF writers, asked for by name "
+                 "(GPUWM_WRFOUT_WRITER=python); the default reads and "
+                 "writes with the Rust library and needs no NetCDF package"),
+        remedy=("  remedy: pip install 'gpuwm[netcdf4]'\n"
+                "  # or leave the writer switch unset: the default writer\n"
+                "  # needs nothing.")),
     _base_dependency("matplotlib", "matplotlib",
                      "the matplotlib render engine and every analysis chart"),
     _base_dependency("jsonschema", "jsonschema",

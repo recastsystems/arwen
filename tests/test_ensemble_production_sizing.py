@@ -131,6 +131,25 @@ def test_original_forecast_and_health_peak_is_added_once_with_external_allocator
     assert "health" in margin.evidence and "EXTERNAL_MARGIN_BYTES" in margin.evidence
 
 
+@pytest.mark.parametrize("asked", [dict(perturbation={"kind": "uniform-wind", "amplitude": 0.5}),
+                                   dict(member_variants=({"name": "a"}, {"name": "b", "wind": 0.5}))])
+def test_the_memory_of_a_members_start_change_is_priced_on_every_road(asked):
+    """THE BREAKAGE THIS PREVENTS (28 Dec 2026): it was priced at the 512 bytes of the old constant wind, and for a ladder's
+    filler members not at all, while it takes up to some 150 MB of the card before the first step."""
+    from gpuwm.ensemble.batch_perturbation import start_change_peak_bytes
+    session = SimpleNamespace(request=SimpleNamespace(**{"perturbation": None, "member_variants": (), **asked}))
+    assert PreparedEnsembleSession._changes_starts(session)
+    session.request = SimpleNamespace(perturbation=None, member_variants=({"name": "a"},))
+    assert not PreparedEnsembleSession._changes_starts(session)
+    inputs, collector = prepared(), Collector(10)
+    exp = inputs.experiment
+    wide = replace(exp, domains=(replace(exp.root, run=replace(exp.root.run, nx=700, ny=500)),))
+    _, external, _ = ordinary_ensemble_memory_model(estimate(10_000), exp, collector, inventory_id="fixture",
+                                                    initial_wind=True, other_variants=((estimate(10_000), wide),))
+    row = next(row for row in external if row.name == "member_start_change")
+    assert row.fixed_bytes == start_change_peak_bytes(wide.root.run) > start_change_peak_bytes(exp.root.run)
+
+
 def test_completed_member_cyclone_swaths_still_count_in_next_wave_admission():
     inputs, collector = prepared(), Collector(31)
     collector.cyclone_request = dict(grid_id=1, products=['max-wind', 'rain'],

@@ -111,12 +111,11 @@ def wrfout_valid_times(path: str | Path) -> tuple[str, ...]:
     product suite's own reader -- never needs the writer's dependency.
     """
 
-    import netCDF4  # noqa: PLC0415
-    from gpuwm.io.netcdf_serialization import netcdf4_session  # noqa: PLC0415
+    from gpuwm.io import ncdata as netCDF4  # noqa: PLC0415
 
     # Members are inventoried on the ensemble's member threads, beside the
     # history writers' publish checks: one thread in HDF5 at a time.
-    with netcdf4_session(), netCDF4.Dataset(str(path), "r") as dataset:
+    with netCDF4.Dataset(str(path), "r") as dataset:
         if "Times" not in dataset.variables:
             raise ValueError(
                 f"{path} carries no Times variable; it is not a wrfout and "

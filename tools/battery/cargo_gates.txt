@@ -334,6 +334,13 @@ cpu  tools/rustwx  rw-goes  55
 # strands every artefact already written in it.
 cpu  tools/rustwx  rw-store  146
 
+# rw-zstd: THIS project's crate, the zstd encoder (its own) and decoder
+# (ruzstd) behind the run store, the ML export and the scoreboard.  A frame
+# written wrong is a finished run nobody can read; its suite reads every frame
+# back with the C library as the outside witness.  Floor is its green run of
+# 2026-12-28.
+cpu  tools/rustwx  rw-zstd  4
+
 # rw-wrfbatch: THIS project's crate, not vendored -- the headless
 # wrfout -> product-PNG batch renderer `gpuwm render --engine rust`
 # drives.  It is the seam between the model's output and the pictures a
@@ -680,3 +687,10 @@ cpu  tools/rustwx  rw-href  17
 # behind python -m gpuwm.ncep_suite.hiresw post (opt-in, 3.0.10; back in
 # 3.0.14).  Floor is its green run of 2026-12-08.
 cpu  tools/rustwx  rw-ncep-products  3
+
+# The Rust programs in place of the C libraries c-blosc and zstd, under the names zarrs asks for: a damaged frame is an
+# error, never a panic or wrong bytes. libz-sys is empty and links no library. Floors are the first green
+# run of 2026-12-28.
+cpu  tools/rustwx  blosc-src  6
+cpu  tools/rustwx  zstd  1
+cpu  tools/rustwx  libz-sys  1

@@ -39,7 +39,8 @@ def _build_case(arm, monkeypatch, *, soil_layers=9, microphysics=6):
         selected[arm] = 1
     with monkeypatch.context() as patch:
         patch.setattr(fixture, "RunConfig", lambda **kw: config(**kw, **selected))
-        return fixture._build(nx=16, ny=12, nz=40,
+        # A start change needs a domain wide enough to hold a turning wind.
+        return fixture._build(nx=16, ny=16 if arm == "initial" else 12, nz=40,
             sf_sfclay_physics=5, bl_pbl_physics=5, nzs=soil_layers,
             mp_physics=microphysics)
 
@@ -168,7 +169,7 @@ def test_prepared_session_commits_random_warning_and_initial_receipts(
     from gpuwm.experiment import experiment_from_run_config
     from test_ensemble_production_sizing import Collector, Inputs
 
-    prepared = [_build_case("off", monkeypatch) for _ in range(2)]
+    prepared = [_build_case("initial" if arm == "initial" else "off", monkeypatch) for _ in range(2)]
     _, cfg, _ = prepared[0]
     cfg = replace(cfg, run_seconds=36.)
     inputs = Inputs(experiment_from_run_config(cfg,

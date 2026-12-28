@@ -22,9 +22,34 @@ def carrier_store(state, *, model=None, domain_id=None, prepared_case=None):
     return getattr(getattr(prepared_case, "streamed_store", None), "store", None)
 
 
-def winds(store):
-    """The two wind components as :func:`gpuwm.ensemble.batch_perturbation.initialize_member_winds` reads them."""
-    return SimpleNamespace(u=store["state/u"], v=store["state/v"])
+def start_columns(state, store, *, model=None, domain_id=None, prepared_case=None):
+    """The arrays of a tiled domain as :func:`gpuwm.ensemble.batch_perturbation.initialize_member_winds` reads them.
+
+    What a step changes is in the store, the terrain-following base beside it, and the vertical coordinate, the same for
+    every tile, in ``state``.
+    """
+    from gpuwm.da.hydrostatic import LOADING_MASSES
+    from gpuwm.ensemble.batch_perturbation import COLUMNS, WRITTEN
+    stream = getattr(state, "_streamed_domain", None)
+    if stream is not None:
+        base = getattr(stream, "_geography", None)
+    else:
+        if prepared_case is None:
+            prepared_case = (getattr(model, "_prepared_by_grid_id", None) or {}).get(domain_id)
+        base = getattr(prepared_case.streamed_store, "geography", None)
+    held, rows = {}, tuple(store["state/p"].shape[-2:])
+    for name in WRITTEN + COLUMNS + LOADING_MASSES + ("p_perturbation",):
+        value = store.get("state/" + name)
+        if value is None:
+            value = (base or {}).get("setup/" + name)
+        if value is None and name in COLUMNS:
+            value = getattr(state, name)
+            if value.ndim > 1 and tuple(value.shape[-2:]) != rows:
+                raise ValueError(f"the start change of a tiled domain found only one tile of {name}")
+        if value is not None:
+            held[name] = value
+    return SimpleNamespace(**held, tiled=True, p_top=state.p_top, use_theta_m=getattr(state, "use_theta_m", 0),
+                           _holds_wrf_theta=getattr(state, "_holds_wrf_theta", False))
 
 
 def surface_on_card(state, store, names, array_module):

@@ -122,7 +122,9 @@ def _pinned_staging(backend, nbytes: int):
                        "alloc_pinned_memory", None)
     if allocate is None:
         return None
-    return allocate(nbytes)
+    from gpuwm.core.optional_pinned import try_pinned
+    return try_pinned(backend, nbytes, "Could not lock Thompson table memory. "
+                      "Ordinary copies may slow table verification.")
 
 
 def _to_host_fortran(backend, value, *, staging=None) -> np.ndarray:
@@ -281,6 +283,7 @@ def _upload_table_set(
 
     verification_seconds = 0.0
     if verify_roundtrip:
+        from gpuwm.ingest import host_arrays
         verify_start = perf_counter()
         staging = _pinned_staging(backend, max(
             record.payload_bytes for record in expected.values()))
@@ -296,9 +299,7 @@ def _upload_table_set(
             # The returned bytes must equal the uploaded ones word for word
             # (signed zeros and NaN payloads included); the digest is only
             # computed to name a mismatch.
-            if not np.array_equal(returned.T.reshape(-1).view(np.uint8),
-                                  table_set.arrays[name].T.reshape(-1).view(
-                                      np.uint8)):
+            if not host_arrays.same_bytes(returned, np.asfortranarray(table_set.arrays[name])):
                 returned_hash = _payload_sha256(returned)
                 raise RuntimeError(
                     f"Thompson device round trip changed {name}: "

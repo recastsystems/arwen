@@ -165,7 +165,7 @@ def clamp_inside(b, ext):
 def wrf_extent(path):
     from gpuwm.tc_tracks import binary
     return json.loads(subprocess.run([binary("rw_tc_fields"), "extent", path],
-                                    check=True, capture_output=True, text=True).stdout)
+                                    check=True, stdout=subprocess.PIPE, text=True).stdout)
 
 
 def frame_job(job, fr, view):

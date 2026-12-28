@@ -2,6 +2,7 @@
 from copy import deepcopy
 from types import SimpleNamespace
 
+import numpy as np
 import pytest
 
 from gpuwm.ensemble.stochastic import StochasticConfig, StochasticTimestepHook
@@ -128,7 +129,7 @@ def test_provider_retains_global_member_seed_and_optional_label_constructor(monk
     calls = []
     monkeypatch.setattr(implementation, "StochasticTimestepHook", lambda *args, **kwargs:
         calls.append(kwargs) or SimpleNamespace(enabled=True, parameter_patterns={}))
-    provider.bind_state(state=SimpleNamespace(), cfg=config(), member_id=19, seed=873)
+    provider.bind_state(state=SimpleNamespace(znu=np.array([0.99, 0.5], np.float32), p_top=5000.0), cfg=config(), member_id=19, seed=873)
     assert calls[0]["member_seed"] == 873
     assert calls[0]["wrf_seed_labels"] == normalize_wrf_seed_labels(controls["wrf_seed_labels"])
 

@@ -29,6 +29,7 @@ from pathlib import Path
 import numpy as np
 
 from gpuwm.verify import gwdo_kim_oracle as go
+from gpuwm.io import npfiles
 
 FIXTURE_DIR = (Path(__file__).resolve().parents[2] / "tests" / "data"
                / "oracles" / "gwdo_kim480")
@@ -117,9 +118,9 @@ read_outputs_bin = go.read_outputs_bin
 
 def load_fixture(name: str, directory=FIXTURE_DIR):
     directory = Path(directory)
-    with np.load(directory / f"gwdo-kim480-inputs-{name}.npz") as f:
+    with npfiles.load(directory / f"gwdo-kim480-inputs-{name}.npz") as f:
         inputs = {k: f[k] for k in f.files}
-    with np.load(directory / f"gwdo-kim480-wrf480-{name}.npz") as f:
+    with npfiles.load(directory / f"gwdo-kim480-wrf480-{name}.npz") as f:
         wrf = {k: f[k] for k in f.files}
     return inputs, wrf
 

@@ -40,6 +40,8 @@ import time
 
 import numpy as np
 
+from gpuwm.io import npfiles
+
 __all__ = ["check", "adapter_check", "front_extras", "summary_lines", "main"]
 
 #: the three sizes of the front's own finite-difference ratio (``front_extras``), times the direction
@@ -273,7 +275,7 @@ def check(case: str = "storm32-radstep", steps=(1, 6), *, slots: int = 3, refere
         for tag, py in refs.items():
             path = work / f"forward_{tag}_{n}.npz"
             RG._reference(py, ["forward", case, str(n), str(path)], log)
-            z = np.load(path)
+            z = npfiles.load(path)
             meta = json.loads(str(z["__meta__"]))
             d = RG._bytes_differing({f: z[f] for f in fields}, front_end)
             g1[tag] = {"bytes_differing": sum(d.values()), "per_field": d,
@@ -321,8 +323,8 @@ def check(case: str = "storm32-radstep", steps=(1, 6), *, slots: int = 3, refere
             gd, _ = front_grad(n, dy)
             dirs_path, grads_path, fd_path = (work / f"dirs_{dname}_{n}.npz", work / f"grads_{dname}_{n}.npz",
                                               work / f"fd_{dname}_{n}.json")
-            np.savez(dirs_path, **{"dx_" + f: dx[f] for f in fields}, **{"dy_" + f: dy[f] for f in fields})
-            np.savez(grads_path, **{"g_" + f: gd[f] for f in fields})
+            npfiles.savez(dirs_path, **{"dx_" + f: dx[f] for f in fields}, **{"dy_" + f: dy[f] for f in fields})
+            npfiles.savez(grads_path, **{"g_" + f: gd[f] for f in fields})
             py = reference_python or sys.executable
             RG._reference(py, ["fd", case, str(n), str(dirs_path), str(grads_path),
                                ",".join(repr(float(e)) for e in RG.SIZES), str(fd_path)], log)

@@ -37,6 +37,7 @@ import numpy as np
 from gpuwm.config import RunConfig
 from gpuwm.core import tke_budget
 from gpuwm.core.grid import make_base_state, make_vertical_coord
+from gpuwm.io import npfiles
 
 #: Validity gates only (see module docstring).  LES-statistics bands are
 #: measure-then-commit vs the WRF oracle; nothing here pretends otherwise.
@@ -541,7 +542,7 @@ def _write_outputs(result, cfg, outdir: Path, tag: str) -> None:
                 [b["profiles"][name] for b in budgets])
         arrays["budget_residual"] = np.stack(
             [b["residual_profile"] for b in budgets])
-    np.savez_compressed(outdir / f"cbl_{tag}_profiles.npz", **arrays)
+    npfiles.savez_compressed(outdir / f"cbl_{tag}_profiles.npz", **arrays)
     receipt = {k: v for k, v in result["metrics"].items()}
     receipt["config"] = {
         "nx": cfg.nx, "ny": cfg.ny, "nz": cfg.nz, "dx": cfg.dx,
@@ -614,7 +615,7 @@ def _restart_check(cfg: RunConfig, *, seed: int, split_minutes: float,
     wall = time.monotonic() - wall0
 
     def _members(path):
-        with np.load(path, allow_pickle=False) as data:
+        with npfiles.load(path, allow_pickle=False) as data:
             return {key: bytes(np.ascontiguousarray(data[key]).tobytes())
                     for key in data.files
                     if key != "__gpuwm_restart_header__"}

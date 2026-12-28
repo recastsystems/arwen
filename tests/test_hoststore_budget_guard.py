@@ -170,10 +170,15 @@ def test_a_request_over_the_machine_refuses_naming_the_cap(monkeypatch):
 def test_available_ram_alone_would_not_have_stopped_it(monkeypatch):
     """Why the fraction gate exists at all.
 
-    MemAvailable read 92 GiB throughout the measured wall at 46.94 GiB, so a
-    guard built only on MemAvailable sails past the page-locking limit into a
-    raw allocation failure.  Held so nobody "simplifies" the third gate away.
+    MemAvailable read 92 GiB throughout the measured wall at 46.94 GiB (a
+    WSL2 machine), so a guard built only on MemAvailable sails past the
+    page-locking limit into a raw allocation failure.  Held so nobody
+    "simplifies" the third gate away on a system that has the wall.
     """
+    from tilestream import host_limit
+
+    monkeypatch.delenv(hoststore.PINNED_CEILING_ENV, raising=False)
+    monkeypatch.setattr(host_limit, "half_wall_system", lambda: True)
     monkeypatch.setattr(hoststore, "host_memory",
                         lambda: {"total": 96 * GIB, "available": 92 * GIB,
                                  "free": 92 * GIB})

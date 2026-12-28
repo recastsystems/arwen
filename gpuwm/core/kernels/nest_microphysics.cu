@@ -555,6 +555,36 @@ float my2_edge_field(
     return number / de;
 }
 
+// Thompson graupel-hail (mp=38) and TEMPO (900) graupel number (code 9)
+// and volume (18 for 38's qvolg, 28 for TEMPO's volg) from graupel mass:
+// the relation each scheme takes for a host with no graupel number, an
+// exponential (mu = 0, bm = 3) whose intercept is
+// 10**(a + 2/7 (log10(q rho) + 8)) inside [1e2, 1e6] m-4, at one density --
+// 400 kg m-3 and a = 3.0 for 38 (module_mp_thompson.F:1267-1277), 500 and
+// 3.4 for TEMPO (module_mp_tempo_params.F90:27).  The relation and the
+// constants of gpuwm.ingest.handover_numbers.graupel_moments, so the edge,
+// the start and the ring seed the same graupel; in binary32 here, to a few
+// parts in a million, so GPUWM_REGIONAL_FAST_LIBM has nothing to rewrite.
+static __device__ __forceinline__
+float thompson_family_edge_graupel_moment(int field, int target_mp,
+                                          float qg, float rho)
+{
+    if (!(qg > 0.0f)) return 0.0f;
+    const float density = (target_mp == 38) ? 400.0f : 500.0f;
+    const float at_1e8 = (target_mp == 38) ? 3.0f : 3.4f;
+    // A positive mass never gets a zero moment: the smallest normal fp32.
+    const float floor_value = 1.1754944e-38f;
+    if (field != 9) return fmaxf(__fdiv_rn(qg, density), floor_value);
+    const float per_m3 = qg * rho;
+    float intercept = powf(10.0f, at_1e8 + (2.0f / 7.0f)
+                           * (log10f(fmaxf(per_m3, 1.0e-9f)) + 8.0f));
+    intercept = fminf(fmaxf(intercept, 1.0e2f), 1.0e6f);
+    const float six_am = 3.1415927f * density;
+    const float inverse_slope = sqrtf(sqrtf(
+        __fdiv_rn(per_m3, six_am * intercept)));
+    return fmaxf(__fdiv_rn(intercept * inverse_slope, rho), floor_value);
+}
+
 static __device__ __forceinline__
 float edge_plain_or_moment_field(
     int field, int target_mp, float rho, float morr_rhog, float wdm6_ccn,
@@ -565,7 +595,9 @@ float edge_plain_or_moment_field(
     // qv/qc/qr/qi/qs/qg=0..5, nr/ni/ns/ng=6..9, qh=10,
     // qndrop/qnr/qni/qns/qng/qnh/qnn/qvolg/qvolh=11..19,
     // qir/qib=20/21 (mp_physics=50), nc=22, nh=23 (mp_physics=9),
-    // nn=24 (mp_physics=16), nwfa=25, nifa=26 (mp_physics=28).
+    // nn=24 (mp_physics=16), nwfa=25, nifa=26 (mp_physics=28),
+    // rimi=27 (mp_physics=13, its own kernel), volg=28 (mp_physics=900;
+    // mp=38 reuses ng=9 and qvolg=18).
     if (field == 0) return qv;
     if (field == 1) return qc;
     if (field == 2) return qr;
@@ -593,6 +625,16 @@ float edge_plain_or_moment_field(
         // ArWen invention, while these three values are ported.
         if (field == 24) return wdm6_ccn;
         return 0.0f;                       // nc (22) and nr (6)
+    }
+    if (target_mp == 38 || target_mp == 900) {
+        // Thompson graupel-hail and TEMPO: graupel number and volume by
+        // the scheme's own relation; every other moment is the aerosol-
+        // aware Thompson entry below (their nr/ni/nc/nwfa/nifa are mp=28's
+        // species with mp=28's closures).
+        if (field == 9 || field == 18 || field == 28)
+            return thompson_family_edge_graupel_moment(field, target_mp,
+                                                       qg, rho);
+        target_mp = 28;
     }
     if (target_mp == 28) {
         // Thompson aerosol-aware entry.  nr/ni run the SAME two closures

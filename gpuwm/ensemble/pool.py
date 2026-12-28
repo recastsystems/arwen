@@ -77,10 +77,11 @@ def _token(valid):
 
 
 def write_member_frames(pool_root, fields, *, member_ids, valid_time, requests, latitude, longitude,
-                        domain="d01", engine="regional", starts=(), terrain=None, maxima_since=None):
+                        domain="d01", engine="regional", starts=(), terrain=None, maxima_since=None,
+                        map_attributes=None):
     """Write each member's slice of a diagnostic pack as its own pool frame (``terrain``: the model's ground, m, kept
     beside the coordinates, for the station scores; ``maxima_since``: when each running maximum began, in the frame's
-    row, for the pooled maps' titles)."""
+    row, for the pooled maps' titles; ``map_attributes``: the domain's projection, kept in the index)."""
     from gpuwm.io.classic_product import ClassicProduct
     pool_root = Path(pool_root)
     units = {request.field: request.units for request in requests}
@@ -108,6 +109,8 @@ def write_member_frames(pool_root, fields, *, member_ids, valid_time, requests, 
                 raise ValueError(f"member {member}'s pool already holds another lattice")
             if starts:
                 index["starts"] = [dict(row) for row in starts]          # what the pooled maps' source line names
+            if map_attributes:
+                index["map_attributes"] = dict(map_attributes)
             path = directory / f"frame_{_token(valid_time)}.nc"
             pending = path.with_suffix(".nc.pending")
             with ClassicProduct(pending) as writer:
@@ -226,22 +229,20 @@ class MemberPool:
         return self.index["lattice_sha256"]
 
     def coordinates(self):
-        import netCDF4
+        from gpuwm.io import ncdata as netCDF4
         path = self.path / self.index["coordinates"]["path"]
         if _sha256(path) != self.index["coordinates"]["sha256"]:
             raise ValueError(f"{path} differs from its pool index")
-        from gpuwm.io.netcdf_serialization import netcdf4_session
-        with netcdf4_session(), netCDF4.Dataset(path) as data:
+        with netCDF4.Dataset(path) as data:
             return np.asarray(data["XLAT"][:], np.float32), np.asarray(data["XLONG"][:], np.float32)
 
     def read(self, valid, names):
-        import netCDF4
+        from gpuwm.io import ncdata as netCDF4
         row = self.frames[valid]
         path = self.path / row["path"]
         if _sha256(path) != row["sha256"]:
             raise ValueError(f"{path} differs from its pool index")
-        from gpuwm.io.netcdf_serialization import netcdf4_session
-        with netcdf4_session(), netCDF4.Dataset(path) as data:
+        with netCDF4.Dataset(path) as data:
             data.set_auto_mask(False)
             return {name: np.asarray(data[name][:], dtype=np.float32) for name in names}
 
@@ -293,6 +294,14 @@ def rebase_totals(values, base):
                 shifted = np.maximum(shifted, 0.0)
             out[name] = shifted.astype(np.float32)
     return out
+
+
+def _shared_map_attributes(members):
+    """The projection of the members' one lattice, from the pools that name it (a hex member's does not); None where two
+    pools name different ones."""
+    indexes = [getattr(member, "index", None) or {} for member in members]
+    named = [index["map_attributes"] for index in indexes if index.get("map_attributes")]
+    return dict(named[0]) if named and all(row == named[0] for row in named) else None
 
 
 def load_members(path):
@@ -461,7 +470,7 @@ def collect(members, out, *, start=None, hours=None, renderer=None, bias=None, r
                                   source_label=source_label if source_label is not None else ensemble_label(
                                       [row for member in members for row in getattr(member, "index", {}).get("starts", ())]),
                                   # The totals count from the product's start: their maps name the period from it.
-                                  totals_since=origin,
+                                  totals_since=origin, map_attributes=_shared_map_attributes(members),
                                   **({"percentile_unavailable": percentile_unavailable}
                                      if percentile_unavailable is not None else {}))
     bias = bias or {}

@@ -369,13 +369,13 @@ python -m pip check
 ```
 
 The published 3.0.8 wheel installed on Linux with CPython 3.14t using
-binary wheels for CuPy, NumPy, netCDF4 and cftime. `--prefer-binary` lets
+binary wheels for CuPy, NumPy and the other dependencies. `--prefer-binary` lets
 pip choose a compatible wheel if a newer release has only a source archive.
 The render extra can build `wrf-rust` from source and needs the Rust toolchain.
-Importing netCDF4 would switch the lock back on, so the `gpuwm` command line
-and both prepared runners (single domain and domain tree) re-run once with
-`PYTHON_GIL=0` on a free-threaded build (every netCDF4 session in the
-process is already serialized by its own lock). On Windows, where `exec`
+Importing a package that is not marked safe without the lock (netCDF4 is one;
+only an old Python writer asked for by name imports it) would switch the lock
+back on, so the `gpuwm` command line and both prepared runners (single domain
+and domain tree) re-run once with `PYTHON_GIL=0` on a free-threaded build. On Windows, where `exec`
 cannot keep the process, the re-run is a child bound to the first process by
 a job object, so stopping either one stops both. An explicit `PYTHON_GIL` in
 the environment is respected. On an interpreter whose lock is on (a standard
@@ -404,7 +404,15 @@ the slab driver's own fields, which a split checkpoint gathers. A 1 km grid of
 360 x 300 over the Rockies split over two cards equals the same grid on one
 card byte for byte (SWNORM, SWDOWN, TSK, T2, HFX). `pbl3d_opt = 1`
 (experimental) runs split too: QKE crosses the seam every step and its terms
-reach one column, so a split run matches the resident one. `cloud_shadow_3d =
+reach one column, so a split run matches the resident one. Chemistry
+(`chem_sets`) splits when every process its sets run was proved split
+against the whole domain: each slab runs it on its own columns and the
+domain's mass ledger adds the slabs' interior masses. That holds for
+`smoke`, `dust` and the transport-only tracer sets (state and history equal
+word for word, the ledger within 2e-12; `tilestream.ranks_smoke_gate` and
+`tilestream.ranks_chem_gate`). A set that runs another process (`cams_aq`
+and the GOCART sets: inventory emissions, sea salt, ageing, sulfur, Wesely
+deposition) is refused with those processes named. `cloud_shadow_3d =
 1` (experimental) is refused before restoring or allocating ranks: its ray to a
 low sun reads columns a slab does not hold. Leave such a grid out of
 `[devices] domains`, or run the experiment without a split.
@@ -689,10 +697,17 @@ side by side on every card.
 
 ## Refusals
 
-`[tiles] mode = "auto"` beside `count > 1` streams nothing: each card holds its own
-part, one line says so, and a part that does not fit its card is refused with the
-figures before the download. `mode = "on"` beside `count > 1` is refused, because a
-domain streams on one card or is held whole by several. Per-domain `devices` tables
+`[tiles] mode = "auto"` beside `count > 1` splits the domain, each card holding its
+own part, and one line says so. When those parts do not fit their cards (the
+admission's figures are printed), the domain streams over the cards instead: each
+card sweeps its share of one tile plan out of one host store, so a domain larger
+than all its cards together runs on all of them (`gpuwm go` on one domain;
+experimental). `mode = "on"` beside `count > 1` always streams it over the cards.
+The streamed result is the resident one bit for bit: a 600 x 480 3 km grid over two
+cards held to 8 GiB each (`--vram-gib 8`) wrote the same 1 h histories as the grid
+whole on one card. A tree of several grids is split, never streamed over the cards,
+so `mode = "on"` there is refused; so are chemistry, the fire model, strict numerics,
+stochastic patterns and IAU on the streamed cards, by name. Per-domain `devices` tables
 and routes without the ranked builder (the legacy `gpuwm run` case path) are
 refused before a silent one-card allocation can occur. Nonexistent card ids are refused
 before rank allocation and at the download door's probe. An interior too narrow

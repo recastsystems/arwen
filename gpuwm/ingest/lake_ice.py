@@ -79,6 +79,7 @@ from urllib.request import Request, urlopen
 
 import numpy as np
 
+from gpuwm.ingest import field_formula, host_arrays
 from gpuwm.ingest.backend_contract import _sha256
 from gpuwm.ingest.open_water import FRESH_WATER_FREEZES_K
 
@@ -306,17 +307,15 @@ def sample_ims_codes(path: Path, lat, lon, *, radius: int):
 def classify_frozen(counts, centre):
     """Frozen / observed per point from IMS window counts (module docstring)."""
 
-    counts = np.asarray(counts, dtype=np.int64)
-    centre = np.asarray(centre)
-    water, ice = counts[:, _OPEN_WATER], counts[:, _ICE]
-    bare, snow = counts[:, _SNOW_FREE], counts[:, _SNOW]
-    mapped_water = (water + ice) > 0
-    frozen = np.where(
-        mapped_water,
-        (ice > water) | ((ice == water) & np.isin(centre, (_ICE, _SNOW))),
-        (snow > bare) | ((snow == bare) & (centre == _SNOW)))
-    observed = mapped_water | ((bare + snow) > 0)
-    return frozen & observed, observed
+    counts = np.asarray(counts)
+    seen = {"water": counts[:, _OPEN_WATER], "ice": counts[:, _ICE], "bare": counts[:, _SNOW_FREE],
+            "snow": counts[:, _SNOW]}
+    observed = field_formula.compute("(water + ice > 0) | (bare + snow > 0)", **seen)
+    return field_formula.compute(
+        "observed & where(water + ice > 0,"
+        " (ice > water) | (ice == water) & ((centre == is_ice) | (centre == is_snow)),"
+        " (snow > bare) | (snow == bare) & (centre == is_snow))",
+        observed=observed, centre=np.asarray(centre), is_ice=int(_ICE), is_snow=int(_SNOW), **seen), observed
 
 
 def window_radius(dx_m: float, pixel_m: float) -> int:
@@ -334,22 +333,21 @@ class LakeIceDecision:
 def decide_lake_ice(observation: ObservedLakeIce, lat, lon, lake_mask, *,
                     dx_m: float) -> LakeIceDecision:
     lake = np.asarray(lake_mask, dtype=bool)
-    lat = np.asarray(lat, dtype=np.float64)
-    lon = np.asarray(lon, dtype=np.float64)
+    lat, lon = host_arrays.contiguous(lat), host_arrays.contiguous(lon)
     radius = window_radius(dx_m, observation.source.pixel_m)
     counts, centre, read = sample_ims_codes(
-        observation.path, lat[lake], lon[lake], radius=radius)
+        observation.path, host_arrays.take_flagged(lat, lake), host_arrays.take_flagged(lon, lake), radius=radius)
     frozen_cells, observed_cells = classify_frozen(counts, centre)
-    frozen = np.zeros(lake.shape, dtype=bool)
-    frozen[lake] = frozen_cells
+    frozen = host_arrays.put_flagged(np.zeros(lake.shape, dtype=bool), lake, frozen_cells)
+    seen_ice = {"frozen": frozen_cells, "water": counts[:, 1], "ice": counts[:, 3]}
     receipt = {
         **observation.identity(),
         "window_radius_pixels": radius,
-        "lake_cells": int(lake.sum()),
-        "observed_cells": int(observed_cells.sum()),
-        "frozen_cells": int(frozen_cells.sum()),
-        "frozen_by_ice_pixels": int((frozen_cells & ((counts[:, 1] + counts[:, 3]) > 0)).sum()),
-        "frozen_by_snow_cover": int((frozen_cells & ((counts[:, 1] + counts[:, 3]) == 0)).sum()),
+        "lake_cells": host_arrays.flagged(lake),
+        "observed_cells": host_arrays.flagged(observed_cells),
+        "frozen_cells": host_arrays.flagged(frozen_cells),
+        "frozen_by_ice_pixels": field_formula.count("frozen & (water + ice > 0)", **seen_ice),
+        "frozen_by_snow_cover": field_formula.count("frozen & (water + ice == 0)", **seen_ice),
         "reader": read,
         # No wall time here.  This receipt is bound into the prepared
         # cache's source identity (gfs_direct, nest_init), and a wall time
@@ -383,24 +381,24 @@ def apply_lake_ice(fields: Mapping[str, object], skin, frozen, *,
     for name in names:
         template = out.get(name)
         if template is None:
-            host = np.zeros(frozen.shape, dtype=np.float64)
+            host = 0.0
         else:
             host = _host64(template)
             if before_ice is None:
-                before_ice = host >= 0.5
-        host = host.copy()
-        host[frozen] = 1.0
+                before_ice = host_arrays.compare(host, "at least", 0.5)
+        host = field_formula.compute("where(frozen, 1.0, host)", frozen=frozen, host=host)
         out[name] = host if template is None else _like(host, template)
-    skin_host = _host64(skin).copy()
-    capped = frozen & (skin_host > FROZEN_LAKE_SKIN_CAP_K)
-    skin_host[frozen] = np.minimum(skin_host[frozen], FROZEN_LAKE_SKIN_CAP_K)
+    skin_host = _host64(skin)
+    capped = field_formula.count("frozen & (skin > cap)", frozen=frozen, skin=skin_host, cap=FROZEN_LAKE_SKIN_CAP_K)
+    skin_host = field_formula.compute("where(frozen, minimum(skin, cap), skin)", frozen=frozen, skin=skin_host,
+                                      cap=FROZEN_LAKE_SKIN_CAP_K)
     if skin_name is not None:
         out[skin_name] = _like(skin_host, fields[skin_name])
-    newly = frozen if before_ice is None else frozen & ~before_ice
+    cells = host_arrays.flagged(frozen)
     return out, skin_host, {
-        "cells_frozen": int(frozen.sum()),
-        "cells_newly_frozen": int(newly.sum()),
-        "skin_capped_cells": int(capped.sum()),
+        "cells_frozen": cells,
+        "cells_newly_frozen": cells if before_ice is None else host_arrays.flagged(host_arrays.without(frozen, before_ice)),
+        "skin_capped_cells": capped,
         "skin_cap_K": FROZEN_LAKE_SKIN_CAP_K,
     }
 
@@ -408,7 +406,7 @@ def apply_lake_ice(fields: Mapping[str, object], skin, frozen, *,
 def _host64(value) -> np.ndarray:
     if hasattr(value, "get") and not isinstance(value, np.ndarray):
         value = value.get()
-    return np.asarray(value, dtype=np.float64)
+    return host_arrays.contiguous(value)
 
 
 def _like(host: np.ndarray, template):
@@ -580,14 +578,14 @@ class LakeIceProvider:
             return self._freeze_cold(
                 fields, skin, lat=lat, lon=lon, lake_mask=lake_mask, dx_m=dx_m,
                 where=where, skin_name=skin_name, skin_from_air=skin_from_air)
-        if self.wants_analysis and not np.asarray(lake_mask, dtype=bool).any():
+        if self.wants_analysis and not host_arrays.flagged(lake_mask):
             announce_no_lakes(where=where)
             return fields, skin, {"choice": self.choice, "lake_cells": 0,
                                   "analysis": "not requested: no lake cells"}
         if self.wants_analysis:
             lakes = np.asarray(lake_mask, dtype=bool)
-            if float(np.max(_host64(lat)[lakes])) < 0.0:
-                return fields, skin, {"choice": self.choice, "lake_cells": int(lakes.sum()),
+            if host_arrays.flagged_range(_host64(lat), lakes)[4] < 0.0:
+                return fields, skin, {"choice": self.choice, "lake_cells": host_arrays.flagged(lakes),
                                       "analysis": "not requested: no lake north of the equator"}
             self.acquire()
         if self.observation is None:
@@ -624,11 +622,12 @@ class LakeIceProvider:
         lakes = np.asarray(lake_mask, dtype=bool)
         was, air = _host64(skin), _host64(air)
         # In the fields' own precision: water at the freezing point is not below it.
-        cold = (lakes & (np.nan_to_num(_host64(ice)) < NO_ICE) & (was < np.float32(FRESH_WATER_FREEZES_K))
-                & (np.minimum(was, air) < FROZEN_LAKE_SKIN_CAP_K))
-        receipt = {"choice": self.choice, "source_lake_cells": int(lakes.sum()),
-                   "cold_without_ice": int(cold.sum())}
-        if not cold.any():
+        cold = field_formula.compute(
+            "lakes & (nan_to_num(ice) < none) & (was < freezes) & (minimum(was, air) < cap)", lakes=lakes, ice=_host64(ice),
+            none=NO_ICE, was=was, freezes=float(np.float32(FRESH_WATER_FREEZES_K)), air=air, cap=FROZEN_LAKE_SKIN_CAP_K)
+        receipt = {"choice": self.choice, "source_lake_cells": host_arrays.flagged(lakes),
+                   "cold_without_ice": host_arrays.flagged(cold)}
+        if not receipt["cold_without_ice"]:
             return cold, cold, receipt
         observation, reason = self.acquire(), self.fallback
         if observation is not None:
@@ -639,10 +638,10 @@ class LakeIceProvider:
             except (RuntimeError, ValueError, OSError) as error:
                 observation, reason = None, str(error)
         if observation is None:
-            frozen = cold & (was < FROZEN_LAKE_SKIN_CAP_K)
+            frozen = field_formula.compute("cold & (was < cap)", cold=cold, was=was, cap=FROZEN_LAKE_SKIN_CAP_K)
             if skin_from_air is not None:
-                frozen &= ~np.asarray(skin_from_air, dtype=bool)
-            receipt.update(fallback=reason, frozen_cells=int(frozen.sum()))
+                frozen = host_arrays.without(frozen, field_formula.flags(skin_from_air))
+            receipt.update(fallback=reason, frozen_cells=host_arrays.flagged(frozen))
         return cold, frozen, receipt
 
     def _freeze_cold(self, fields, skin, *, lat, lon, lake_mask, dx_m, where,
@@ -662,10 +661,11 @@ class LakeIceProvider:
         cold, frozen, receipt = self.decide_cold(
             ice, was, air, lat=lat, lon=lon, lake_mask=lake_mask, dx_m=dx_m,
             skin_from_air=skin_from_air)
-        if not cold.any():
+        if not host_arrays.flagged(cold):
             return fields, skin, receipt
-        skin = np.where(cold & ~frozen, FRESH_WATER_FREEZES_K,
-                        np.where(frozen & (was >= FROZEN_LAKE_SKIN_CAP_K), air, was))
+        skin = field_formula.compute(
+            "where(cold & ~frozen, freezes, where(frozen & (was >= cap), air, was))", cold=cold, frozen=frozen,
+            freezes=FRESH_WATER_FREEZES_K, was=was, cap=FROZEN_LAKE_SKIN_CAP_K, air=air)
         fields, skin, applied = apply_lake_ice(fields, skin, frozen, skin_name=skin_name)
         receipt.update(applied)
         announce_cold(receipt, where=where)

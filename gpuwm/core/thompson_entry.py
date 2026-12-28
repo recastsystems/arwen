@@ -113,9 +113,8 @@ import numpy as np
 
 from gpuwm.core.host_libm import power as _pow
 from gpuwm.core.noahmp_libm import powf_array as _powf
-from gpuwm.core.thompson_aerosol_contract import (
-    AM_R, BM_R, CCE2, CCG1, CCG2, NT_C_MAX, OCG1, OCG2,
-)
+from gpuwm.core import thompson_aerosol_contract as _contract
+from gpuwm.core.thompson_aerosol_contract import AM_R, BM_R, NT_C_MAX
 
 #: Source of every line number in this module.
 THOMPSON_ENTRY_SOURCE = (
@@ -254,11 +253,11 @@ def cloud_number_m3(cloud_mass_m3: np.ndarray,
         np.float32(CUH_SCALARS["NC_FLOOR_M3"][1]),
         np.minimum(_f32(cloud_number_m3), np.float32(NT_C_MAX)))
     nu_c = _nu_c(nc)
-    ccg2 = np.float32(CCG2[nu_c])
-    ocg1 = np.float32(OCG1[nu_c])
-    cce2 = np.float32(CCE2[nu_c])
-    ccg1 = np.float32(CCG1[nu_c])
-    ocg2 = np.float32(OCG2[nu_c])
+    ccg2 = np.float32(_contract.CCG2[nu_c])
+    ocg1 = np.float32(_contract.OCG1[nu_c])
+    cce2 = np.float32(_contract.CCE2[nu_c])
+    ccg1 = np.float32(_contract.CCG1[nu_c])
+    ocg2 = np.float32(_contract.OCG2[nu_c])
     obmr = np.float32(np.float32(1.0) / np.float32(BM_R))
     # :1833  lamc = (nc*am_r*ccg(2,nu_c)*ocg1(nu_c)/rc)**obmr
     lamc = np.asarray(
@@ -640,10 +639,10 @@ def rain_median_volume_diameter_m(rain_mass_m3,
     size a reader checks a rain number against.  A diagnostic for
     receipts and tests, not a scheme quantity.
     """
-    rr = np.asarray(rain_mass_m3, dtype=np.float64)
-    nr = np.asarray(rain_number_m3, dtype=np.float64)
-    with np.errstate(divide="ignore", invalid="ignore"):
-        return MVD_FACTOR / np.cbrt(np.pi * 1000.0 * nr / rr)
+    from gpuwm.ingest import field_formula
+
+    return field_formula.compute("factor / cube_root(water * float64(number) / float64(mass))", factor=float(MVD_FACTOR),
+                                 water=np.pi * 1000.0, number=rain_number_m3, mass=rain_mass_m3)
 
 
 def ice_mean_diameter_m(ice_mass_m3, ice_number_m3) -> np.ndarray:
@@ -652,10 +651,10 @@ def ice_mean_diameter_m(ice_mass_m3, ice_number_m3) -> np.ndarray:
     ``lambda = (pi rho_i N / ri)**(1/3)`` with ``rho_i = 890``, the size
     ``make_IceNumber`` starts from.  A diagnostic for receipts and tests.
     """
-    ri = np.asarray(ice_mass_m3, dtype=np.float64)
-    ni = np.asarray(ice_number_m3, dtype=np.float64)
-    with np.errstate(divide="ignore", invalid="ignore"):
-        return 3.0 / np.cbrt(np.pi * 890.0 * ni / ri)
+    from gpuwm.ingest import field_formula
+
+    return field_formula.compute("3.0 / cube_root(ice * float64(number) / float64(mass))", ice=np.pi * 890.0,
+                                 number=ice_number_m3, mass=ice_mass_m3)
 
 
 def droplet_mean_diameter_m(cloud_mass_m3, cloud_number_m3) -> np.ndarray:
@@ -665,10 +664,10 @@ def droplet_mean_diameter_m(cloud_mass_m3, cloud_number_m3) -> np.ndarray:
     droplet number against: 10 to 20 um is cloud, 50 um and up drizzle.
     A diagnostic for receipts and tests, not a scheme quantity.
     """
-    rc = np.asarray(cloud_mass_m3, dtype=np.float64)
-    nc = np.asarray(cloud_number_m3, dtype=np.float64)
-    with np.errstate(divide="ignore", invalid="ignore"):
-        return np.cbrt(6.0 * rc / (np.pi * 1000.0 * nc))
+    from gpuwm.ingest import field_formula
+
+    return field_formula.compute("cube_root(6.0 * float64(mass) / (water * float64(number)))", water=np.pi * 1000.0,
+                                 number=cloud_number_m3, mass=cloud_mass_m3)
 
 
 #: The per-volume arm for each species this mirror answers for.

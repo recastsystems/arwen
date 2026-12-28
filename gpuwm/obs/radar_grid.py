@@ -884,10 +884,8 @@ def _read_metadata(path: Path) -> tuple[dict, dict[str, list[str]]]:
     ``Dataset``, which :mod:`tests.test_obs_grid_writer` pins.
     """
 
-    import netCDF4                                       # noqa: PLC0415
-
-    from gpuwm.io.netcdf_serialization import netcdf4_session  # one thread in HDF5 at a time
-    with netcdf4_session(), netCDF4.Dataset(path, "r") as dataset:
+    from gpuwm.io import ncdata as netCDF4                                       # noqa: PLC0415
+    with netCDF4.Dataset(path, "r") as dataset:
         attributes = {name: dataset.getncattr(name)
                       for name in dataset.ncattrs()}
         # A file that carries no character variable is not refused here:

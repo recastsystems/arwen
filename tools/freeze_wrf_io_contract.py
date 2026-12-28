@@ -13,7 +13,9 @@ import argparse
 import json
 from pathlib import Path
 
-import netCDF4
+import sys
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))      # the gpuwm this tool belongs to
+from gpuwm.io import ncdata as netCDF4  # noqa: E402
 import numpy as np
 
 

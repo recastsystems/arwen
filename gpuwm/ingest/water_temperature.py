@@ -82,12 +82,12 @@ its own statics through :func:`assemble_for_route` or it is refused by name.
 from __future__ import annotations
 
 from dataclasses import dataclass
-import hashlib
 import sys
 from types import MappingProxyType
 from typing import Mapping
 
 import numpy as np
+from gpuwm.ingest import field_formula, host_arrays
 from gpuwm.ingest.lake_temperature import (
     LAKE_WATER_PROVIDER, MAX_LISTED_DECLINED_CELLS,
 )
@@ -200,9 +200,7 @@ _LABEL_CACHE_LIMIT = 4
 
 
 def _mask_key(mask):
-    packed = np.packbits(np.ascontiguousarray(mask, dtype=bool))
-    return (mask.shape, hashlib.blake2b(packed.tobytes(),
-                                        digest_size=16).hexdigest())
+    return mask.shape, host_arrays.mask_digest("nonzero", mask)[0]
 
 
 def label_surface_components(target_land, target_lake):
@@ -218,23 +216,22 @@ def label_surface_components(target_land, target_lake):
     same statics.
     """
     land = np.asarray(target_land, dtype=bool)
-    lake = np.asarray(target_lake, dtype=bool) & ~land
+    lake = host_arrays.without(target_lake, land)
     key = (_mask_key(land), _mask_key(lake))
     cached = _LABEL_CACHE.get(key)
     if cached is not None:
         return cached
-    ocean = (~land) & ~lake
+    ocean = host_arrays.neither(host_arrays.either(land, lake))
 
     lake_labels, n_lake = _label_components(lake)
     ocean_labels, n_ocean = _label_components(ocean)
-    labels = np.where(lake_labels > 0, lake_labels,
-                      np.where(ocean_labels > 0, ocean_labels + n_lake, 0))
+    labels = field_formula.compute("where(lake > 0, lake, where(ocean > 0, ocean + lakes, 0))", lake=lake_labels,
+                                   ocean=ocean_labels, lakes=int(n_lake), dtype=np.int32)
     classes = {}
     for k in range(1, n_lake + 1):
         classes[k] = "lake"
     for k in range(1, n_ocean + 1):
         classes[k + n_lake] = "ocean"
-    labels = labels.astype(np.int32)
     labels.flags.writeable = False
     entry = (labels, MappingProxyType(classes))
     if len(_LABEL_CACHE) >= _LABEL_CACHE_LIMIT:
@@ -254,30 +251,27 @@ def _target_longitude_in_source_frame(source_lon, target_lon):
     every target a whole turn away from its donors, so shift by whole turns
     until the target sits in the source's window.
     """
-    lon = np.asarray(source_lon, dtype=np.float64)
-    target = np.asarray(target_lon, dtype=np.float64).copy()
-    origin = lon[0]
-    return origin + np.mod(target - origin + 180.0, 360.0) - 180.0
+    return field_formula.compute("origin + (float64(target) - origin + 180.0) % 360.0 - 180.0", target=target_lon,
+                                 origin=float(np.asarray(source_lon)[0]))
 
 
 def _bilinear_corners(source_lat, source_lon, target_lat, target_lon):
-    ny, nx = np.asarray(source_lat).size, np.asarray(source_lon).size
     lat = np.asarray(source_lat, dtype=np.float64)
     lon = np.asarray(source_lon, dtype=np.float64)
-    y = (np.asarray(target_lat, dtype=np.float64) - lat[0]) / (lat[1] - lat[0])
-    x = (_target_longitude_in_source_frame(lon, target_lon)
-         - lon[0]) / (lon[1] - lon[0])
-    y = np.clip(y, 0.0, ny - 1.0000001)
-    x = np.clip(x, 0.0, nx - 1.0000001)
-    j0 = np.floor(y).astype(np.intp)
-    i0 = np.floor(x).astype(np.intp)
-    fy, fx = y - j0, x - i0
-    j1 = np.minimum(j0 + 1, ny - 1)
-    i1 = np.minimum(i0 + 1, nx - 1)
-    return ((j0, i0, (1.0 - fy) * (1.0 - fx)),
-            (j0, i1, (1.0 - fy) * fx),
-            (j1, i0, fy * (1.0 - fx)),
-            (j1, i1, fy * fx))
+
+
+    def along(target, source):
+        """The two source places beside each target, and how far it lies past the first."""
+        at = field_formula.compute(
+            "clip((float64(target) - origin) / step, 0.0, last)", target=target, origin=float(source[0]),
+            step=float(source[1] - source[0]), last=source.size - 1.0000001)
+        first = field_formula.compute("int64(floor(at))", at=at)
+        return (first, field_formula.compute("minimum(first + 1, last)", first=first, last=source.size - 1),
+                field_formula.compute("at - first", at=at, first=first))
+
+    (j0, j1, fy), (i0, i1, fx) = along(target_lat, lat), along(_target_longitude_in_source_frame(lon, target_lon), lon)
+    return tuple((j, i, field_formula.compute(weight, fy=fy, fx=fx)) for j, i, weight in (
+        (j0, i0, "(1.0 - fy) * (1.0 - fx)"), (j0, i1, "(1.0 - fy) * fx"), (j1, i0, "fy * (1.0 - fx)"), (j1, i1, "fy * fx")))
 
 
 def normalized_masked_bilinear(field, donors, corners, shape,
@@ -315,9 +309,8 @@ def _fill_within_component(values, component, max_sweeps=1000, *,
 
 def _admissible(values):
     """Finite and inside the physical window the soil reconciler applies."""
-    return (np.isfinite(values)
-            & (values >= MIN_WATER_TEMPERATURE_K)
-            & (values <= MAX_WATER_TEMPERATURE_K))
+    return field_formula.compute("(values >= least) & (values <= most)", values=values, least=MIN_WATER_TEMPERATURE_K,
+                                 most=MAX_WATER_TEMPERATURE_K)
 
 
 def _fill_missing_water_temperature(values, source, water, labels, *,
@@ -482,13 +475,13 @@ def assemble_water_temperature(
     the automatic count.  No value depends on it.
     """
     policy = validate_water_temperature_policy(policy)
-    skin = np.asarray(mapped_skin, dtype=np.float64)
+    skin = host_arrays.contiguous(mapped_skin)
     land = np.asarray(target_land, dtype=bool)
     if skin.shape != land.shape:
         raise ValueError("mapped_skin and target_land shapes differ")
     shape = skin.shape
-    water = ~land
-    values = skin.copy()
+    water = host_arrays.neither(land)
+    values = host_arrays.owned(skin)
     source = np.full(shape, SOURCE_LAND, dtype=np.int8)
 
     if policy in ("wrf_compat", "external_overlay"):
@@ -502,28 +495,25 @@ def assemble_water_temperature(
         # over water, so the per-cell choice has nothing left to switch
         # between, and every fingerprint an overlay run published before
         # this module existed still reproduces.
-        sst = (np.full(shape, np.nan, dtype=np.float64) if mapped_sst is None
-               else np.asarray(mapped_sst, dtype=np.float64))
-        admissible = (np.isfinite(sst)
-                      & (sst >= MIN_WATER_TEMPERATURE_K)
-                      & (sst <= MAX_WATER_TEMPERATURE_K))
-        values = np.where(admissible, sst, skin)
-        source = np.where(water, np.int8(SOURCE_PER_CELL),
-                          np.int8(SOURCE_LAND)).astype(np.int8)
+        if mapped_sst is not None:
+            sst = host_arrays.contiguous(mapped_sst)
+            values = field_formula.compute("where(admissible, sst, skin)", admissible=_admissible(sst), sst=sst, skin=skin)
+        source = field_formula.compute("where(water, cell, land)", water=water, cell=int(SOURCE_PER_CELL),
+                                       land=int(SOURCE_LAND), dtype=np.int8)
+        cells = host_arrays.flagged(water)
         receipt = {
             "policy": policy,
-            "water_cells": int(water.sum()),
+            "water_cells": cells,
             "components": 0,
             "per_provider": {
-                SOURCE_NAMES[SOURCE_PER_CELL]: int(water.sum())},
+                SOURCE_NAMES[SOURCE_PER_CELL]: cells},
             "components_on_analysis": 0,
             "components_on_skin": 0,
         }
-        return values.astype(np.float64), source, receipt
+        return values, source, receipt
 
-    lake = np.asarray(target_lake, dtype=bool) & water
-    lake_water = (None if mapped_lake_water is None else
-                  np.asarray(mapped_lake_water, dtype=np.float64))
+    lake = host_arrays.every(target_lake, water)
+    lake_water = None if mapped_lake_water is None else host_arrays.contiguous(mapped_lake_water)
     if lake_water is not None and lake_water.shape != shape:
         raise ValueError("mapped_lake_water and target_land shapes differ")
     labels, classes = label_surface_components(land, lake)
@@ -540,7 +530,7 @@ def assemble_water_temperature(
                    and source_lon is not None and target_lat is not None
                    and target_lon is not None)
     if have_source:
-        source_sst = np.asarray(source_sst, dtype=np.float64)
+        source_sst = host_arrays.contiguous(source_sst)
         corners = _bilinear_corners(source_lat, source_lon,
                                     target_lat, target_lon)
         owner = _component_owner_of_source(
@@ -603,38 +593,39 @@ def assemble_water_temperature(
         # The cells the assembly counted as declined: every cell of a lake
         # body that did not take the analysis and that the lake-water
         # provider left without a value (water_blend_oracle's rule).
-        counted = [row["label"] for row in component_rows
-                   if row["class"] == "lake"
-                   and row["provider"] != SOURCE_NAMES[SOURCE_ANALYSIS]]
-        declined = np.isin(labels, counted) & ~np.isfinite(lake_water)
-        if int(declined.sum()) != lake_fallback:
+        counted = np.zeros(len(ordered) + 1, dtype=bool)
+        for row in component_rows:
+            counted[row["label"]] = (row["class"] == "lake"
+                                     and row["provider"] != SOURCE_NAMES[SOURCE_ANALYSIS])
+        declined = field_formula.compute("take(counted, labels) & ~isfinite(water)", counted=counted, labels=labels,
+                                         water=lake_water)
+        if host_arrays.flagged(declined) != lake_fallback:
             raise ValueError(
                 "the lake fallback count disagrees with the declined lake "
-                f"cells ({lake_fallback} against {int(declined.sum())})")
-        ice &= lake
-        ice_cells = int(ice.sum())
-        still_open = declined & ~ice
-        lake_fallback = int(still_open.sum())
-        lake_fallback_cells = [
-            [int(j), int(i)] for j, i in
-            np.argwhere(still_open)[:MAX_LISTED_DECLINED_CELLS]]
+                f"cells ({lake_fallback} against {host_arrays.flagged(declined)})")
+        # In place, as ever: the caller's own mask is of lake cells from here on.
+        ice = field_formula.compute("ice & lake", ice=ice, lake=lake, into=ice)
+        ice_cells = host_arrays.flagged(ice)
+        still_open = host_arrays.without(declined, ice)
+        lake_fallback = host_arrays.flagged(still_open)
+        lake_fallback_cells = host_arrays.first_flagged(still_open, MAX_LISTED_DECLINED_CELLS)
 
     values, source, fill_counts, filled = _fill_missing_water_temperature(
         values, source, water, labels, workers=workers)
-    bad = water & ~_admissible(values)
-    if np.any(bad):
+    bad = host_arrays.without(water, _admissible(values))
+    if host_arrays.flagged(bad):
         raise _water_temperature_refusal(
             bad=bad, values=values, skin=skin, mapped_sst=mapped_sst,
             source=source, labels=labels, component_rows=component_rows,
             diagnostic_context=diagnostic_context,
             diagnostic_latlon=diagnostic_latlon)
-    if np.any(water & (source == SOURCE_LAND)):
+    if field_formula.count("water & (source == land)", water=water, source=source, land=int(SOURCE_LAND)):
         raise ValueError("a water cell was left without a declared provider")
-    if np.any(filled):
+    if host_arrays.flagged(filled):
         # A filled cell changed provider, so the tally is read back off
         # the provider field rather than kept beside it.
         per_provider = {
-            name: int(np.count_nonzero(water & (source == key)))
+            name: field_formula.count("water & (source == key)", water=water, source=source, key=int(key))
             for key, name in SOURCE_NAMES.items()}
 
     from gpuwm.ingest.open_water import beyond_wps, raise_to_freezing
@@ -644,9 +635,9 @@ def assemble_water_temperature(
 
     receipt = {
         "policy": policy,
-        "water_cells": int(water.sum()),
-        "lake_cells": int(lake.sum()),
-        "ocean_cells": int((water & ~lake).sum()),
+        "water_cells": host_arrays.flagged(water),
+        "lake_cells": host_arrays.flagged(lake),
+        "ocean_cells": host_arrays.flagged(host_arrays.without(water, lake)),
         "components": len(component_rows),
         "components_on_analysis": on_analysis,
         "components_on_skin": on_skin,
@@ -661,13 +652,11 @@ def assemble_water_temperature(
         receipt["lake_ice_cells"] = ice_cells
     if raised is not None and raised["cells"]:
         receipt["raised_to_freezing"] = raised
-    if np.any(filled):
+    if host_arrays.flagged(filled):
         receipt["water_fill"] = {
-            "cells": int(filled.sum()),
+            "cells": host_arrays.flagged(filled),
             **fill_counts,
-            "cell_indices": [
-                [int(j), int(i)]
-                for j, i in np.argwhere(filled)[:MAX_LISTED_DECLINED_CELLS]],
+            "cell_indices": host_arrays.first_flagged(filled, MAX_LISTED_DECLINED_CELLS),
         }
     return values, source, receipt
 
@@ -704,7 +693,7 @@ def lake_mask_from_landuse(lu_index, landuse_attrs, *, route):
     category = int(landuse_attrs["ISLAKE"])
     if category < 1:
         return np.zeros(np.shape(lu_index), dtype=bool), None
-    return np.asarray(lu_index) == category, category
+    return field_formula.compute("use == category", use=lu_index, category=category), category
 
 
 #: ``eq=False`` on both containers below: they hold arrays, and a
@@ -746,13 +735,13 @@ class WaterTemperatureStatics:
         has to class it as water too; otherwise the router would read a land
         value out of the assembled field on exactly those cells.
         """
-        land = np.asarray(landmask) >= 0.5
+        land = field_formula.compute("land >= 0.5", land=landmask)
         lake, category = lake_mask_from_landuse(
             lu_index, landuse_attrs, route=route)
         if lake.shape != land.shape:
             raise ValueError(f"{route}: LU_INDEX and LANDMASK shapes differ")
         if lake_override:
-            land = land & ~lake
+            land = host_arrays.without(land, lake)
         return cls(route=str(route), land=land, lake=lake,
                    lake_category=category,
                    policy=validate_water_temperature_policy(policy))
@@ -993,27 +982,25 @@ def model_sst_with_skin_fill(raw_sst, *, skin, landmask):
         return skin, {"source_cells": 0, "filled_from_tsk": 0,
                       "rule": "no source SST: sst = tsk"}
     sst = host(raw_sst)
-    water = host(landmask) < 0.5
+    water = field_formula.compute("land < 0.5", land=host(landmask))
     if sst.shape != water.shape or skin_host.shape != water.shape:
         raise ValueError(
             f"SST {sst.shape}, TSK {skin_host.shape} and landmask "
             f"{water.shape} shapes differ")
-    fill = water & ~_admissible(sst)
-    filled = int(np.count_nonzero(fill))
-    receipt = {"source_cells": int(np.count_nonzero(water)) - filled,
+    fill = host_arrays.without(water, _admissible(sst))
+    filled = host_arrays.flagged(fill)
+    receipt = {"source_cells": host_arrays.flagged(water) - filled,
                "filled_from_tsk": filled,
                "rule": "water cell with no admissible SST: sst = tsk"}
     if not filled:
         return raw_sst, receipt
-    bad_skin = fill & ~_admissible(skin_host)
-    if np.any(bad_skin):
+    bad_skin = host_arrays.flagged(host_arrays.without(fill, _admissible(skin_host)))
+    if bad_skin:
         raise ValueError(
-            f"{int(np.count_nonzero(bad_skin))} water cell(s) have neither an "
+            f"{bad_skin} water cell(s) have neither an "
             "admissible SST nor an admissible TSK (170..400 K) to fill it from")
-    out = np.array(sst, copy=True)
-    out[fill] = skin_host[fill].astype(out.dtype, copy=False)
-    receipt["filled_cells"] = [
-        [int(j), int(i)] for j, i in np.argwhere(fill)[:MAX_LISTED_DECLINED_CELLS]]
+    out = field_formula.compute("where(fill, skin, sst)", fill=fill, skin=skin_host, sst=sst, dtype=sst.dtype)
+    receipt["filled_cells"] = host_arrays.first_flagged(fill, MAX_LISTED_DECLINED_CELLS)
     return out, receipt
 
 

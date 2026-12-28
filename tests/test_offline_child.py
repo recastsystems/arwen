@@ -93,11 +93,12 @@ def test_offline_child_capabilities_are_warning_only_and_exact(capsys):
     # and kernel on the parent archive, for every ordered pair of the
     # schemes that edge ports; the one edge without a contract is mp=0.
     # 2.8.9 pinned [0, 1, 6, 8, 9, 10, 16, 18, 28, 50]; the ports add 2, 3,
-    # 4, 24 and 106.  Ferrier-Aligo (5), FAST_SBM (30) and TEMPO (900) are
-    # refused by name in their registry rows (rime factor, bin spectra,
-    # graupel volume), so none of them is a same-scheme offline parent.
+    # 4, 24 and 106.  Ferrier-Aligo (5) and FAST_SBM (30) are refused by
+    # name in their registry rows (rime factor, bin spectra), so neither is
+    # a same-scheme offline parent.  Thompson graupel-hail (38) and TEMPO
+    # (900) joined when the map learned their graupel volume.
     assert capability["same_scheme_mp_physics"] == [
-        0, 1, 2, 3, 4, 6, 7, 8, 9, 10, 13, 14, 15, 16, 18, 24, 26, 28, 40, 50, 51, 53, 55, 56, 97, 106]
+        0, 1, 2, 3, 4, 6, 7, 8, 9, 10, 13, 14, 15, 16, 18, 24, 26, 28, 38, 40, 50, 51, 53, 55, 56, 97, 106, 900]
     assert capability["cross_scheme_transitions"]["mp_physics"] == list(_INTAKE_EDGES)
     assert capability["cross_scheme_transitions"]["order"] == (
         "diagnose-parent-then-spatially-interpolate")
@@ -123,8 +124,7 @@ def _physics_binding(tmp_path, *, mp=8, morr_rimed_ice=1):
 
 def _history(path, valid_time, *, mp=8, hgt_offset=0.0, signal=0.0,
              ny=3, nx=4, omit_aerosol_surface_emission=False,
-             qnrain=None, qir=None, producer="gpuwm"):
-    nz = 2
+             qnrain=None, qir=None, producer="gpuwm", nz=2):
     with netCDF4.Dataset(path, "w") as dataset:
         for name, size in (
                 ("Time", 1), ("DateStrLen", 19), ("west_east", nx),
@@ -171,7 +171,7 @@ def _history(path, valid_time, *, mp=8, hgt_offset=0.0, signal=0.0,
         for name in zero_masses:
             _variable(dataset, name, mass3, np.zeros((1, nz, ny, nx)))
         pb = np.broadcast_to(
-            np.asarray([65000.0, 30000.0], dtype=np.float32)[None, :, None, None],
+            np.linspace(65000.0, 30000.0, nz, dtype=np.float32)[None, :, None, None],
             (1, nz, ny, nx))
         _variable(dataset, "PB", mass3, pb)
         def uniform(name, dimensions, value):
@@ -191,20 +191,24 @@ def _history(path, valid_time, *, mp=8, hgt_offset=0.0, signal=0.0,
             ("XLAT", mass2, 35.0), ("XLONG", mass2, -97.0),
         ):
             uniform(name, dimensions, value)
+        phb_levels = ([0.0, 40000.0, 90000.0] if nz == 2
+                      else np.linspace(0.0, 90000.0, nz + 1))
         phb = np.broadcast_to(
-            np.asarray([0.0, 40000.0, 90000.0], dtype=np.float32)
+            np.asarray(phb_levels, dtype=np.float32)
             [None, :, None, None], (1, nz + 1, ny, nx))
         _variable(dataset, "PHB", w3, phb)
         _variable(dataset, "P_TOP", ("Time",), [10000.0])
-        _variable(dataset, "ZNU", ("Time", "bottom_top"), [[0.75, 0.25]])
-        _variable(dataset, "ZNW", ("Time", "bottom_top_stag"), [[1.0, 0.5, 0.0]])
+        znw = np.linspace(1.0, 0.0, nz + 1)
+        _variable(dataset, "ZNU", ("Time", "bottom_top"),
+                  [0.5 * (znw[:-1] + znw[1:])])
+        _variable(dataset, "ZNW", ("Time", "bottom_top_stag"), [znw])
         if mp in {8, 10, 50}:
             uniform("QNRAIN", mass3, 0.0 if qnrain is None else qnrain)
             uniform("QNICE", mass3, 0.0)
         if mp == 10:
             for name in ("QNSNOW", "QNGRAUPEL"):
                 uniform(name, mass3, 0.0)
-        if mp == 28:
+        if mp in (28, 38, 900):
             # Distinct aerosol values expose crossed interpolation fields.
             for name, value in (("QNRAIN", 0.0), ("QNICE", 0.0),
                                 ("QNCLOUD", 1.0e8), ("QNWFA", 1.5e8),
@@ -212,7 +216,15 @@ def _history(path, valid_time, *, mp=8, hgt_offset=0.0, signal=0.0,
                 uniform(name, mass3, value)
             if not omit_aerosol_surface_emission:
                 uniform("QNWFA2D", mass2, 4321.0)
-                uniform("QNIFA2D", mass2, 0.0)
+                if mp != 900:
+                    # TEMPO carries nwfa2d alone (gpuwm.microphysics_schemes).
+                    uniform("QNIFA2D", mass2, 0.0)
+        if mp in (38, 900):
+            # Thompson graupel-hail and TEMPO: graupel number and volume,
+            # both published under NSSL's names (gpuwm/io/history_layout.py).
+            dataset.variables["QGRAUP"][:] = np.float32(2.0e-4)
+            uniform("QNGRAUPEL", mass3, 3.0e3)
+            uniform("QVGRAUPEL", mass3, 4.0e-7)
         if mp == 16:
             # WDM6 has no ice number, unlike the other number inventories.
             for name, value in (("QNCCN", 1.0e8), ("QNCLOUD", 1.0e8),
@@ -301,9 +313,16 @@ def test_a_refused_scheme_is_never_called_supported_in_the_same_message():
     next check refused exactly that (item 374)."""
     from gpuwm.offline_child import offline_child_refusal
 
-    tempo = offline_cross_scheme_refusal(900, 28)
-    assert "IS supported" not in tempo and "microphysics-off" not in tempo
-    assert offline_child_refusal(900) in tempo
+    # TEMPO's same-scheme downscale is admitted, and its mixed edges run the
+    # online closure, so neither check refuses it.
+    assert offline_child_refusal(900) is None
+    assert offline_cross_scheme_refusal(900, 28) is None
+    assert offline_cross_scheme_refusal(900, 900) is None
+    # A scheme still refused same-scheme is never called supported.
+    refused = offline_child_refusal(30)
+    assert refused is not None
+    fast_sbm = offline_cross_scheme_refusal(30, 28)
+    assert "IS supported" not in fast_sbm and refused in fast_sbm
     assert "IS supported" in offline_cross_scheme_refusal(0, 28)
 
 
@@ -584,6 +603,72 @@ def test_mp28_transported_inventory_reaches_the_child_state(tmp_path):
     assert np.all(state.nwfa2d == np.float32(4321.0))
     assert np.all(state.nifa2d == np.float32(0.0))
     assert state.nwfa2d.shape == (10, 12)
+
+
+@pytest.mark.parametrize("mp, volume", ((900, "volg"), (38, "qvolg")))
+def test_a_tempo_or_graupel_hail_parent_hands_its_graupel_volume_to_the_child(
+        tmp_path, mp, volume):
+    """A TEMPO downscale was refused; RRFS v2 runs TEMPO.
+
+    Both schemes publish graupel volume as QVGRAUPEL and keep it in their
+    own state field; the child takes the parent's number, volume, aerosols
+    and surface emission, and refuses nothing.
+    """
+    path = tmp_path / f"parent-mp{mp}.nc"
+    # TEMPO takes three levels at least (gpuwm.physics_vertical_contract).
+    _history(path, datetime(1974, 4, 3, 12), mp=mp, ny=18, nx=20, signal=0.5,
+             nz=3)
+    initial = interpolate_parent_initial_state(
+        path, _mp28_placement(),
+        physics_binding=_physics_binding(tmp_path, mp=mp), backend="cpu")
+    assert set(initial.microphysics) == {
+        "qv", "qc", "qr", "qi", "qs", "qg", "nr", "ni",
+        "nc", "nwfa", "nifa", "ng", volume}
+    state = build_offline_child_domain_state(
+        initial, replace(_mp28_child_config(mp=mp), nz=3), array_module=np)
+    assert np.allclose(getattr(state, volume), np.float32(4.0e-7))
+    assert np.allclose(state.ng, np.float32(3.0e3))
+    assert np.allclose(state.qg, np.float32(2.0e-4))
+    assert np.all(state.nwfa == np.float32(1.5e8))
+    assert np.all(state.nwfa2d == np.float32(4321.0))
+    assert np.array_equal(getattr(state, volume + "0"), getattr(state, volume))
+    snapshot = interpolate_parent_boundary_snapshot(
+        path, _mp28_placement(), source_mp_physics=mp, backend="cpu")
+    assert {"ng", volume, "nc", "nwfa", "nifa"} <= set(snapshot.fields)
+
+
+def test_every_named_scheme_species_has_its_time_t_seed():
+    """TEMPO's ``volg0`` was never seeded at a nest's birth or move: the
+    first step after it read a graupel volume of zero."""
+    from gpuwm.ingest.nest_init import RK_TIME_T_SEED_PAIRS
+    from gpuwm.microphysics_schemes import NAMED_SCHEMES
+
+    pairs = dict(RK_TIME_T_SEED_PAIRS)
+    assert len(pairs) == len(RK_TIME_T_SEED_PAIRS)
+    for named in NAMED_SCHEMES.values():
+        for name in (named.ice_mass_species + named.moment_species
+                     + named.aerosol_species):
+            assert pairs.get(name) == name + "0", (named.name, name)
+
+
+def test_the_graupel_volume_inventory_is_never_read_as_aerosol_thompson(
+        tmp_path):
+    """A TEMPO or graupel-hail tape was inferred as mp=28, whose child drops
+    the graupel number and volume; stock WRF writes no TEMPO, so a WRF tape
+    is 38, and a gpuwm tape read with no scheme declared is refused."""
+    start = datetime(1974, 4, 3, 12)
+    gpuwm_tape = tmp_path / "tempo.nc"
+    _history(gpuwm_tape, start, mp=900, ny=18, nx=20)
+    assert inspect_parent_history_frame(
+        gpuwm_tape, source_mp_physics=900).inferred_mp_physics is None
+    with pytest.raises(OfflineChildContractError, match="mp_physics=900"):
+        inspect_parent_history_frame(gpuwm_tape)
+    wrf_tape = tmp_path / "wrf-mp38.nc"
+    _history(wrf_tape, start, mp=38, ny=18, nx=20, producer="wrf")
+    assert inspect_parent_history_frame(wrf_tape).inferred_mp_physics == 38
+    aero = tmp_path / "mp28.nc"
+    _history(aero, start, mp=28, ny=18, nx=20)
+    assert inspect_parent_history_frame(aero).inferred_mp_physics == 28
 
 
 def test_mp28_child_refuses_a_parent_without_surface_aerosol_emission(

@@ -133,6 +133,10 @@ def test_join_highres_cache_survives_publication_and_reuses_tiles(
         import numpy
 
         assert kwargs.get("array_module") is numpy
+        # And it keeps the root's words: the forecast's restore re-expresses
+        # theta for GPUWM_WRF_EXACT=1, and doing it here as well started
+        # d01 140 K too warm at the model top.
+        assert kwargs.get("adopt_dynamics_carrier") is False
         return restored
 
     monkeypatch.setattr(join, "restore_prepared_cache", restore)
@@ -1924,3 +1928,48 @@ def test_the_hierarchy_receipt_relays_the_root_s_perturbation_deferral(
         assert "initial_perturbation" not in published
         assert "initial_perturbation" not in result
         assert exported is exp
+
+
+def test_an_exact_tree_with_a_twice_converted_root_is_prepared_again(
+        monkeypatch):
+    """Such a tree ran to the end, exit 0, with d01 at 609 K at the model top."""
+    import gpuwm.wrf_exact as wrf_exact
+    from gpuwm.ingest.prepared_cache import (PreparedCacheMismatchError,
+                                             refuse_twice_converted_theta)
+
+    def header(user, *names):
+        return {"metadata": {"user": user, "state_names": ["thp", *names]}}
+
+    monkeypatch.setattr(wrf_exact, "ENABLED", True)
+    now = hrrr_hierarchy_direct._root_preparation_metadata("c" * 64)
+    old = {"root_preparation": now["root_preparation"]}
+    with pytest.raises(PreparedCacheMismatchError,
+                       match="GPUWM_WRF_EXACT=1 gpuwm go runs/a.toml"):
+        refuse_twice_converted_theta(header(old, "p_perturbation"), "runs/a.toml")
+    refuse_twice_converted_theta(header(now, "p_perturbation"))
+    # Right as they are: a child, a single domain, a default preparation.
+    refuse_twice_converted_theta(header({}, "p_perturbation"))
+    refuse_twice_converted_theta(header(old))
+    monkeypatch.setattr(wrf_exact, "ENABLED", False)
+    refuse_twice_converted_theta(header(old, "p_perturbation"))
+    assert hrrr_hierarchy_direct._root_preparation_metadata("c" * 64) == old
+
+
+def test_every_root_restore_of_this_stage_keeps_the_prepared_words():
+    """The chained head and the seal check read the root as well.
+
+    The breakage: under GPUWM_WRF_EXACT=1 a restore that re-expresses theta
+    was sealed into the tree beside the root's own base, and the forecast
+    re-expressed it again.
+    """
+    import ast
+    import inspect
+
+    calls = [node for node in ast.walk(ast.parse(
+                 inspect.getsource(hrrr_hierarchy_direct)))
+             if isinstance(node, ast.Call)
+             and getattr(node.func, "id", None) == "restore_prepared_cache"]
+    assert len(calls) == 3
+    for call in calls:
+        keywords = {item.arg: item.value for item in call.keywords}
+        assert ast.literal_eval(keywords["adopt_dynamics_carrier"]) is False

@@ -70,7 +70,8 @@ def test_resident_rebinding_refuses_changed_authority(sealed, change):
 def test_resident_reader_refuses_change_during_copy(sealed, monkeypatch):
     inputs = _inputs(sealed)
     reader = forecast._resident_prepared_reader(inputs, None)
-    original = prepared_store.np.array
+    from gpuwm.ingest import host_arrays
+    original = host_arrays.duplicate
     filename = inputs.prepared_cache_path / reader.arrays["state/u"]["file"]
     def changed(*args, **kwargs):
         result = original(*args, **kwargs)
@@ -78,7 +79,7 @@ def test_resident_reader_refuses_change_during_copy(sealed, monkeypatch):
             handle.seek(-1, 2); byte = handle.read(1)
             handle.seek(-1, 2); handle.write(bytes([byte[0] ^ 1]))
         return result
-    monkeypatch.setattr(prepared_store.np, "array", changed)
+    monkeypatch.setattr(host_arrays, "duplicate", changed)
     with pytest.raises(prepared_cache.PreparedCacheCorruptError,
                        match="changed during mapped use"):
         reader.read_array("state/u")

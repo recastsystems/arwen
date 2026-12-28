@@ -9,11 +9,12 @@ from gpuwm.core.devices import DevicesRefused, validate_ranked_physics
 
 
 def test_ranked_chemistry_refuses_before_any_device_allocation():
-    # Ranked smoke (2.9.4) qualified one rank ledger owner for the smoke set
-    # only; every other chemistry profile is still refused before any card
-    # is touched, naming the missing owner.
-    with pytest.raises(DevicesRefused, match="no qualified rank ledger owner"):
-        validate_ranked_physics(SimpleNamespace(grid_id=3, chem_sets="tracer_test"))
+    # A split grid runs the chemistry processes a rank gate proved
+    # (tilestream.sfire_smoke.RANKED_PROCESSES); a set that runs another is
+    # refused before any card is touched, naming those processes.
+    with pytest.raises(DevicesRefused, match="drydep.wesely, emission.inventory: no rank gate"):
+        validate_ranked_physics(SimpleNamespace(grid_id=3, chem_sets="cams_aq"))
+    validate_ranked_physics(SimpleNamespace(grid_id=3, chem_sets="tracer_test"))
     validate_ranked_physics(SimpleNamespace(grid_id=3, chem_sets=""))
 
 

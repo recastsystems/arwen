@@ -799,6 +799,9 @@ def prepare_streamed_restart(path, store, cfg, *, scalars, setup,
     # Unknown scratch names still raise; missing serialized carriers still
     # fail the exact comparison below. The reader uses this same filter.
     arrays = _host_arrays(_checkpoint_carriers(_store_arrays(store), extra_scratch_slots))
+    with _as_refusal("this store cannot be checkpointed"):
+        restart._require_severe_planes(
+            arrays, cfg, getattr(cfg, "enable_severe_diagnostics", False))
     template_carriers = _physinv.carrier_manifest(template_state)
     # Lifecycle-held output scratch is intentionally outside the ordinary
     # carrier set, but the template and store must name the same opted-in
@@ -1065,6 +1068,9 @@ def validate_streamed_restart(path, store, cfg, *, setup, template_state,
     # They join the same exact member/shape/dtype validation before mutation.
     whole_store = _store_arrays(store)
     arrays = _checkpoint_carriers(whole_store, extra_scratch_slots)
+    with _as_refusal(f"restart file {path} has inconsistent severe diagnostics"):
+        drop, zero, severe_note = restart._severe_restore(
+            header, stored, arrays, cfg, path)
     longer_run = restart_continuation.longer(header, cfg)
     with domain_header_view(setup, template_state, arrays, elapsed) as view:
         stream_header = header.get(restart.BOUNDARY_STREAM_HEADER_KEY)
@@ -1085,11 +1091,13 @@ def validate_streamed_restart(path, store, cfg, *, setup, template_state,
                 restart._require_preserved_forcing_prefix(
                     header, restart._stored_prefix_view(header, view, path=path),
                     cfg, path=path, elapsed=elapsed)
-        elif (longer_run and restart_continuation.same_start_and_forcing(
-                header, view, elapsed)):
-            live_setup = header["setup_fingerprint"]
         else:
-            live_setup = restart.setup_fingerprint(view)
+            with _as_refusal(f"restart file {path} changed its forcing"):
+                same_setup = (
+                    longer_run and restart_continuation.same_start_and_forcing(
+                        header, view, elapsed)
+                    or restart.setup_fingerprint_matches(
+                        view, header["setup_fingerprint"]))
         with _as_refusal(f"restart file {path} was written on a different "
                          "resolved physics setup"):
             restart._require_physics_setup_match(header, view, cfg, path)
@@ -1123,10 +1131,10 @@ def validate_streamed_restart(path, store, cfg, *, setup, template_state,
         # Same check gpuwm's reader makes: the stored clock must land inside
         # a forcing interval this preparation actually has.
         setup.lateral_boundaries.interval_at(elapsed)
-    if not preserved_prefix and header["setup_fingerprint"] != live_setup:
+    if not preserved_prefix and not same_setup:
         raise RestartRefused(
             f"restart file {path} was written on a different model setup "
-            f"({header['setup_fingerprint'][:16]} vs {live_setup[:16]}): "
+            f"(fingerprint {header['setup_fingerprint'][:40]}): "
             "base state / coordinates / map factors / LBC tables.  Rebuild "
             "the identical preparation before restoring.")
 
@@ -1192,9 +1200,9 @@ def validate_streamed_restart(path, store, cfg, *, setup, template_state,
     # The checkpoint-only driver carriers are tolerant both ways, as the
     # resident reader is (physics_inventory.is_absent_tolerant).
     stored = {key: value for key, value in stored.items()
-              if key in arrays or not _physinv.is_absent_tolerant(key)}
+              if key not in drop and (key in arrays or not _physinv.is_absent_tolerant(key))}
     missing = sorted(key for key in set(arrays) - set(stored)
-                     if not _physinv.is_absent_tolerant(key))
+                     if key not in zero and not _physinv.is_absent_tolerant(key))
     # A held output volume the file lacks restarts zeroed, as every streamed
     # resume did before checkpoints carried it.
     held_absent = tuple(sorted(
@@ -1205,6 +1213,9 @@ def validate_streamed_restart(path, store, cfg, *, setup, template_state,
         path.name, stored, cfg, elapsed,
         getattr(template_state, "domain_start_offset", 0.0)),)
         if note is not None and held_absent)
+    if severe_note:
+        held_absent += zero
+        notes += (severe_note,)
     extra = sorted(set(stored) - set(arrays))
     if extra:
         raise RestartRefused(

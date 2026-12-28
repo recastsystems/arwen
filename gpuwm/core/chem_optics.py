@@ -11,6 +11,8 @@ import hashlib
 import json
 import numpy as np
 
+from gpuwm.io import npfiles
+
 #: ``gpuwm/data``-relative directory of the WRF-Chem Mie tables.  It ships in
 #: the gpuwm-data companion since 2.8.7 (gpuwm.data_assets.COMPANION_TREES):
 #: the gpuwm manylinux wheel crossed PyPI's 100,000,000-byte limit, and these
@@ -44,7 +46,7 @@ def _read_tables():
         name,kind,rank=parts[0],parts[1],int(parts[2])
         shape=tuple(int(v) for v in parts[3:3+rank])
         dtype=_KINDS[kind]
-        raw=np.fromfile(tables/f'{name}.bin',dtype=dtype)
+        raw=npfiles.fromfile(tables/f'{name}.bin',dtype=dtype)
         if raw.size!=(int(np.prod(shape)) if shape else 1):
             raise ValueError(f'optics table {name}: {raw.size} values, manifest says {shape}')
         native=dtype.newbyteorder('=')

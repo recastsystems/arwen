@@ -12,6 +12,7 @@ from types import SimpleNamespace
 import numpy as np
 
 from gpuwm.verify.wrf471_fixtures import require_fixture_dir
+from gpuwm.io import npfiles
 
 # Test data in a source checkout, not package data (gpuwm.verify.wrf471_fixtures).
 ORACLE_DIR = Path(__file__).resolve().parents[2] / "tests" / "data" / "wrf471_bigstep"
@@ -20,7 +21,7 @@ SPECIES = ("QVAPOR", "QCLOUD", "QRAIN", "QICE", "QSNOW", "QGRAUP")
 
 
 def coupling_cases(directory=ORACLE_DIR):
-    with np.load(require_fixture_dir(directory, "big-step coupling") / "state-real.npz") as data:
+    with npfiles.load(require_fixture_dir(directory, "big-step coupling") / "state-real.npz") as data:
         original = {name: data[name].copy() for name in data.files}
     nz, ny, nx = original["T"].shape
     cases = []
@@ -63,7 +64,7 @@ def coupling_cases(directory=ORACLE_DIR):
 
 
 def load_coupling_oracle(directory=ORACLE_DIR):
-    with np.load(require_fixture_dir(directory, "big-step coupling") / "coupling.npz") as data:
+    with npfiles.load(require_fixture_dir(directory, "big-step coupling") / "coupling.npz") as data:
         return {key: data[key].copy() for key in data.files}
 
 

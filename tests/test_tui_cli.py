@@ -192,7 +192,9 @@ def test_terminal_and_python_release_versions_agree():
     root = Path(__file__).resolve().parents[1]
     project = tomllib.loads((root / "pyproject.toml").read_text(encoding="utf-8"))
     terminal = tomllib.loads((root / tui_cli.TUI_CRATE_RELATIVE / "Cargo.toml").read_text(encoding="utf-8"))
-    assert terminal["package"]["version"] == project["project"]["version"]
+    # The terminal goes out in the gpuwm-native wheel: a release that carries that wheel over keeps its version.
+    carried = json.loads((root / "tools" / "release" / "carried_companions.json").read_text(encoding="utf-8"))
+    assert terminal["package"]["version"] == carried.get("gpuwm-native", project["project"]["version"])
 
 
 def test_release_packer_refuses_to_omit_the_tui(monkeypatch, tmp_path):

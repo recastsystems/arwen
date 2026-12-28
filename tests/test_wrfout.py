@@ -878,15 +878,16 @@ def test_wrf_time_str():
         wrf_time_str(1.0e15)
 
 
-def test_async_writer_netCDF_sessions_are_process_serial(monkeypatch,
-                                                         tmp_path):
+def test_async_writers_of_two_domains_write_side_by_side(monkeypatch,
+                                                        tmp_path):
+    """The Rust writer holds no process-wide state, so no lock joins the
+    writers of two domains: each is inside its write while the other is."""
     import gpuwm.io.wrfout as wrfout
 
-    active = 0
-    peak = 0
-    guard = threading.Lock()
+    both_inside = threading.Barrier(2, timeout=30)
+    met = []
 
-    class SlowWriter:
+    class MeetingWriter:
         def __init__(self, path, **_kwargs):
             self.path = path
 
@@ -894,18 +895,13 @@ def test_async_writer_netCDF_sessions_are_process_serial(monkeypatch,
             return self
 
         def write_frame(self, _time_str, _fields):
-            nonlocal active, peak
-            with guard:
-                active += 1
-                peak = max(peak, active)
-            time.sleep(0.02)
-            with guard:
-                active -= 1
+            both_inside.wait()
+            met.append(self.path)
 
         def __exit__(self, *_args):
             return False
 
-    monkeypatch.setattr(wrfout, "WrfoutWriter", SlowWriter)
+    monkeypatch.setattr(wrfout, "WrfoutWriter", MeetingWriter)
     abort = threading.Event()
     first = _manual_async_writer(abort)
     second = _manual_async_writer(abort)
@@ -913,7 +909,7 @@ def test_async_writer_netCDF_sessions_are_process_serial(monkeypatch,
     _queue_cpu_ticket(second, tmp_path / "d02")
     first.close()
     second.close()
-    assert peak == 1
+    assert len(met) == 2
     assert not first._thread.is_alive()
     assert not second._thread.is_alive()
 

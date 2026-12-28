@@ -501,7 +501,7 @@ def test_a_forecast_asking_for_radar_refuses_with_the_fetch_before_it_starts(pip
     from gpuwm import rustwx, simulated_radar_config
 
     monkeypatch.setattr(rustwx, "simulated_radar_binary", lambda: None)
-    experiment = SimpleNamespace(simulated_radar=SimpleNamespace(enabled=True))
+    experiment = SimpleNamespace(simulated_radar=SimpleNamespace(enabled=True, receiver="ideal"))
     (label, sentence), = simulated_radar_config.door_refusals(experiment)
     assert label == simulated_radar_config.REFUSAL_LABEL
     assert FETCH in sentence and "fetched on demand" in sentence

@@ -13,6 +13,7 @@ import numpy as np
 
 from gpuwm.core.fp32_ulp import fp32_ulp_distance
 from gpuwm.verify.wrf471_fixtures import require_fixture_dir
+from gpuwm.io import npfiles
 
 # Test data in a source checkout, not package data (gpuwm.verify.wrf471_fixtures).
 RK_ORACLE_DIR = Path(__file__).resolve().parents[2] / "tests" / "data" / "wrf471_bigstep"
@@ -20,7 +21,7 @@ RK_ORACLE_DIR = Path(__file__).resolve().parents[2] / "tests" / "data" / "wrf471
 
 def load_rk_oracle():
     path=require_fixture_dir(RK_ORACLE_DIR, "big-step RK") / "rk-cases.npz"
-    with np.load(path) as src:
+    with npfiles.load(path) as src:
         arrays={key:src[key] for key in src.files}
     meta=json.loads(path.with_suffix(".json").read_text())
     return arrays,meta
@@ -144,7 +145,7 @@ def measure_rk_parity():
 
 def load_rk_tendency_oracle(filename="rk-tendency.npz"):
     path=require_fixture_dir(RK_ORACLE_DIR, "big-step RK") / filename
-    with np.load(path) as src:
+    with npfiles.load(path) as src:
         arrays={key:src[key] for key in src.files}
     return arrays,json.loads(path.with_suffix(".json").read_text())
 

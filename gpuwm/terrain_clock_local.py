@@ -608,12 +608,10 @@ def neighbourhood_cells(dx: float, arms: tuple[str, ...]) -> tuple[int, float]:
 
 
 def _window_max(field: np.ndarray, radius: int) -> np.ndarray:
-    from scipy.ndimage import maximum_filter
+    """The greatest value within ``radius`` cells (a square window, cut at the domain's edge)."""
+    from gpuwm.ingest import host_arrays
 
-    if radius <= 0:
-        return np.array(field, dtype=np.float64, copy=True)
-    return maximum_filter(np.asarray(field, dtype=np.float64),
-                          size=2 * int(radius) + 1, mode="nearest")
+    return host_arrays.window_max(field, max(int(radius), 0))
 
 
 def band_tops(terrain: np.ndarray, radius: int) -> np.ndarray:
@@ -626,36 +624,12 @@ def band_tops(terrain: np.ndarray, radius: int) -> np.ndarray:
 def start_column_band(start, tops: np.ndarray) -> np.ndarray:
     """A :class:`gpuwm.terrain_clock.StartWinds`' strongest crest-band wind
     per mass column, the band running up to ``tops`` there; NaN where a
-    column carries none.  Level by level, as the shipped reading walks."""
+    column carries none."""
 
+    from gpuwm.ingest import host_arrays
     from gpuwm.terrain_clock import _G
 
-    php = start.fields("php")
-    phb = start.fields("phb")
-    tops = np.asarray(tops, dtype=np.float64)
-    best = np.full(tops.shape, -np.inf)
-    previous = None
-    u_all = start.fields("u")
-    v_all = start.fields("v")
-    for k in range(int(phb.shape[0]) - 1):
-        z = 0.5 * ((np.asarray(phb[k], dtype=np.float64)
-                    + np.asarray(php[k], dtype=np.float64))
-                   + (np.asarray(phb[k + 1], dtype=np.float64)
-                      + np.asarray(php[k + 1], dtype=np.float64))) / _G
-        if previous is None:
-            inside = np.ones(z.shape, dtype=bool)
-        else:
-            inside = previous < tops
-            if not inside.any():
-                break
-        uk = np.asarray(u_all[k], dtype=np.float64)
-        vk = np.asarray(v_all[k], dtype=np.float64)
-        speed = np.hypot(0.5 * (uk[:, :-1] + uk[:, 1:]),
-                         0.5 * (vk[:-1, :] + vk[1:, :]))
-        take = inside & np.isfinite(speed)
-        best = np.where(take, np.maximum(best, speed), best)
-        previous = z
-    return np.where(np.isfinite(best), best, np.nan)
+    return host_arrays.crest_band_wind(*(start.fields(name) for name in ("phb", "php", "u", "v")), _G, tops=tops)
 
 
 def boundary_column_band(boundary, tops: np.ndarray) -> np.ndarray:
@@ -663,8 +637,9 @@ def boundary_column_band(boundary, tops: np.ndarray) -> np.ndarray:
     wind per mass column of its slabs over the forecast window (every
     instant the shipped reading takes), NaN off the slabs."""
 
-    tops = np.asarray(tops, dtype=np.float64)
-    ny, nx = tops.shape
+    from gpuwm.ingest import host_arrays
+
+    tops = host_arrays.contiguous(tops)
     best = np.full(tops.shape, -np.inf)
     for interval, offset, _at in boundary.instants():
         fields = interval.fields
@@ -672,16 +647,8 @@ def boundary_column_band(boundary, tops: np.ndarray) -> np.ndarray:
             continue
         boundary._refuse_another_grid(fields)
         for side in ("west", "east", "south", "north"):
-            speed, heights, jj, ii = boundary._side_cells(fields, side,
-                                                          offset)
-            top = tops[jj, ii]
-            under = heights[:-1] < top[None]
-            band = np.concatenate([np.ones((1,) + top.shape, dtype=bool),
-                                   under], axis=0)
-            masked = np.where(band & np.isfinite(speed), speed, -np.inf)
-            column = masked.max(axis=0)
-            np.maximum.at(best, (jj.ravel(), ii.ravel()), column.ravel())
-    del ny, nx
+            host_arrays.side_column_band(*boundary._side_winds(fields, side, offset),
+                                         side in ("south", "north"), tops, best)
     return np.where(np.isfinite(best), best, np.nan)
 
 

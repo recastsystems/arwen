@@ -85,6 +85,27 @@ def test_a_download_is_verified_cached_and_read_from_the_cache_after(staged, mon
     assert "using the whole first-run pack in" in capsys.readouterr().err
 
 
+def test_a_slow_download_says_how_far_it_is(staged, monkeypatch, capsys):
+    """The download names its file, then says size, share and speed while the bytes arrive."""
+    import time
+    from gpuwm import bridge_assets, progress
+    from gpuwm.kernel_aot import Pack
+    data = staged.read_bytes()
+
+    def slow(url, dest, *, expected_bytes, progress, urlopen_fn=None):
+        dest.write_bytes(data[:len(data) // 2])
+        time.sleep(0.5)
+        dest.write_bytes(data)
+
+    monkeypatch.setattr(bridge_assets, "download_bundle", slow)
+    monkeypatch.setattr(progress, "TRANSFER_LOG_INTERVAL_S", 0.1)
+    assert Pack().select("cupy.cache.whole", "source", ["--fmad=false"], "sm_120")[1] is None
+    lines = [line for line in capsys.readouterr().err.splitlines() if line.startswith("gpuwm: ready-made GPU kernels: ")]
+    assert staged.name in lines[0]
+    half, whole = progress._size(len(data) // 2), progress._size(len(data))
+    assert any(f"{half} of {whole}" in line and "MiB/s" in line for line in lines[1:])
+
+
 def test_offline_or_unmatched_keeps_the_shipped_images_and_says_so_once(staged, monkeypatch, capsys):
     from gpuwm import bridge_assets
     from gpuwm.kernel_aot import Pack
@@ -179,3 +200,46 @@ def test_http_404_is_negatively_cached_across_processes_and_offline_env_skips_fe
     monkeypatch.setenv(kernel_images.FETCH_ENV, "0")
     assert Pack().select("cupy.cache.shipped", "source", ["--fmad=false"], "sm_120")[1] is None
     assert len(calls) == 1
+
+
+def test_another_build_under_the_pinned_name_is_neither_downloaded_nor_asked_for_by_every_process(staged, monkeypatch, capsys, tmp_path):
+    """A page that holds a different file under the pinned name: no byte of it is moved, and the next processes of the hour do not ask."""
+    import functools
+    import http.server
+    import threading
+    from gpuwm import kernel_images
+    from gpuwm.kernel_aot import Pack
+    folder, asked, sent = tmp_path / "page", [], []
+    folder.mkdir()
+    (folder / staged.name).write_bytes(staged.read_bytes() + b"x" * 4_000_000)
+
+    class Page(http.server.SimpleHTTPRequestHandler):
+        def log_message(self, *_):
+            pass
+
+        def do_GET(self):
+            asked.append(self.path)
+            super().do_GET()
+
+        def copyfile(self, source, outputfile):
+            try:
+                while block := source.read(65536):
+                    outputfile.write(block)
+                    sent.append(len(block))
+            except OSError:
+                pass
+
+    server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), functools.partial(Page, directory=str(folder)))
+    threading.Thread(target=server.serve_forever, daemon=True).start()
+    monkeypatch.setenv(kernel_images.IMAGE_URL_BASE_ENV, f"http://127.0.0.1:{server.server_port}")
+    try:
+        for process in range(3):
+            monkeypatch.setattr(kernel_images, "_RESOLVED", {})
+            monkeypatch.setattr(kernel_images, "_SAID", set())
+            assert Pack().select("cupy.cache.shipped", "source", ["--fmad=false"], "sm_120")[1] is None
+            assert "another build of this file" in capsys.readouterr().err
+    finally:
+        server.shutdown()
+        server.server_close()
+    assert len(asked) == 1
+    assert not list((tmp_path / "cupy" / "gpuwm-kernel-images").glob("*.xz*"))

@@ -6,6 +6,7 @@ ends without saying which hours have no sounding and how to write them.
 """
 from __future__ import annotations
 
+import time
 from pathlib import Path
 
 from gpuwm.live_columns import LiveColumns, columns_enabled, on_cadence
@@ -340,3 +341,45 @@ def test_the_no_renderer_warning_keeps_its_remedy_whole():
     live.frame_committed(domain=1, valid_time=None, path=frame(1, "2024-04-26_18_00_00"))
     live.stop()
     assert len(messages) == 1 and messages[0].endswith(remedy), messages
+
+
+def test_the_wait_for_the_last_soundings_is_said_once_and_only_when_there_is_one():
+    """THE BREAKAGE (28 Dec 2026, a 750 x 660 child): the last checkpoint was written and 35 s passed without a word
+    while the last soundings were made."""
+    said, order = [], []
+
+    def writer(path, out, threads=None):
+        order.append("written")
+        return [{"path": str(out / Path(path).name), "bytes": 10}]
+
+    def say(line):
+        order.append("said")
+        said.append(line)
+
+    live = LiveColumns(Path("/run/columns"), writer=writer, minutes=60, say=say)
+    live.frame_committed(domain=2, valid_time=None, path=frame(2, "2011-05-24_21_48_00"))
+    assert live.stop()["files"] == 1
+    assert order == ["said", "written"]
+    assert len(said) == 1 and "sounding columns of 1 output file to" in said[0]
+
+    done = LiveColumns(Path("/run/columns"), writer=writer, minutes=0, say=say)
+    done.frame_committed(domain=2, valid_time=None, path=frame(2, "2011-05-24_21_00_00"))
+    while not done.summary()["files"] or done._in_hand is not None:
+        time.sleep(0.01)
+    done.stop()
+    assert len(said) == 1
+
+
+def test_the_childs_terminal_says_that_it_writes_the_last_soundings(tmp_path, capsys, monkeypatch):
+    from gpuwm import live_columns, offline_child_run
+
+    monkeypatch.setattr(live_columns, "_default_writer", lambda timeout: (
+        lambda path, out, threads=None: [{"path": "x", "bytes": 1}]))
+    monkeypatch.setattr(live_columns, "_default_series", lambda timeout: None)
+    monkeypatch.setattr("gpuwm.soundings.binary", lambda: "rw_soundings")
+    progress = offline_child_run._ChildProgress()
+    progress.outdir = tmp_path
+    progress._column_frame({"domain": 2, "valid_time": None, "path": str(tmp_path / "wrfout_d02_2011-05-24_21_48_00")})
+    progress.stop_columns()
+    lines = [line for line in capsys.readouterr().out.splitlines() if line.startswith("gpuwm downscale:")]
+    assert len(lines) == 1 and "writing the sounding columns of 1 output file" in lines[0]

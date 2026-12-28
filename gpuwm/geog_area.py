@@ -32,6 +32,7 @@ import numpy as np
 
 from gpuwm import fetch_guard, geog_assets
 from gpuwm.geog_assets import GeogFetchError
+from gpuwm.io import npfiles
 
 #: A run's own tiles live here under the geography root.
 FOLDER = "regional"
@@ -64,7 +65,7 @@ def table(filename: str) -> Tiles | None:
     path = TABLES / f"{filename}.npz"
     if not filename or not path.is_file():
         return None
-    with np.load(path) as data:
+    with npfiles.load(path) as data:
         size = data["block_size"].astype(np.int64)
         return Tiles(filename, int(data["level"]), np.cumsum(data["block_step"]), data["block_bits"].astype(np.int64),
                      np.concatenate(([0], np.cumsum(size))),
@@ -258,21 +259,44 @@ class Need:
 
 def needs(config_path: Path) -> list[Need]:
     plan, corners = _footprints(Path(config_path))
-    chosen: dict[str, set[str]] = {}
-    for dataset, domains in plan["domains_reading"].items():
-        archive = _archive_of(dataset)
-        names = chosen.setdefault(archive.dataset, set())
-        tiles = table(archive.filename)
-        if tiles is not None:
-            names.update(tiles_under(dataset, tiles, [corners[domain] for domain in domains]))
-            names.add(f"{dataset}/index")
     # Defect (21 Dec 2026, a 3-1 km nest from HRRR on a machine with the
     # default geography): the hierarchy's catalog check binds the index of
     # each dataset the HRRR-served root selects, and the root's leaf area
     # (lai_modis_10m) is not the 1 km child's (lai_modis_30s), so preparation
     # stopped on a missing lai_modis_10m/index.  The index is written from the
     # tile table; no tile is fetched for it.
-    for dataset in plan.get("domains_binding_index", {}):
+    return _needs({dataset: [corners[domain] for domain in domains]
+                   for dataset, domains in plan["domains_reading"].items()}, plan.get("domains_binding_index", {}))
+
+
+def child_needs(selection, grid) -> list[Need]:
+    """What a downscaled child reads: every dataset of its ``GeogSelection``, over its own ground."""
+    from gpuwm.static.build import _DEFAULT_GEOG_DIRS, _DomainSampler
+    from gpuwm.static.orographic import GWDO_480_TOPO_DATASET, orographic_paths
+    read = {getattr(selection, role) for role in _DEFAULT_GEOG_DIRS}
+    if selection.orographic:
+        paths = orographic_paths(selection.orographic, selection.root, selection.resolution_tokens)
+        read.update(path.relative_to(selection.root).as_posix() for path in paths.values())
+    if selection.gwdo_480:
+        read.add(GWDO_480_TOPO_DATASET)
+    if selection.lake_depth:
+        read.add("lake_depth")
+    geog_assets.archive_names_for_paths(read)   # a dataset without a published archive is named here
+    sampler = _DomainSampler(grid)
+    return _needs({dataset: [(sampler.lat_c, sampler.lon_c)] for dataset in sorted(read)})
+
+
+def _needs(reading, binding=()) -> list[Need]:
+    """The archive members behind ``reading`` ({dataset: corners it is read over}) and the bare indexes of ``binding``."""
+    chosen: dict[str, set[str]] = {}
+    for dataset, corners in reading.items():
+        archive = _archive_of(dataset)
+        names = chosen.setdefault(archive.dataset, set())
+        tiles = table(archive.filename)
+        if tiles is not None:
+            names.update(tiles_under(dataset, tiles, corners))
+            names.add(f"{dataset}/index")
+    for dataset in binding:
         archive = _archive_of(dataset)
         if table(archive.filename) is not None:
             chosen.setdefault(archive.dataset, set()).add(f"{dataset}/index")
@@ -323,15 +347,28 @@ def fetch_note(root: Path, config_path: Path) -> str:
     """One line on what a launch of ``config_path`` will fetch first."""
     _refuse_mistyped(root)
     tree = Path(root) / FOLDER
-    wanted = needs(config_path)
+    size = _to_fetch(tree, needs(config_path))
+    if size is None:
+        return f"geography: this run's tiles are in {tree}"
+    return (f"geography: gpuwm go fetches this run's own tiles first, {geog_assets._human_size(size)}, into {tree}")
+
+
+def child_note(root: Path, selection, grid) -> str:
+    """One line on what a downscaled child will fetch first."""
+    tree = Path(root) / FOLDER
+    size = _to_fetch(tree, child_needs(selection, grid))
+    if size is None:
+        return f"geography: this child's tiles are in {tree}"
+    return f"geography: the run fetches this child's own tiles first, {geog_assets._human_size(size)}, into {tree}"
+
+
+def _to_fetch(tree: Path, wanted) -> int | None:
+    """Bytes to download before ``wanted`` is in ``tree``, or ``None`` when all of it is there."""
     held = [need.archive.dataset for need in wanted if need.archive.licence_hold]
     if held:
         raise GeogFetchError(f"{', '.join(held)} is fetched by name only (its licence is held out)")
     parts = [(need, _absent(need, tree)) for need in wanted]
-    size = sum(_cost(need, absent) for need, absent in parts)
-    if not any(absent for _, absent in parts):
-        return f"geography: this run's tiles are in {tree}"
-    return (f"geography: gpuwm go fetches this run's own tiles first, {geog_assets._human_size(size)}, into {tree}")
+    return sum(_cost(need, absent) for need, absent in parts) if any(absent for _, absent in parts) else None
 
 
 def _share_static_sources(root: Path, tree: Path) -> None:
@@ -355,8 +392,22 @@ def stage_for_run(root: Path, config_path: Path, *, progress=print, opener=urlop
     _refuse_mistyped(root)
     tree.mkdir(parents=True, exist_ok=True)
     _share_static_sources(root, tree)
-    wanted = needs(config_path)
-    with fetch_guard.hold("fetch-geog", tree, progress=progress):
+    return _stage(tree, needs(config_path), "run", progress, opener)
+
+
+def stage_for_child(root: Path, selection, grid, *, progress=print, opener=urlopen) -> Path:
+    """Fetch the tiles a downscaled child lacks and return the tree it reads."""
+    tree = Path(root) / FOLDER
+    wanted = child_needs(selection, grid)
+    if not any(_absent(need, tree) for need in wanted):
+        return tree    # nothing is written, so a finished tree may be read-only
+    tree.mkdir(parents=True, exist_ok=True)
+    return _stage(tree, wanted, "child", progress, opener)
+
+
+def _stage(tree: Path, wanted, whose: str, progress, opener) -> Path:
+    with fetch_guard.hold("fetch-geog", tree, progress=progress,
+                          holder_progress=fetch_guard.DirectoryProgress(tree)):
         parts = [(need, absent) for need in wanted if (absent := _absent(need, tree))]
         if not parts:
             return tree
@@ -364,7 +415,7 @@ def stage_for_run(root: Path, config_path: Path, *, progress=print, opener=urlop
         if held:
             raise GeogFetchError(f"{', '.join(held)} is fetched by name only (its licence is held out)")
         size = sum(_cost(need, absent) for need, absent in parts)
-        progress(f"geography: fetching this run's own tiles, {geog_assets._human_size(size)}, into {tree} "
+        progress(f"geography: fetching this {whose}'s own tiles, {geog_assets._human_size(size)}, into {tree} "
                  "(gpuwm fetch-geog stages the whole world instead)")
         started = time.monotonic()
         work = tree / f".part-{secrets.token_hex(8)}"
@@ -406,5 +457,5 @@ def _fetch_need(need: Need, absent, work: Path, tree: Path, progress, opener) ->
         (work / dataset / "index").write_text(_whole_index(dataset, need.tiles), encoding="utf-8", newline="\n")
 
 
-__all__ = ["FOLDER", "MARGIN_CELLS", "download_bytes", "fetch_members", "fetch_note", "needs", "run_tree",
-           "stage_for_run", "table", "tiles_under"]
+__all__ = ["FOLDER", "MARGIN_CELLS", "child_needs", "child_note", "download_bytes", "fetch_members", "fetch_note",
+           "needs", "run_tree", "stage_for_child", "stage_for_run", "table", "tiles_under"]

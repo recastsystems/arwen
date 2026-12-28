@@ -531,18 +531,40 @@ class TileSpec:
 # planning
 # ---------------------------------------------------------------------------
 
+def balanced_window(n: int, tiles: int, halo: int) -> int:
+    """Uniform compute span after assigning the outer margins to edge tiles."""
+    return -(-(n - 2 * halo) // tiles) + 2 * halo
+
+
+def _balanced_axis(n, tiles, halo, index):
+    # Split only [halo,n-halo), then give each edge tile the rest of
+    # its physical edge. No internal seam loses a single halo cell.
+    inner = n - 2 * halo
+    if inner < tiles:
+        raise ValueError("insufficient interior to balance this axis")
+    width = balanced_window(n, tiles, halo)
+    start = index * inner // tiles
+    stop = (index + 1) * inner // tiles
+    return (start + halo if index else 0,
+            stop + halo if index + 1 < tiles else n,
+            min(start, n - width), width)
+
+
 def plan_tiles(nx: int, ny: int, tile_nx: int, tile_ny: int,
                halo: int = DEFAULT_HALO,
                periodic: bool = True, *,
                periodic_x: bool | None = None,
-               periodic_y: bool | None = None) -> list[TileSpec]:
+               periodic_y: bool | None = None,
+               balance_edges: bool = False) -> list[TileSpec]:
     """Cover an ``ny x nx`` mass grid with tiles of interior ``tile_ny x tile_nx``.
 
     Returns row-major order (``ty`` outer, ``tx`` inner).  Every returned tile
     has the same compute shape, ``(tile_ny + 2*halo, tile_nx + 2*halo)`` mass
     cells; trailing tiles may own a narrower interior (see the ragged-edge
     policy in the module docstring).  The interiors partition the domain
-    exactly.
+    exactly. With ``balance_edges``, these tile sizes specify the counts
+    along each axis. Both nonperiodic margins are assigned to the
+    boundary tiles, and the uniform window shrinks to balanced_window.
 
     ``periodic`` sets both axes; ``periodic_x`` / ``periodic_y`` override one.
     They must come from the CONFIG -- ``autoplan.is_periodic_x`` /
@@ -570,8 +592,10 @@ def plan_tiles(nx: int, ny: int, tile_nx: int, tile_ny: int,
     if halo < 0:
         raise ValueError(f"halo must be >= 0, got {halo}")
 
-    cnx = tile_nx + 2 * halo
-    cny = tile_ny + 2 * halo
+    cnx, cny = tile_nx + 2 * halo, tile_ny + 2 * halo
+    if balance_edges:
+        cnx = balanced_window(nx, -(-nx // tile_nx), halo)
+        cny = balanced_window(ny, -(-ny // tile_ny), halo)
     for axis, wide, span, flag in (("x", cnx, nx, px), ("y", cny, ny, py)):
         if not flag and wide > span:
             raise ValueError(
@@ -583,15 +607,21 @@ def plan_tiles(nx: int, ny: int, tile_nx: int, tile_ny: int,
     n_tx = -(-nx // tile_nx)                # ceil
     n_ty = -(-ny // tile_ny)
 
+    if balance_edges and (px or py):
+        raise ValueError("balancing physical edges requires two clamped axes")
     specs: list[TileSpec] = []
     for ty in range(n_ty):
         j0 = ty * tile_ny
         j1 = min(j0 + tile_ny, ny)
         cj0 = j0 - halo if py else min(max(j0 - halo, 0), ny - cny)
+        if balance_edges:
+            j0, j1, cj0, cny = _balanced_axis(ny, n_ty, halo, ty)
         for tx in range(n_tx):
             i0 = tx * tile_nx
             i1 = min(i0 + tile_nx, nx)
             ci0 = i0 - halo if px else min(max(i0 - halo, 0), nx - cnx)
+            if balance_edges:
+                i0, i1, ci0, cnx = _balanced_axis(nx, n_tx, halo, tx)
             specs.append(TileSpec(
                 ty=ty, tx=tx, nx=nx, ny=ny,
                 tile_nx=tile_nx, tile_ny=tile_ny,

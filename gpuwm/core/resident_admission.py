@@ -40,6 +40,8 @@ estimators are imported where they are used.
 from __future__ import annotations
 
 import contextlib
+from contextvars import ContextVar
+from dataclasses import dataclass
 import math
 import os
 import sys
@@ -102,6 +104,40 @@ def memory_gate_override(enabled):
 #: as :data:`MEMORY_GATE_OVERRIDE_ENV`: the resident admission that reads it
 #: sits in the worker or the in-process runner below the door that was typed.
 SHARED_GPU_ENV = "GPUWM_ALLOW_SHARED_GPU"
+
+
+@dataclass(frozen=True)
+class SharedCard:
+    """A card several forecasts of one process were admitted to together."""
+
+    #: Forecasts admitted together, and the bytes their one price names.
+    forecasts: int
+    price_bytes: int
+    available_bytes: int
+    #: What each may take beyond that price for speed alone (a wider radiation chunk).
+    optional_bytes: int
+
+
+_SHARED_CARD: ContextVar = ContextVar("gpuwm_shared_card", default=None)
+
+
+@contextlib.contextmanager
+def shared_card(admission: SharedCard | None):
+    """Bind the admission of a whole ensemble cohort for the forecasts started inside it.
+
+    THE BREAKAGE THIS PREVENTS: the members of a cohort start together, so the last of them reads a card the others
+    already fill.  Asked alone, it would be refused for room its own cohort's price holds for it, or would narrow the
+    MYNN width of members that are already running.  ``None`` binds nothing.
+    """
+    token = _SHARED_CARD.set(admission)
+    try:
+        yield admission
+    finally:
+        _SHARED_CARD.reset(token)
+
+
+def current_shared_card() -> SharedCard | None:
+    return _SHARED_CARD.get()
 
 
 TILE_BUDGET_ENV = "GPUWM_TILE_BUDGET_BYTES"
@@ -254,9 +290,9 @@ def resident_fallback_receipt(refusal, *, road, tile_budget_bytes):
 #: the answer.  ``[tiles] mode = 'auto'`` is the road that exists for a
 #: domain the card cannot hold whole.
 RESIDENT_REMEDY = (
-    "run the domain with [tiles] mode = 'auto' (or --tiles auto), which "
-    "streams a domain the card cannot hold through host memory; free card "
-    "memory (close other programs using the GPU); or use a smaller domain "
+    "run the domain with [tiles] mode = 'auto' (or --tiles auto): a "
+    "domain the card cannot hold whole then runs in tiles, one after another; "
+    "free card memory (close other programs using the GPU); or use a smaller domain "
     "or fewer levels")
 
 

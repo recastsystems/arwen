@@ -11,6 +11,8 @@ from pathlib import Path
 
 import numpy as np
 
+from gpuwm.io import npfiles
+
 UA = {"User-Agent": "gpuwm-verify-ensemble/1"}
 
 
@@ -92,7 +94,7 @@ def decode_many(messages: list) -> list:
         result = []
         for line in lines[1:]:
             meta = dict(zip(head, line.split("\t")))
-            result.append((np.fromfile(out / meta["filename"], "<f8"), meta))
+            result.append((npfiles.fromfile(out / meta["filename"], "<f8"), meta))
         return result
 
 

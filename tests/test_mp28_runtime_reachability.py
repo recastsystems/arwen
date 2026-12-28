@@ -423,7 +423,8 @@ def test_no_new_scheme_keyed_dict_omits_28():
     assert (set(mt.UNVALIDATED_MIXED_EDGE_MOMENTS)
             == set(mt.UNVALIDATED_MIXED_EDGE_SELECTORS)
             == set(mt._UNVALIDATED_MIXED_EDGE_REASONS)
-            == {3, 5, 14, 15, 26, 27, 29, 30, 38, 40, 51, 52, 53, 55, 56, 95, 97} | set(NAMED_MP_IDS))
+            == {3, 5, 14, 15, 26, 27, 29, 30, 40, 51, 52, 53, 55, 56, 95, 97}
+            | (set(NAMED_MP_IDS) - set(mt.PORTED_MP_PHYSICS)))
     # WDM6 is double-moment in cloud AND rain and carries a CCN reservoir:
     # ncr(:,:,1)=nn, ncr(:,:,2)=nc, ncr(:,:,3)=nr (module_mp_wdm6.F:238-240),
     # all three prognostic scalars in the WRF Registry.  It has no ni/ns/ng.
@@ -505,14 +506,16 @@ def test_the_hrrr_route_admission_is_derived_not_respelled():
     # 16 and 28 were APPENDED next, with their own entry closures, so the
     # ported set is the stale admission plus 50, 9, 16 and 28.
     # WSM5 (4) and WSM6R (106) were APPENDED in 3.0.10 as mass-only edges.
-    assert set(mt.PORTED_MP_PHYSICS) == STALE_REFL_ADMISSION | {50, 9, 16, 28, 2, 24, 13, 4, 106}
+    # Thompson graupel-hail (38) and TEMPO (900) were APPENDED in 3.1.2
+    # with their graupel number and volume closure.
+    assert set(mt.PORTED_MP_PHYSICS) == STALE_REFL_ADMISSION | {50, 9, 16, 28, 2, 24, 13, 4, 106, 38, 900}
     # WSM3 (3, phase split), Ferrier-Aligo (5, rime factor) and FAST_SBM (30) are refused for a
     # genuine missing closure (no
     # bulk-to-spectrum entry closure is validated for a mixed edge), and the
     # named schemes are refused by name; both are therefore outside
     # PORTED_MP_PHYSICS and this route's admission.  Any other refused
     # selector is a regression.
-    assert set(mt.UNVALIDATED_MIXED_EDGE_SELECTORS) == {3, 5, 14, 15, 26, 27, 29, 30, 38, 40, 51, 52, 53, 55, 56, 95, 97} | set(NAMED_MP_IDS), (
+    assert set(mt.UNVALIDATED_MIXED_EDGE_SELECTORS) == {3, 5, 14, 15, 26, 27, 29, 30, 40, 51, 52, 53, 55, 56, 95, 97} | (set(NAMED_MP_IDS) - set(mt.PORTED_MP_PHYSICS)), (
         "a selector other than WSM3, Ferrier-Aligo, FAST_SBM, GCE or a named scheme is refused for a "
         "missing closure again; every other mixed edge in this release runs "
         "with its mapping named")
@@ -1892,7 +1895,7 @@ def test_the_offline_child_lane_converts_every_ported_edge():
     from gpuwm.core import microphysics_transition as mt
 
     assert 28 in OFFLINE_CHILD_MP_PHYSICS
-    assert _CAPABILITIES["same_scheme_mp_physics"] == [0, 1, 2, 3, 4, 6, 7, 8, 9, 10, 13, 14, 15, 16, 18, 24, 26, 28, 40, 50, 51, 53, 55, 56, 97, 106]
+    assert _CAPABILITIES["same_scheme_mp_physics"] == [0, 1, 2, 3, 4, 6, 7, 8, 9, 10, 13, 14, 15, 16, 18, 24, 26, 28, 38, 40, 50, 51, 53, 55, 56, 97, 106, 900]
     assert _CAPABILITIES["cross_scheme_transitions"]["mp_physics"] == sorted(
         PARENT_SCHEME_CONTRACT)
     assert PARENT_SCHEME_CONTRACT == (

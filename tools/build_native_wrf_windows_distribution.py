@@ -21,10 +21,12 @@ from gpuwm.native_wrf_distribution import (  # noqa: E402
     PYTHON_DISTRIBUTION,
     RUNTIME_SCHEMA,
     WINDOWS_CPU_BACKEND_LIBRARY,
+    WINDOWS_NETCDF_LIBRARY,
     add_bridge_options,
     bridge_identity,
     bridge_inputs,
     cpu_backend_identity,
+    netcdf_library_identity,
     distribution_contract,
 )
 from tools.build_native_wrf_distribution import (  # noqa: E402
@@ -158,6 +160,12 @@ def build_windows_distribution(args: argparse.Namespace) -> dict[str, object]:
         cpu_backend_source,
         staging / "libexec" / "bridges" / WINDOWS_CPU_BACKEND_LIBRARY,
     )
+    netcdf_source = args.netcdf_library.resolve()
+    dynamic_crt_imports = _require_static_msvc_runtime(netcdf_source)
+    netcdf_build_identity = netcdf_library_identity(netcdf_source)
+    netcdf_build_identity["path"] = netcdf_source.name
+    netcdf_build_identity["dynamic_msvc_runtime_imports"] = dynamic_crt_imports
+    _copy_file(netcdf_source, staging / "libexec" / "bridges" / WINDOWS_NETCDF_LIBRARY)
 
     installer = REPO / "tools" / "install_gpuwm_native_wrf_windows.ps1"
     launcher = REPO / "tools" / "gpuwm_native_wrf_launcher_windows.ps1"
@@ -204,6 +212,7 @@ def build_windows_distribution(args: argparse.Namespace) -> dict[str, object]:
         },
         "bridge_build_identity": bridge_build_identity,
         "cpu_backend_build_identity": cpu_backend_build_identity,
+        "netcdf_library_build_identity": netcdf_build_identity,
         "contract": distribution_contract("windows-x86_64"),
         "payload": _payload_records(staging),
     }
@@ -243,6 +252,7 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--wheel", type=Path, required=True)
     add_bridge_options(parser)
     parser.add_argument("--cpu-backend", type=Path, required=True)
+    parser.add_argument("--netcdf-library", type=Path, required=True)
     parser.add_argument("--output-dir", type=Path, required=True)
     parser.add_argument("--archive", type=Path, required=True)
     args = parser.parse_args(argv)

@@ -46,6 +46,7 @@ from __future__ import annotations
 from dataclasses import dataclass, replace
 import difflib
 
+from gpuwm.core.severe_diagnostics import NAMES as SEVERE_NAMES
 from gpuwm.explain import warn
 from gpuwm.io.wrf_output_schema import (HISTORY_FIELDS_BY_NETCDF_NAME,
                                         REGISTRY_VAR_META)
@@ -611,6 +612,8 @@ class HistorySelection:
             return False
         if self._include is None:
             return self.preset != DEFAULT_PRESET or name not in SCHEME_INTERNAL_FIELDS
+        if self.preset == "severe" and name in SEVERE_NAMES:
+            return True
         return name in self._include
 
     def select(self, produced) -> tuple[str, ...]:
@@ -891,6 +894,16 @@ class _MovingQuickLookSelection(QuickLookSelection):
         return self
 
 
+class _BetweenSevereSelection(HistorySelection):
+    """Keep live severe products when the between-hours preset becomes a list.
+
+    The ordinary list and its provenance stay unchanged on an unmodified run.
+    """
+
+    def keeps(self, name: str) -> bool:
+        return name in SEVERE_NAMES or super().keeps(name)
+
+
 def _between_selection(preset, add, source) -> HistorySelection:
     """The between-hours subset as an ordinary selection (cached)."""
     key = (preset, tuple(add), source)
@@ -899,8 +912,9 @@ def _between_selection(preset, add, source) -> HistorySelection:
         base = HISTORY_PRESETS[preset]
         names = (tuple(sorted(base | frozenset(add))) if base is not None
                  else ())
-        found = (HistorySelection(history_vars=names,
-                                  source=f"{source} (between full-history leads)")
+        selection = _BetweenSevereSelection if preset == "severe" else HistorySelection
+        found = (selection(history_vars=names,
+                           source=f"{source} (between full-history leads)")
                  if names else FULL)
         _BETWEEN_CACHE[key] = found
     return found

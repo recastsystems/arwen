@@ -154,6 +154,7 @@ from gpuwm.core import rrtmg_mcica as _mcica
 from gpuwm.core import rrtmg_sw as _sw
 from gpuwm.core import rrtmg_aerosol_optics as _aer3
 from gpuwm.core import aer_opt2 as _aer2
+from gpuwm.io import npfiles
 
 __all__ = [
     "MAX_LONGWAVE_LAYERS", "MAX_SHORTWAVE_LAYERS",
@@ -1121,7 +1122,7 @@ def _lw_static_tables():
                 "packaged LW module-DATA asset is corrupt: sha256 "
                 f"{digest} != pinned {RRTMG_LW_STATICS_SHA256}")
         out = {}
-        with np.load(io.BytesIO(payload)) as npz:
+        with npfiles.load(io.BytesIO(payload)) as npz:
             expected = [key for key, _shape, _dtype in _LW_STATIC_SPECS]
             if list(npz.files) != expected:
                 raise RuntimeError(
@@ -1682,8 +1683,9 @@ class RRTMGLegacyRadiation:
         self.trace_gas_overrides = (None if trace_gas_overrides is None else
             validate_trace_gas_overrides(trace_gas_overrides, supported=supported,
                                          consumer="selected legacy RRTMG spectra"))
-        lat = np.asarray(self._host(latitude_deg), np.float32)
-        lon = np.asarray(self._host(longitude_deg), np.float32)
+        from gpuwm.ingest import host_arrays
+
+        lat, lon = (host_arrays.contiguous(self._host(value), np.float32) for value in (latitude_deg, longitude_deg))
         if lat.shape != lon.shape:
             raise ValueError("radiation latitude/longitude shapes must match")
         self.latitude_deg = np.ascontiguousarray(lat)
@@ -2085,14 +2087,23 @@ class RRTMGLegacyRadiation:
         base = int(_lw.LW_BATCH_COLUMN_CHUNK)
         if base >= ncol:
             return None
-        return legacy_wide_chunk_width(
-            ncol=ncol, nz=nz, p_top=p_top, ncol_day=nday, base=base,
-            free_bytes=_sw.sw_batch_free_device_bytes(cp),
-            factors=self.WIDE_CHUNK_FACTORS,
-            margin_bytes=self.WIDE_CHUNK_MARGIN_BYTES,
+        pricing = dict(
             lw_coefficients=self._C, longwave=self.longwave,
             shortwave=self.shortwave, o3input=self.o3input,
             aer_opt=self.aer_opt)
+        free = _sw.sw_batch_free_device_bytes(cp)
+        from gpuwm.core.resident_admission import current_shared_card
+        together = current_shared_card()
+        if together is not None and free is not None:
+            # Ensemble members on one card: the room free now is the room the
+            # other members were priced for.  A call widens into its own share.
+            free = min(free, together.optional_bytes + legacy_radiation_vram_bytes(
+                ncol=ncol, nz=nz, p_top=p_top, column_chunk=base,
+                ncol_day=nday, **pricing))
+        return legacy_wide_chunk_width(
+            ncol=ncol, nz=nz, p_top=p_top, ncol_day=nday, base=base,
+            free_bytes=free, factors=self.WIDE_CHUNK_FACTORS,
+            margin_bytes=self.WIDE_CHUNK_MARGIN_BYTES, **pricing)
 
     def _mcica_generator(self, gpu_entry):
         """Device McICA twin, resolved through the module attribute at

@@ -249,3 +249,33 @@ def test_the_compiled_wrf_phy_prep_oracle_runs_the_fused_path(monkeypatch):
     monkeypatch.setattr(physics, "_prepare_atmosphere_fused", spy)
     oracle.prep_port_outputs(fixture)
     assert taken and all(taken), taken
+
+
+@pytest.mark.gpu
+@requires_device
+@pytest.mark.parametrize("base3d", [False, True])
+def test_moist_preparation_in_column_order(monkeypatch, base3d):
+    """The stock moist state uses the same ufunc words, even at odd widths."""
+    from gpuwm.core import regional_speed
+    from gpuwm.core.state import DomainState
+
+    source = _state(13, 9, 11, seed=209, base3d=base3d,
+                    species=("qv", "qc", "qr", "qi", "qs", "qg", "qh"))
+    state = object.__new__(DomainState)
+    vars(state).update(vars(source))
+    state.use_theta_m = 1
+    state.scratch = source.scratch
+    monkeypatch.setattr(physics, "WRF_EXACT", False)
+    monkeypatch.setattr(regional_speed, "phy_prep_reuse_enabled", lambda: False)
+    expected = physics._prepare_atmosphere_fused(state)
+    totals = state._scratch["physics_qtot"].copy()
+    state._scratch.clear()
+    monkeypatch.setattr(regional_speed, "phy_prep_reuse_enabled", lambda: True)
+    for _ in range(2):
+        result = physics._prepare_atmosphere_fused(state)
+        assert "physics_prep_layer" not in state._scratch
+        assert result.keys() == expected.keys()
+        for name, value in expected.items():
+            cp.testing.assert_array_equal(result[name].view(cp.uint32), value.view(cp.uint32))
+        cp.testing.assert_array_equal(
+            state._scratch["physics_qtot"].view(cp.uint32), totals.view(cp.uint32))

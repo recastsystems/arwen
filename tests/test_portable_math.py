@@ -211,25 +211,13 @@ def test_operands_keep_numpy_shapes_and_precision():
     assert out[0] == 0.0
 
 
-def test_fallback_is_math_element_by_element_and_says_so_once(
-        monkeypatch, capsys):
+def test_a_missing_library_stops_the_run_and_is_named(monkeypatch):
     monkeypatch.setattr(pm, "_resolved", True)
     monkeypatch.setattr(pm, "_library", None)
     monkeypatch.setattr(pm, "_absent_reason", "no library in this test")
-    monkeypatch.setattr(pm, "_warned", False)
-    assert pm.implementation() == pm.FALLBACK_IMPLEMENTATION
-    values = np.array([-1.0, 0.0, 0.5, 700.0, 710.0])
-    assert pm.exp(values).tolist() == [
-        math.exp(-1.0), 1.0, math.exp(0.5), math.exp(700.0), math.inf]
-    logs = pm.log(np.array([-1.0, 0.0, 2.0]))
-    assert math.isnan(logs[0]) and logs[1] == -math.inf
-    assert logs[2] == math.log(2.0)
-    assert pm.power(np.array([0.0, -8.0, 4.0]), -1.0).tolist() == [
-        math.inf, -0.125, 0.25]
-    assert pm.power(np.float32(2.0), np.float32(0.5)).dtype == np.float32
-    error = capsys.readouterr().err
-    assert error.count("[portable-math] WORKAROUND") == 1
-    assert "no library in this test" in error
+    for call in (pm.implementation, lambda: pm.exp(1.0), lambda: pm.power(2.0, np.arange(3.0))):
+        with pytest.raises(RuntimeError, match="no library in this test.*tools/grib1_bridge"):
+            call()
 
 
 def test_an_explicit_bridge_that_is_missing_fails_loudly(

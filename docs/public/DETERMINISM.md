@@ -97,7 +97,7 @@ what section 1 says it means.
 | CUDA toolkit / NVRTC used to compile kernels | Kernels are compiled at runtime; a different NVRTC is a different compiled image |
 | CuPy version, and `CUPY_ACCELERATORS` | Owns the reduction and scan implementations ArWen calls (below) |
 | NumPy version | Owns host reductions and ufunc code generation |
-| netCDF4 / HDF5 versions | Own `wrfout` byte serialization and layout |
+| netCDF4 / HDF5 versions | Own `wrfout` byte serialization and layout. The project's own Rust library (`netcdf_writer`, in `gpuwm-native`) writes these files and stands in this row by its SHA-256; netCDF4 counts only where `GPUWM_WRFOUT_WRITER=python` names the old writer |
 | ArWen version and git commit | The code and the packaged kernels |
 | Configuration file bytes | `gpuwm run` records this as `config_digest` |
 | Every input artifact's bytes | Section 5 |
@@ -105,7 +105,7 @@ what section 1 says it means.
 | Output and diagnostic mode, history cadence, checkpoint cadence | These change what is computed and when it is observed |
 
 ArWen does not pin these for you. The distribution declares dependency
-*lower bounds* (`numpy>=2.0`, `netCDF4>=1.6`, `cupy-cuda12x>=13.0`), not
+*lower bounds* (`numpy>=2.0`, `cupy-cuda12x>=14.0`), not
 exact versions, and ships no lockfile. If you intend to use the dual-run
 screen, pin the stack yourself — an exact-version environment file, a
 container image, or both — and record what you pinned beside the result.
@@ -205,9 +205,9 @@ radiation/PBL/cumulus tendency arrays, scheduler counters, many surface
 driver fields, and most scratch state. Whole-file equality proves
 equality of what was serialized.
 
-Whole-file SHA-256 also binds the netCDF/HDF5 serialization build, not
-only the science. Across different netCDF4/HDF5 versions it can report a
-mismatch on layout alone. Within one pinned build — which the pin set
+Whole-file SHA-256 also binds the NetCDF writer build, not only the
+science. Across different builds of it, or against the old netCDF4 writer
+asked for by name, it can report a mismatch on layout alone. Within one pinned build — which the pin set
 already requires — that strictness is a feature.
 
 **Compare field inventories before you compare hashes.** Two files whose

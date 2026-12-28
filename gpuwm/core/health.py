@@ -328,6 +328,9 @@ class FieldRule:
     # every floor, and finiteness and ceilings always cover the whole field.
     allow_lower_rim: bool = False
     rim_width: int = 0
+    # Child cells (i, j) the nest has moved since its last step: the cells
+    # that step left on the rim now lie this far inside (carried_rim).
+    rim_shift: tuple[int, int] | None = None
 
     @property
     def status_bit(self) -> int:
@@ -412,6 +415,38 @@ class HealthCheckError(FloatingPointError):
             f"full-state health gate failed{phase}: "
             f"{report.first_bad_field}{location}: {report.reason}; "
             f"classes={report.failing_classes}")
+
+
+def name_first_bad_cell(failure: Exception, validators: Mapping[int, Any]) -> Exception:
+    """The error a stopped run ends with: ``failure``, with the field and the cell of the state's first bad value.
+
+    The step gate reads the state in one device word, which names no cell. A scheme that refuses its input (a ``ValueError``)
+    says nothing of the state either; on a broken state it becomes the state's own :class:`HealthCheckError`, which the recovery
+    from an unstable step answers. One the ledger has typed already (a ``DeferredHealthError``) keeps its own words. On a sound
+    state ``failure`` is returned as it is, and so it is for a domain split over several hosts, which is not scanned here.
+    """
+    from gpuwm.core.health_ledger import DeferredHealthError
+
+    if isinstance(failure, HealthCheckError) or not isinstance(
+            failure, (StepStabilityError, DeferredHealthError, ValueError)):
+        return failure
+    for grid_id, validator in validators.items():
+        if getattr(validator, "across_hosts", False):
+            # THE BREAKAGE THIS PREVENTS: a failure can be one host's alone, and this scan is an exchange every host takes part in:
+            # the host that failed would wait up to an hour (GPUWM_MULTIHOST_TIMEOUT) before it said why it stopped.
+            continue
+        try:
+            report = validator.validate(phase=f"step.d{grid_id:02d}")
+        except Exception:  # noqa: BLE001 - the run already failed: a scan that cannot run must not replace its reason
+            continue
+        if report.ok:
+            continue
+        if isinstance(failure, ValueError) and not isinstance(failure, DeferredHealthError):
+            return HealthCheckError(report)
+        failure.args = (f"{failure}. The first bad value where the run stopped is d{grid_id:02d} "
+                        f"{report.first_bad_field}{report.first_bad_index}: {report.reason}", *failure.args[1:])
+        return failure
+    return failure
 
 
 _FINITE = FieldRule("generic")
@@ -972,10 +1007,52 @@ def _bad_mask(values: np.ndarray, rule: FieldRule) -> np.ndarray:
             low[..., -width:, :] = False
             low[..., :, :width] = False
             low[..., :, -width:] = False
+            if rule.rim_shift is not None:
+                _clear_carried_rim(low, width, *rule.rim_shift)
         bad |= low
     if rule.upper is not None:
         bad |= values > rule.upper
     return bad
+
+
+def _clear_carried_rim(low, width: int, di: int, dj: int) -> None:
+    """Clear ``low`` where the rim of the nest's last step lies after a move by (di, dj)."""
+    ny, nx = low.shape[-2:]
+    rows = slice(max(0, -dj), max(0, min(ny, ny - dj)))
+    cols = slice(max(0, -di), max(0, min(nx, nx - di)))
+    for j in {*range(width), *range(ny - width, ny)}:
+        if 0 <= j - dj < ny:
+            low[..., j - dj, cols] = False
+    for i in {*range(width), *range(nx - width, nx)}:
+        if 0 <= i - di < nx:
+            low[..., rows, i - di] = False
+
+
+def carried_rim(node) -> tuple[int, int] | None:
+    """How far ``node`` has moved since its last step, ``None`` once it has stepped.
+
+    WRF's spec_bdy_final leaves the rounding of the edge tables on the
+    outermost cells, below zero where the parent has no rain or cloud
+    (share/module_bc.F:2158-2209).  A move carries those cells inward as they
+    are: shift_domain_em marks only the cells from beyond the old edge for
+    interpolation (dyn_em/shift_domain_em.F:66-74, share/interp_fcn.F:251),
+    and the nest's next microphysics call sets them to zero
+    (phys/module_mp_thompson.F:1844-1947).  Until that step they are the same
+    rim cells, at another index, and no other cell gets their allowance.
+    """
+    mark = getattr(node, "_carried_rim", None)
+    if mark is None or mark[2] != node.clock.ticks:
+        return None
+    return mark[:2] if any(mark[:2]) else None
+
+
+def _with_carried_rim(fields, shift):
+    """The descriptors with the rim rule on the cells that earned it."""
+    if shift is None:
+        return fields
+    return tuple(dataclasses.replace(
+        field, rule=dataclasses.replace(field.rule, rim_shift=shift))
+        if field.rule.allow_lower_rim else field for field in fields)
 
 
 def _reason(value: float, rule: FieldRule, *, shape=(), flat=0) -> str:
@@ -1143,9 +1220,11 @@ def validate_fields_cpu(fields: Mapping[str, Any] | Sequence[HealthField],
         return _validate_fields_numpy(fields, phase=phase)
     descriptors = (tuple(field_from_array(name, value) for name, value in fields.items())
                    if isinstance(fields, Mapping) else tuple(fields))
-    if (not getattr(entry, "supports_rim", False)
-            and any(_rim_geometry(field)[2] for field in descriptors)):
-        # An older ABI cannot represent the allowance. The NumPy path
+    if (any(field.rule.rim_shift is not None for field in descriptors)
+            or (not getattr(entry, "supports_rim", False)
+                and any(_rim_geometry(field)[2] for field in descriptors))):
+        # An older ABI cannot represent the allowance, and none can
+        # represent a rim that has moved. The NumPy path
         # retains the floor and applies the same known domain geometry.
         return _validate_fields_numpy(descriptors, phase=phase)
     native, indices, keepalive, fallback = [], [], [], []
@@ -1223,7 +1302,7 @@ def validate_store_fields(state: Any, carriers: Mapping[str, Any],
                           phase: str | None = None,
                           extra_tables: Mapping[str, Any] | None = None,
                           p_top: Any = _LID_FROM_STATE,
-                          prepare_fields=None,
+                          prepare_fields=None, rim_shift=None,
                           ) -> tuple[ValidationReport, dict[str, Any]]:
     """THE FULL-STATE GATE, over a streamed domain's pinned HOST store.
 
@@ -1264,6 +1343,7 @@ def validate_store_fields(state: Any, carriers: Mapping[str, Any],
     descriptors, coverage = _store_health_descriptors(
         state, carriers, store, domain_shape=domain_shape,
         auxiliaries=auxiliaries, extra_tables=extra_tables, p_top=p_top)
+    descriptors = _with_carried_rim(descriptors, rim_shift)
     if prepare_fields is not None:
         prepare_fields(descriptors)
     started = time.perf_counter()
@@ -1384,6 +1464,9 @@ def _cuda_pointer(value: Any, name: str) -> int:
 class StateHealthValidator:
     """Reusable one-launch CUDA validator for one prepared DomainState."""
 
+    #: How far the rim of the last step has moved; a nest's gate asks its node.
+    rim_shift = staticmethod(lambda: None)
+
     def __init__(self, state: Any, *, extra_tables: Mapping[str, Any] | None = None,
                  field_provider=None):
         self.state = state
@@ -1425,6 +1508,7 @@ class StateHealthValidator:
         collected = (collect_state_fields(
             self.state, backend="gpu", extra_tables=self.extra_tables)
             if self._field_provider is None else self._field_provider())
+        collected = _with_carried_rim(collected, self.rim_shift())
         fields: list[HealthField] = []
         excluded: list[HealthField] = []
         storage_flags: list[int] = []
@@ -1467,7 +1551,7 @@ class StateHealthValidator:
             rule = field.rule
             rims[index] = _rim_geometry(field)
             flags[index] |= storage_flags[index]
-            if rule.lower is not None:
+            if rule.lower is not None and rule.rim_shift is None:
                 flags[index] |= _LOWER
                 bounds[index, 0] = np.float32(rule.lower)
             if rule.upper is not None:
@@ -1529,6 +1613,15 @@ class StateHealthValidator:
             np.uint64(self._chunk)))
         words = cp.asnumpy(self._result).view(np.uint64)
         status, packed = (int(words[0]), int(words[1]))
+        # The kernel's rim is the current one. A field whose rim has moved
+        # has its floor checked here, once per move, on the card.
+        for number, field in enumerate(self.fields):
+            if field.rule.rim_shift is None:
+                continue
+            bad = _bad_mask(field.values, field.rule).reshape(-1)
+            if bool(bad.any()):
+                status |= field.rule.status_bit
+                packed = min(packed, number << 48 | int(bad.argmax()))
         if packed == (1 << 64) - 1:
             return ValidationReport(True, status, phase=phase)
         field_number = packed >> 48
@@ -1606,7 +1699,7 @@ __all__ = [
     "MAX_HEALTH_FIELDS", "STATUS_BITS", "StateHealthValidator",
     "THETA_CEILING_AT_REFERENCE_LID_K", "THETA_CEILING_REFERENCE_LID_PA",
     "ValidationReport",
-    "benchmark_validator", "collect_state_fields", "cuda_source",
+    "benchmark_validator", "carried_rim", "collect_state_fields", "cuda_source",
     "field_from_array", "gpu_integer_policy", "health_field_ceiling",
     "health_field_ceiling_for_config", "rule_for_field",
     "theta_ceiling_for_lid",
@@ -1655,6 +1748,8 @@ def prepared_store_health_auxiliaries(bundle, cfg) -> dict[str, object]:
 class StoreHealthValidator:
     """Existing whole-domain rules over a canonical host or device store."""
 
+    rim_shift = staticmethod(lambda: None)
+
     def __init__(self, bundle, cfg):
         from gpuwm.core.streaming import streamed_store_inventory
 
@@ -1670,6 +1765,11 @@ class StoreHealthValidator:
             bundle.template, field_provider=self._device_fields)
             if self.device else None)
         self._slabs = None
+
+    @property
+    def across_hosts(self) -> bool:
+        """Whether the domain is split over several hosts, so that a scan needs every one of them."""
+        return bool(getattr(getattr(self.bundle, "_ranked", None), "hosts", None))
 
     @property
     def host_scan_bytes(self) -> int:
@@ -1715,6 +1815,7 @@ class StoreHealthValidator:
 
     def validate(self, *, phase=None):
         if self._device_validator is not None:
+            self._device_validator.rim_shift = self.rim_shift
             started = time.perf_counter()
             report = self._device_validator.validate(phase=phase)
             self.coverage['seconds'] = time.perf_counter() - started
@@ -1726,7 +1827,8 @@ class StoreHealthValidator:
             self.bundle.template, self.carriers, self.bundle.store,
             domain_shape=self.domain_shape, auxiliaries=self.auxiliaries,
             p_top=getattr(self.bundle.base, "p_top", None), phase=phase,
-            prepare_fields=getattr(self.bundle, "prepare_fields", None))
+            prepare_fields=getattr(self.bundle, "prepare_fields", None),
+            rim_shift=self.rim_shift())
         return report
 
     def require_healthy(self, *, phase=None):
@@ -1767,6 +1869,14 @@ class _AttachedStoreBundle:
 
 def health_validator_for_domain(model, node):
     """Validate the domain's canonical state after any initialization route."""
+    from functools import partial
+
+    validator = _canonical_validator(model, node)
+    validator.rim_shift = partial(carried_rim, node)
+    return validator
+
+
+def _canonical_validator(model, node):
     from types import SimpleNamespace
 
     attached = getattr(node.state, '_streamed_domain', None)

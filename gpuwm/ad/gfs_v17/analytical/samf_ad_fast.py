@@ -27,6 +27,7 @@ import tempfile
 import numpy as np
 
 from gpuwm.ad import samf_twin as ST
+from gpuwm.ad.samf_nvcc import require_samf_nvcc
 
 _MOD_CHAIN: dict = {}
 _MOD_CNVC: dict = {}
@@ -50,7 +51,7 @@ def check_f32_pins() -> dict:
 
 def _compile_nvcc_cubin_path(src_path: str, defs: tuple, extra_opts: tuple = ()) -> str:
     """Compile with nvcc directly to cubin (fast, full -O3, cached in CUPY_CACHE_DIR) and return path."""
-    import shutil
+    nvcc = require_samf_nvcc()
     import subprocess
     import cupy as cp
 
@@ -74,7 +75,6 @@ def _compile_nvcc_cubin_path(src_path: str, defs: tuple, extra_opts: tuple = ())
     if os.path.exists(cubin_path):
         return cubin_path
 
-    nvcc = shutil.which("nvcc") or "/usr/local/cuda/bin/nvcc"
     tmp_out = cubin_path + f".tmp.{os.getpid()}"
     cmd = [
         nvcc, "-x", "cu", "--cubin", f"-arch={arch}", "-std=c++17", opt_lvl,
@@ -92,17 +92,45 @@ def _compile_nvcc_cubin_path(src_path: str, defs: tuple, extra_opts: tuple = ())
     return cubin_path
 
 
-def _chain_module(mode: str, held_massflux: bool = False, fmad: bool = True):
+#: Contraction each twin's kernels are built with unless its constructor is told otherwise; build_cubins reads the same.
+CHAIN_FMAD, CNVC90_FMAD = False, True
+
+
+def _chain_cubin(mode: str, held_massflux: bool, fmad: bool) -> str:
+    defs = ("-DSAMF_F32_TL",) if mode == "tl" else ()
+    if held_massflux:
+        defs += ("-DSAMF_TWIN_HELD_MF",)
+    return _compile_nvcc_cubin_path(os.path.join(ST.TWIN_DIR, "samf_chain_f32_rev.cuh"), defs,
+                                    ("--fmad=true",) if fmad else ("--fmad=false",))
+
+
+def _cnvc90_cubin(mode: str, fmad: bool) -> str:
+    return _compile_nvcc_cubin_path(os.path.join(ST.TWIN_DIR, "samf_cnvc90_f32_rev.cuh"),
+                                    ("-DSAMF_F32_TL",) if mode == "tl" else (),
+                                    ("--fmad=true",) if fmad else ("--fmad=false",))
+
+
+def build_cubins(modes, *, held_massflux: bool | None = None) -> list[str]:
+    """Compile what the SAMF and cnvc90 twins of these modes ("tl", "ad") load, one after another, and return the
+    paths; a cubin already in the cache costs nothing.  held_massflux None: the stabilisation the environment names.
+    THE BREAKAGE THIS PREVENTS: the first reverse step started nvcc, whose ptxas held 14.4 GB, beside the window's
+    recorded tape in host memory: a 32 GB machine was left 1.9 GB at 240 km and one step."""
+    if held_massflux is None:
+        from gpuwm.ad.gfs_v17.stabilize import AdStabilizationPolicy
+        held_massflux = bool(getattr(AdStabilizationPolicy.from_env(), "samf_held_massflux", False))
+    out = []
+    for mode in modes:
+        if mode not in ("tl", "ad"):
+            raise ValueError(f"mode {mode!r}: tl or ad")
+        out += [_cnvc90_cubin(mode, CNVC90_FMAD), _chain_cubin(mode, held_massflux, CHAIN_FMAD)]
+    return out
+
+
+def _chain_module(mode: str, held_massflux: bool = False, fmad: bool = CHAIN_FMAD):
     import cupy as cp
     key = (mode, bool(held_massflux), bool(fmad))
     if key not in _MOD_CHAIN:
-        src_path = os.path.join(ST.TWIN_DIR, "samf_chain_f32_rev.cuh")
-        defs = ("-DSAMF_F32_TL",) if mode == "tl" else ()
-        if held_massflux:
-            defs += ("-DSAMF_TWIN_HELD_MF",)
-        extra = ("--fmad=true",) if fmad else ("--fmad=false",)
-        cubin_path = _compile_nvcc_cubin_path(src_path, defs, extra)
-        mod = cp.RawModule(path=cubin_path)
+        mod = cp.RawModule(path=_chain_cubin(mode, bool(held_massflux), bool(fmad)))
         if mode == "tl":
             _MOD_CHAIN[key] = (mod.get_function("samf_chain_f32_tl"), None)
         else:
@@ -113,15 +141,11 @@ def _chain_module(mode: str, held_massflux: bool = False, fmad: bool = True):
     return _MOD_CHAIN[key]
 
 
-def _cnvc90_module(mode: str, fmad: bool = True):
+def _cnvc90_module(mode: str, fmad: bool = CNVC90_FMAD):
     import cupy as cp
     key = (mode, bool(fmad))
     if key not in _MOD_CNVC:
-        src_path = os.path.join(ST.TWIN_DIR, "samf_cnvc90_f32_rev.cuh")
-        defs = ("-DSAMF_F32_TL",) if mode == "tl" else ()
-        extra = ("--fmad=true",) if fmad else ("--fmad=false",)
-        cubin_path = _compile_nvcc_cubin_path(src_path, defs, extra)
-        mod = cp.RawModule(path=cubin_path)
+        mod = cp.RawModule(path=_cnvc90_cubin(mode, bool(fmad)))
         fn_name = "samf_cnvc90_f32_tl" if mode == "tl" else "samf_cnvc90_f32_rev"
         _MOD_CNVC[key] = mod.get_function(fn_name)
     return _MOD_CNVC[key]
@@ -134,7 +158,7 @@ class SamfAnalyticalF32Twin:
     """
 
     def __init__(self, km: int, ncol: int, *, mode: str = "ad", numerics=None, settings=None,
-                 tracers=None, tile: int = 16384, held_massflux: bool = False, fmad: bool = False,
+                 tracers=None, tile: int = 16384, held_massflux: bool = False, fmad: bool = CHAIN_FMAD,
                  vcap: int = 16384, icap: int = 1024, bcap: int = 512):
         import cupy as cp
         from gpuwm.core import samf_ccpp as S
@@ -150,8 +174,8 @@ class SamfAnalyticalF32Twin:
             raise NotImplementedError("progomega is not in the forward port; GFS v17 runs it off")
         self.tr = tracers or S.GFSV17_TEMPO
         self.nt = min(self.ncol, int(tile))
-        self.fwd = S.SamfGfsV17(self.km, 1, numerics="fast", settings=self.s, tracers=self.tr)
         self.kern_a, self.kern_b = _chain_module(mode, held_massflux=self.held_massflux, fmad=fmad)
+        self.fwd = S.SamfGfsV17(self.km, 1, numerics="fast", settings=self.s, tracers=self.tr)
         self.env = dict(km=self.km, nn=self.tr.nn, ntrac=self.tr.ntrac, im=1,
                         ntr=len(self.tr.transported), ntc=0)
         self.active = [a["name"] for a in self.man["active"]]
@@ -350,7 +374,7 @@ class Cnvc90AnalyticalF32Twin:
     INPUTS = ST.Cnvc90Twin.INPUTS
     OUTPUTS = ST.Cnvc90Twin.OUTPUTS
 
-    def __init__(self, km: int, ncol: int, *, mode: str = "ad", numerics=None, fmad: bool = True):
+    def __init__(self, km: int, ncol: int, *, mode: str = "ad", numerics=None, fmad: bool = CNVC90_FMAD):
         if mode not in ("primal", "tl", "ad"):
             raise ValueError(f"mode {mode!r}: primal, tl, or ad")
         self.man = check_f32_pins()

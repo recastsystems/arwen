@@ -156,7 +156,7 @@ def simulate(source, *, site, outdir, scan_strategy="vcp212", formats=("level2",
              fields=None, cfg=None, grid=None, valid_time=None, timing="history",
              elevations_deg=None, range_km=230.0, gate_spacing_m=250.0,
              azimuth_step_deg=1.0, volume_duration_s=300.0,
-             color_tables="standard", band=None, wavelength_mm=None) -> RadarResult:
+             color_tables="standard", band=None, wavelength_mm=None, receiver="ideal") -> RadarResult:
     """Simulate radar through the same native engine as ``gpuwm simulated-radar``.
 
     ``source`` is a history path, a sequence of history paths, a DomainState
@@ -182,7 +182,7 @@ def simulate(source, *, site, outdir, scan_strategy="vcp212", formats=("level2",
                  fields="auto" if fields is None else fields, timing=timing,
                  range_km=range_km, gate_spacing_m=gate_spacing_m,
                  azimuth_step_deg=azimuth_step_deg, volume_duration_s=volume_duration_s,
-                 color_tables=color_tables, band=band, wavelength_mm=wavelength_mm)
+                 color_tables=color_tables, band=band, wavelength_mm=wavelength_mm, receiver=receiver)
     if elevations_deg is not None:
         table["elevations_deg"] = elevations_deg
     options = SimulatedRadarOptions.from_mapping(table, source="simulate()")
@@ -269,23 +269,14 @@ def history_missing_columns(path) -> tuple[str, ...] | None:
     read here (not a NetCDF file, a native-columns transport): the native
     admission decides, as before.
 
-    Only the header is read, through the reader the history writer itself
-    validates every frame with (:func:`gpuwm.io.wrfout._validation_reader`).
+    Only the header is read.
     """
-    import contextlib
-
-    from gpuwm.io.netcdf_serialization import netcdf4_session
-    from gpuwm.io.wrfout import _validation_reader
+    from gpuwm.io.ncdata import Dataset
     from gpuwm.simulated_radar_capabilities import input_contracts
 
     contract = input_contracts()["wrf"]
     try:
-        reader, native = _validation_reader(path)
-        # THE BREAKAGE THIS PREVENTS (2.9.10 pass 4 R7b route B, test_live_radar_scans_full_frames_and_skips_quick_look_frames):
-        # this header read runs on a domain's writer thread while another thread holds a netCDF4 session (another domain's
-        # frame write, a column-store read), and netCDF-C is not thread-safe: "NetCDF: Not a valid ID". Every netCDF4 session
-        # in the process is opened under the process-wide lock (gpuwm.io.netcdf_serialization); the native reader needs none.
-        with (contextlib.nullcontext() if native else netcdf4_session()), reader(str(path)) as dataset:
+        with Dataset(path) as dataset:
             if getattr(dataset, "schema", None) == input_contracts()["native_columns"]["schema"]:
                 return None
             names = set(dataset.variables)
@@ -417,9 +408,13 @@ class LiveSimulatedRadar:
         # goes on, as in-loop radar always did. THE BREAKAGE THIS PREVENTS: with history-timed radar (no in-loop
         # snapshots) one radar refusal stopped a 6 h forecast, twice, and no map was written, while the same
         # refusal with in-loop radar kept its forecast.
-        self._isolate_failures = ((inloop_enabled() or os.environ.get("GPUWM_RADAR_ISOLATE") == "1")
+        # The wsr88d receiver shares the forecast's card, so what stops it (no free card memory) is no fault of the run.
+        self._isolate_failures = ((inloop_enabled() or os.environ.get("GPUWM_RADAR_ISOLATE") == "1"
+                                   or getattr(options, "receiver", "ideal") != "ideal")
                                   if isolate_failures is None else bool(isolate_failures))
         self._isolated = None
+        # An earlier run's reason in the same folder is not this run's.
+        (self.outdir / "radar-failure.json").unlink(missing_ok=True)
         self._active = False
         self._last_volume_progress = time.monotonic()
         self._completed_frames = 0
@@ -442,6 +437,8 @@ class LiveSimulatedRadar:
         from gpuwm.io.history_selection import HISTORY_VOCABULARY, HistorySelection
         import tempfile
 
+        # Named by the second it falls in, as the history frame is.
+        valid_time = valid_time.replace(microsecond=0)
         if not self.check():
             return
         with self._radar_wait() as pulse:
@@ -958,16 +955,95 @@ def register_cli(subparsers):
     parser.add_argument("--formats", help="comma-separated output formats")
     parser.add_argument("--band", choices=("S", "C", "X"), help="override the site band")
     parser.add_argument("--wavelength-mm", type=float, help="select legacy S at 107.068735 mm or a 53.5/33.3 mm C/X table")
+    parser.add_argument("--receiver", choices=("ideal", "wsr88d"),
+                        help="ideal samples the model with the beam; wsr88d adds that radar's noise, "
+                             "attenuation and range and velocity folding, on the card (default ideal)")
     parser.add_argument("--timing", choices=("history", "scan"),
                         help="history scans each saved snapshot; scan lets rays use neighboring "
                              "history times (overrides the --config table; default history)")
     parser.add_argument("--input-kind", choices=("wrf", "native-columns"), default="wrf",
                         help="full WRF histories or native-atmosphere.columns/v1 transports")
+    parser.add_argument("--serve", metavar="[HOST:]PORT",
+                        help="serve the Level II volumes in --outdir as a GR2Analyst polling address and scan each new "
+                             "history of the given run directories until Ctrl-C; this computer only unless HOST is named "
+                             "(0.0.0.0:PORT opens it to the network)")
+    parser.add_argument("--follow", action="store_true",
+                        help="scan each new history of the given run directories until Ctrl-C")
     parser.add_argument("--describe", action="store_true", help="inspect installed native capabilities, accepted inputs and routes as JSON")
     parser.add_argument("--list-sites", action="store_true", help="show simulation sites and world reference rows with band metadata")
     parser.add_argument("--estimate", action="store_true",
                         help="report native scan dimensions and memory admission without generating radar")
     parser.set_defaults(func=main)
+
+
+def _histories(sources, input_kind):
+    """``(paths, skipped)``: the histories to scan, and the frames without a vertical atmosphere."""
+    paths = []
+    skipped = []
+    for path in sources:
+        if path.is_dir():
+            if input_kind == "native-columns":
+                paths.extend(sorted(path.glob("*.nc")))
+            else:
+                from gpuwm.io.wrfout import iter_wrfout_files
+                # A run directory holds 2D display frames too (quicklook/):
+                # only histories with the vertical atmosphere are scanned.
+                for frame in iter_wrfout_files(path, include_temporaries=False):
+                    missing = history_missing_columns(frame)
+                    if missing:
+                        skipped.append((frame, missing))
+                    else:
+                        paths.append(frame)
+        elif path.is_file():
+            paths.append(path)
+        else:
+            raise ValueError(f"history input does not exist: {path}")
+    return list(dict.fromkeys(p.resolve() for p in paths)), skipped
+
+
+def listen_address(text):
+    """``(host, port)`` of ``--serve``; the host is this computer's loopback unless one is named."""
+    host, _, port = str(text).rpartition(":")
+    host = host.strip("[]") or "127.0.0.1"
+    if not port.isdigit() or not 0 <= int(port) <= 65535:
+        raise ValueError(f"--serve takes PORT or HOST:PORT, for example 8080 or 0.0.0.0:8080; got {text!r}")
+    return host, int(port)
+
+
+@contextlib.contextmanager
+def serving(outdir, address):
+    """The Level II volumes under ``outdir`` over HTTP while the block runs; yields the server process, or None."""
+    if address is None:
+        yield None
+        return
+    from gpuwm import rustwx
+    host, port = listen_address(address)
+    Path(outdir).mkdir(parents=True, exist_ok=True)
+    listen = f"[{host}]:{port}" if ":" in host else f"{host}:{port}"
+    # It ends when this pipe closes, so a killed command leaves no server.
+    process = subprocess.Popen([str(rustwx.require_simulated_radar_binary()), "--serve", str(outdir), "--listen", listen],
+                               stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True, env=rustwx.renderer_env())
+    try:
+        line = process.stdout.readline()
+        if not line:
+            process.wait()
+            raise ValueError(f"--serve could not listen on {listen}; its own message is above")
+        bound = json.loads(line)["address"]
+        reach = "this computer only" if host in ("127.0.0.1", "::1", "localhost") else "open to the network"
+        print(f"simulated radar: GR2Analyst polling address http://{bound}/ ({reach}); Ctrl-C ends it",
+              file=sys.stderr, flush=True)
+        yield process
+    finally:
+        process.stdin.close()
+        try:
+            process.wait(timeout=5)
+        except subprocess.TimeoutExpired:
+            process.kill()
+            process.wait()
+
+
+#: Seconds between two looks for new histories.
+FOLLOW_SECONDS = 5.0
 
 
 def main(args):
@@ -986,38 +1062,28 @@ def main(args):
             options[key] = "auto" if key == "sites" and value == "auto" else value.split(",")
     if args.timing:
         options["timing"] = args.timing
-    for key in ("band", "wavelength_mm"):
+    for key in ("band", "wavelength_mm", "receiver"):
         value = getattr(args, key, None)
         if value is not None:
             options[key] = value
     config = SimulatedRadarOptions.from_mapping(options)
-    paths = []
-    skipped = []
-    for path in args.history:
-        if path.is_dir():
-            if args.input_kind == "native-columns":
-                paths.extend(sorted(path.glob("*.nc")))
-            else:
-                from gpuwm.io.wrfout import iter_wrfout_files
-                # A run directory holds 2D display frames too (quicklook/):
-                # only histories with the vertical atmosphere are scanned.
-                for frame in iter_wrfout_files(path, include_temporaries=False):
-                    missing = history_missing_columns(frame)
-                    if missing:
-                        skipped.append((frame, missing))
-                    else:
-                        paths.append(frame)
-        elif path.is_file():
-            paths.append(path)
-        else:
-            raise ValueError(f"history input does not exist: {path}")
-    paths = list(dict.fromkeys(p.resolve() for p in paths))
+    follow = bool(getattr(args, "follow", False) or getattr(args, "serve", None))
+    if follow and args.estimate:
+        raise ValueError("--estimate reads headers and ends; run it without --serve or --follow")
+    if follow and args.input_kind == "native-columns":
+        raise ValueError("--serve and --follow read full WRF histories; convert native-columns transports without them first")
+    if getattr(args, "follow", False) and not args.history:
+        raise ValueError("--follow needs the run directory to watch")
+    if follow and args.history and config.timing == "scan":
+        raise ValueError("--timing scan needs the history after each one it scans, which --serve and --follow do not "
+                         "have yet; use timing history")
+    paths, skipped = _histories(args.history, args.input_kind)
     if skipped:
         lacks = sorted({name for _, missing in skipped for name in missing})
         print(f"simulated radar: {len(skipped)} history file(s) carry no vertical atmosphere "
               f"(no {', '.join(lacks)}; 2D display frames such as quick-look frames) and are not "
               f"scanned, e.g. {skipped[0][0].name}", file=sys.stderr)
-        if not paths:
+        if not paths and not follow:
             raise ValueError(f"simulated-radar found no history with the vertical atmosphere: "
                              f"{skipped[0][0]} lacks {', '.join(skipped[0][1])}")
     if args.estimate:
@@ -1028,6 +1094,8 @@ def main(args):
         print(json.dumps(estimate_simulated_radar(paths, outdir=args.outdir,
                                                   config=config.to_mapping()), indent=2))
         return 0
+    if follow:
+        return _follow(args, config, paths)
     if not paths:
         raise ValueError("simulated-radar needs at least one committed history file")
     if args.input_kind == "native-columns":
@@ -1040,5 +1108,32 @@ def main(args):
             hashlib.sha256(str(path).encode("utf-8")).hexdigest()[:20]) for path in paths]
     from gpuwm.rustwx import simulate_radar
     result = simulate_radar(paths, outdir=args.outdir, config=config.to_mapping())
+    from gpuwm.products_missing import drawn
+    drawn(args.outdir, radar=True)
     print(json.dumps(result, indent=2))
     return 0
+
+
+def _follow(args, config, paths):
+    """Scan the histories there are, then each new one, serving them if asked, until Ctrl-C."""
+    from gpuwm.rustwx import simulate_radar
+    done = set()
+    try:
+        with serving(args.outdir, args.serve) as server:
+            while True:
+                fresh = [path for path in paths if path not in done]
+                # One history at a time: its volumes can be polled while the next is scanned.
+                for path in fresh:
+                    events = []
+                    simulate_radar([path], outdir=args.outdir, config=config.to_mapping(), events=events)
+                    done.add(path)
+                    sites = [event["site"] for event in events if event.get("event") == "volume_committed"]
+                    if sites:
+                        print(f"simulated radar: {path.name}: {', '.join(sites)}", file=sys.stderr, flush=True)
+                if server is not None and server.poll() is not None:
+                    raise ValueError(f"the radar file server ended with status {server.returncode}; its own message is above")
+                time.sleep(FOLLOW_SECONDS)
+                paths, _ = _histories(args.history, args.input_kind)
+    except KeyboardInterrupt:
+        print("simulated radar: stopped", file=sys.stderr, flush=True)
+        return 0

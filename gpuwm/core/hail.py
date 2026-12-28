@@ -234,22 +234,50 @@ def update(state, cfg):
     z=state.scratch(shape,"hail_height")
     rho=state.scratch(shape,"hail_density")
     mask=state.scratch(plane,"hail_new_mask")
-    _kernel("hail_prepare")(grid,block,
-        (state.total_theta(),state.p,state.alt,species("qv"),
-         state.phb,state.php,state.w,t,z,rho,mask,
-         i32(nx),i32(ny),i32(nz),i32(state.phb.ndim==1)))
-    dur=state.scratch(plane,"hail_new_duration")
-    _kernel("hail_duration")(grid,block,
-        (mask,state.scratch(plane,"hailcast_wup_mask"),state.scratch(plane,"hailcast_wdur"),dur,
-         i32(nx),i32(ny),f32(cfg.dt),i32(not (cfg.open_x or cfg.specified or cfg.nested)),i32(not (cfg.open_y or cfg.specified or cfg.nested))))
-    state.scratch(plane,"hailcast_wup_mask")[...] = mask
-    state.scratch(plane,"hailcast_wdur")[...] = dur
+    # WRF haildt is seconds. Cadence uses the clock, no GPU-host scalar copy.
+    interval=cfg.haildt
+    from gpuwm.core.domain_step import domain_elapsed
+    start=domain_elapsed(state);end=start+cfg.dt # WRF's curr_secs2
+    due = integrates(cfg) and (interval<=0 or start==0 or int(end/interval)>int(start/interval))
+    from gpuwm import fp32
+    from gpuwm.core import arwen_plus, regional_speed
     row=psd_parameters(cfg)
-    if row is not None and not gsd_owns_psd(cfg) and not _native_owns_psd(state, cfg):
+    psd = row is not None and not gsd_owns_psd(cfg) and not _native_owns_psd(state, cfg)
+    # The integrated stone model alone needs temperature and height.
+    # Between integrations the PSD walk can form density in registers
+    # and retain the full updraft test, including the top interface.
+    joined = (not due and psd and cfg.mp_physics in (8, 18)
+              and regional_speed.fast_defaults_active() and fp32.active()
+              and not arwen_plus.on("ARWEN_PLUS_RADIATION"))
+    dur=state.scratch(plane,"hail_new_duration")
+
+    def update_duration():
+        _kernel("hail_duration")(grid, block, (
+            mask, state.scratch(plane, "hailcast_wup_mask"),
+            state.scratch(plane, "hailcast_wdur"), dur, i32(nx), i32(ny), f32(cfg.dt),
+            i32(not (cfg.open_x or cfg.specified or cfg.nested)),
+            i32(not (cfg.open_y or cfg.specified or cfg.nested))))
+        state.scratch(plane, "hailcast_wup_mask")[...] = mask
+        state.scratch(plane, "hailcast_wdur")[...] = dur
+
+    if not joined:
+        _kernel("hail_prepare")(grid,block,
+            (state.total_theta(),state.p,state.alt,species("qv"),
+             state.phb,state.php,state.w,t,z,rho,mask,
+             i32(nx),i32(ny),i32(nz),i32(state.phb.ndim==1)))
+        update_duration()
+    if psd:
+        if joined:
+            from gpuwm.core.hail_fast import psd_kernel
+            launch = psd_kernel()
+            air = (state.alt, species("qv"), state.w, mask)
+        else:
+            launch = _kernel("hail_psd")
+            air = (rho,)
         ng=row.get("number_g", "ng");nh=row.get("number_h", "nh")
         vg="qvolg";vh="qvolh"
-        _kernel("hail_psd")(grid,block,
-            (rho,species("qg"),species(ng),species(vg),species("qh"),
+        launch(grid,block,
+            (*air,species("qg"),species(ng),species(vg),species("qh"),
              species(nh),species(vh),state.scratch(plane,"hail_maxk1"),state.scratch(plane,"hail_max2d"),
              state.scratch(plane,"hail_maxk1_run"),state.scratch(plane,"hail_max2d_run"),
              i32(nx),i32(ny),i32(nz),i32(getattr(state,ng,None) is not None),
@@ -258,6 +286,8 @@ def update(state, cfg):
              *(f32(row.get(key,default)) for key,default in (
                  ("density_g",500.),("density_h",900.),("alpha_g",0.),
                  ("alpha_h",0.),("intercept",0.),("intercept_h",0.)))))
+        if joined:
+            update_duration()
     row=MOMENT_ROWS.get(cfg.mp_physics)
     if row is not None and not _native_owns_psd(state, cfg):
         fields=lambda names:tuple(zero if name is None else species(name) for name in names)
@@ -267,11 +297,7 @@ def update(state, cfg):
              state.scratch(plane,"hail_maxk1"),state.scratch(plane,"hail_max2d"),
              state.scratch(plane,"hail_maxk1_run"),state.scratch(plane,"hail_max2d_run"),
              i32(nx),i32(ny),i32(nz),i32(row["moments"]),f32(row["density_g"]),f32(row["density_h"])))
-    # WRF haildt is seconds. Cadence uses the clock, no GPU-host scalar copy.
-    interval=cfg.haildt
-    from gpuwm.core.domain_step import domain_elapsed
-    start=domain_elapsed(state);end=start+cfg.dt # WRF's curr_secs2
-    if integrates(cfg) and (interval<=0 or start==0 or int(end/interval)>int(start/interval)):
+    if due:
         launch_hailcast(generation(state,cfg),
             (t,z,state.p,rho,species("qv"),species("qi"),species("qc"),
              species("qr"),species("qs"),species("qg"),state.w),state.ht,dur,

@@ -436,8 +436,15 @@ def _configuration_arguments(command, args):
 
 def _run(command: list[str], env: dict[str, str],
          cwd: Path | None = None) -> None:
-    subprocess.run(command, check=True, cwd=REPO if cwd is None else cwd,
-                   env=env)
+    returncode, error_text = _run_keeping_refusal(command, env, cwd)
+    if returncode:
+        # The child's reason goes last: `gpuwm go` shows a failed stage's
+        # last lines, and those were this process's own traceback.
+        tool = next((Path(word).name for word in command
+                     if str(word).endswith(".py")), command[0])
+        raise RuntimeError(
+            f"{tool} stopped (exit {returncode}): "
+            + (_refusal_sentence(error_text) or "it gave no reason"))
 
 
 #: How much of a child's error text is kept so its refusal can be
@@ -483,31 +490,12 @@ def _run_keeping_refusal(command: list[str], env: dict[str, str],
     return completed.returncode, recorded.tail
 
 
-#: Terminal styling, which a child emits whenever its own environment
-#: asks for colour.  It is stripped from the KEPT copy only: the
-#: pass-through keeps whatever the child wrote, and the copy this step
-#: quotes has to be plain text, because the reader of a quoted refusal
-#: is often a log file, and because the summariser matches an exception
-#: line by its first character.
-_TERMINAL_STYLING = re.compile(r"\x1b\[[0-9;]*[A-Za-z]")
-
-
 def _refusal_sentence(text: str) -> str:
     """The child's own last refusal, with styling and stack frames gone."""
 
-    from gpuwm.prep_output import failure_summary
+    from gpuwm.prep_output import tool_reason
 
-    plain = _TERMINAL_STYLING.sub("", text).strip()
-    if not plain:
-        return ""
-    sentence = failure_summary(plain).strip()
-    if not sentence:
-        # Not every child dies through a traceback the summariser can
-        # read.  The last thing it said is still what it said, and a
-        # step that quotes nothing because the shape was unfamiliar is
-        # the defect this exists to close.
-        sentence = plain.splitlines()[-1]
-    return " ".join(sentence.split())
+    return tool_reason(text)
 
 
 def _stage_environment() -> dict[str, str]:

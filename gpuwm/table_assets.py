@@ -472,12 +472,14 @@ def make_classic_tables_on_card(gaps) -> str | None:
     if numerics.peek() == "strict":
         return "a strict run reads WRF's own files"
     classic = {asset.filename for asset in CLASSIC_TABLE_ASSETS}
-    if not any(asset.filename in classic for asset in gaps):
+    root = card_thompson_table_root()
+    # An mp=8 run makes the set without the activation table: the mp=28 run after it asks for that file alone, and
+    # it goes beside the set from the package, without a download.
+    if not any(asset.filename in classic for asset in gaps) and not (root / CARD_TABLE_MARKER).is_file():
         return "no classic table is missing"
     others = [asset for asset in gaps if asset.filename not in classic]
     if any(asset not in AEROSOL_TABLE_ASSETS for asset in others):
         return "the run also needs tables the card does not make"
-    root = card_thompson_table_root()
     absent = [asset for asset in CARD_TABLE_ASSETS if not (root / asset.filename).is_file()]
     if absent:
         failure = install_from_card("wrf_461", root, absent, CARD_TABLE_ASSETS, build_in_child)

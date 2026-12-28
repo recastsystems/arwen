@@ -62,7 +62,7 @@ def collect(source: Path, official: Path, build: Path, run: Path) -> dict:
     return {"schema": "sfire-coupled-reference-receipt-v1", "source_root": str(source), "official_source_root": str(official),
             "source_manifest_sha256": source_manifest, "source_files": sources, "source_divergences": divergences,
             "archive_inputs": archive_inputs, "external_manifests": external_manifests,
-            "compiler": subprocess.run(["gfortran", "--version"], check=True, text=True, capture_output=True).stdout,
+            "compiler": subprocess.run(["gfortran", "--version"], check=True, text=True, stdout=subprocess.PIPE).stdout,
             "executables": executables, "flags": flags, "cmake_cache": file_record(build / "CMakeCache.txt"),
             "incremental_build": incremental,
             "inputs": inputs, "official_case_input_divergences": case_divergences, "markers": markers,

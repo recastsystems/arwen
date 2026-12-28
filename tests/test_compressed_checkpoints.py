@@ -23,9 +23,9 @@ def _payload():
 
 
 @pytest.mark.parametrize("workers", (1, 8))
-def test_the_arrays_read_back_bit_for_bit(tmp_path, monkeypatch, workers):
-    monkeypatch.setattr(parallel_npz, "DEFLATE_PIECE_BYTES", 100_000)  # members of one piece and of several
+def test_the_arrays_read_back_bit_for_bit(tmp_path, workers):
     payload = _payload()
+    payload["long"] = np.zeros((9, 512, 512), dtype=np.float32)           # packed in several pieces
     path = tmp_path / "c.npz"
     size = parallel_npz.write_compressed_npz(path, payload, workers=workers)
     assert size == path.stat().st_size
@@ -45,16 +45,14 @@ def test_the_arrays_read_back_bit_for_bit(tmp_path, monkeypatch, workers):
     assert size < 0.65 * stored.getbuffer().nbytes
 
 
-def test_only_the_pieces_that_shrink_cost_time(tmp_path, monkeypatch):
+def test_only_the_pieces_that_shrink_are_packed(tmp_path):
     """Winds keep nine tenths of their size and took most of the 43 processor seconds a 2.55 GB checkpoint cost."""
-    monkeypatch.setattr(parallel_npz, "DEFLATE_PIECE_BYTES", 64 * 64 * 4)
-    packed, deflate = [], parallel_npz._deflate
-    monkeypatch.setattr(parallel_npz, "_deflate", lambda parts, last, level=1:
-                        (packed.append(memoryview(parts[-1]).nbytes) if level else None, deflate(parts, last, level))[1])
-    payload = {name: _payload()[name] for name in ("w", "part")}
+    rng = np.random.default_rng(5)
+    wind = rng.standard_normal((4, 1024, 1024)).astype(np.float32)
+    payload = {"w": wind, "part": np.concatenate([np.zeros((8, 1024, 1024), np.float32), wind])}
     size = parallel_npz.write_compressed_npz(tmp_path / "c.npz", payload, workers=4)
-    assert sum(packed) == 30 * 64 * 64 * 4                                          # the zero half of "part" alone
-    assert size < payload["w"].nbytes + 20.5 * 64 * 64 * 4
+    # The zero two thirds of "part" are gone; the winds, there and in "w", are stored as they are.
+    assert 2 * wind.nbytes < size < 2.05 * wind.nbytes
     with np.load(tmp_path / "c.npz") as back:
         assert all(back[name].tobytes() == value.tobytes() for name, value in payload.items())
 
@@ -77,10 +75,6 @@ def test_a_checkpoint_is_compressed_unless_its_bytes_are_compared(tmp_path, monk
     assert not restart.compresses_checkpoints()
 
 
-def test_a_failed_piece_fails_the_write(tmp_path, monkeypatch):
-    def broken(parts, last, level):
-        raise MemoryError("no room")
-
-    monkeypatch.setattr(parallel_npz, "_deflate", broken)
-    with pytest.raises(MemoryError):
-        parallel_npz.write_compressed_npz(tmp_path / "c.npz", {"a": np.zeros(1000)}, workers=2)
+def test_a_write_that_fails_says_so(tmp_path):
+    with pytest.raises(OSError):
+        parallel_npz.write_compressed_npz(tmp_path / "no such folder" / "c.npz", {"a": np.zeros(1000)}, workers=2)

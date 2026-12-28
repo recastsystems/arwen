@@ -4,7 +4,6 @@ import datetime as dt
 import json
 import hashlib
 from pathlib import Path
-import subprocess
 import urllib.request
 from gpuwm import rustwx
 
@@ -17,8 +16,9 @@ def _renderer():
 
 
 def _catalog(renderer):
-    result = subprocess.run([str(renderer), "--solar-catalog"], capture_output=True,
-                            text=True, env=rustwx.renderer_env(), check=True)
+    from gpuwm.prep_output import run_tool
+    result = run_tool([str(renderer), "--solar-catalog"], text=True,
+                      env=rustwx.renderer_env())
     return json.loads(result.stdout)
 
 

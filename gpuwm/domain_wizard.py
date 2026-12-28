@@ -78,7 +78,7 @@ import shlex
 import shutil
 import textwrap
 import tomllib
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from datetime import datetime, timedelta
 from fractions import Fraction
 from pathlib import Path
@@ -5029,6 +5029,51 @@ def with_surface_flux_option(text: str, isftcflx: int | None) -> str:
     return "".join(lines)
 
 
+#: ``--sst-update``: auto turns the sea temperature and ice series on over a
+#: GFS or ERA5 run longer than a day (gpuwm/surface_series.py).
+SST_UPDATE_CHOICES = ("auto", "on", "off")
+
+
+def with_sst_update(text: str, choice: str | None, *, hours, source) -> str:
+    """``text`` with ``sst_update = 1`` tree-wide in ``[shared]``, when the choice asks for it.
+
+    THE BREAKAGE THIS NAMES: a three-day run from the wizard held its start's
+    sea temperature and ice edge to the end while every later forcing time
+    it had downloaded carried newer ones.  ``auto`` (the default) writes it
+    for a GFS or ERA5 run longer than ``AUTO_HOURS``, the sources whose
+    preparation writes the series; ``on`` writes it for any length and
+    refuses another source by name; ``off`` and a short run leave the text
+    byte for byte as emitted.  WRF runs one sst_update on every domain; a
+    nest follows the outer domain's change from its own start.
+    """
+    from gpuwm.surface_series import AUTO_HOURS, SERIES_SOURCES
+
+    choice = "auto" if choice is None else choice
+    if choice not in SST_UPDATE_CHOICES:
+        raise ValueError(f"--sst-update must be one of {', '.join(SST_UPDATE_CHOICES)}, got {choice!r}")
+    source = str(source or "").lower()
+    if choice == "off" or (choice == "auto" and (float(hours) <= AUTO_HOURS or source not in SERIES_SOURCES)):
+        return text
+    if source not in SERIES_SOURCES:
+        raise ValueError(
+            f"--sst-update on: the {source.upper() or 'chosen'} preparation does not write the sea "
+            f"temperature and ice series ({' and '.join(SERIES_SOURCES).upper()} do).  Use --source "
+            f"{' or --source '.join(SERIES_SOURCES)}, or leave --sst-update out")
+    lines = text.splitlines(keepends=True)
+    try:
+        start = next(i for i, line in enumerate(lines) if line.strip() in ("[shared]", '["shared"]'))
+    except StopIteration:
+        raise ValueError("the emitted config has no [shared] table to carry --sst-update") from None
+    end = next((i for i in range(start + 1, len(lines)) if lines[i].lstrip().startswith("[")), len(lines))
+    lines = lines[:start + 1] + [line for line in lines[start + 1:end]
+                                 if not line.lstrip().startswith("sst_update")] + lines[end:]
+    note = ("# Sea temperature and ice: sst_update = 1 takes each forcing time's, held until the next, "
+            "over open sea\n# (land and lakes keep their own); a nest follows the outer grid's change "
+            "from its own start.\n")
+    lines[start + 1:start + 1] = [note, "sst_update = 1\n"]
+    return "".join(lines)
+
+
 #: What each ``--lake-model`` choice writes, and the words the file carries.
 #: ``clm`` is WRF's CLM lake (sf_lake_physics = 1; gpuwm/core/lake.py, the
 #: WRF v4.6.1 module_sf_lake.F on CUDA, bitwise against the WRF oracle in
@@ -5083,13 +5128,17 @@ def with_lake_model(text: str, choice: str | None) -> str:
 #: recipe the gray-zone advisory names): 3-D Smagorinsky with the 1-D PBL
 #: off, one isotropic mixing length, and surface fluxes from the surface
 #: layer.  Per domain, so a PBL parent carries a PBL-off child.
-LES_CLOSURE = (("km_opt", 3), ("bl_pbl_physics", 0), ("c_s", 0.25),
+#: diff_opt 2 is the operator the closure works through: under 1 WRF runs
+#: neither its vertical mixing, nor the surface fluxes into the air, nor the
+#: source of TKE.  THE BREAKAGE: a child of a diff_opt = 1 parent took the
+#: parent's 1, and its turbulence energy stayed 0 in every cell for the run.
+LES_CLOSURE = (("km_opt", 3), ("diff_opt", 2), ("bl_pbl_physics", 0), ("c_s", 0.25),
                ("mix_isotropic", 1), ("mix_upper_bound", 0.1), ("isfflx", 1))
 #: The same recipe on WRF's 1.5-order prognostic TKE closure (km_opt 2,
 #: c_k at its Registry 0.15): the second closure docs/public/LES.md
 #: measures, kernel-checked against FP64 and within 0.1-0.3 % of WRF em_les
 #: at 100 m.
-LES_CLOSURE_TKE = (("km_opt", 2), ("bl_pbl_physics", 0),
+LES_CLOSURE_TKE = (("km_opt", 2), ("diff_opt", 2), ("bl_pbl_physics", 0),
                    ("mix_isotropic", 1), ("mix_upper_bound", 0.1),
                    ("isfflx", 1))
 #: ``--les-closure`` spelling -> the keys an LES domain takes.
@@ -5703,6 +5752,46 @@ def _sizing_phases_for_card(exp, *, free_bytes: int, machine=None,
         raise DomainFitError(f"--tiles {options.mode}: {refusal}",
                              resource="host", phases=phases)
     return phases
+
+
+def tiles_for_this_grid(exp, *, budget_bytes: int, **sizing) -> str | None:
+    """What ``--tiles auto`` does for a stated grid the card cannot hold.
+
+    THE BREAKAGE (28 Dec 2026, a 16 GB card): ``--grid 800x640`` was refused
+    with "give a smaller --grid or a larger card" while ``gpuwm check`` of
+    the same layout named tiles, which take it.  Priced, not assumed: 1200x1000
+    on that card is over the budget in tiles too, for its ingest is one
+    piece, so tiles must not be offered there.
+
+    One sentence, or ``None`` when tiles were asked for already or cannot be
+    priced here: the refusal itself stands either way.
+    """
+    from gpuwm.core import streaming
+
+    options = getattr(exp, "tiles", None) or streaming.OFF
+    if any(streaming.options_for_domain(dc, options).enabled
+           for dc in exp.domains):
+        return None
+    try:
+        phases = _sizing_phases(
+            replace(exp, tiles=replace(options, mode="auto")), **sizing)
+    except DomainFitError as error:
+        if error.resource is None:
+            return None
+        return ("--tiles auto does not take this size here either: "
+                + str(error).removeprefix("--tiles auto: "))
+    except (ValueError, RuntimeError):  # advice only; the refusal stands
+        return None
+    if not phases.streamed_forecast:
+        return None
+    need = int(phases.peak_envelope_bytes)
+    if need > budget_bytes:
+        return (f"--tiles auto does not take this size on this card either: "
+                f"it needs {need / GIB:.2f} GiB at its "
+                f"{phases.binding_phase} peak")
+    return (f"or give --tiles auto, which runs this size on this card in "
+            f"tiles: it needs {need / GIB:.2f} GiB, and a step takes longer "
+            "than in one piece")
 
 
 def _host_preparation_over_fit_target(phases) -> str | None:
@@ -8804,6 +8893,8 @@ def _domain_main(args, *, sizing_budget: SizingBudget | None = None,
         two_way=bool(getattr(args, "two_way", False)))
     text = with_surface_flux_option(text, getattr(args, "isftcflx", None))
     text = with_lake_model(text, getattr(args, "lake_model", None))
+    text = with_sst_update(text, getattr(args, "sst_update", None),
+                           hours=args.hours, source=args.source)
     text = with_les_closure(text, les_below_m, les_closure,
                             inflow_seeding=getattr(args, "les_inflow_seeding",
                                                    "on") != "off")
@@ -8875,6 +8966,11 @@ def _domain_main(args, *, sizing_budget: SizingBudget | None = None,
     if envelope > budget and root_grid is not None:
         # A stated grid is the reader's, not the fit's: it is refused in
         # the reader's words, with what it needs and what the card leaves.
+        tiles_answer = tiles_for_this_grid(
+            exp, budget_bytes=budget, machine=target_machine,
+            forcing_intervals=forcing_intervals, free_bytes=free_bytes,
+            source=args.source, forcing_interval_seconds=interval,
+            vram_gib=vram_gib, profile=device_profile)
         raise DomainFitError(
             f"--grid {dims[0][0]}x{dims[0][1]} needs about "
             f"{envelope / GIB:.2f} GiB on the card at its "
@@ -8882,8 +8978,8 @@ def _domain_main(args, *, sizing_budget: SizingBudget | None = None,
             f"leaves {budget_gib:.2f} GiB for it after this suite's "
             "reserve: give a smaller --grid or a larger card (--vram-gib or "
             "--card); without --grid the wizard fits the largest root the "
-            "card holds", resource="vram", phases=phases,
-            budget_bytes=budget)
+            "card holds" + (f"; {tiles_answer}" if tiles_answer else ""),
+            resource="vram", phases=phases, budget_bytes=budget)
     if envelope > budget:
         raise DomainFitError(
             "internal fit regression: emitted config's "
@@ -9692,6 +9788,15 @@ def register_cli(subparsers) -> None:
              "start's lake skin and ice, with the WPS lake_depth "
              "bathymetry (gpuwm fetch-geog --datasets lake_depth).  "
              "Default: the suite's own")
+    parser.add_argument(
+        "--sst-update", choices=SST_UPDATE_CHOICES, default="auto",
+        help="sea temperature and sea ice through the run (WRF "
+             "sst_update), taken from each forcing time the run already "
+             "downloads and held until the next; a nest follows the outer "
+             "grid's change from its own start.  auto: on for a "
+             "GFS or ERA5 run longer than 24 hours.  on: any length (GFS "
+             "and ERA5 only).  off: the start's values all run.  Default: "
+             "auto")
     parser.add_argument(
         "--clock", choices=CLOCK_CHOICES, default=DEFAULT_CLOCK,
         help="how the run steps.  adaptive: each grid starts at the "

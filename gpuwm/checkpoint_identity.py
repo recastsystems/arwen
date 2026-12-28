@@ -304,6 +304,11 @@ def drop_default_output_controls(values: dict) -> None:
                 values.pop(key, None)
     if int(values.get("uh_layers", 0) or 0) == 0:
         values.pop("uh_layers", None)
+    # Old headers have no flag. Preserve their exact spelling while off.
+    # True is the checkpoint's guarantee that the full severe family exists.
+    if not values.get("enable_severe_diagnostics", False):
+        values.pop("enable_severe_diagnostics", None)
+        values.pop("severe_diagnostics_start_minutes", None)
     if int(values.get("gsd_diagnostics", 0) or 0) == 0:
         values.pop("gsd_diagnostics", None)
         if int(values.get("reset_interval1", 60)) == 60:
@@ -410,6 +415,9 @@ CONFIG_DIAGNOSTIC_FIELDS = frozenset(
      # The 0-1/0-2/0-3 km updraft-helicity maxima (gpuwm/core/uh_layers.py):
      # output only, they change no prognostic word.
      "uh_layers",
+     # Carry the planes only on an on-to-on resume. Turning them on
+     # starts a fresh diagnostic window and leaves the trajectory intact.
+     "enable_severe_diagnostics", "severe_diagnostics_start_minutes",
      # Correct mode WB1 (gpuwm/correct_mode.py OUTPUT_ONLY_KEYS): books the
      # settled-cloud total CLOUDNC and changes no prognostic word.
      "thompson_cloud_surface_booking"})

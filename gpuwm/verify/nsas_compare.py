@@ -27,6 +27,7 @@ from pathlib import Path
 import numpy as np
 
 from gpuwm.verify import nsas_oracle as no
+from gpuwm.io import npfiles
 
 FIXTURES = (Path(__file__).resolve().parents[2]
             / "tests" / "data" / "oracles" / "nsas")
@@ -41,7 +42,7 @@ def ulp_distance(a: np.ndarray, b: np.ndarray) -> np.ndarray:
 
 
 def load(nz: int, fixtures: Path = FIXTURES) -> dict[str, np.ndarray]:
-    with np.load(fixtures / f"nsas-nz{nz}.npz") as z:
+    with npfiles.load(fixtures / f"nsas-nz{nz}.npz") as z:
         return {k: z[k] for k in z.files}
 
 

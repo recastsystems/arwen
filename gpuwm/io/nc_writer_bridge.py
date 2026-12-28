@@ -19,14 +19,6 @@ in ``tools/stage_wheel_bridges.py``, one ABI-marker rule in
 pyo3 module would need a maturin build per interpreter and would be the
 only artifact of its kind in the estate.
 
-What this module does NOT do
-----------------------------
-It does not change what :class:`gpuwm.io.wrfout.WrfoutWriter` writes with
-today.  Flipping the product tape onto this writer is an integration step
-with its own dual-write verification, and doing it here would mean
-changing the product tape in the same commit that first introduces the
-library that writes it.
-
 Shape
 -----
 The calls mirror the netCDF C API on purpose, because the caller being
@@ -72,14 +64,11 @@ NCWRITE_BRIDGE_ENV: Final[str] = "GPUWM_NCWRITE_BRIDGE"
 
 #: The exported symbol that identifies THIS contract, for
 #: :data:`gpuwm.bridges.BRIDGE_ABI_MARKERS`.  It names the newest
-#: capability a DEFAULT path depends on: ``gpuwm_ncwrite_write_record``
-#: held it while the record dimension was that capability (a build
-#: predating it exports every other entry point, loads cleanly, answers
-#: the version probe -- and then cannot write a ``Times`` variable), and
-#: the read-back sweep is now it, because the default wrfinput/wrfbdy
-#: export verifies every float variable through
-#: :func:`scan_nonfinite` before publishing.
-ABI_MARKER: Final[bytes] = b"gpuwm_ncwrite_scan_nonfinite"
+#: capability a DEFAULT path depends on: the reading and general writing
+#: calls of :mod:`gpuwm.io.ncdata`.  It was the record dimension and then
+#: the read-back sweep before; a build predating the newest loads cleanly,
+#: answers the version probe, and then cannot open a file.
+ABI_MARKER: Final[bytes] = b"gpuwm_ncbuild_write"
 
 # Classic external type codes, as the format writes them.
 NC_BYTE: Final[int] = 1

@@ -43,6 +43,7 @@ from typing import Mapping
 import numpy as np
 
 from gpuwm.verify_exact.compare import UlpDetail, field_digest, ulp_detail
+from gpuwm.io import npfiles
 
 FIXTURE_SCHEMA = "gpuwm-verify-exact-fixture-v1"
 
@@ -141,9 +142,9 @@ def _host(values) -> np.ndarray:
 def run_fixture(fixture: Fixture) -> FixtureResult:
     """Run one fixture and compare every expected array word for word."""
 
-    with np.load(fixture.directory / "inputs.npz") as stored:
+    with npfiles.load(fixture.directory / "inputs.npz") as stored:
         inputs = {name: stored[name] for name in stored.files}
-    with np.load(fixture.directory / "expected.npz") as stored:
+    with npfiles.load(fixture.directory / "expected.npz") as stored:
         expected = {name: stored[name] for name in stored.files}
     names = fixture.compare or tuple(expected)
     unknown = [n for n in names if n not in expected]

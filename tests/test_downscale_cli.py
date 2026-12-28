@@ -102,6 +102,56 @@ def test_child_land_physics_uses_the_surface_category_table(
     assert seen["landuse_dataset"] == dataset
 
 
+@pytest.mark.parametrize("exact", (False, True))
+def test_a_noahmp_child_starts_warm_under_a_trace_of_hail(monkeypatch, exact):
+    """Breakage: WRF's cold start puts canopy and ground at 273.15 K wherever SNOW > 0, so a child began there in May
+    under the few tenths of a millimetre of hail its running parent had on the ground."""
+    import sys
+    from types import SimpleNamespace
+
+    from gpuwm import wrf_exact
+    from gpuwm.config import RunConfig
+    from gpuwm.core import noahmp_runtime, physics
+    from gpuwm.offline_child_run import _initialize_child_physics
+
+    # Bare ground, two depths of hail under the scheme's 0.025 m snow layer, one at it, hail on frozen ground, a snow field.
+    row = lambda *values: np.array([values], np.float32)
+    snow, depth = row(0, 0.3, 3, 4, 0.3, 40), row(0, 0.002, 0.0249, 0.025, 0.002, 0.2)
+    skin, one = row(296, 296, 296, 296, 268, 275), row(1, 1, 1, 1, 1, 1)
+    fields = {"LU_INDEX": one * 10, "LANDMASK": one, "ISLTYP": one * 6, "SNOW": snow, "SNOWH": depth, "TSK": skin,
+              "TSLB": np.stack([skin] * 4), "SMOIS": np.stack([one * np.float32(0.25)] * 4), "VEGFRA": one * 50,
+              "TMN": one * 288}
+    shapes = {name: (3, 1, 6) for name in noahmp_runtime.NOAHMP_STATE_SNOW_3D}
+    shapes.update({name: (7, 1, 6) for name in noahmp_runtime.NOAHMP_STATE_SNOWSOIL_3D},
+                  tslb=(4, 1, 6), smois=(4, 1, 6), sh2o=(4, 1, 6))
+    plain = {}
+
+    def attach(child, config, **kwargs):
+        slab = {name: np.zeros(shapes.get(name, (1, 6)), np.float32) for name in noahmp_runtime._COLD_START_SLAB}
+        for name, source in (("snow", "SNOW"), ("snowh", "SNOWH"), ("tsk", "TSK"), ("ivgtyp", "LU_INDEX"),
+                             ("isltyp", "ISLTYP"), ("tslb", "TSLB"), ("smois", "SMOIS")):
+            slab[name][...] = fields[source]
+        noahmp_runtime.cold_start_on_host(slab, params=noahmp_runtime.NoahmpRuntimeParameters(), dzs=(0.1, 0.3, 0.6, 1.0))
+        plain.update({name: value.copy() for name, value in slab.items()})
+        return SimpleNamespace(fields=slab)
+
+    monkeypatch.setattr(physics, "initialize_physics", attach)
+    monkeypatch.setattr(wrf_exact, "ENABLED", exact)
+    monkeypatch.setitem(sys.modules, "cupy", SimpleNamespace())
+    cfg = RunConfig(nx=6, ny=1, nz=2, dx=1000.0, dy=1000.0, ztop=1000.0, dt=1.0, run_seconds=30.0, ra_lw_physics=0,
+                    ra_sw_physics=0, sf_surface_physics=4)
+    surface = SimpleNamespace(fields=fields, identity=dict(MMINLU="MODIFIED_IGBP_MODIS_NOAH", ISWATER=17, ISLAKE=21,
+                                                           ISICE=15, ISOILWATER=14))
+    got = _initialize_child_physics(None, cfg, SimpleNamespace(fields={"XLAT": one * 34, "XLONG": one * -93}), surface,
+                                    datetime(2026, 5, 19, 21)).fields
+    np.testing.assert_array_equal(plain["isnowxy"], row(0, 0, 0, -1, 0, -2))
+    np.testing.assert_array_equal(plain["tgxy"], row(296, 273.15, 273.15, 273.15, 268, 273.15))
+    warm = plain["tgxy"] if exact else row(296, 296, 296, 273.15, 268, 273.15)
+    for name, value in got.items():     # every other array, SNOW and SNOWH among them, as WRF's start leaves it
+        want = warm if name in ("tvxy", "tgxy", "tahxy", "t2mvxy", "t2mbxy") else plain[name]
+        np.testing.assert_array_equal(value, want, err_msg=name)
+
+
 #: What every test in this deck runs on: a computer that CAN draw.
 #:
 #: `gpuwm downscale` draws by default, so a box with no staged renderer
@@ -1441,6 +1491,35 @@ def test_a_downscaled_run_is_accepted_as_a_parent(tmp_path, capsys):
 
 
 @needs_netcdf_bridge
+@pytest.mark.parametrize("mp", [900, 38])
+def test_the_command_reads_a_graupel_volume_parent_by_its_restart(
+        tmp_path, capsys, mp):
+    """TEMPO and graupel-hail histories hold the same names, so the command
+    names the scheme from ``--parent-restart`` before it reads a frame.  Its
+    first reading, for the cadence, named none and refused every such parent."""
+    run = tmp_path / "run"
+    run.mkdir()
+    start = datetime(1974, 4, 3, 12)
+    for index in range(3):
+        frame = run / f"wrfout_d01_1974-04-03_{12 + index:02d}_00_00"
+        _history(frame, start + timedelta(hours=index), mp=mp, ny=18, nx=20)
+        _give_the_parent_a_real_projection(frame, ny=18, nx=20)
+    _restart_evidence(
+        run / "gpuwmrst_d01_1974-04-03_14_00_00.npz",
+        dict(_SURFACE_PARENT_CONFIG, mp_physics=mp, nx=20, ny=18, nz=2,
+             grid_id=1, dt=3.0, run_seconds=7200.0, nested=False,
+             specified=True))
+    assert cli_main([
+        "downscale", str(run), "--parent-restart", "latest",
+        "--point", "39.5,-84.0", "--physics-profile", "parent",
+        "--ratio", "1", "--child-size", "12,10", "--child-levels", "4,2.5",
+        "--hours", "0.25", "--output-interval-seconds", "900",
+        "--out", str(tmp_path / "child" / "child-run"), "--dry-run"]) == 0
+    capsys.readouterr()
+    assert _plan_document(tmp_path / "child")["parent"]["frames_used"] == 2
+
+
+@needs_netcdf_bridge
 def test_plan_document_prices_the_child_on_both_sizing_routes(
         tmp_path, capsys):
     """One document, both routes, and the memory number is the engine's.
@@ -2776,3 +2855,8 @@ def test_a_surface_value_the_writer_never_set_is_refused_naming_the_cell(
     assert message.startswith(f"{frame}/TMN has 1 missing or non-finite value")
     assert "south_north=7, west_east=8" in message
     assert "restored or regenerated" in message
+
+
+def test_a_rounded_length_in_hours_is_whole_seconds():
+    from gpuwm.downscale import hours_in_seconds
+    assert [hours_in_seconds(h) for h in (0.0166667, 0.3333, 0.25, 6, 0.00041667)] == [60.0, 1200.0, 900.0, 21600.0, 1.5]

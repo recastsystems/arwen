@@ -4143,6 +4143,21 @@ def _translate_namelists_read(wps: dict, inp: dict, *, wps_path: Path,
                 "native NWP interval diagnostics).")
         nwp_diagnostics = value
 
+    # WOOF's own output switches, beside nwp_diagnostics: no WRF Registry entry has these names.
+    severe_values = {}
+    for key, wanted, accept in (
+            ("uh_layers", "0 or 1 (0-1, 0-2 and 0-3 km updraft helicity maxima; needs nwp_diagnostics = 1)",
+             lambda value: type(value) is int and value in (0, 1)),
+            ("enable_severe_diagnostics", ".true. or .false. (severe weather fields)",
+             lambda value: type(value) is bool),
+            ("severe_diagnostics_start_minutes", "a number of minutes, 0 or more",
+             lambda value: type(value) in (int, float) and 0 <= value < float("inf"))):
+        given = tc.take(key)
+        if given is not None:
+            if not accept(given[0]):
+                raise _err("time_control", key, given, f"must be {wanted}.")
+            severe_values[key] = float(given[0]) if key.endswith("minutes") else given[0]
+
     # cycling (Registry.EM_COMMON, &time_control, default .false.): the start
     # carries a previous forecast's scheme state.  Mapped onto RunConfig
     # .cycling and emitted only when .true., so every namelist that omits
@@ -8842,6 +8857,7 @@ def _translate_namelists_read(wps: dict, inp: dict, *, wps_path: Path,
                        ("rdmaxalb", rdmaxalb),
                        ("ifsnow", ifsnow),
                        ("nwp_diagnostics", nwp_diagnostics),
+                       *severe_values.items(),
                        ("gsd_diagnostics", gsd_diagnostics if gsd_diagnostics else None),
                        ("cycling", cycling)):
         if value is not None:
@@ -9302,6 +9318,9 @@ def _translate_namelists_read(wps: dict, inp: dict, *, wps_path: Path,
         raise _err("domains", error.key, moving_entries.get(error.key),
                    str(error)) from None
     lines += moving.lines
+    if moving.domain_lines:
+        from gpuwm.wrf_moving_nests import place_domain_lines
+        lines = place_domain_lines(lines, moving.domain_lines)
     warnings += moving.warnings
     for key, said in moving.became.items():
         fix("domains", key, moving_entries[key], said, "a nest that moves")

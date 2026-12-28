@@ -75,7 +75,7 @@ def _read_here() -> dict:
 def _fresh(strict: bool) -> dict:
     env = dict(os.environ, GPUWM_WRF_EXACT="1" if strict else "0")
     out = subprocess.run([sys.executable, __file__, "--worker"], env=env, cwd=ROOT,
-                         check=True, capture_output=True, text=True).stdout
+                         check=True, stdout=subprocess.PIPE, text=True).stdout
     return json.loads(out.strip().splitlines()[-1])
 
 

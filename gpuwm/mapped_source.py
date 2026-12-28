@@ -63,6 +63,7 @@ from gpuwm.source_frame import (
     portable_frame_header_sha256,
     validate_source_frame,
 )
+from gpuwm.io import npfiles
 
 
 MAPPING_SCHEMA = "rw-wps.mapping.v1"
@@ -3855,7 +3856,7 @@ def _grib1_records(
             raise ValueError("GRIB1 bridge emitted an unsupported metadata schema")
         if metadata.get("dtype") != "<f8":
             raise ValueError("GRIB1 bridge emitted an unsupported dtype")
-        values = np.fromfile(dump / "values.f64", dtype="<f8")
+        values = npfiles.fromfile(dump / "values.f64", dtype="<f8")
         latitude = np.asarray(metadata.get("latitude"), dtype=np.float64)
         longitude = np.asarray(metadata.get("longitude"), dtype=np.float64)
         shape = tuple(int(item) for item in metadata.get("shape", ()))
@@ -4990,14 +4991,14 @@ def _grib2_records(
                 _require_declared_grib2_grid(row, grid_declaration, source)
                 latitude, longitude = _projected_axes(
                     grid_declaration["parameters"])
-                values = np.fromfile(dump / detail["filename"], dtype="<f8")
+                values = npfiles.fromfile(dump / detail["filename"], dtype="<f8")
                 if values.size != nx * ny:
                     raise ValueError(
                         f"GRIB2 field {index} in {source} decoded count "
                         f"{values.size} differs from grid {nx}x{ny}")
                 values = values.reshape(ny, nx).copy()
             else:
-                raw = np.fromfile(dump / detail["filename"], dtype="<f8")
+                raw = npfiles.fromfile(dump / detail["filename"], dtype="<f8")
                 if raw.size != nx * ny:
                     raise ValueError(
                         f"GRIB2 field {index} in {source} decoded count "

@@ -124,6 +124,31 @@ def test_resident_stability_check_is_deferred_and_preserves_transient_nan(monkey
     assert len(calls) == 2
 
 
+def test_a_refusal_read_after_the_step_gate_does_not_replace_it(monkeypatch):
+    """A 3 km run the step gate stopped, with its reason and advice, ended with "hfx must be finite" and nothing else."""
+    import cupy as cp
+    from gpuwm.core.health import StepStabilityError
+    from gpuwm.core.model import execute_experiment
+    from gpuwm.core import health_ledger
+
+    original_finish = health_ledger.HealthLedger._finish_pending
+    monkeypatch.setattr(health_ledger.HealthLedger, '_finish_pending',
+                        lambda self, *, wait: original_finish(self, wait=True))
+    calls = []
+
+    def refuse(flags):
+        raise ValueError('hfx must be finite')
+
+    def step(state, cfg, **kwargs):
+        calls.append(1)
+        state.thp[0, 5, 2] = np.float32(np.nan)
+        health_ledger.read_status(cp.asarray([len(calls) - 1], dtype=cp.uint32), site='land surface', describe=refuse)
+
+    with pytest.raises(StepStabilityError, match=r'non-finite state by model step 1.*d01 thp\(0, 5, 2\)'):
+        execute_experiment(_model(), steppers={1: step})
+    assert len(calls) == 2
+
+
 def test_poll_drain_respects_nondefault_stream():
     import cupy as cp
     from gpuwm.core.health_ledger import HealthLedger

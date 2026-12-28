@@ -65,7 +65,7 @@ def test_both_decoders_of_the_forcing_door_publish_the_names_the_reader_asks_for
             name: np.ones(shape if name in {"U", "V", "Z", "HGT", "T"} else shape[1:]) for name in published})
         u, v, heights, ground = tc._snapshot_wind_fields(snapshot)
         assert u is snapshot.fields["U"] and v is snapshot.fields["V"]
-        assert ground is not None and np.allclose(heights, 1.0 / G)
+        assert ground is not None and np.allclose(heights[0] / heights[1], 1.0 / G)
 
 
 def test_the_crest_wind_is_read_off_the_decoders_names():

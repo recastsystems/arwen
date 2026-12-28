@@ -376,6 +376,76 @@ def test_an_adopted_hill_keeps_the_fp32_eos_correction(micro):
     np.testing.assert_array_equal(resid, expected.astype(np.float32))
 
 
+@pytest.mark.parametrize("lineage", ["birth", "move"])
+def test_a_strict_runs_nest_joins_the_tree_on_wrf_theta(
+        micro, monkeypatch, lineage):
+    """GPUWM_WRF_EXACT=1 holds theta as WRF's t = theta - 300 on every domain.
+
+    A nest born during the run was left on its own base (440 K at the
+    model top): the kernels read it 140 K too cold there, FORCE drove its
+    rim to the parent's t on top of that base, and the run stopped 18 s
+    after the birth at the health limit.  A move rebuilds the nest through
+    the same function.
+    """
+    import gpuwm.ingest.nest_init as nest_init
+    import gpuwm.ingest.nest_spawn_init as spawn_init
+    import gpuwm.wrf_exact as wrf_exact
+    from gpuwm.core.state import adopt_wrf_theta_carrier
+
+    child_dc = micro["exp"].domains[1]
+    crun = child_dc.run
+    terrain = np.zeros((crun.ny, crun.nx))
+    terrain[15:30, 15:30] = 250.0
+    if lineage == "move":
+        def as_a_move(*args, **kwargs):
+            return nest_init._adjust_and_rederive(
+                *args, column_mass_correction=False, **kwargs)
+        monkeypatch.setattr(spawn_init, "_adjust_and_rederive", as_a_move)
+
+    def born(parent):
+        return spawn_child_from_parent(
+            child_dc, parent, array_module=np,
+            static_fields={"HGT_M": terrain})["child_result"].state
+
+    plain = born(micro["parent"])
+    assert not (plain.thb == 300.0).any()
+    monkeypatch.setattr(wrf_exact, "ENABLED", True)
+    parent, _ = _live_parent(micro["exp"])
+    adopt_wrf_theta_carrier(parent.state)
+    strict = born(parent)
+    assert (strict.thb == np.float32(300.0)).all()
+    np.testing.assert_allclose(
+        strict.thp + 300.0, plain.thb + plain.thp, rtol=0.0, atol=2.0e-3)
+    np.testing.assert_allclose(strict.p, plain.p, rtol=2.0e-5)
+    # Its setup is still the base its own terrain gives, not the 300.
+    np.testing.assert_array_equal(strict._setup_thb, plain.thb)
+
+
+def test_a_strict_preparation_keeps_the_childs_own_base(micro, monkeypatch):
+    """What a preparation seals is the base and theta beside it; the
+    forecast's restore puts them into the strict form, once."""
+    import gpuwm.ingest.nest_init as nest_init
+    import gpuwm.ingest.nest_spawn_init as spawn_init
+    import gpuwm.wrf_exact as wrf_exact
+
+    child_dc = micro["exp"].domains[1]
+    fields = {"HGT_M": np.zeros((child_dc.run.ny, child_dc.run.nx))}
+
+    def prepared(*args, **kwargs):
+        return nest_init._adjust_and_rederive(
+            *args, preparation=True, **kwargs)
+
+    monkeypatch.setattr(spawn_init, "_adjust_and_rederive", prepared)
+    words = []
+    for strict in (False, True):
+        monkeypatch.setattr(wrf_exact, "ENABLED", strict)
+        state = spawn_child_from_parent(
+            child_dc, micro["parent"], array_module=np,
+            static_fields=fields)["child_result"].state
+        words.append((state.thb.tobytes(), state.thp.tobytes()))
+    assert words[0] == words[1]
+
+
 def test_adoption_refusals_are_loud(micro):
     child_dc = micro["exp"].domains[1]
     crun = child_dc.run

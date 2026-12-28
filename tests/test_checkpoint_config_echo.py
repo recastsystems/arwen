@@ -177,7 +177,7 @@ MOVED = {
 #: The keys an echo at every default leaves out.
 DEFAULT_OFF = frozenset({
     "mfshconv",  # Read only by the active QNSE (PBL=4) package.
-    "use_theta_m",
+    "use_theta_m", "enable_severe_diagnostics", "severe_diagnostics_start_minutes",
     # Added port controls are absent while their scheme or forcing is off.
     "bmj_rad_feedback", "cam_abs_freq_s", "co2tf", "ifsnow",
     "force_read_thompson", "write_thompson_mp38table", "write_thompson_tables",
@@ -540,6 +540,15 @@ def test_every_writer_echoes_the_defaults_alike(monkeypatch, tmp_path):
     assert set(expected) == ({f.name for f in dataclasses.fields(cfg)}
                              - DEFAULT_OFF - {"aercu_opt", "kf_edrates"} - set(CHEM_RUN_FIELDS)
                              - set(FIRE_RUN_FIELDS))
+
+
+def test_every_writer_marks_severe_windows_without_binding_the_trajectory(monkeypatch, tmp_path):
+    # This output-only switch is recorded when on but excluded from the
+    # trajectory digest, unlike the active physics settings in MOVED.
+    cfg = _cfg(enable_severe_diagnostics=True)
+    for road, echo in _echoes(cfg, monkeypatch, tmp_path).items():
+        assert echo["enable_severe_diagnostics"] is True, road
+    assert restart._configuration_fingerprint(cfg) == restart._configuration_fingerprint(_cfg())
 
 
 def test_inactive_fire_does_not_change_prior_checkpoint_identity():

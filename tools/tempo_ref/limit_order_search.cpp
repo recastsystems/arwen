@@ -224,9 +224,9 @@ int main(int argc, char** argv) {
     sum_tendencies(P, C, NZ, rho, temp, idx, lvap, ocp, T, tt, tv, tc, nc, tii, ni, ts, tr, nr, tg, ng, tb, th);
 #else
     check_over_depletion(P, C, NZ, rho, temp, qvsi, qv, lc, rc, li, ri, lr, rr, ls, rs, lg, rg, T);
-    sum_tendencies(P, NZ, rho, temp, idx, lvap, ocp, T, tt, tv, tc, nc, tii, ni, ts, tr, nr, tg, ng, tb);
+    sum_tendencies(P, C, NZ, rho, temp, idx, lvap, ocp, T, tt, tv, tc, nc, tii, ni, ts, tr, nr, tg, ng, tb);
 #endif
-    if (flag) collected_cloud_fusion_heat(P, NZ, rho, temp, ocp, T, tt);
+    if (flag) collected_cloud_fusion_heat(P, NZ, rho, temp, lvap, ocp, T, tt);
     for (int k = 1; k <= NZ; ++k, ++n) {
       const double had[7] = {qv[k] * rho[k], rc[k], ri[k], rr[k], rs[k], rg[k], rh[k]};
       const double rate[7] = {tv[k], tc[k], tii[k], tr[k], ts[k], tg[k], th[k]};
@@ -240,7 +240,7 @@ int main(int argc, char** argv) {
       if (made > 1e-6) ++big;
       if (made > worst) { worst = made; step = dt; }
       water = std::max(water, fabs(sum));
-      const double lf = temp[k] < 273.15 ? 2.834e6 - lvap[k] : 2.834e6 - 2.5e6;
+      const double lf = temp[k] < 273.15 || flag ? 2.834e6 - lvap[k] : 2.834e6 - 2.5e6;
       heat = std::max(heat, fabs((tt[k] - ocp[k] * (2.834e6 * (-tv[k]) + lf * (-(tc[k] + tr[k])))) * dt));
       auto pair = [&](const double* m0, const double* m1, const double* c0, const double* c1) {
         if (m0[k] != 0 && c0[k] != 0 && fabs(m1[k] / m0[k] - c1[k] / c0[k]) > 1e-9) ++off;

@@ -102,6 +102,47 @@ def test_a_grid_too_large_for_the_card_is_refused_in_the_readers_words(tmp_path,
     assert not out.exists() and not wps.exists()
 
 
+def _hrrr_grid(tmp_path, monkeypatch, capsys, grid, *extra, host_gib=128):
+    from gpuwm.core import streaming
+    from tilestream import autoplan
+
+    monkeypatch.setattr(streaming, "_host_total_bytes", lambda: host_gib * dw.GIB)
+    monkeypatch.setattr(autoplan, "this_host_share", lambda total: (autoplan.PINNED_FRACTION, None))
+    out = tmp_path / "arwen.toml"
+    rc = cli_main(["domain", "--point", "38.5,-97.5", "--grid", grid, "--root-dx", "3", "--source", "hrrr",
+                   "--vram-gib", "16", "--cycle", "2026-10-31T12", "--hours", "2",
+                   "--geog-root", str(tmp_path / "geog"), "--out", str(out), *extra])
+    err = capsys.readouterr().err
+    assert rc != 0 and not out.exists()
+    (line,) = [line for line in err.splitlines() if f"--grid {grid} needs about" in line]
+    assert "give a smaller --grid or a larger card" in line
+    return line
+
+
+def test_a_grid_that_runs_in_tiles_is_offered_tiles(tmp_path, monkeypatch, capsys):
+    """THE BREAKAGE (28 Dec 2026, a 16 GB card): 800x640 was answered with a smaller grid or a larger card, and
+    ``gpuwm check`` of the same layout named tiles, which take it."""
+    line = _hrrr_grid(tmp_path, monkeypatch, capsys, "800x640")
+    offer = re.search(r"or give --tiles auto, which runs this size on this card in tiles: it needs ([0-9.]+) GiB", line)
+    budget = re.search(r"leaves ([0-9.]+) GiB for it", line)
+    assert offer and float(offer.group(1)) <= float(budget.group(1)), line
+
+
+def test_a_grid_too_large_even_in_tiles_is_not_offered_tiles(tmp_path, monkeypatch, capsys):
+    """Its ingest is one piece and over the budget, however small the forecast's tiles are."""
+    line = _hrrr_grid(tmp_path, monkeypatch, capsys, "1200x1000")
+    assert "or give --tiles auto" not in line
+    refusal = re.search(r"--tiles auto does not take this size on this card either: it needs ([0-9.]+) GiB at its "
+                        r"ingest peak", line)
+    assert refusal and float(refusal.group(1)) > 14.54, line
+
+
+def test_a_grid_whose_tiles_the_computer_memory_cannot_hold_is_not_offered_tiles(tmp_path, monkeypatch, capsys):
+    line = _hrrr_grid(tmp_path, monkeypatch, capsys, "800x640", host_gib=8)
+    assert "or give --tiles auto" not in line
+    assert "--tiles auto does not take this size here either: " in line
+
+
 def test_grid_argument_form():
     assert dw.root_grid_argument("1414x1414") == (1414, 1414)
     assert dw.root_grid_argument(" 700 X 500 ") == (700, 500)

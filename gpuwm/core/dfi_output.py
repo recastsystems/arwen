@@ -29,8 +29,7 @@ def _classic_template(template, directory):
     directory.mkdir(parents=True,exist_ok=True)
     with TemporaryDirectory(prefix='.dfi-template-',dir=directory) as temporary:
         converted = Path(temporary)/'wrfinput'
-        from gpuwm.io.netcdf_serialization import netcdf4_session  # one thread in HDF5 at a time
-        with netcdf4_session(), Dataset(template) as source:
+        with Dataset(template) as source:
             schema = ClassicSchema('cdf5')
             dimensions = {name:schema.def_dim(name,len(dim),unlimited=dim.isunlimited())
                           for name,dim in source.dimensions.items()}
@@ -180,6 +179,7 @@ class DfiOutput:
         """
         import cupy as cp
         import numpy as np
+        from gpuwm.io import npfiles
         from dataclasses import asdict
         from gpuwm.config import soil_layer_count
         from gpuwm.io.wrfout import wrf_axis_array
@@ -199,7 +199,7 @@ class DfiOutput:
             cache = bundle.cache_reader
             if not hasattr(cache,'array'):
                 cache = _ReaderArrays(cache)
-            with np.load(bundle.static_path,allow_pickle=False) as static:
+            with npfiles.load(bundle.static_path,allow_pickle=False) as static:
                 values = _wrfinput_fields(cache,static,geometry,valid,
                     p_top=float(node.state.p_top),mp_physics=cfg.mp_physics,
                     sf_surface_physics=cfg.sf_surface_physics,

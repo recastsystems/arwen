@@ -84,6 +84,8 @@ from pathlib import Path
 
 import numpy as np
 
+from gpuwm.io import npfiles
+
 #: Geostrophic wind [m/s] (Beare et al. 2006 section 2; case description
 #: "Ug = 8 m/s, Vg = 0 m/s").
 GEO_U = 8.0
@@ -338,7 +340,7 @@ def run(outdir=None, *, additive_dissipation: bool = False,
         outdir.mkdir(parents=True, exist_ok=True)
         tag = ("additive" if additive_dissipation else
                "stable" if stable_dissipation else "head")
-        np.savez(outdir / f"gabls1_{tag}.npz",
+        npfiles.savez(outdir / f"gabls1_{tag}.npz",
                  **{k: np.asarray(v) for k, v in out.items()})
         (outdir / f"gabls1_{tag}.json").write_text(
             json.dumps(metrics, indent=2, sort_keys=True), newline="\n")

@@ -230,18 +230,19 @@ class WrfInitialization:
         from the whole domain, or changes it before the first step, keeps
         the restore on the card: a nest's start and its first feedback, a
         digital filter pass, a refreshed sea surface, trajectories, an
-        initial perturbation, a fire, wind farms, a monthly cumulus aerosol,
-        nudging and strict numerics.
+        initial perturbation, a fire, wind farms, a monthly cumulus aerosol
+        and nudging.  Strict numerics loads straight to host memory too: a
+        slab's restore keeps WRF's T carrier on thb = 300 as the whole
+        domain's does, and WRF's P beside it, row for row.
         """
         from gpuwm.core.trajectory_contract import active as trajectory_active
-        from gpuwm.wrf_exact import DIAGNOSTICS_ENABLED, ENABLED
         from gpuwm.hydro.runtime import current_settings
         run = exp.root.run
         if (current_settings() or {}).get("enabled"):
             # Runoff is exchanged with the resident parent's own fields.
             return False
         return not (
-            len(exp.domains) != 1 or ENABLED or DIAGNOSTICS_ENABLED
+            len(exp.domains) != 1
             or run.dfi_opt or run.sst_update or run.aercu_opt
             or run.madwrf_opt or run.madwrf_cldinit
             or int(run.ifire) or run.wind_farm_scheme != "off"
@@ -280,6 +281,7 @@ class WrfInitialization:
             driver = self._initialize_physics(
                 state, slab, slab_grid, bundle, restored,
                 landuse_rows(bundle.landuse, first, rows, int(cfg.ny)), start_time)
+            self._finish_slab_start(state, driver, slab, restored)
             finish_slab(state, driver, slab, slab_grid)
             return state
 
@@ -290,6 +292,10 @@ class WrfInitialization:
             rows_per_slab=rows_per_slab, budget_bytes=budget_bytes,
             column_chunk=self.inputs.experiment.column_chunk,
             source=str(bundle.restored.path))
+
+    def _finish_slab_start(self, state, driver, slab, restored):
+        """What a slab's start adds to its physics once it is built: nothing
+        for a cold start from wrfinput."""
 
     def finish_nest_start(self, node, bundle):
         """The rest of med_nest_initial once the tree holds this nest.
@@ -432,11 +438,55 @@ class WrfRestartInitialization(WrfInitialization):
             int(bundle.grid_id): bundle.restored.warm_start.clock
             for bundle in inputs.domains})
         self.overlay_reports: dict[int, object] = {}
+        self._slab_overlays: dict[int, list] = {}
 
-    @staticmethod
-    def loads_store_direct(exp) -> bool:
-        """A restart's carriers are laid over the whole domain's physics."""
-        return False
+    # A streamed restart loads straight to host memory as a cold start does
+    # (WrfInitialization.loads_store_direct): each slab's carriers are laid
+    # over its own physics from the restart's own rows (_finish_slab_start).
+
+    def store_domain(self, domain, grid, bundle, **kwargs):
+        """The restarted domain in host memory, the overlay laid slab by slab.
+
+        The overlay's receipt is the whole domain's: every slab fills the
+        same carriers for the same reasons, and the EOS checks are taken
+        once over the store's pressure and inverse density.
+        """
+        gid = int(domain.grid_id)
+        self._slab_overlays[gid] = []
+        loaded = super().store_domain(domain, grid, bundle, **kwargs)
+        reports = self._slab_overlays.pop(gid)
+        report = reports[0]
+        for other in reports[1:]:
+            if (other.filled != report.filled or other.rebuilt != report.rebuilt
+                    or other.checks != report.checks):
+                raise RuntimeError(
+                    f"d{gid:02d}: the WRF restart's slabs filled different carriers "
+                    "or counted different steps; the store would hold a start no "
+                    "whole-domain restore makes")
+        from gpuwm.ingest.wrfrst import record_eos_checks
+        record_eos_checks({name: loaded.store.get(f"state/{name}") for name in ("p", "alt")},
+                          bundle.restored.raw, report)
+        self._record_overlay(domain, bundle, report)
+        return loaded
+
+    def _finish_slab_start(self, state, driver, slab, restored):
+        from gpuwm.ingest.wrfrst import apply_warm_start_physics
+        self._slab_overlays[int(slab.grid_id)].append(apply_warm_start_physics(
+            state, driver, restored, slab.run, eos_checks=False))
+
+    def _record_overlay(self, domain, bundle, report):
+        self.overlay_reports[int(domain.grid_id)] = report
+        path = self.inputs.prepared_root / f'warm-start-d{int(domain.grid_id):02d}.json'
+        from gpuwm.prepared_documents import json_bytes
+        path.write_bytes(json_bytes({
+            'schema': 'gpuwm-wrf-warm-start-overlay-v1',
+            'restart_file': str(bundle.restored.path),
+            'overlay': report.receipt(),
+            'read_checks': dict(bundle.restored.warm_start.checks)}))
+        for name, value in sorted(report.checks.items()):
+            if name.startswith('eos_') or name.startswith('step'):
+                print(f'WRF warm start d{int(domain.grid_id):02d}: '
+                      f'{name} = {value}', flush=True)
 
     def restore_domain(self, domain, grid, bundle, *, start_time,
                        scratch_arena, dycore_state_workspace):
@@ -457,18 +507,7 @@ class WrfRestartInitialization(WrfInitialization):
                 allocate_held_tendencies(state, domain.run, controls)
             report = apply_warm_start_physics(state, driver, bundle.restored,
                                               domain.run)
-            self.overlay_reports[int(domain.grid_id)] = report
-            path = self.inputs.prepared_root / f'warm-start-d{int(domain.grid_id):02d}.json'
-            from gpuwm.prepared_documents import json_bytes
-            path.write_bytes(json_bytes({
-                'schema': 'gpuwm-wrf-warm-start-overlay-v1',
-                'restart_file': str(bundle.restored.path),
-                'overlay': report.receipt(),
-                'read_checks': dict(bundle.restored.warm_start.checks)}))
-            for name, value in sorted(report.checks.items()):
-                if name.startswith('eos_') or name.startswith('step'):
-                    print(f'WRF warm start d{int(domain.grid_id):02d}: '
-                          f'{name} = {value}', flush=True)
+            self._record_overlay(domain, bundle, report)
             return driver
         return DomainInitialization(initialized.initial_result, initialize)
 
@@ -1254,9 +1293,8 @@ def build_parser(*, prog=None):
                         help='proceed when another CUDA compute process holds the selected GPU. The requested configuration is retained')
     from gpuwm.metem_door import METEM_TILES_MODES
     parser.add_argument('--tiles', choices=METEM_TILES_MODES, default=None,
-                        help="write [tiles] mode into the run's configuration: 'on' always streams each "
-                             "domain through host memory a tile at a time, 'auto' streams a domain only "
-                             'when the card cannot hold it. Absent: no [tiles] table')
+                        help="run each domain in tiles, one after another: 'auto' when the card cannot "
+                             "hold it whole, 'on' always, 'off' never. Default: auto")
     parser.add_argument('--tiles-vram-gib', type=float, default=None, metavar='GIB',
                         help='with --tiles: the card memory the tile planner may use; absent, all of its free memory')
     # THE BREAKAGE IT PREVENTS: this module is a door of its own (a leg

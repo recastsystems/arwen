@@ -51,7 +51,7 @@ image is stored once anyway. A CuPy 14.2 and a 14.3 environment each list their 
 
 A `gpuwm.kernel-pack/v1` row carries its own image, compressed alone. The first-run packs use `gpuwm.kernel-pack/v2`
 since 3.0.16: the images of one card architecture are compressed together, kernels of one unit side by side, in groups
-of about 8 MB before compression, which takes about half the bytes. A row names its group, and its image's offset and
+of about 16 MB before compression, which takes about half the bytes. A row names its group, and its image's offset and
 length in it. Reading an image unpacks its group and keeps it for the next image, up to 96 MB of groups. Every image is
 still checked against its own SHA-256 after unpacking, and a group against the SHA-256 of its compressed bytes. A group
 that is damaged, cut short or missing is named once on standard error, and the kernels it held compile instead.

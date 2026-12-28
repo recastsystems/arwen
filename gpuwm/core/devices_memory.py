@@ -1036,6 +1036,57 @@ def devices_gate(estimate, *, budgets=None, host_budget=None):
             "devices": estimate}
 
 
+def include_streaming_over_cards(gate, exp, *, budgets=None, profiles=None):
+    """The gate of a run whose ``[tiles]`` table streams it over its cards.
+
+    :func:`devices_gate` prices each card holding its part.  Beside a
+    ``[tiles]`` table that is not the whole answer for one domain:
+    ``mode = "auto"`` streams it over the cards when a part does not fit its
+    card, and ``mode = "on"`` always does (:mod:`tilestream.cards`).  Without
+    this the gate refused, before the download, a domain the forecast runs.
+    Asked before :func:`include_preparation`, whose refusals stand whatever
+    road the forecast takes.
+    """
+    from gpuwm.core import streaming
+    from gpuwm.core.devices import tiles_set_aside
+    from tilestream.autoplan import CannotPlan
+
+    table = tiles_set_aside(exp.tiles, exp.domains)
+    mode = getattr(table, "mode", "off")
+    split_short = any(row.get("admission") == "REFUSED"
+                      for row in gate["devices"]["cards"])
+    if len(exp.domains) != 1 or mode == "off" or (mode == "auto" and not split_short):
+        return gate
+    cards = tuple(dict.fromkeys(int(d) for d in exp.devices.device_ids()))
+    if budgets is None or any(budgets.get(card) is None for card in cards):
+        return gate
+    smallest = min(cards, key=lambda card: budgets[card])
+    machine = streaming.planner_machine(
+        vram_bytes=int(budgets[smallest]), name=f"card {smallest}",
+        device_profile=(profiles or {}).get(smallest))
+    if machine is None:
+        gate["verdict"] += ("\ntiles over the cards: not priced, because this "
+                            "computer's memory could not be read")
+        return gate
+    try:
+        decision = streaming.decide_over_cards(
+            exp, table, cards, machine=machine,
+            reason=("[tiles] mode = 'on' beside [devices]" if mode == "on" else
+                    "the split's parts do not fit the cards, and [tiles] is auto"))
+    except (CannotPlan, RuntimeError, ValueError) as error:
+        gate["refuse"] = True
+        gate["verdict"] += f"\ntiles over the cards: REFUSED: {error}"
+        return gate
+    gate["refuse"] = False
+    gate["tiles_over_cards"] = {
+        "cards": list(cards), "tile_nx": decision.tile_nx,
+        "tile_ny": decision.tile_ny, "tiles": decision.ntiles,
+        "card_bytes": decision.resident_bytes, "card_budget_bytes": decision.budget_bytes}
+    gate["verdict"] += ("\ntiles over the cards: ADMITTED, so the figures of the "
+                        f"split above do not bind: {decision.explain()}")
+    return gate
+
+
 def include_preparation(gate, exp, *, source, budgets=None, host_budget=None,
                         forcing_intervals=None, forcing_interval_seconds=3600.0,
                         ingest_forcing_interval_seconds=None, vram_gib=None,

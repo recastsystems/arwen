@@ -80,6 +80,7 @@ from gpuwm.native_wrf_contract import (
     _NATIVE_STATIC_CATEGORY_COUNT,
     _NATIVE_STATIC_MONTHLY,
 )
+from gpuwm.io import npfiles
 
 #: One corridor set per prepared hierarchy: ``receipt.json`` plus one
 #: ``dNN.npz`` per covered child, under ``hierarchy-artifacts/<DIRNAME>``.
@@ -1438,7 +1439,7 @@ def corridor_birth_statics(directory: Path, receipt, exp
         _require(observed == entry["cache"]["sha256"],
                  f"{label} statics corridor cache changed after it was "
                  f"sealed ({cache_path}); the child cannot be born on it")
-        with np.load(cache_path, allow_pickle=False) as archive:
+        with npfiles.load(cache_path, allow_pickle=False) as archive:
             fields = {name: np.asarray(archive[name], dtype=np.float64)
                       for name in archive.files}
         corridor = ChildStaticsCorridor(geometry=entry, fields=fields,
@@ -1652,7 +1653,7 @@ def load_child_statics_corridor(
             f"{cache.get('sha256')}; the corridor is corrupt or "
             "substituted, and the move is refused rather than run "
             "silently static")
-    with np.load(cache_path, allow_pickle=False) as archive:
+    with npfiles.load(cache_path, allow_pickle=False) as archive:
         fields = {name: np.asarray(archive[name], dtype=np.float64)
                   for name in archive.files}
     _validate_corridor_fields(fields, geometry)

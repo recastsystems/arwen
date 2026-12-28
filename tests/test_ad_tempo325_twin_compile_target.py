@@ -44,6 +44,14 @@ def test_the_twin_builds_its_module_through_the_rule():
     assert "cp.RawModule(" not in src
 
 
+def test_the_twin_is_compiled_without_contraction():
+    """Contracted, the tangent and the reverse rounded one remap differently and failed the 240 km whole-step check."""
+    from gpuwm.ad.gfs_v17.analytical import tempo325_ad_fast as TF
+    src = inspect.getsource(TF.Tempo325AnalyticalF32Twin.__init__)
+    opts = src[src.index("opts = ("):src.index("self.compile_target = ")]
+    assert '"--fmad=false"' in opts and '"-DGPUWM_AD_NO_CONTRACTION=1"' in opts   # the marker keeps it in fast mode
+
+
 class _FakeModule:
     def __init__(self, error=None, **kw):
         self.kw, self.error, self.asked = kw, error, []

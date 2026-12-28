@@ -3060,6 +3060,7 @@ def execute_experiment(
     from gpuwm.parent_strip import tree_strips
     strips = tree_strips(model, output_directory, adaptive_driver)
     finished = False
+    unstable = False
     try:
         if strips is not None:
             root = model.root
@@ -3110,6 +3111,14 @@ def execute_experiment(
                     model._resume_committed_history_grid_ids
                     if bool(model._resumed) else ()))
         finished = True
+    except Exception as failure:
+        from gpuwm.core.health import name_first_bad_cell
+        from gpuwm.stability_recovery import HEALTH_FAILURES
+        named = name_first_bad_cell(failure, validators)
+        unstable = isinstance(named, HEALTH_FAILURES)
+        if named is failure:
+            raise
+        raise named from failure
     finally:
         # Close every domain even if one output worker reports a write error.
         # ExitStack also restores the global CFL instrumentation on failure.
@@ -3124,7 +3133,14 @@ def execute_experiment(
                 cleanup.callback(reset_wrf_cfl_recording)
             for output in station_outputs:
                 cleanup.callback(output.close)
-            drain_health()
+            try:
+                drain_health()
+            except Exception:
+                # THE BREAKAGE THIS PREVENTS (3 km, a 45 s step): the step gate stopped the run and said why and what to
+                # change, then the land surface's record of the same broken state replaced it with "hfx must be finite", a
+                # ValueError the recovery from an unstable step does not answer.
+                if not unstable:
+                    raise
     if relocation_runner is not None:
         relocation_runner.close_receipt(model)
     return execution

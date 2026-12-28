@@ -83,7 +83,8 @@ on the archived parent's own grid BEFORE the horizontal interpolation, for the
 initial state and for every boundary frame alike (the boundary frames take the
 kernel's coupled form).  Any ordered pair of the schemes that edge ports
 (`PORTED_MP_PHYSICS`: Kessler, WSM6, Thompson, Morrison, NSSL, P3,
-Milbrandt-Yau, WDM6, aerosol-aware Thompson) converts; the one refusal left
+Milbrandt-Yau, WDM6, aerosol-aware Thompson, Thompson graupel-hail, TEMPO and
+the others that tuple names) converts; the one refusal left
 is a microphysics-off end (`offline_cross_scheme_refusal`), which has no
 hydrometeor contract online either.
 
@@ -92,7 +93,8 @@ hydrometeor contract online either.
   Morrison, `hail_opt` for WSM6/WDM6) and the child's own config.
 - Every target number/volume moment is diagnosed by the target scheme's own
   closure in the kernel (NSSL's calcnfromq, P3's rime-pair entry/exit maps,
-  Milbrandt-Yau's mass-to-number block, WDM6's inflow-face seed).
+  Milbrandt-Yau's mass-to-number block, WDM6's inflow-face seed, the graupel
+  number and volume relation of Thompson graupel-hail and TEMPO).
 - The parent density the kernel diagnoses against is rebuilt from the
   archive's total geopotential and dry mass with the diagnostics module's own
   expression for the run's `hypsometric_opt`.

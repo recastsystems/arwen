@@ -34,7 +34,7 @@ def _atomic_json(path, record):
     temporary.replace(path)
 
 
-def release_finished_member(array_module=None):
+def release_finished_member(array_module=None, owners=None):
     """Free a finished ordinary member's device state before the next starts.
 
     DomainState and PhysicsDriver reference each other, so a finished
@@ -45,6 +45,13 @@ def release_finished_member(array_module=None):
     on a 150x150x49 case, the default pool grew 591 MB per finished member;
     on a domain needing more than half the card the third member would be
     refused or dropped to tiles after two full forecasts.
+
+    ``owners`` is the list that kept the member's models alive while its queue
+    ran; it is emptied once that queue is done. Breakage this prevents (22 Dec
+    2026): on free-threaded Python a thread inherits the context it is started
+    in, so a product thread first started from a member kept that member's
+    output capture, this list and the whole model until the run ended, 7.9 to
+    8.4 GB of the card beside every later wave.
     """
     import gc
     # The frees above are queued on this thread's stream. An array module
@@ -52,11 +59,13 @@ def release_finished_member(array_module=None):
     current_stream = getattr(getattr(array_module, "cuda", None), "get_current_stream", None)
     if current_stream is not None:
         current_stream().synchronize()
+    if owners is not None:
+        owners.clear()
     gc.collect()
 
 
 @contextmanager
-def finished_member_release(array_module=None):
+def finished_member_release(array_module=None, owners=None):
     """Release on the way out of one ordinary member's forecast."""
     try:
         yield
@@ -65,7 +74,10 @@ def finished_member_release(array_module=None):
         # already free and keep the first error as the one that is raised.
         release_finished_member()
         raise
-    release_finished_member(array_module)
+    if owners is None:
+        release_finished_member(array_module)
+    else:
+        release_finished_member(array_module, owners)
 
 
 def _json_scalar(value):
@@ -397,7 +409,8 @@ class PreparedEnsembleSession:
 
     @arwen_plus.hosts_members
     def run_prepared(self, runner, inputs, *, output_directory=None, **runner_options):
-        with ExitStack() as held:
+        from gpuwm.ingest.lake_state import one_analysis_for
+        with ExitStack() as held, one_analysis_for(Path(output_directory or self.output_directory) / "lake-analysis"):
             return self._run_prepared(runner, inputs, held, output_directory=output_directory, **runner_options)
 
     def _run_prepared(self, runner, inputs, held, *, output_directory=None, **runner_options):
@@ -628,6 +641,7 @@ class PreparedEnsembleSession:
         cards, model, scope = self.cards, self.memory_model, self.device_scope
         cp = self.array_module
         profiles, ordinary_admissions, ordinary_sampling = {}, {}, []
+        cohorts = None
         fft_workspaces = {}
         if cards is None or model is None or scope is None:
             if cp is None:
@@ -685,7 +699,7 @@ class PreparedEnsembleSession:
                             inventory_id=f"ordinary-ensemble-device-{card.device_id}",
                             stochastic_provider=self.stochastic_provider,
                             fft_workspace_bytes=fft_workspaces.get(card.device_id, 0), other_variants=estimates[1:],
-                            initial_wind=is_initial_perturbation(self.request.perturbation))
+                            initial_wind=self._changes_starts())
                         model[card.device_id] = priced
                         ordinary_admissions[card.device_id] = (external, margin)
         cards = tuple(cards)
@@ -793,6 +807,13 @@ class PreparedEnsembleSession:
                     "simulated radar retains original member volume writers and live native consumers"
                     if has_radar else
                     "ordinary runner preserves this configuration and each member clock"))
+        if concurrent_ordinary and ordinary_admissions and self.request.members > 1:
+            from gpuwm.ensemble.packing_policy import cohorts_for_run
+            cohorts = cohorts_for_run(packing, member_inputs_by_id, member_order=self.member_order,
+                hydro_settings=hydro_settings, cards=cards, profiles=profiles, admissions=ordinary_admissions,
+                device_scope=scope, cap=ordinary_cap)
+            if cohorts is not None:
+                packing = cohorts.packing
         component_plans, component_rows = {}, []
         component_candidate = (not checkpoint_members and self.request.members > 1 and self.native_executor is None and
             original_source and not has_radar and ordinary_cuda_available and concurrent_ordinary and
@@ -835,6 +856,7 @@ class PreparedEnsembleSession:
                                          for member in self.member_order],
                     "request": self.request.receipt(), "packing": packing.receipt(),
                     "ordinary_member_cap_policy": cap_policy,
+                    **({} if cohorts is None else {"ordinary_member_cohorts": cohorts.receipt}),
                     **({} if not self.request.member_variants else {"member_variants": [
                         self._variant_receipt(member) for member in self.member_order]}),
                     # Stated only by an engine gate that runs copies on purpose.
@@ -1267,7 +1289,7 @@ class PreparedEnsembleSession:
                         # Every original member retains its own model until
                         # its queue completes, including concurrent waves.
                         from gpuwm.ensemble.timeline import member_timeline
-                        with finished_member_release(cp), member_output_scope(capture), member_timeline(
+                        with finished_member_release(cp, retained_models), member_output_scope(capture), member_timeline(
                                 member_out, member=member, card=batch.device_id):
                             if self.source_execution is None:
                                 with member_settings_scope(member_inputs, inherited_settings=hydro_settings[member]):
@@ -1343,7 +1365,10 @@ class PreparedEnsembleSession:
                 results = ()
                 completed_records = first_result.report["member_results"]
             else:
-                results = execute_member_packing(packing, execute, control=run_control, lost=lost)
+                if cohorts is None:
+                    results = execute_member_packing(packing, execute, control=run_control, lost=lost)
+                else:
+                    results = cohorts.run(execute_member_packing, packing, execute, control=run_control, lost=lost)
                 completed_records = [{"packing": batch.receipt(), "result": result}
                                      for batch, result in results]
             publish_member_provenance()
@@ -1529,6 +1554,12 @@ class PreparedEnsembleSession:
                     if not (self.last_output_directory / relative).is_file():
                         raise RuntimeError("ensemble product manifest names a missing completed artifact")
         return self.last_manifest["products"]
+
+    def _changes_starts(self):
+        """Whether any member gets a start change: all by the request, or the filler members of a ladder."""
+        from gpuwm.ensemble.initial_perturbation import is_initial_perturbation
+        return (is_initial_perturbation(self.request.perturbation)
+                or any(row.get("wind") for row in self.request.member_variants or ()))
 
     def _initialization_callback(self, member_id, *, seed=None, prepared_member=None):
         from gpuwm.ensemble.surface_recipe import is_surface_recipe

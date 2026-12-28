@@ -170,3 +170,24 @@ def test_a_binding_drift_or_an_unread_wrapper_is_refused():
     other.__ad_seam__ = "tests.ensemble_batch_physics.not_a_marker"
     with pytest.raises(ValueError, match="no binding audit has read"):
         rebind_stock_globals(other, {"_probe_launch": None}, audit="drift")
+
+
+def test_packed_coupling_preserves_the_linear_member_program():
+    import ast
+    from hashlib import sha256
+
+    path = Path(__file__).parents[1] / "gpuwm/core/tendency_coupling.py"
+    unit = next(ast.literal_eval(n.value) for n in ast.parse(path.read_text()).body
+                if isinstance(n, ast.Assign) and getattr(n.targets[0], "id", "") == "_SOURCE")
+    packed = physics_coupling_source(unit, members=2, ny=11, nx=17)
+    # Exact end312 member kernel, including the linear launch and loop order.
+    assert sha256(packed.encode()).hexdigest() == (
+        "70159f130af2a73a56570003d3d22d2029407abf8455a39d3f16deaf2528ac8c")
+    for anchor in ("#ifdef GPUWM_MASS_PLANES", "using RateIndex = long long;",
+                   "const RateIndex idx =", "for (int s = 0; s < nslot; ++s)",
+                   "const RateIndex j = cell / nx;", "const RateIndex i = cell - j * nx;",
+                   "const long long j = r / row;", "msft[cell]"):
+        assert anchor in unit
+        with pytest.raises(ValueError, match=r"tendency_coupling\.py:_SOURCE"):
+            physics_coupling_source(unit.replace(anchor, "drift", 1),
+                                    members=2, ny=11, nx=17)

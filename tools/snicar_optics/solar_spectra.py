@@ -87,7 +87,7 @@ def bin_integrate(lam, f):
 
 def main(profiles_path, out_bin, out_json):
     import cupy as cp
-    import netCDF4
+    from gpuwm.io import ncdata as netCDF4
     from gpuwm.core import rrtmgp as R
     from gpuwm.core import snow_papers as S
 

@@ -296,12 +296,198 @@ def _closed_form(file_name: str, text: str) -> str:
     return bounded(text)
 
 
+def _empty_warm(source: str) -> str:
+    """All warm rates vanish without drops or frozen mass to melt."""
+    marker = "    if (!entry_warm) return;"
+    if source.count(marker) != 1:
+        raise RuntimeError("Thompson warm source entry changed")
+    # Wet-bulb temperature only enters collisions with frozen particles,
+    # collection by graupel and the melt terms. Without either mass there
+    # is also no rain/snow pair to balance (both rates are zero).
+    start = source.index("void thompson_warm_frozen_source_network(")
+    formula = "const float wet_bulb = thompson_wet_bulb_temperature("
+    pos = source.index(formula, start, source.index("\n}", start))
+    source = source[:pos] + source[pos:].replace(formula, """const float wet_bulb =
+        qs[idx] == 0.0f && qg[idx] == 0.0f ? 273.15f : thompson_wet_bulb_temperature(""", 1)
+    return source.replace(marker, marker + """
+    // The melt markers have been cleared. Only take the shortcut with
+    // canonical zeros, so the rain and graupel number bounds are no-ops.
+    if ((__float_as_uint(qc[idx]) | __float_as_uint(qr[idx]) |
+         __float_as_uint(qs[idx]) | __float_as_uint(qg[idx]) |
+         __float_as_uint(nr[idx]) | __float_as_uint(graupel_number_per_kg[idx])) == 0u
+        && qv[idx] > 0.0f) return;
+""")
+
+
+def _level_masks(block: str, species: str) -> str:
+    """Use a bit per level to find the nearest defined velocity above k.
+
+    The 8 x 64 launch has one thread per possible level. Only set bits,
+    and read them after the existing barrier for the velocity arrays.
+    Reduce the integer substep count and top by column at the last barrier.
+    """
+    block = block.replace("    __shared__ int column_nstep[8], column_top[8];\n", "")
+    block = block.replace(", steps[64][8], tops[64][8];", ";")
+    flags = [("defined", "active")]
+    if species == "snow":
+        flags.append(("rain_defined", "active_rain"))
+    for flag, mask in flags:
+        start = block.index(f"        if (!{flag}[k][c])")
+        end = block.index("\n        }", start)
+        barrier = block.rindex("    __syncthreads();", 0, start)
+        # Retain the actual velocity loads from this species' loop.
+        assignment = block.index("\n", block.index(f"if ({flag}[above][c])", start)) + 1
+        loads = block[assignment:block.index("                    break;", assignment, end)]
+        block = (block[:barrier] + f"    if ({flag}[k][c]) atomicOr(&{mask}[c], 1ull << k);\n"
+                 + block[barrier:start] + f"""        if (!{flag}[k][c]) {{
+            const int offset = __ffsll({mask}[c] >> k);
+            if (offset) {{
+                const int above = k + offset - 1;
+""" + loads + "            }" + block[end:])
+    # After publishing the mask, no other thread needs the flag.
+    block = block.replace('__shared__ int defined[64][8]', 'int defined')
+    block = block.replace(', rain_defined[64][8]', ', rain_defined')
+    block = block.replace('defined[k][c]', 'defined')
+    start = block.index("    steps[k][c] = nstep;")
+    end = block.index("    const float onstep =", start)
+    return block[:start] + """    if (nstep > 1) atomicMax(&column_nstep[c], nstep);
+    if (sediment_top > 0) atomicMax(&column_top[c], sediment_top);
+    __syncthreads();
+    nstep = column_nstep[c];
+    sediment_top = min(column_top[c], nz - 2);
+""" + block[end:]
+
+
+def _empty_fallout(source: str) -> str:
+    """Skip the velocity and flux passes only if all eight columns are empty."""
+    # The ice kernel retains the existing number even at zero mass. Rain
+    # clears its number. Snow and rain may accumulate earlier surface flux.
+    updates = {
+        "ice": ("qi", "qi[cell] += 0.0f; ni[cell] += 0.0f;",
+                "rainncv[column] = snowncv[column] = 0.0f;\n"
+                "            snownc[column] += 0.0f;"),
+        "rain": ("qr", "qr[cell] = nr[cell] = 0.0f;",
+                 "rainncv[column] = accumulate_surface ? rainncv[column] + 0.0f : 0.0f;"),
+        "snow": ("qs", "qs[cell] = 0.0f;",
+                 "rainncv[column] = accumulate_surface ? rainncv[column] + 0.0f : 0.0f;\n"
+                 "            snowncv[column] = accumulate_surface ? snowncv[column] + 0.0f : 0.0f;\n"
+                 "            snownc[column] += 0.0f;"),
+    }
+    for species, (field, write, surface) in updates.items():
+        start = source.index(f"void thompson_{species}_sediment_levels_64_with_")
+        end = source.index("\n}", start)
+        block = _level_masks(source[start:end], species)
+        source = source[:start] + block + source[end:]
+        rain_mask = ", active_rain[8]" if species == "snow" else ""
+        rain_init = " active_rain[c] = 0;" if species == "snow" else ""
+        pos = source.index("    __shared__ float mass_flux", start, source.index("\n}", start))
+        source = source[:pos] + f"""
+    __shared__ unsigned long long active[8]{rain_mask};
+    __shared__ int column_nstep[8], column_top[8];
+    if (k == 0) {{
+        active[c] = 0;{rain_init}
+        column_nstep[c] = 1;
+        column_top[c] = 0;
+    }}
+    const bool valid = column < ny * nx && k < nz;
+    const size_t cell = (size_t)k * ny * nx + column;
+    if (!__syncthreads_or(valid && {field}[cell] != 0.0f)) {{
+        if (valid) {{ {write} }}
+        if (valid && k == 0) {{
+            rainnc[column] += 0.0f;
+            {surface}
+        }}
+        return;
+    }}
+""" + source[pos:]
+    return source
+
+
+def _moist_entry(source: str) -> str:
+    """Add a moist, closed, classic entry without changing the old ABI.
+
+    Prepare produces each level's temperature and removes trace masses.
+    Only that same level is read by layer air, graupel number and the
+    column presence test. The calling stream clears the column flags
+    before launch so a level cannot erase another level's vote.
+    """
+    start = source.index('extern "C" __global__ void thompson_adapter_prepare(')
+    end = source.index("\n}", start)
+    prep = source[start:end]
+    entry = source.index('extern "C" __global__ void thompson_adapter_entry(')
+    body = source[source.index("    graupel_number_per_kg[idx] =", entry):
+                  source.index("\n}", entry)]
+    prep = prep.replace("thompson_adapter_prepare(", "thompson_start_moist(")
+    prep = prep.replace("    , const float* __restrict__ qv\n", """    , const float* __restrict__ qv, const float* __restrict__ pressure,
+      float* __restrict__ graupel_number_per_kg, float* __restrict__ layer_air,
+      float* __restrict__ saved_vapour
+""")
+    prep = prep.replace("        micro_columns[idx] = 0.0f;\n", "")
+    from gpuwm.core.kernels import module_source
+    fall = module_source("thompson_fall")
+    layer = fall.index("void thompson_layer_air(")
+    store = fall[fall.index("    layer_air[idx] =", layer):fall.index("\n}", layer)]
+    air = "    saved_vapour[idx] = qv[idx];\n" + store + "\n"
+    return (source + "\n#define GPUWM_USE_THETA_M 1\n" + prep + "\n"
+            + air + body + "\n}\n#undef GPUWM_USE_THETA_M\n")
+
+
+def launch_moist_entry(state, th, pii, temperature, dz, entry_graupel,
+                       warm_entry, graupelncv, micro_columns, shadow,
+                       interface_scratch):
+    """Classic moist-theta fast entry with the original scratch layout."""
+    import numpy as np
+
+    from gpuwm.core import constants, thompson_fast_pow
+    from gpuwm.core.thompson import _validate_fields
+
+    layer_air = interface_scratch[:-1]
+    shape, size = _validate_fields(dict(
+        thp=state.thp, th=th, pii=pii, temperature=temperature, dz=dz,
+        saved_theta=state.h_diabatic, qc=state.qc, qi=state.qi, ni=state.ni,
+        qr=state.qr, nr=state.nr, qs=state.qs, qg=state.qg,
+        entry_graupel=entry_graupel, warm_entry=warm_entry,
+        pressure=state.p, qv=state.qv, graupel_number_shadow=shadow,
+        layer_air=layer_air))
+    nz, ny, nx = shape
+    interface = (nz + 1, ny, nx)
+    if state.php.shape != interface or state.php.dtype != np.float32:
+        raise ValueError(f"php must be float32 {interface}")
+    if state.thb.shape not in (shape, (nz,)) or state.phb.shape not in (interface, (nz + 1,)):
+        raise ValueError("thb and phb must be full or vertical-only")
+    for field in (graupelncv, micro_columns):
+        if field.shape != (ny, nx) or field.dtype != np.float32:
+            raise ValueError(f"Thompson column output must be float32 {(ny, nx)}")
+    saved = state.scratch(shape, "mp_theta_m_qv_before")
+    kernel = thompson_fast_pow.get_kernel("thompson_start_moist", thompson_fast_pow.F32_UNIT)
+    micro_columns.fill(0)
+    kernel(((size + 255) // 256,), (256,),
+           (state.thb, state.thp, state.phb, state.php, th, pii, temperature,
+            dz, state.h_diabatic, state.qc, state.qi, state.ni, state.qr,
+            state.nr, state.qs, state.qg, entry_graupel, warm_entry,
+            graupelncv, micro_columns, np.float32(constants.G), np.int32(size),
+            np.int32(ny * nx), np.int32(state.thb.ndim == 3),
+            np.int32(state.phb.ndim == 3), state.qv, state.p, shadow,
+            layer_air, saved))
+
+
 def rewrite_source(source: str) -> str:
     """The binary32 form of the classic Thompson unit's source (tables, rates, literals).
 
     ``source`` is the unit as the ordinary route composes it (gpuwm.core.kernels.module_source, which
     carries the closed limiter where it holds)."""
     out = _SM120_PICKS.sub("0", source)
+    # Classic Bigg freezing uses the same zero-based ice nuclei bin 27
+    # in every lookup. Match the single resident slice in _binary32_table.
+    if "void thompson_frozen_vapor_cloud_network(" in out:
+        marker = "const int nuclei_bin = 27;"
+        if out.count(marker) != 7 or out.count("(size_t)45 * (size_t)nuclei_bin") != 7:
+            raise RuntimeError("Thompson freezing table addressing changed")
+        out = out.replace(marker, "const int nuclei_bin = 0;")
+    if "void thompson_ice_sediment_levels_64_with_" in out:
+        out = _empty_fallout(out)
+    if "void thompson_warm_frozen_source_network(" in out:
+        out = _empty_warm(out)
     out = _DOUBLE.sub("float", out)
     out = _FLOAT_LITERAL.sub(_literal_to_float, out)
     out = _inject_graph_dt_override(out)
@@ -451,10 +637,14 @@ def aerosol_get_kernel(module: str, func: str):
 _F32_TABLES: dict = {}
 
 
-def _binary32_table(array):
+def _binary32_table(array, *, classic=False):
     """A binary32 copy of a float64 device table, made once per (card, address, shape) and kept."""
     import cupy as cp
-    key = (int(array.device.id), int(array.data.ptr), array.shape, array.strides)
+    from gpuwm.core.build_spill import shared_allocator
+    # Only classic mp=8 has a fixed nuclei bin. Aerosol-aware Thompson
+    # reads the full fourth axis, even when it shares the same FP64 owner.
+    single_bin = classic and array.shape in ((37, 37, 45, 55), (37, 100, 45, 55))
+    key = (int(array.device.id), int(array.data.ptr), array.shape, array.strides, single_bin)
     stream = cp.cuda.get_current_stream()
     entry = _F32_TABLES.get(key)
     if entry is None or entry[0] is not array:
@@ -462,8 +652,9 @@ def _binary32_table(array):
             entry = _F32_TABLES.get(key)
             if entry is None or entry[0] is not array:
                 order = "F" if array.flags.f_contiguous and not array.flags.c_contiguous else "C"
-                with cp.cuda.using_allocator(cp.get_default_memory_pool().malloc):
-                    copy = cp.array(array, dtype=cp.float32, order=order)
+                with cp.cuda.using_allocator(shared_allocator()):
+                    values = array[..., 27] if single_bin else array
+                    copy = cp.array(values, dtype=cp.float32, order=order)
                 # The streams that may read the copy: its writer, and each other once it has waited for the write.
                 entry = _F32_TABLES[key] = (array, copy, stream.record(), {stream.ptr})
     if stream.ptr not in entry[3]:
@@ -479,9 +670,10 @@ def release_tables() -> None:
 class _Binary32Launch:
     """Call a ``thompson_f32`` kernel with every float64 device table replaced by its binary32 copy."""
 
-    __slots__ = ("_kernel",)
+    __slots__ = ("_kernel", "_classic")
 
-    def __init__(self, kernel):
+    def __init__(self, kernel, *, classic=False):
+        self._classic = classic
         self._kernel = kernel
 
     def __call__(self, grid, block, args, *rest, **kwargs):
@@ -490,7 +682,7 @@ class _Binary32Launch:
         converted = []
         for value in args:
             if isinstance(value, cp.ndarray) and value.dtype == np.float64:
-                value = _binary32_table(value)
+                value = _binary32_table(value, classic=self._classic)
             elif isinstance(value, (np.float64, float)) and not isinstance(value, bool):
                 value = np.float32(value)
             converted.append(value)
@@ -502,7 +694,7 @@ class _Binary32Launch:
 
 def get_kernel(func: str):
     from gpuwm.core.kernels import get_kernel as _get
-    return _Binary32Launch(_get(F32_UNIT, func))
+    return _Binary32Launch(_get(F32_UNIT, func), classic=True)
 
 
 _ROUTER_LOCK = threading.Lock()
@@ -543,7 +735,7 @@ def install_launch_router() -> None:
                     if fast_pow:
                         # Both switches: the binary32 unit of the algebraic-power source.
                         return _Binary32Launch(thompson_fast_pow.get_kernel(
-                            func, thompson_fast_pow.F32_UNIT))
+                            func, thompson_fast_pow.F32_UNIT), classic=True)
                     return get_kernel(func)
                 if fast_pow:
                     return thompson_fast_pow.get_kernel(func)

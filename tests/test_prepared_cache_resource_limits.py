@@ -82,7 +82,7 @@ def test_payload_load_preserves_resource_limit(cache, monkeypatch, number):
     def fail(*args, **kwargs):
         raise error
 
-    monkeypatch.setattr(np, "load", fail)
+    monkeypatch.setattr(prepared_cache.npfiles, "load", fail)
     _assert_resource_failure(
         lambda: prepared_cache.read_manifest_array(directory, "state/qv", spec),
         error)

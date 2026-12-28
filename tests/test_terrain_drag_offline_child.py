@@ -125,6 +125,7 @@ def test_a_derived_child_drops_drag_it_cannot_run(capsys):
     assert _on_parent_terrain({"gwd_opt": 0}) == {"gwd_opt": 0}
     assert _on_parent_terrain({"mosaic_lu": 1, "mosaic_soil": 1}) == {"mosaic_lu": 0, "mosaic_soil": 0}
     assert _on_parent_terrain({"sf_lake_physics": 1})["use_lakedepth"] == 0
+    assert _on_parent_terrain({"usemonalb": True, "rdlai2d": True}) == {"usemonalb": False, "rdlai2d": False}
     les, _, _ = child_physics_config(parent, child_dx_m=200.0, requested="parent", les_below_m=250.0)
     assert (les["bl_pbl_physics"], les["gwd_opt"]) == (0, 0)
 

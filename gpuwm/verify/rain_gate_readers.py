@@ -18,6 +18,8 @@ from pathlib import Path
 
 import numpy as np
 
+from gpuwm.io import npfiles
+
 SCHEMA = "regional-rain/input.v1"
 _DEPTH_UNITS = {"mm", "kg/m^2", "kg m-2", "kg m^-2", "kg m**-2"}
 
@@ -65,12 +67,12 @@ class _Fields:
         variable = str(entry.get("variable", entry.get("key", "values")))
         units = None
         if kind == "npz":
-            with np.load(path, allow_pickle=False) as saved:
+            with npfiles.load(path, allow_pickle=False) as saved:
                 if variable not in saved:
                     raise ValueError(f"{path}: no saved array {variable!r}")
                 result = np.array(saved[variable], copy=True)
         elif kind == "npy":
-            result = np.load(path, allow_pickle=False)
+            result = npfiles.load(path, allow_pickle=False)
         elif kind in ("obspack", "geopack"):
             from gpuwm.obs.obspack import read_pack
 

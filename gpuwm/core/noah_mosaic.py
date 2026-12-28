@@ -108,37 +108,25 @@ def real_exe_landusef(landusef, *, landmask, xice, iswater: int, islake: int,
     alone (:func:`gpuwm.core.landuse._derive_categories`), and the tiles must
     agree with the categories the driver runs.
     """
-    f = np.array(landusef, dtype=np.float32, copy=True)
-    if f.ndim != 3:
+    from gpuwm.ingest import host_arrays
+
+    landusef, landmask, xice = (np.asarray(value) for value in (landusef, landmask, xice))
+    if landusef.ndim != 3:
         raise ValueError("landusef must be (nlcat, ny, nx) for category indexing")
-    landmask = np.asarray(landmask, dtype=np.float32)
-    xice = np.asarray(xice, dtype=np.float32)
-    if landmask.shape != f.shape[1:] or xice.shape != f.shape[1:]:
+    if landmask.shape != landusef.shape[1:] or xice.shape != landusef.shape[1:]:
         raise ValueError("LANDMASK/XICE shape differs from LANDUSEF; real.exe edits would address other columns")
-    if islake >= 0:
-        water, lake = f[iswater - 1], f[islake - 1]
-        merged = water + lake
-        # Geogrid multiplies category counts by a float32 reciprocal.
-        # An entirely water-covered cell with 1 and 6 of 7 source pixels
-        # therefore merges to the next float above one. Its combined area
-        # is exactly one. Preserve ordinary merge bits and repair only this
-        # endpoint when both source weights are valid and no land is present.
-        rounded_full_water = (
-            (merged == np.nextafter(np.float32(1), np.float32(np.inf)))
-            & (water >= np.float32(0)) & (water <= np.float32(1))
-            & (lake >= np.float32(0)) & (lake <= np.float32(1)))
-        for category in range(f.shape[0]):
-            if category not in (iswater - 1, islake - 1):
-                rounded_full_water &= f[category] == np.float32(0)
-        merged[rounded_full_water] = np.float32(1)
-        f[iswater - 1] = merged
-        f[islake - 1] = np.float32(0)
-    # adjust_for_seaice_pre, module_soil_pre.F:149-157, runs before post.
-    xice = np.where(landmask > np.float32(.5), np.float32(0), xice)
-    ice = np.asarray(xice) >= np.float32(.02 if fractional_seaice else .5)
-    f[:, ice] = np.float32(0)
-    f[isice - 1, ice] = np.float32(1)
-    return f
+    # The lake merge: Geogrid multiplies category counts by a float32 reciprocal.
+    # An entirely water-covered cell with 1 and 6 of 7 source pixels
+    # therefore merges to the next float above one. Its combined area
+    # is exactly one. Preserve ordinary merge bits and repair only this
+    # endpoint when both source weights are valid and no land is present.
+    # Then adjust_for_seaice_pre, module_soil_pre.F:149-157, before post.
+    fractions = host_arrays.real_fractions(
+        landusef, landmask, xice, water=iswater, lake=max(islake, 0), frozen=isice,
+        least=.02 if fractional_seaice else .5)
+    if fractions is None:
+        raise ValueError(f"LANDUSEF lacks category {isice} for sea ice; real.exe would address a missing category")
+    return fractions
 
 
 def _lsm_mosaic_init_reference(landusef, *, ivgtyp, xland, xice, mosaic_cat: int,

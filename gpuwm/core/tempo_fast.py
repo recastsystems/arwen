@@ -678,12 +678,137 @@ def taken_whole(text: str, name: str) -> str:
     return text
 
 
+#: TEMPO's semi-Lagrangian rain sedimentation re-derives each level's rain from the accumulated tendency after every
+#: sub-step, and a level counts as raining, with a fall speed of its own, when that rain is above the floor r1.  For a
+#: level the first sub-step emptied, the value is r1 plus the rain the level held times the relative density change of
+#: the call's rain evaporation (the rain content was formed with the density before the evaporation, the sub-steps use
+#: the density after it): above the floor wherever rain evaporated.  In binary32 the sum is r1 give or take the
+#: rounding of the rain the level held (6e-8 of it, several r1), so the level kept or lost its speed as rounding fell,
+#: and the next sub-step's deformation limit carries the speed down the column.  BREAKAGE THIS ENDS: on 32 perturbed
+#: copies of 2,048 real 60 km columns (one 360 s call, GFS v17's TEMPO) surface rain was 3.3 % low in total against
+#: the binary64 column on the same binary32 inputs; the fused GFS v17 kernel (gpuwm.core.tempo_gfs_fast) carries the
+#: same two terms.  Below, the binary32 column keeps the density step in closed form from the evaporation rate in
+#: the evaporation's own loop (in W.sed_r, the explicit sedimentation's scratch, unused until the rain has fallen on
+#: this path), as a share of the rain the level holds until fall_on_host_mass has weighed that rain, and forms an
+#: emptied level's rain and number from the two small terms on the first sub-step.  With the explicit sedimentation, the
+#: default, nothing of this runs.
+_SEMI_EVAP_OLD = """    rain_check_and_update(P, C, nz, W.rho, W.l_qr, W.xrx, W.xnx, W.rr, W.nr, W.qrten, W.nrten, W.ilamr, W.mvd_r);
+    for (int k = 1; k <= nz; ++k) {
+      W.qv[k] = tmax(PS(min_qv), qv1d[k] + W.qvten[k] * C.global_dt);
+      W.temp[k] = t1d[k] + W.tten[k] * C.global_dt;
+      W.rho[k] = PS(roverrv) * W.pres[k] / (PS(rdry) * W.temp[k] * (W.qv[k] + PS(roverrv)));
+    }
+    TEMPO_THERMO();
+  }
+
+  fall_on_host_mass(P, C, nz, W, t1d, qv1d, qc1d, qi1d, qs1d, qg1d);
+"""
+_SEMI_EVAP_NEW = """    rain_check_and_update(P, C, nz, W.rho, W.l_qr, W.xrx, W.xnx, W.rr, W.nr, W.qrten, W.nrten, W.ilamr, W.mvd_r);
+    for (int k = 1; k <= nz; ++k) {
+      const double temp_b = W.temp[k];
+      W.qv[k] = tmax(PS(min_qv), qv1d[k] + W.qvten[k] * C.global_dt);
+      W.temp[k] = t1d[k] + W.tten[k] * C.global_dt;
+      W.rho[k] = PS(roverrv) * W.pres[k] / (PS(rdry) * W.temp[k] * (W.qv[k] + PS(roverrv)));
+      if (C.semi_sedi_flag && W.l_qr[k] && T.prv_rev[k] > 0.0) {
+        // gpuwm.core.tempo_fast: rho_after / rho_before - 1 in closed form from the evaporation
+        const double qe = W.qv[k] + PS(roverrv);
+        W.sed_r[k] = T.prv_rev[k] * C.global_dt * (W.lvap[k] * W.ocp[k] * qe - temp_b) / (W.temp[k] * qe);
+      }
+    }
+    TEMPO_THERMO();
+  }
+
+  fall_on_host_mass(P, C, nz, W, t1d, qv1d, qc1d, qi1d, qs1d, qg1d);
+  if (C.semi_sedi_flag) {
+    for (int k = 1; k <= nz; ++k) {
+      if (W.l_qr[k] && T.prv_rev[k] > 0.0) W.sed_r[k] = W.sed_r[k] * W.rr[k];
+    }
+  }
+"""
+_SEMI_CHECK_OLD = """        semilagrangian_sedimentation(P, C, nz, W, dz1d, W.rho, W.nr, W.nrten, W.vtnr, substeps_sedi, PS(r2), nullptr);
+        tempo_fill(W.vtrr, 0.0, nz1);
+        tempo_fill(W.vtnr, 0.0, nz1);
+        tempo_copy(W.xrx, qr1d, nz);
+        tempo_copy(W.xnx, nr1d, nz);
+        rain_check_and_update(P, C, nz, W.rho, W.l_qr, W.xrx, W.xnx, W.rr, W.nr, W.qrten, W.nrten, W.ilamr, W.mvd_r);
+        rain_fallspeed(P, C, nz, W.rhof, W.l_qr, W.rr, W.ilamr, dz1d, W.vtrr, W.vtnr, nullptr, nullptr);"""
+_SEMI_CHECK_NEW = """        semilagrangian_sedimentation(P, C, nz, W, dz1d, W.rho, W.nr, W.nrten, W.vtnr, substeps_sedi, PS(r2), nullptr);
+        tempo_fill(W.vtrr, 0.0, nz1);
+        tempo_fill(W.vtnr, 0.0, nz1);
+        tempo_copy(W.xrx, qr1d, nz);
+        tempo_copy(W.xnx, nr1d, nz);
+        rain_check_and_update_semi(P, C, nz, W.rho, W.l_qr, W.xrx, W.xnx, W.rr, W.nr, W.qrten, W.nrten, W.ilamr,
+                                   W.mvd_r, T.prv_rev, W.sed_r, n == 1);
+        rain_fallspeed(P, C, nz, W.rhof, W.l_qr, W.rr, W.ilamr, dz1d, W.vtrr, W.vtnr, nullptr, nullptr);"""
+#: GPUWM_MICRO_W30's sub-step keeps the level's rain itself and no tendency of it: nothing is read back.
+_SEMI_W30 = "qr1d[k]=W.rr[k]/W.rho[k]; W.qrten[k]=0.0;"
+_CHECK_HEAD = "TEMPO_HDN inline void rain_check_and_update("
+_CHECK_SIGNATURE_TAIL = "    double* qrten, double* nrten, double* ilamr, double* mvd_r) {\n"
+_CHECK_LEVEL_HEAD = "    bool hit_limit = false;\n"
+_CHECK_TRACE = """    bool hit_limit = false;
+    if (first && l_qr[k] && prv_rev[k] > 0.0 && rr[k] == PS(r1)) {
+      // gpuwm.core.tempo_fast: the first sub-step emptied a level that held rain and evaporated; its rain is
+      // r1 plus the density step of the evaporation (rr_evap), formed from the two terms, and its number gains
+      // the same step at the level's size before the sub-step.
+      const double lam0 = 1.0 / ilamr[k];
+      rr[k] = PS(r1) + rr_evap[k];
+      nr[k] = tmax(PS(r2), nr[k] + rr_evap[k] * PA1(crg, 2) * PS(org3) * tempo_pow(lam0, PS(bm_r)) / PS(am_r));
+      if (nr[k] <= PS(r2)) {
+        hit_limit = true;
+        mvd_r[k] = 1.0e-3;
+        lamr = (3.0 + PS(mu_r) + 0.672) / mvd_r[k];
+        nr[k] = PA1(crg, 2) * PS(org3) * rr[k] * tempo_pow(lamr, PS(bm_r)) / PS(am_r);
+      }
+      lamr = tempo_pow((PS(am_r) * PA1(crg, 3) * PS(org2) * nr[k] / rr[k]), PS(obmr));
+      mvd_r[k] = (3.0 + PS(mu_r) + 0.672) / lamr;
+      if (mvd_r[k] > PS(d0r_max)) {
+        hit_limit = true;
+        mvd_r[k] = PS(d0r_max);
+        lamr = (3.0 + PS(mu_r) + 0.672) / mvd_r[k];
+        nr[k] = PA1(crg, 2) * PS(org3) * rr[k] * tempo_pow(lamr, PS(bm_r)) / PS(am_r);
+      } else if (mvd_r[k] < PS(d0r) * 0.75) {
+        hit_limit = true;
+        mvd_r[k] = PS(d0r) * 0.75;
+        lamr = (3.0 + PS(mu_r) + 0.672) / mvd_r[k];
+        nr[k] = PA1(crg, 2) * PS(org3) * rr[k] * tempo_pow(lamr, PS(bm_r)) / PS(am_r);
+      }
+      if (hit_limit) nrten[k] = (nr[k] / rho[k] - nr1d[k]) * C.global_inverse_dt;
+      ilamr[k] = 1.0 / lamr;
+      continue;
+    }
+"""
+
+
+def semi_lagrangian_trace_rain(text: str) -> str:
+    """``tempo_column.cuh`` with the binary32 column's trace-rain read-back (see ``_SEMI_EVAP_OLD``)."""
+    if _SEMI_W30 in text:
+        return text
+    for old in (_SEMI_EVAP_OLD, _SEMI_CHECK_OLD, _CHECK_HEAD):
+        if text.count(old) != 1:
+            raise ValueError("TEMPO fast: a semi-Lagrangian rain anchor is not found once in tempo_column.cuh "
+                             "(header drift)")
+    a = text.index(_CHECK_HEAD)
+    b = text.index("\n}\n", a) + 3
+    check = text[a:b]
+    if check.count(_CHECK_SIGNATURE_TAIL) != 1 or check.count(_CHECK_LEVEL_HEAD) != 1:
+        raise ValueError("TEMPO fast: rain_check_and_update's shape drifted")
+    semi = (check.replace("rain_check_and_update(", "rain_check_and_update_semi(", 1)
+            .replace(_CHECK_SIGNATURE_TAIL, _CHECK_SIGNATURE_TAIL[:-len(") {\n")]
+                     + ",\n    const double* prv_rev, const double* rr_evap, bool first) {\n", 1)
+            .replace(_CHECK_LEVEL_HEAD, _CHECK_TRACE, 1))
+    text = text[:b] + "\n" + semi + text[b:]
+    text = text.replace(_SEMI_EVAP_OLD, _SEMI_EVAP_NEW, 1)
+    return text.replace(_SEMI_CHECK_OLD, _SEMI_CHECK_NEW, 1)
+
+
 def _float_header(text: str, name: str, snow_moments: str = "upstream") -> str:
     if name == "tempo_common.cuh" and snow_moments == "mass":
         text = corrected_snow_moments(text)
     text = taken_whole(text, name)
     if name == "tempo_common.cuh":
         text = liquid_saturation(text)
+    if name == "tempo_column.cuh":
+        text = semi_lagrangian_trace_rain(text)
     text = _tile_structs(text, name)
     if name == "tempo_common.cuh":
         if text.count(_MATH_START) != 1 or text.count(_MATH_END) != 1:

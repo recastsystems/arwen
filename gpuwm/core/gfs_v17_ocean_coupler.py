@@ -33,6 +33,8 @@ from types import SimpleNamespace
 
 import numpy as np
 
+from gpuwm.io import npfiles
+
 CON_RD = 287.05
 CON_CP = 1004.6
 CON_RV = 461.50
@@ -1123,7 +1125,7 @@ class GfsV17OceanCoupler:
         if self.cfg.snapshot_path:
             sp = Path(self.cfg.snapshot_path)
             sp.parent.mkdir(parents=True, exist_ok=True)
-            np.savez(
+            npfiles.savez(
                 sp,
                 sst_c=_host(self.ocean_state["theta"][0]).astype(np.float32),
                 sss_psu=_host(self.ocean_state["salt"][0]).astype(np.float32),

@@ -201,8 +201,21 @@ class _MemberDriver:
         self._ordinal += 1
         occurrence = self._counts.get(kind, 0)
         self._counts[kind] = occurrence + 1
-        return self._owner._rendezvous(self._member, ordinal, kind,
-                                      (kind, occurrence), args, kwargs)
+        result = self._owner._rendezvous(self._member, ordinal, kind,
+                                         (kind, occurrence), args, kwargs)
+        # The joint PBL call sees packed columns. Run the stock callback
+        # on the member's own stream after its result
+        # is contiguous and before any coupling or wind-farm updates.
+        if kind == "pbl" and kwargs.get("check_tendencies") is not None:
+            from gpuwm.core import health_ledger
+            # Read the joint six-field verdict before leaving this member.
+            # At a later drain the shared group no longer owns its ordinal.
+            with health_ledger.deferring(None):
+                try:
+                    kwargs["check_tendencies"](result)
+                except FloatingPointError as error:
+                    raise FloatingPointError(f"member {self._member}: {error}") from error
+        return result
 
 
 class OriginalWorkspaceReuseScope:

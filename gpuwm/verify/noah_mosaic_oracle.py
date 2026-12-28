@@ -22,6 +22,7 @@ import numpy as np
 
 from gpuwm.core.fp32_ulp import fp32_ulp_distance
 from gpuwm.verify.wrf471_fixtures import require_fixture_dir
+from gpuwm.io import npfiles
 
 # Test data in a source checkout, not package data (gpuwm.verify.wrf471_fixtures).
 ORACLE_ROOT = Path(__file__).resolve().parents[2] / "tests" / "data" / "oracles" / "noah_mosaic"
@@ -37,7 +38,7 @@ def load_case(case_dir: str | Path) -> dict[str, np.ndarray]:
     case_dir = Path(case_dir)
     packed = None
     if case_dir.suffix == ".npz":
-        packed = np.load(case_dir, allow_pickle=False)
+        packed = npfiles.load(case_dir, allow_pickle=False)
         manifest = bytes(packed["__manifest__"]).decode("ascii")
     else:
         manifest = (case_dir / "MANIFEST.txt").read_text(encoding="ascii")
@@ -56,7 +57,7 @@ def load_case(case_dir: str | Path) -> dict[str, np.ndarray]:
                     f"{case_dir.name}/{name}: packed as {raw.dtype}, the "
                     f"manifest says {dtype}")
         else:
-            raw = np.fromfile(case_dir / f"{name}.bin", dtype=dtype)
+            raw = npfiles.fromfile(case_dir / f"{name}.bin", dtype=dtype)
         expected = int(np.prod(shape)) if shape else 1
         if raw.size != expected:
             raise ValueError(

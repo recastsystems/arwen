@@ -86,7 +86,7 @@ def test_native_cast_copy_and_geopotential_match_numpy(workers):
         assert state._phb_host[0, 0, 0] != -1
 
 
-def test_native_load_base_is_opted_in_only_by_preparation(monkeypatch):
+def test_every_host_state_loads_its_base_natively(monkeypatch):
     from gpuwm.config import RunConfig
     from gpuwm.core.grid import BaseState, make_vertical_coord
     from gpuwm.core.state import DomainState
@@ -107,10 +107,10 @@ def test_native_load_base_is_opted_in_only_by_preparation(monkeypatch):
         return original(*args)
     monkeypatch.setattr(host_arrays, "geopotential_cache", record)
     expected.load_base(coord, base)
-    assert not invoked
+    assert len(invoked) == 1
     with pm.worker_limit(8):
         actual.load_base(coord, base, native_host=True)
-    assert invoked
+    assert len(invoked) == 2
     for name, value in vars(expected).items():
         other = getattr(actual, name)
         if isinstance(value, np.ndarray):
@@ -223,7 +223,7 @@ def test_setup_arithmetic_falls_back_for_unsupported_buffer_contracts():
 
 
 def test_owned_host_float64_preserves_layout_bits_and_independent_storage():
-    from gpuwm.ingest.real import _host, _host_owned_float64
+    from gpuwm.ingest.real import _host_owned_float64
     rng = np.random.default_rng(3309)
     for dtype in (np.float32, np.float64, ">f4", ">f8"):
         base = rng.uniform(-10, 10, (5, 7, 11)).astype(dtype)
@@ -232,7 +232,7 @@ def test_owned_host_float64_preserves_layout_bits_and_independent_storage():
                       base.transpose(2, 0, 1), np.array(-0., dtype=dtype)):
             value.flags.writeable = False
             with np.errstate(all="ignore"):
-                expected = _host(value).astype(np.float64)
+                expected = np.array(value, dtype=np.float64, order="K")
                 actual = _host_owned_float64(value)
             assert actual.dtype == np.float64
             assert actual.shape == expected.shape

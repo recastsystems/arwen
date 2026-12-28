@@ -1083,7 +1083,7 @@ def test_cached_checkpoint_with_new_bad_crc_still_refuses(tmp_path):
     # make an invalid archive eligible for a restart roster.
     restart_roster.bind_checkpoint_member(tmp_path, path)
     previous = (tmp_path / restart_roster.ROSTER).read_bytes()
-    with pytest.raises(supervisor.CheckpointValidationError, match="Bad CRC-32"):
+    with pytest.raises(supervisor.CheckpointValidationError, match="CRC-32"):
         restart_roster.seal(tmp_path)
     assert (tmp_path / restart_roster.ROSTER).read_bytes() == previous
 

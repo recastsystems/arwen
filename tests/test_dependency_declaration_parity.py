@@ -107,6 +107,7 @@ _PROVIDERS: dict[str, tuple[str, ...]] = {
     "matplotlib": ("matplotlib",),
     "mcp": ("mcp",),
     "netCDF4": ("netCDF4",),
+    "cftime": ("cftime",),
     "numpy": ("numpy",),
     "yaml": ("pyyaml",),
     "packaging": ("packaging",),
@@ -170,6 +171,9 @@ _PROVIDERS: dict[str, tuple[str, ...]] = {
     # (gpuwm/core/multihost.py) -- see _OPTIONAL_BY_DESIGN.
     "boto3": ("boto3",),
     "nvidia": ("nvidia-nccl-cu13", "nvidia-nccl-cu12"),
+    # Not a module: NVIDIA's compiler, found by its distribution and run as a program -- see
+    # _GENERATED_SOURCE_CONSUMERS.
+    "nvcc": ("nvidia-cuda-nvcc", "nvidia-nvvm", "nvidia-cuda-crt", "nvidia-cuda-runtime"),
     # NO distribution provides this: `compression` is the standard library
     # from Python 3.14 (compression.zstd), absent before it -- see
     # _OPTIONAL_BY_DESIGN.
@@ -228,6 +232,13 @@ _CONSTRAINTS: dict[str, tuple[str, str]] = {
 #: the named file still contains the named import, so deleting the consumer
 #: still trips the gate.
 _GENERATED_SOURCE_CONSUMERS: dict[str, tuple[str, str, str]] = {
+    "nvcc": (
+        "gpuwm/ad/samf_nvcc.py",
+        'metadata.distribution("nvidia-cuda-nvcc")',
+        "the fast GFS v17 SAMF derivative is compiled by nvcc, a program. samf_nvcc finds it in NVIDIA's wheel and "
+        "checks for the backend (nvidia-nvvm), the CRT headers (nvidia-cuda-crt) and cuda_runtime.h "
+        "(nvidia-cuda-runtime) it needs; none of them has a module to import.",
+    ),
     "psutil": (
         "tests/test_prepare_hrrr_wrf.py",
         "import psutil",
@@ -417,6 +428,18 @@ _EXTRA_GATED: dict[str, tuple[tuple[str, ...], str]] = {
         "which major the box serves, so the choice is named rather than "
         "defaulted. gpuwm doctor reads the real major off the driver and "
         "prints the matching extra.",
+    ),
+    "netCDF4": (
+        ("netcdf4",),
+        "Every NetCDF file is read and written by the Rust library of gpuwm-native (gpuwm.io.ncdata). The package is "
+        "imported only where a user names an old Python writer (GPUWM_WRFOUT_WRITER=python and its fellows), and "
+        "the refusal names this extra. tests/test_no_c_data_libraries.py holds the default to it.",
+    ),
+    "cftime": (
+        ("netcdf4",),
+        "gpuwm.io.ncdata converts times itself in every calendar Python's datetime has; cftime answers only for "
+        "model calendars and moments before October 1582, which no preparation, forecast or map asks for, and the "
+        "refusal names this extra.",
     ),
     "cupy_backends": (
         ("gpu-cu12", "gpu-cu13"),
@@ -920,6 +943,8 @@ def test_all_covers_every_extra_a_forecast_user_needs(declaration, pyproject):
                 "one over the other; CUDA is the default and `--backend "
                 "amd` is the explicit selection (project ruling 2026-11-01: "
                 "an AMD backend from the same kernel source).",
+        "netcdf4": "the old Python NetCDF writers, by name only; every "
+                   "default reader and writer is the Rust library.",
         "torch": "the experimental PyTorch front for the adjoints "
                  "(gpuwm.ad.torch); no forecast needs it, and PyTorch is "
                  "a large install that must match the box CUDA build.",
@@ -929,6 +954,9 @@ def test_all_covers_every_extra_a_forecast_user_needs(declaration, pyproject):
                         "frames (gpuwm.ad.torch.weathernext); no forecast needs it.",
         "weathernext2-cu12": "the same, paired with the CUDA 12 front "
                              "(gpuwm[torch-cu12]); no forecast needs it.",
+        "fast-adjoint": "NVIDIA's nvcc for the experimental fast GFS v17 "
+                        "derivative, off by default; no forecast needs "
+                        "it, and a CUDA toolkit on PATH serves instead.",
         "publish": "maintainer-only mirror publishing, needs credentials "
                    "on a dataset repository no user has",
         "geog": "the PARITY FALLBACK for the high-resolution warp, not "

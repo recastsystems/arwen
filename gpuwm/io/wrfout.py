@@ -19,7 +19,6 @@ from collections.abc import Mapping
 from contextlib import nullcontext, suppress
 from dataclasses import dataclass
 from datetime import datetime, timedelta
-from functools import partial
 import fnmatch
 import json
 import os
@@ -33,7 +32,7 @@ import time
 import traceback
 
 import numpy as np
-from gpuwm.io.netcdf_serialization import netCDF4  # first use only (D-10)
+from gpuwm.io import ncdata
 
 from gpuwm import perf_timing, progress_log, render_layout
 from gpuwm.wrf_exact import ENABLED as _WRF_EXACT, DIAGNOSTICS_ENABLED
@@ -59,22 +58,11 @@ from gpuwm.io.history_layout import (
     live_state_history_fields as _live_state_history_fields,
 )
 
-from gpuwm.io.netcdf_serialization import NETCDF4_IO_LOCK, netcdf4_session
+from gpuwm.io.netcdf_serialization import old_netCDF4, writer_session
 from gpuwm.io.wrf_input_history_schema import (WRF_INPUT_HISTORY_ROWS,
     WRF_INITIALIZED_HISTORY_ROWS, WRF_GNU_RANDOM_SEED_WORDS)
 
 _COMPLETION_ATTR = "GPUWM_WRITE_COMPLETE"
-# netCDF4 releases the GIL around HDF5 calls, while the shipped HDF5 library
-# is not thread-safe.  Domain D2H streams and staging remain independent; only
-# each worker's create/write/close/reopen/publish netCDF session is serialized.
-# The Rust engine needs no such serialization of its own. The ordinary
-# validation path and explicit Python writer still use netCDF4, so the lock stays.
-#
-# THE LOCK IS NO LONGER THIS MODULE'S.  Guarding the writer against itself
-# left it unguarded against every other netCDF4 READER in the process, and
-# one of those killed real runs: see gpuwm.io.netcdf_serialization for the
-# measurement.  The name is kept so this module reads as it did.
-_NETCDF4_IO_LOCK = NETCDF4_IO_LOCK
 _ASYNC_WRITER_POLL_SECONDS = 0.05
 
 #: Which library writes the product tape.  ``rust`` (the DEFAULT) is the
@@ -118,8 +106,8 @@ HISTORY_COMPRESSION_ENV = "GPUWM_HISTORY_COMPRESSION"
 #: zlib level of compressed frames (1-9).  4 is where the measured frames
 #: stop gaining (zstd 1/3/9 and zlib 4 within 10 % on every field).
 HISTORY_COMPRESSION_LEVEL_ENV = "GPUWM_HISTORY_COMPRESSION_LEVEL"
-#: Worker threads that compress frames (0 = every core, the default; the
-#: workers run at a lower priority than the forecast).
+#: An explicit count overrides the shared-host default. Explicit zero
+#: still asks the native writer for every available CPU.
 HISTORY_COMPRESSION_THREADS_ENV = "GPUWM_HISTORY_COMPRESSION_THREADS"
 
 _HISTORY_COMPRESSIONS = ("deflate", "none")
@@ -142,7 +130,19 @@ def resolve_history_compression(value: str | None = None) -> str:
 
 def _history_netcdf4_options() -> dict:
     level = int(os.environ.get(HISTORY_COMPRESSION_LEVEL_ENV, "4") or 4)
-    threads = int(os.environ.get(HISTORY_COMPRESSION_THREADS_ENV, "0") or 0)
+    configured = os.environ.get(HISTORY_COMPRESSION_THREADS_ENV)
+    if configured is None:
+        from gpuwm.ingest.preparation_workers import cpu_budget
+
+        # The native pool is sized by its first file. Frames a few minutes
+        # apart queue behind one another when the pool is small, so a
+        # computer with up to eight logical CPUs compresses on all of them,
+        # at a lower scheduling priority. A larger one keeps three free for
+        # launches, parent edges and rendering and takes up to twelve.
+        available = cpu_budget()["available_cpus"]
+        threads = max(min(available, 8), min(12, available - 3))
+    else:
+        threads = int(configured or 0)
     return {"deflate": max(1, min(level, 9)), "shuffle": True,
             "threads": max(0, threads)}
 
@@ -508,6 +508,12 @@ def boundary_rows_attrs(run) -> dict[str, np.int32]:
     return {BOUNDARY_ROWS_ATTR: np.int32(run.spec_bdy_width)}
 
 
+def severe_attrs(run) -> dict[str, np.float32]:
+    """From when the severe weather maxima count; nothing for a run without them."""
+    from gpuwm.core.severe_diagnostics import global_attrs
+    return global_attrs(run)
+
+
 def wrf_global_attrs(
         grid, start_time, *, landuse_attrs=None, grid_id=None,
         parent_id=None, i_parent_start=None, j_parent_start=None,
@@ -623,6 +629,7 @@ def wrf_global_attrs(
             attrs["USE_THETA_M"] = np.int32(run.use_theta_m)
         attrs.update(boundary_rows_attrs(run))
         attrs.update(transport_attrs(run))
+        attrs.update(severe_attrs(run))
         # What one count of I_RAINC and I_RAINNC (mm) and of the I_AC*
         # counters (J m-2) stands for, as WRF writes them: without it a
         # reader cannot add the emptied buckets back.
@@ -955,29 +962,14 @@ def state_frame(
         if include_diagnostic_pressure:
             from gpuwm.core.start_surface import fill as fill_start_surface
             fields = fill_start_surface(fields, state)
+            fields = _start_gust(fields, state)
         return fields
-
-
-def _validation_reader(path):
-    """Keep Windows Unicode filenames off the narrow NetCDF-C open path.
-
-    The native reader inventories metadata and decodes only Times below; it
-    never copies a whole tape or reads weather arrays for publication checks.
-    Resolve the bridge before quarantine's input-error handler, since a missing
-    or incompatible reader says nothing about whether a frame is complete.
-    Other filenames keep the existing independent netCDF4 validation path.
-    """
-    if os.name == "nt" and not os.path.abspath(os.fspath(path)).isascii():
-        from gpuwm.netcdf_bridge import open_dataset, resolve_netcdf_bin
-        return partial(open_dataset, executable=resolve_netcdf_bin()), True
-    return netCDF4.Dataset, False
 
 
 def validate_wrfout_file(path, *, inventory, shapes, times):
     """Reopen and prove inventory/shapes/Times/completion before publish."""
     path = Path(path)
-    reader, _native = _validation_reader(path)
-    with reader(path) as ds:
+    with ncdata.Dataset(path) as ds:
         if int(getattr(ds, _COMPLETION_ATTR, 0)) != 1:
             raise ValueError(f"wrfout {path} has no completion attribute")
         actual = set(ds.variables)
@@ -1173,20 +1165,18 @@ def quarantine_orphan_wrfouts(directory):
     for path in iter_wrfout_files(directory):
         if ".tmp" in path.name:
             continue
-        from gpuwm.netcdf_bridge import NetcdfInputError
-        reader, native = _validation_reader(path)
         try:
-            with reader(path) as ds:
+            with ncdata.Dataset(path) as ds:
                 try:
                     complete = int(getattr(ds, _COMPLETION_ATTR, 0)) == 1
                 except (ValueError, TypeError, OverflowError):
                     complete = False
-        except NetcdfInputError:
-            complete = False
-        except Exception:
-            # Crashes, timeouts and malformed reader replies are not evidence
-            # that this frame is corrupt. Leave it untouched and report them.
-            if native:
+        except FileNotFoundError:
+            continue
+        except ncdata.NcFileError as error:
+            # A disk that does not answer, or a reader that is missing, says nothing about this frame: leave it
+            # untouched and report it.
+            if not error.damaged:
                 raise
             complete = False
         if not complete:
@@ -1290,13 +1280,8 @@ class WrfoutWriter:
         # offline_child_smoke.py) were silently taking it.
         self.soil_layers = (NO_LAND_SURFACE_SOIL_LAYERS
                             if soil_layers is None else int(soil_layers))
-        # Pinned to ABSOLUTE once, here: the publish-time self-validation
-        # reopens the temp file with netCDF4, and the netCDF-C build in
-        # use refuses a CLASSIC file named by a drive-relative path
-        # (`\tmp\...` -> `NetCDF: Unknown file format`) that it opens
-        # fine absolutely (MEASURED on the same bytes).  Resolving at
-        # construction also makes the fsync/rename sequence immune to a
-        # later cwd change, on both engines.
+        # Pinned to ABSOLUTE once, here, so that the fsync/rename sequence
+        # is immune to a later cwd change, on both engines.
         self._final_path = Path(os.path.abspath(path))
         self._final_path.parent.mkdir(parents=True, exist_ok=True)
         self._temp_path = unique_temp_path(self._final_path, hidden=True)
@@ -1308,7 +1293,7 @@ class WrfoutWriter:
         elif self.engine == "rust":
             self.ds = _ClassicTape(self._temp_path)
         else:
-            self.ds = netCDF4.Dataset(
+            self.ds = old_netCDF4.Dataset(
                 self._temp_path, "w", format="NETCDF4_CLASSIC")
         ds = self.ds
         ds.createDimension("Time", None)
@@ -1758,18 +1743,9 @@ class WrfoutWriter:
             fsync_file(self._temp_path)
             from gpuwm.output_identity import PublicationFile
             self._publication_file = PublicationFile(self._temp_path)
-            # The publish check reopens the tape with netCDF4: one thread in
-            # HDF5 at a time (gpuwm.io.netcdf_serialization).  THE BREAKAGE:
-            # 3.0.15 E4 rc 139 with no message -- the synchronous history
-            # writer on the run's main thread (runtime.write_case_output)
-            # validating here, unlocked, while the member-column store
-            # validated its frame under the lock: SIGSEGV/SIGBUS in 4 of 4
-            # reruns of the SPP checkpoint gate on a home RTX 5090.  A caller
-            # already holding the (re-entrant) lock keeps it.
-            with netcdf4_session():
-                validate_wrfout_file(
-                    self._temp_path, inventory=inventory, shapes=shapes,
-                    times=times)
+            validate_wrfout_file(
+                self._temp_path, inventory=inventory, shapes=shapes,
+                times=times)
             self._publication_file.check_validated()
             if getattr(self, "_retain_identity_handle", False):
                 # Finish identity outside the NetCDF lock, after releasing
@@ -1907,7 +1883,10 @@ def wrf_axis_array(name, array, *, nx: int, ny: int, nz: int):
     own transform (:meth:`WrfoutWriter._wrf_array`), shared with an in-memory
     frame consumer so its words are the file's words."""
     WrfoutWriter._check_integer_field_dtype(name, array)
-    array = np.asarray(array, dtype=wrf_field_dtype(name))
+    from gpuwm.ingest import host_arrays
+    dtype = np.dtype(wrf_field_dtype(name))
+    array = (host_arrays.contiguous(array, dtype) if dtype.kind == "f"
+             else np.asarray(array, dtype=dtype))
     if (name not in _Z_STAGGERED_MASS_FIELDS
             or array.shape != (nz, ny, nx)):
         return array
@@ -1934,6 +1913,12 @@ def _wrf_start_history_t(state):
     # After the first step: th_phy_m_t0 where it parts from t_2, a
     # parent's (gpuwm.core.nest_round_trip.th_phy_m_t0_after_step).
     return getattr(state, "_wrf_th_phy_m_t0", None)
+
+
+def _start_gust(fields, state):
+    """A first frame's severe weather gusts (:func:`gpuwm.core.severe_diagnostics.fill_start`)."""
+    from gpuwm.core import severe_diagnostics as severe
+    return severe.fill_start(fields) if "GUST10" in fields and severe.at_start(state) else fields
 
 
 def _device_state_frame(state, *, include_diagnostic_pressure: bool = True, start_surface: bool = True):
@@ -1992,6 +1977,7 @@ def _device_state_frame(state, *, include_diagnostic_pressure: bool = True, star
         if include_diagnostic_pressure and start_surface:
             from gpuwm.core.start_surface import fill as fill_start_surface
             fields = fill_start_surface(fields, state)
+            fields = _start_gust(fields, state)
         return fields
 
 
@@ -2540,10 +2526,9 @@ class AsyncDomainWrfoutWriter:
                                 with producer:
                                     source = (value if value.flags.c_contiguous
                                               else cp.ascontiguousarray(value))
-                                memory = cp.cuda.alloc_pinned_memory(int(source.nbytes))
-                                host = np.frombuffer(
-                                    memory, dtype=source.dtype,
-                                    count=source.size).reshape(source.shape)
+                                from gpuwm.core.optional_pinned import download_buffer
+                                memory, host = download_buffer(
+                                    cp, source.shape, source.dtype, "history")
                                 source.get(out=host, stream=producer, blocking=True)
                                 pinned_refs.append(memory)
                                 aliases[key] = host
@@ -2578,10 +2563,9 @@ class AsyncDomainWrfoutWriter:
                             host_fields[name] = staged[key] = value
                             continue
                         array = value
-                        memory = cp.cuda.alloc_pinned_memory(int(array.nbytes))
-                        host = np.frombuffer(memory, dtype=array.dtype,
-                                             count=array.size).reshape(array.shape)
-                        array.get(out=host, stream=self.stream, blocking=False)
+                        from gpuwm.core.optional_pinned import download_buffer
+                        memory, host = download_buffer(cp, array.shape, array.dtype, "history")
+                        array.get(out=host, stream=self.stream, blocking=memory is None)
                         host_fields[name] = staged[key] = host
                         device_refs.append(array)
                         pinned_refs.append(memory)
@@ -2701,10 +2685,9 @@ class AsyncDomainWrfoutWriter:
             # that is otherwise invisible.
             return value
         array = _contiguous_preserving_shape(value, cp)
-        memory = cp.cuda.alloc_pinned_memory(int(array.nbytes))
-        host = np.frombuffer(memory, dtype=array.dtype,
-                             count=array.size).reshape(array.shape)
-        array.get(out=host, stream=self.stream, blocking=False)
+        from gpuwm.core.optional_pinned import download_buffer
+        memory, host = download_buffer(cp, array.shape, array.dtype, "history")
+        array.get(out=host, stream=self.stream, blocking=memory is None)
         device_refs.append(array)
         pinned_refs.append(memory)
         return host
@@ -2781,7 +2764,7 @@ class AsyncDomainWrfoutWriter:
                         getattr(ticket, "admitted_at", 0.0) or dequeued), 6)
                     landed = True
                     continue
-                with _NETCDF4_IO_LOCK:
+                with writer_session(resolve_wrfout_engine()):
                     if self._abort_event.is_set():
                         continue
                     try:
@@ -3082,6 +3065,22 @@ def adaptive_clock_stamp(node):
     clock = node.clock
     return (np.asarray(int(clock.step_count), dtype=np.int32),
             np.float32(clock.dt_fp32))
+
+
+def between_seconds_stamp(valid_time, attrs) -> dict:
+    """XTIME and ITIMESTEP of a frame between two seconds; {} for any other.
+
+    The writer reads both from the frame's name, which is whole seconds.
+    Counted as it counts them, from the file's own START_DATE, so a nest
+    that starts late keeps one time axis.
+    """
+    if (not valid_time.microsecond or "START_DATE" not in attrs
+            or "DT" not in attrs):
+        return {}
+    elapsed = (valid_time - datetime.strptime(
+        str(attrs["START_DATE"]), "%Y-%m-%d_%H:%M:%S")).total_seconds()
+    return {"XTIME": np.float32(elapsed / 60.0),
+            "ITIMESTEP": np.int32(round(elapsed / float(attrs["DT"])))}
 
 
 class PerDomainWrfoutWriters:
@@ -3603,14 +3602,19 @@ class PerDomainWrfoutWriters:
             base_dir = (self.output_dir / f"d{int(node.cfg.grid_id):02d}"
                         / segment)
             base_dir.mkdir(parents=True, exist_ok=True)
-        path = base_dir / wrfout_filename(valid_time, node.cfg.grid_id)
+        # A rounded interval can end between two seconds (121.5 s at a 4.5 s
+        # step).  The frame is named by the second it falls in, as WRF's
+        # 19-character time is.  Intervals are whole seconds and no shorter
+        # than a step, so no two frames share one; the check below stays.
+        named = valid_time.replace(microsecond=0)
+        path = base_dir / wrfout_filename(named, node.cfg.grid_id)
         # THE QUICK-LOOK STREAM (DomainConfig.full_history_interval_s): a
         # frame off the full lattice carries only the quick-look subset
         # and is written beside the tape, never as a wrfout_d* file.
         quicklook = quicklook_selection(node, ticks)
         static_attrs = {}
         if quicklook is not None:
-            path = quicklook_path(base_dir, valid_time, node.cfg.grid_id)
+            path = quicklook_path(base_dir, named, node.cfg.grid_id)
             path.parent.mkdir(parents=True, exist_ok=True)
             quicklook, static_attrs = self._quicklook_static(
                 node, quicklook, moving=segment is not None)
@@ -3698,6 +3702,9 @@ class PerDomainWrfoutWriters:
             frame_attrs = {**(writer.global_attrs if frame_attrs is None
                               else frame_attrs), **rain_carry}
         extra_fields = self._metadata_by_grid_id[node.cfg.grid_id]
+        if valid_time.microsecond:
+            extra_fields = {**extra_fields, **between_seconds_stamp(
+                valid_time, writer.global_attrs)}
         clock_stamp = adaptive_clock_stamp(node)
         if clock_stamp is not None:
             # An adaptive clock: the frame carries the steps the domain
@@ -3779,7 +3786,7 @@ class PerDomainWrfoutWriters:
         first = self.start_time + timedelta(seconds=float(Fraction(
             int(spec.first_history_ticks()) if begin else int(spec.start_ticks),
             int(node.clock.tick_den))))
-        name = wrfout_filename(first, node.cfg.grid_id)
+        name = wrfout_filename(first.replace(microsecond=0), node.cfg.grid_id)
         return selection, {STATIC_FRAME_ATTR: f"../{name}"}
 
     def durability_barrier(self):

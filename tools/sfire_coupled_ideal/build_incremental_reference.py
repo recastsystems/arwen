@@ -57,7 +57,7 @@ def build(source: Path, baseline: Path, output: Path):
         objects.append(object_path)
     archive = output / "libWRF_Core.a"
     shutil.copy2(baseline / "libWRF_Core.a", archive)
-    members = subprocess.run(["ar", "t", str(archive)], text=True, capture_output=True, check=True).stdout.splitlines()
+    members = subprocess.run(["ar", "t", str(archive)], text=True, stdout=subprocess.PIPE, check=True).stdout.splitlines()
     if any(members.count(path.name) != 1 for path in objects):
         raise ValueError("the complete core archive must contain each corrected module exactly once")
     subprocess.run(["ar", "r", str(archive), *(str(path) for path in objects)], check=True)

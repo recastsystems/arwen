@@ -219,8 +219,11 @@ class LiveColumns:
     def __init__(self, out: Path, *, report: Callable[[dict], None] | None = None,
                  warn: Callable[..., None] | None = None, writer: Callable[..., list] | None = None,
                  minutes: int | None = None, threads: int | None = None, timeout: float | None = None,
-                 frames: Callable[..., bool] | None = None, series: Callable[..., list] | None = None):
+                 frames: Callable[..., bool] | None = None, series: Callable[..., list] | None = None,
+                 say: Callable[[str], None] | None = None):
         self.out = Path(out)
+        #: Prints :meth:`closing_line` when :meth:`stop` starts to wait; ``None`` says nothing.
+        self._say = say
         #: Which committed frames carry the 3-D state ``rw_soundings --columns`` reads (:class:`StateFrames`), or
         #: ``None`` to take every frame on the cadence. A frame that does not is never attempted.
         self.frames = frames
@@ -242,6 +245,7 @@ class LiveColumns:
         self._queue: queue.Queue = queue.Queue()
         self._last: dict[str, Path] = {}       # each grid's latest committed frame
         self._done: set[str] = set()           # frames written
+        self._in_hand: str | None = None       # the frame being written now
         self._written: list[dict[str, Any]] = []
         self._failed: list[dict[str, Any]] = []
         self._retried: list[dict[str, Any]] = []
@@ -300,6 +304,7 @@ class LiveColumns:
             if key in self._done or self._unavailable is not None:
                 return
             self._done.add(key)
+            self._in_hand = key
         started = time.perf_counter()
         try:
             rows = self._render(frame)
@@ -347,7 +352,29 @@ class LiveColumns:
             if frame is None:
                 return
             if not self._abandoned:
-                self._write(frame)
+                try:
+                    self._write(frame)
+                finally:
+                    with self._lock:
+                        self._in_hand = None
+
+    def closing_line(self) -> str | None:
+        """What :meth:`stop` is about to wait for, in one line, or ``None`` when every frame is written.
+
+        THE BREAKAGE (28 Dec 2026, a 750 x 660 x 49 child): the run wrote its last checkpoint and then nothing for
+        35 s while the last hour's soundings were written, so it looked hung."""
+        with self._queue.mutex:
+            waiting = {str(frame) for frame in self._queue.queue if frame is not None}
+        with self._lock:
+            if self._unavailable is not None:
+                return None
+            waiting -= self._done
+            waiting |= {str(frame) for frame in self._last.values() if str(frame) not in self._done}
+            count = len(waiting) + (self._in_hand is not None)
+        if not count:
+            return None
+        return (f"writing the sounding columns of {count} output file{'' if count == 1 else 's'} to {self.out}; "
+                "a large domain can take a minute for each")
 
     def _no_renderer(self, error: BaseException) -> None:
         """No store on this install: said once, and no hour is counted as missing (:func:`renderer_unavailable`).
@@ -373,6 +400,9 @@ class LiveColumns:
         Bounded: by default each frame still to write gets its own :func:`frame_timeout_seconds`. A writer still
         busy after that is said (``columns_not_written``) and left behind, and the frames after it are dropped, so
         a stuck store never holds the run's finalize."""
+        line = self.closing_line() if self._say is not None else None
+        if line is not None:
+            self._say(line)
         with self._lock:
             last = list(self._last.values())
         for frame in last:
@@ -685,12 +715,9 @@ class MemberColumns:
         rows = []
         first_error = None
         try:
-            # The process's one netCDF lock (gpuwm.io.netcdf_serialization): the writer's publish check reopens
-            # the frame with netCDF4, whose HDF5/netCDF-C is not thread-safe, beside the members' own per-domain
-            # writers, which hold this lock. THE BREAKAGE: unguarded, a member's wrfout failed its inventory check
-            # and this frame read "NetCDF: Not a valid ID" (2.9.7 R6, test_ensemble_member_release_gpu).
-            from gpuwm.io.netcdf_serialization import NETCDF4_IO_LOCK
-            with NETCDF4_IO_LOCK:
+            from gpuwm.io.netcdf_serialization import writer_session
+            from gpuwm.io.wrfout import resolve_wrfout_engine
+            with writer_session(resolve_wrfout_engine()):
                 with WrfoutWriter(path, nx=nx, ny=ny, nz=nz, dx=1000.0, dy=1000.0, title="gpuwm member columns",
                                   global_attrs=self._attrs, field_schema=frame) as w:
                     w.write_frame(stamp, frame)

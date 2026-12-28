@@ -943,17 +943,17 @@ def run_batch(plan, outdir, *, member_ids=None, device_id=0, log=print, fail_mem
 
 def _restart_words(path):
     import numpy as np
-    with np.load(path, allow_pickle=False) as data:
+    from gpuwm.io import npfiles
+    with npfiles.load(path, allow_pickle=False) as data:
         return {key: np.ascontiguousarray(data[key]).tobytes() for key in data.files
                 if key != "__gpuwm_restart_header__"}
 
 
 def _history_words(path):
-    import netCDF4
+    from gpuwm.io import ncdata as netCDF4
     import numpy as np
-    from gpuwm.io.netcdf_serialization import netcdf4_session
     words = {}
-    with netcdf4_session(), netCDF4.Dataset(path) as ds:
+    with netCDF4.Dataset(path) as ds:
         ds.set_auto_maskandscale(False)
         for name, variable in ds.variables.items():
             words[name] = np.ascontiguousarray(variable[...]).tobytes()

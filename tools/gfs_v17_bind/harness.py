@@ -30,7 +30,7 @@ sys.path.insert(0, os.path.dirname(os.path.dirname(HERE)))
 
 
 def load_nc(path, cp):
-    import netCDF4
+    from gpuwm.io import ncdata as netCDF4
     out = {}
     with netCDF4.Dataset(path) as d:
         d.set_auto_mask(False)

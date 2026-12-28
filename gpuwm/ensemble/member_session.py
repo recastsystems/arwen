@@ -467,7 +467,8 @@ class MemberSession:
         ticks = member.root.clock.ticks if ticks is None else int(ticks)
         valid = member.inputs.experiment.start_time + timedelta(
             seconds=ticks / member.model.schedule.clock.tick_den)
-        return member.spec.output_directory / "wrfout" / wrfout_filename(valid, 1)
+        return member.spec.output_directory / "wrfout" / wrfout_filename(
+            valid.replace(microsecond=0), 1)
 
     def views(self, member_id: int, names) -> dict:
         """Read-only device views of the member's live state (native strides, no copies)."""

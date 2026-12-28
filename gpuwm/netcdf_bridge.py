@@ -44,6 +44,7 @@ from gpuwm.bridges import (RUSTWX_CRATE_RELATIVE, artifact_remedy,
                            default_bridge_dir,
                            legacy_bridge_candidates, accept_resolved,
                            executable_name, packaged_bridge_dir)
+from gpuwm.io import npfiles
 
 #: Environment variable naming a prebuilt ``rw_netcdf``.
 NETCDF_ENV = "GPUWM_RW_NETCDF"
@@ -751,7 +752,7 @@ class Dataset:
         if dtype != expected_dtype:
             raise NetcdfDecodeError(
                 f"{name}: decoded dtype {dtype!r}, expected {expected_dtype!r}")
-        values = np.fromfile(out / str(record["filename"]), dtype=dtype)
+        values = npfiles.fromfile(out / str(record["filename"]), dtype=dtype)
         shape = tuple(int(s) for s in record["shape"])
         expected = int(np.prod(shape)) if shape else 1
         if values.size != expected:
@@ -815,7 +816,7 @@ class Dataset:
                 filename = str(record["filename"])
                 if Path(filename).name != filename:
                     raise NetcdfDecodeError("stored-word filename leaves output directory")
-                data = np.fromfile(out / filename, dtype=dtype)
+                data = npfiles.fromfile(out / filename, dtype=dtype)
                 if data.size != int(np.prod(shapes[name], dtype=np.int64)):
                     raise NetcdfDecodeError(f"{name}: stored-word extent changed")
                 arrays[name] = data.reshape(shape)
@@ -1089,7 +1090,7 @@ def recover_wrf_soil(wrfinput, met_em, authority) -> tuple[dict, dict]:
             if (not isinstance(shape, list) or not shape
                     or any(type(size) is not int or size <= 0 for size in shape)):
                 raise NetcdfDecodeError(f"Native soil recovery returned invalid {name} geometry")
-            array = np.fromfile(out / filename, dtype="<f8")
+            array = npfiles.fromfile(out / filename, dtype="<f8")
             if array.size != int(np.prod(shape)) or not np.all(np.isfinite(array)):
                 raise NetcdfDecodeError(f"Native soil recovery returned incomplete or nonfinite {name}")
             array = array.reshape(shape)

@@ -119,6 +119,7 @@ def launch_fused_gs(
     hail_on: bool = True,
     loaded_vapor=None,
     shapes=DEFAULT_SHAPES,
+    _prepared=False,
 ) -> None:
     """Advance the complete default option-18 GS slab exactly once.
 
@@ -157,7 +158,8 @@ def launch_fused_gs(
     ``icenucopt=1`` outer-driver ``t7`` diagnosis. This prepass is required so
     neighbouring t7 reads in GS cannot race cells already updated by the fused
     kernel. ``full_theta``, both scratch arrays, and ``workspace.state`` are
-    updated in place; the other environmental fields are read-only.
+    updated in place. Only the private prepared adapter also reuses the
+    layer depth array as the supersaturation snapshot after its last read.
 
     The CUDA implementation owns source-order rate diagnosis, the exact WRF
     shared donor/category limiters and vapor re-sums, the upstream frozen-vapor
@@ -193,19 +195,23 @@ def launch_fused_gs(
     from gpuwm.wrf_exact import ENABLED
     if ENABLED or shapes != DEFAULT_SHAPES:
         _ensure_init_tables(shapes)
-    shape_kernel("nssl2_fused_gs", "nssl2_prepare_fused_gs", shapes)(
-        *launch,
-        (
-            temperature_k,
-            primary_ice_target_m3,
-            loaded_vapor if ENABLED or shapes != DEFAULT_SHAPES else workspace.state,
-            full_theta,
-            air_density,
-            pressure_pa,
-            exner,
-            np.int32(size),
-        ),
-    )
+    # The standard SM120 adapter can already have published both
+    # snapshots into these same buffers in the theta launch.
+    prepared = _prepared and not ENABLED and shapes == DEFAULT_SHAPES
+    if not prepared:
+        shape_kernel("nssl2_fused_gs", "nssl2_prepare_fused_gs", shapes)(
+            *launch,
+            (
+                temperature_k,
+                primary_ice_target_m3,
+                loaded_vapor if ENABLED or shapes != DEFAULT_SHAPES else workspace.state,
+                full_theta,
+                air_density,
+                pressure_pa,
+                exner,
+                np.int32(size),
+            ),
+        )
     from gpuwm.core.nssl2_shape import requires_cd_carry
     carry=requires_cd_carry(shapes)
     if carry:
@@ -222,7 +228,12 @@ def launch_fused_gs(
             ((nz*nx+127)//128,ny),(128,),(cd,np.int32(nz),np.int32(ny),np.int32(nx)))
         shape_kernel("nssl2_fused_gs","nssl2_cd_gs_finish",shapes)(
             *launch,(cd,np.int32(nz),np.int32(ny),np.int32(nx)))
-    shape_kernel("nssl2_fused_gs", "nssl2_fused_gs", shapes)(
+    if prepared:
+        from gpuwm.core import nssl2_fast
+        solve = nssl2_fast.kernel("nssl2_gs_supersaturation", "nssl2_fused_gs")
+    else:
+        solve = shape_kernel("nssl2_fused_gs", "nssl2_fused_gs", shapes)
+    solve(
         *launch,
         (
             workspace.state,
@@ -269,6 +280,7 @@ class NSSL2FusedGS:
             hail_on=self.hail_on,
             shapes=self.shapes,
             loaded_vapor=getattr(fields, "qv", None),
+            **({"_prepared": True} if getattr(fields, "prepared_gs", None) is self else {}),
         )
 
 

@@ -424,7 +424,9 @@ TEMPO_HDN inline void freeze_cloud_melt_ice(const TempoParams& P, const TempoCtx
       ncten[k] = ncten[k] + ni1d[k] * C.global_inverse_dt;
       qiten[k] = qiten[k] - xri * C.global_inverse_dt;
       niten[k] = -ni1d[k] * C.global_inverse_dt;
-      tten[k] = tten[k] - PS(lfus) * ocp[k] * xri * C.global_inverse_dt;
+      lfus2 = PS(lfus);
+      if (C.rain_snow_closed_flag) lfus2 = PS(lsub) - lvap[k];  // closed: the heat of its own temperature (sum_tendencies)
+      tten[k] = tten[k] - lfus2 * ocp[k] * xri * C.global_inverse_dt;
     }
     xrc = tmax(0.0, qc1d[k] + qcten[k] * C.global_dt);
     if ((temp[k] < PS(hgfrz)) && (xrc > 0.0)) {

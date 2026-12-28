@@ -58,8 +58,10 @@ def test_shared_loader_is_pinned_after_qualified_port_merges():
     # capability 12.0, strict numerics.
     # Re-pinned for 3.1.0: WENO's scalar tiers, the exact quotients of strict numerics and the physics folds moved the
     # loader; 0 of 32,170,352 words differ between 049369044d and 1e534bcd47 (source-extension.json).
+    # Re-pinned for 3.1.2: the severe fields and the forecast's options moved the loader; 0 of 32,170,352 words differ
+    # between 856ba96daa and 57d11aed91 (slimming-loader-source-replay.json).
     root = Path(__file__).resolve().parents[1]
-    assert hashlib.sha256((root / "gpuwm/core/kernels/__init__.py").read_bytes()).hexdigest() == "e882c874317494a0c405139ba959a0edf730f2ff0ece1353535d639185381229"
+    assert hashlib.sha256((root / "gpuwm/core/kernels/__init__.py").read_bytes()).hexdigest() == "222ba30ff4c00c7d7e287b3744f34792f654f71d4a8d05ed1445385841903a8a"
 
 
 def test_fast_transcendentals_leave_the_strict_replay_image_unchanged(monkeypatch):

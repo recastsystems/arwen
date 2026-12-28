@@ -5,7 +5,6 @@ pricing the decoded count is a stated upper bound, never a guessed multiplier.
 """
 from functools import lru_cache
 from pathlib import Path
-import subprocess
 
 
 def _sources(cfg):
@@ -22,8 +21,8 @@ def _sources(cfg):
 
 @lru_cache(maxsize=64)
 def _count(sources, binary):
-    result=subprocess.run([binary,'--count-rows',sources[0][0]],check=True,
-                          capture_output=True,text=True)
+    from gpuwm.prep_output import run_tool
+    result=run_tool([binary,'--count-rows',sources[0][0]],about=sources[0][0],text=True)
     return int(result.stdout.strip())
 
 

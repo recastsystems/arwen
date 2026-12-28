@@ -11,6 +11,9 @@ that is ``[relocation.follow]`` with ``field = "pressure"``.
 
 Named breakage: every such namelist was refused with a paragraph about
 donor tables, though ArWen's own moving nests take all of these settings.
+And a list whose ``move_id`` rows move two nests was refused ("one nest can
+follow a list of moves here"); each nest now takes its own rows as
+``moves = [...]`` on its ``[[domain]]``.
 
 The rules are WRF v4.6.1 ``share/mediation_nest_move.F``
 (``time_for_move``, ``time_for_move2``).
@@ -45,6 +48,9 @@ SEARCH_MARGIN_CELLS = 10
 class MovingNests:
     #: The ``[relocation]`` tables, as TOML lines; empty when nothing moves.
     lines: list[str] = field(default_factory=list)
+    #: grid id -> TOML lines that go inside that nest's own ``[[domain]]``
+    #: table (``moves = [...]``), when several nests move.
+    domain_lines: dict[int, list[str]] = field(default_factory=dict)
     #: key -> what it became.
     became: dict[str, object] = field(default_factory=dict)
     #: key -> why it has nothing to do.
@@ -133,23 +139,28 @@ def _specified(out, entries, count, waits, grid_ids, start_offsets_s, root_dt,
         out.warnings.append(f"{late} of the {count} moves fall after the end of "
                             "the run and are left out.")
     moves = {grid: rows for grid, rows in moves.items() if rows}
-    if len(moves) > 1:
-        names = ", ".join(f"d{grid:02d}" for grid in sorted(moves))
-        raise MovingNestError(
-            "move_id", f"it moves {names}, and one nest can follow a list of moves "
-            "here.  Keep one nest's rows, or give each nest its own storm to "
-            "follow (follow = {...} on its [[domain]]).")
     if not moves:
         out.unused = {key: "no move names a nest of this run at a time inside it"
                       for key in SPECIFIED_KEYS if key in entries}
         return
-    (grid, rows), = moves.items()
-    out.lines = ["", "[relocation]", "enabled = true", f"grid_id = {grid}"]
-    for at in sorted(rows):
-        out.lines += ["", "[[relocation.move]]", f"at_seconds = {at}",
-                      f"di_parent_cells = {rows[at][0]}",
-                      f"dj_parent_cells = {rows[at][1]}"]
-    said = f"{len(rows)} [[relocation.move]] row(s) of d{grid:02d}"
+    if len(moves) > 1:
+        # Several nests move: each takes its own rows on its own [[domain]].
+        for grid, rows in sorted(moves.items()):
+            out.domain_lines[grid] = ["moves = ["] + [
+                f"    {{ at_seconds = {at}, di_parent_cells = {rows[at][0]}, "
+                f"dj_parent_cells = {rows[at][1]} }},"
+                for at in sorted(rows)] + ["]"]
+        said = ", ".join(f"{len(rows)} move(s) of d{grid:02d}"
+                         for grid, rows in sorted(moves.items()))
+        said += " (moves = [...] on each nest's [[domain]])"
+    else:
+        (grid, rows), = moves.items()
+        out.lines = ["", "[relocation]", "enabled = true", f"grid_id = {grid}"]
+        for at in sorted(rows):
+            out.lines += ["", "[[relocation.move]]", f"at_seconds = {at}",
+                          f"di_parent_cells = {rows[at][0]}",
+                          f"dj_parent_cells = {rows[at][1]}"]
+        said = f"{len(rows)} [[relocation.move]] row(s) of d{grid:02d}"
     out.became = {key: said for key in SPECIFIED_KEYS if key in entries}
     if "time_to_move" in entries:
         out.became["time_to_move"] = "the earliest at_seconds of those rows"
@@ -234,3 +245,34 @@ def _vortex(out, entries, waits, grid_ids, parent_ids, ratios, nx, ny, dx_m,
     for key in SPECIFIED_KEYS:
         if key in entries:
             out.unused[key] = "num_moves is 0"
+
+
+def place_domain_lines(lines: list[str], domain_lines: dict) -> list[str]:
+    """``lines`` with each nest's own lines inside its ``[[domain]]`` table.
+
+    Keys of a TOML table must come before its first sub-table header, so
+    each set goes after the last key line of the ``[[domain]]`` whose
+    ``grid_id`` it names.
+    """
+    if not domain_lines:
+        return lines
+    out = list(lines)
+    for grid, extra in sorted(domain_lines.items(), reverse=True):
+        start, header = None, None
+        for index, line in enumerate(out):
+            if line.strip() == "[[domain]]":
+                header = index
+            elif header is not None and line.strip() == f"grid_id = {int(grid)}":
+                start = header
+                break
+        if start is None:
+            raise MovingNestError("move_id", f"d{int(grid):02d} has no [[domain]] table")
+        end = len(out)
+        for index in range(start + 1, len(out)):
+            if out[index].lstrip().startswith("["):
+                end = index
+                break
+        while end > start + 1 and not out[end - 1].strip():
+            end -= 1
+        out[end:end] = list(extra)
+    return out

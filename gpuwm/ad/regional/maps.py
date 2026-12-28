@@ -101,13 +101,12 @@ def overlays(area) -> dict:
 
 def write_netcdf(path, planes: dict, measured, measure, lat, lon, valid, *, source: str) -> Path:
     """One CF file: the change maps in J's unit and the measured quantity at the window's end."""
-    import netCDF4
-    from gpuwm.io.netcdf_serialization import netcdf4_session
+    from gpuwm.io import ncdata as netCDF4
     path = Path(path)
     lat, lon = np.asarray(lat, dtype=np.float64), np.asarray(lon, dtype=np.float64)
     ny, nx = lat.shape
     _recipe, factor, shown = END_MAP.get(measure.name, (None, 1.0, measure.unit or "1"))
-    with netcdf4_session(), netCDF4.Dataset(path, "w") as nc:
+    with netCDF4.Dataset(path, "w") as nc:
         nc.Conventions, nc.source = "CF-1.8", source
         nc.createDimension("time", 1)
         nc.createDimension("y", ny)
@@ -151,9 +150,8 @@ def draw(source, measure, area, valid, out_dir, dx: float) -> tuple[list, str | 
     ring = overlays(area)
     if ring:
         marks.write_text(json.dumps(ring), encoding="utf-8")
-    import netCDF4
-    from gpuwm.io.netcdf_serialization import netcdf4_session
-    with netcdf4_session(), netCDF4.Dataset(source) as nc:
+    from gpuwm.io import ncdata as netCDF4
+    with netCDF4.Dataset(source) as nc:
         have = [r["names"][0] for r in rows if r["names"][0] in nc.variables]
     failed = []
     for name in have:

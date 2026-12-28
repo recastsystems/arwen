@@ -29,6 +29,7 @@ from collections.abc import Sequence as _ABCSequence
 from concurrent.futures import Future, ThreadPoolExecutor
 from datetime import datetime
 import json
+import operator
 from dataclasses import dataclass, field, fields as dataclass_fields, replace
 from functools import lru_cache
 from pathlib import Path
@@ -38,6 +39,7 @@ from typing import TYPE_CHECKING, Any, Iterable, Mapping, Sequence
 
 import numpy as np
 
+from gpuwm.ingest import host_arrays
 from gpuwm.case_data import (PerDomainSourceOrography, SourceOrography,
                              SourceOrographyDeclaration,
                              resolve_source_orography)
@@ -56,7 +58,7 @@ from gpuwm.core.microphysics_transition import (
     transition_handles_field,
     transition_parent_field_shape,
 )
-from gpuwm.core.state import DomainState
+from gpuwm.core.state import DomainState, adopt_wrf_theta_carrier
 from gpuwm.core.passive_tracer_contract import TRACER_NAMES
 from gpuwm.experiment import DomainConfig, VerticalConfig
 from gpuwm.ingest.horiz import (HorizontalSnapshot,
@@ -73,6 +75,7 @@ from gpuwm.ingest.water_temperature import WaterTemperatureStatics
 from gpuwm.static.build import (build_static_for_domain,
                                 geog_selection_from_catalog)
 from gpuwm.static.lambert import LambertGrid
+from gpuwm.io import npfiles
 
 #: The nested-child route's name in every water-temperature refusal and
 #: receipt.  A child assembles under its parent's policy but with its
@@ -467,7 +470,7 @@ class PendingChildInputs:
 def _host(value, *, dtype=np.float64) -> np.ndarray:
     if hasattr(value, "get"):
         value = value.get()
-    return np.asarray(value, dtype=dtype)
+    return host_arrays.contiguous(value, dtype)
 
 
 def _child_grid_from_parent(
@@ -802,52 +805,17 @@ def _blend_terrain_triple(state: DomainState, captures, fine: BaseState,
     for capture, own, target in zip(
             captures, (fine.terrain_z, fine.mub, fine.phb),
             (state.ht, state.mub2d, state.phb)):
-        value = np.array(own, dtype=np.float64, copy=True)
+        value = host_arrays.owned(own)
         coarse = np.asarray(_host(capture), dtype=np.float64)
         if value.shape != tuple(target.shape) or coarse.shape != value.shape:
             raise ValueError(
                 f"terrain blend operands {coarse.shape} (parent capture) and "
                 f"{value.shape} (child base) do not match the child state's "
                 f"{tuple(target.shape)}")
-        # k is inert in the blend, so each level slab blends on its own
-        # thread into its own rows of ``value`` (same bytes).
-        if value.ndim == 3:
-            _on_level_slabs(
-                value.shape[0],
-                lambda k0, k1, coarse=coarse, value=value: blend_terrain(
-                    coarse[k0:k1], value[k0:k1], **blend_args),
-                cells=value.size)
-        else:
-            blend_terrain(coarse, value, **blend_args)
+        blend_terrain(coarse, value, **blend_args)
         target[...] = _as_like(value, target)
         blended.append(value)
     return tuple(blended)
-
-
-#: Below this many cells a level pass stays on the calling thread.
-_LEVEL_SLAB_MIN_CELLS = 1_000_000
-
-
-def _on_level_slabs(levels: int, work, *, cells: int) -> None:
-    """Run ``work(k0, k1)`` over contiguous level slabs on the host's threads.
-
-    For the host-side child adjustments whose levels are independent (the
-    terrain blend, ``adjust_tempqv``): each slab writes only its own rows,
-    so the result is the one-call result to the bit.  Breakage it removes:
-    on a 678 x 534 x 50 1 km child these NumPy passes ran 5 s on one core.
-    """
-    from gpuwm.ingest.cpu_backend import automatic_workers
-    from gpuwm.ingest.real import _axis0_chunks, _column_pool
-
-    slabs = (((0, int(levels)),) if cells < _LEVEL_SLAB_MIN_CELLS else
-             _axis0_chunks(levels, max(1, min(int(levels),
-                                              int(automatic_workers())))))
-    if len(slabs) == 1:
-        work(*slabs[0])
-        return
-    with _column_pool(len(slabs)) as pool:
-        for future in [pool.submit(work, k0, k1) for k0, k1 in slabs]:
-            future.result()
 
 
 def _base_from_blended(cfg, coord: VerticalCoord, p_top: float,
@@ -866,11 +834,11 @@ def _base_from_blended(cfg, coord: VerticalCoord, p_top: float,
     correction (``DomainState.set_base_geopotential``) its FP32 store
     drops.
     """
-    terrain, mub, phb = (np.array(value, dtype=np.float64, copy=True)
-                         for value in blended)
-    pb = (coord.c3h[:, None, None] * mub[None]
-          + coord.c4h[:, None, None] + float(p_top))
-    if np.any(pb <= 0.0) or not np.all(np.diff(pb, axis=0) < 0.0):
+    terrain, mub, phb = (host_arrays.owned(value) for value in blended)
+
+    found = host_arrays.nest_base(
+        mub, coord.c3h, coord.c4h, p_top, cfg.base_temp, c.P0, c.RD, c.RCP)
+    if found is None:
         # The BLENDED terrain, which is neither the parent's nor the
         # child's: start_domain_em.F recomputes the base state from the
         # already-blended MUB, so this column exists only after the
@@ -884,11 +852,7 @@ def _base_from_blended(cfg, coord: VerticalCoord, p_top: float,
             coord, float(p_top), mub + float(p_top), terrain=terrain,
             quantity="blended hybrid base pressure")
             or "blended hybrid base pressure is not monotonic")
-    lapse = 50.0
-    temperature = np.maximum(
-        200.0, cfg.base_temp + lapse * pm.log(pb / c.P0))
-    thb = temperature * pm.power(c.P0 / pb, c.RCP)
-    alb = c.RD * thb * pm.power(pb / c.P0, c.RCP) / pb
+    pb, alb, thb = found
     return BaseState(mub=mub, p_top=float(p_top), pb=pb, alb=alb,
                      thb=thb, phb=phb, terrain_z=terrain)
 
@@ -917,6 +881,14 @@ def _apply_press_adj_mu(state: DomainState, ht_fine) -> None:
             f"fine terrain shape {np.shape(ht_fine)} differs from blended "
             f"terrain shape {state.ht.shape}")
     fine = _as_like(ht_fine, state.ht)
+    if isinstance(state.mup, np.ndarray):
+        from gpuwm.ingest import field_formula
+
+        field_formula.compute(
+            "mup + al / (alt * alb) * gravity * (ht - fine)", mup=state.mup, al=state.al[0], alt=state.alt[0],
+            alb=state.alb[0], gravity=float(np.float32(c.G)), ht=state.ht, fine=fine, into=state.mup)
+        field_formula.compute("mup", mup=state.mup, into=state.mup0)
+        return
     state.mup[...] += (
         state.al[0] / (state.alt[0] * state.alb[0])
         * np.float32(c.G) * (state.ht - fine))
@@ -983,29 +955,30 @@ def _adjust_and_rederive(state: DomainState, cfg, coord: VerticalCoord,
     # adjust_tempqv reads the selected prognostic thermal variable,
     # including its original vapour factor before qv is adjusted.
     use_theta_m = int(getattr(cfg, "use_theta_m", 0))
-    theta_300 = (state.prognostic_theta() if use_theta_m else
-                 state.total_theta()) - np.float32(300.0)
+    theta = state.prognostic_theta() if use_theta_m else state.total_theta()
+    plus, less = ((host_arrays.plus, host_arrays.less) if isinstance(theta, np.ndarray)
+                  else (operator.add, operator.sub))
+    theta_300 = less(theta, np.float32(300.0))
     if column_mass_correction:
         pb = state.pb if state.pb.ndim == 3 else state.pb[:, None, None]
-        pressure_perturbation = state.p - pb
-        if isinstance(theta_300, np.ndarray):
-            # Columns are independent level by level: one slab per thread,
-            # each writing only its own rows of theta and qv.
-            c3h, c4h = np.asarray(state.c3h), np.asarray(state.c4h)
-            _on_level_slabs(theta_300.shape[0], lambda k0, k1: adjust_tempqv(
-                state.mub2d, save_mub, c3h[k0:k1], c4h[k0:k1],
-                float(state.p_top), theta_300[k0:k1],
-                pressure_perturbation[k0:k1], state.qv[k0:k1],
-                use_theta_m=use_theta_m), cells=theta_300.size)
-        else:
-            adjust_tempqv(
-                state.mub2d, save_mub, state.c3h, state.c4h,
-                float(state.p_top), theta_300, pressure_perturbation,
-                state.qv, use_theta_m=use_theta_m)
-    adjusted_theta = theta_300 + np.float32(300.0)
+        pressure_perturbation = less(state.p, pb) if pb.shape == state.p.shape else state.p - pb
+        adjust_tempqv(
+            state.mub2d, save_mub, state.c3h, state.c4h,
+            float(state.p_top), theta_300, pressure_perturbation,
+            state.qv, use_theta_m=use_theta_m)
+    adjusted_theta = plus(theta_300, np.float32(300.0))
     base = _base_from_blended(cfg, coord, _run_p_top(coord, state), blended)
     state.load_base(coord, base)
-    state.thp[...] = adjusted_theta - state.thb
+    state.thp[...] = (less(adjusted_theta, state.thb) if state.thb.shape == adjusted_theta.shape
+                      else adjusted_theta - state.thb)
+    if not preparation:
+        # A nest born or moved during a strict run joins a tree whose kernels
+        # and FORCE read thp as WRF's t = theta - 300 (start_em.F:826), so it
+        # takes that form before its first diagnosis.  Left on its own base,
+        # every level was read thb - 300 too cold (140 K at the top) and the
+        # rim was driven to the parent's t on top of thb: past the health
+        # limit within 18 s.  A no-op outside GPUWM_WRF_EXACT=1.
+        adopt_wrf_theta_carrier(state)
     update_diagnostics(state, cfg.hypsometric_opt, preparation=preparation)
     if column_mass_correction:
         _apply_press_adj_mu(state, ht_fine)
@@ -1065,16 +1038,16 @@ def _updated_real_result(original: RealInitResult,
                          base: BaseState) -> RealInitResult:
     state = original.state
     total_mu = _host(state.total_mu())
-    c3h = _host(state.c3h)[:, None, None]
-    c4h = _host(state.c4h)[:, None, None]
     # The re-derived base's own top (_run_p_top), not the FP32 state copy.
     p_top = float(getattr(base, "p_top", None) or state.p_top)
     rederived = {
         "base": base,
         "dry_mass": total_mu,
-        "dry_pressure": c3h * total_mu[None] + c4h + p_top,
+        "dry_pressure": host_arrays.pressure_ladder(
+            _host(state.c3h), _host(state.c4h), total_mu, p_top)[0],
         "total_pressure": _host(state.p),
-        "total_geopotential": _host(state.phb + state.php),
+        "total_geopotential": (host_arrays.plus(state.phb, state.php) if isinstance(state.phb, np.ndarray)
+                               else _host(state.phb + state.php)),
         "total_specific_volume": _host(state.alt),
     }
     if set(rederived) != _REDERIVED_CHILD_FIELDS:
@@ -1264,14 +1237,15 @@ def _prepare_child_input_on_grid_uncached(
                 horizontal, provider, grid=grid, lake=lake_mask,
                 dx_m=float(cfg.dx), where=f"domain {child_dc.grid_id}")
         skin = _host(horizontal.fields["SKINTEMP"])
-        lake_skin_temperature = np.where(lake_mask, skin, np.nan)
+        from gpuwm.ingest import host_arrays
+        lake_skin_temperature = host_arrays.choose(lake_mask, skin, np.nan)
         if water_statics is not None:
             from dataclasses import replace
             from gpuwm.ingest.cpu_backend import host_step_workers
             from gpuwm.ingest.water_temperature import assemble_horizontal_water_temperature
             # This soil invocation applies a lake-skin override, which also
             # marks those lake-category cells as water inside its router.
-            water_statics = replace(water_statics, land=water_statics.land & ~lake_mask)
+            water_statics = replace(water_statics, land=host_arrays.without(water_statics.land, lake_mask))
             horizontal = assemble_horizontal_water_temperature(
                 horizontal, water_statics,
                 workers=host_step_workers(preprocess))
@@ -1589,7 +1563,7 @@ def finalize_prepared_child(
         land_state=land_state_context(
             grid, getattr(horizontal, "valid_time", None)),
         route=_WATER_ROUTE)
-    save_mub = state.mub2d.copy()
+    save_mub = host_arrays.duplicate(state.mub2d) if isinstance(state.mub2d, np.ndarray) else state.mub2d.copy()
 
     # (2) Scope-trimmed SINT capture: ht/mub/phb ONLY, and only on the
     # blend frame the blend below reads it in.
@@ -1821,6 +1795,35 @@ RK_TIME_T_SEED_PAIRS = (
 )
 
 
+def _named_scheme_seed_pairs(existing) -> tuple[tuple[str, str], ...]:
+    """The time-t pairs of a named scheme's species no row above spells.
+
+    gpuwm/core/state.py allocates a time-t copy for every mass, moment and
+    aerosol species a named scheme's capability row lists
+    (gpuwm.microphysics_schemes), so the seed table takes them from the same
+    row.  TEMPO's graupel volume ``volg`` had no row: a TEMPO nest born
+    mid-run, built offline or moved took its first step from a ``volg0``
+    left at zero (or at the old placement's values), not from its own
+    graupel volume.
+    """
+
+    from gpuwm.microphysics_schemes import NAMED_SCHEMES
+
+    seen = {current for current, _ in existing}
+    pairs = []
+    for named in NAMED_SCHEMES.values():
+        for name in (named.ice_mass_species + named.moment_species
+                     + named.aerosol_species):
+            if name not in seen:
+                seen.add(name)
+                pairs.append((name, name + "0"))
+    return tuple(pairs)
+
+
+RK_TIME_T_SEED_PAIRS = RK_TIME_T_SEED_PAIRS + _named_scheme_seed_pairs(
+    RK_TIME_T_SEED_PAIRS)
+
+
 def require_parent_chem_fields(child, parent) -> None:
     """A child's chemical rows must have live donors on its parent."""
     chem = getattr(child, "chem", None)
@@ -1942,20 +1945,36 @@ def _clamp_one_moment(target, *, floor_scale: float = 1.0, reference=None):
     below go through it so an online child and an offline child born from
     the same parent cannot disagree about what counts as rounding.
     """
+    from gpuwm.ingest import field_formula
+
     if target is None or getattr(target, "size", 0) == 0:
         return None
-    minimum = float(target.min())
+    host = isinstance(target, np.ndarray)
+    minimum = field_formula.smallest("target", target=target) if host else float(target.min())
     if minimum >= 0.0:
         return None
-    peak = float(abs(target).max())
-    reference_peak = peak if reference is None else float(abs(reference).max())
+
+    def peak_of(field):
+        return field_formula.greatest("abs(field)", field=field) if isinstance(field, np.ndarray) else float(
+            abs(field).max())
+
+    peak = peak_of(target)
+    reference_peak = peak if reference is None else peak_of(reference)
     tolerance = positive_definite_clamp_tolerance(
         reference_peak, floor_scale=floor_scale)
-    mask = (target < 0.0) & (target >= -tolerance)
-    cells = int(mask.sum())
+    if host:
+        least = -tolerance
+        cells = field_formula.count("(target < 0.0) & (target >= least)", target=target, least=least)
+        if cells:
+            target[...] = field_formula.compute("where((target < 0.0) & (target >= least), 0.0, target)",
+                                                target=target, least=least)
+    else:
+        mask = (target < 0.0) & (target >= -tolerance)
+        cells = int(mask.sum())
+        if cells:
+            target[mask] = 0.0
     if not cells:
         return None
-    target[mask] = 0.0
     return {
         "cells": cells,
         "tolerance": tolerance,
@@ -2310,7 +2329,7 @@ def _produced_static(value) -> tuple[np.ndarray, np.ndarray,
                 np.asarray(value.static_fields["HGT_M"], dtype=np.float64))
         return (_host(value.state.ht), _host(value.state.mub2d), fine)
     if isinstance(value, (str, Path)):
-        with np.load(value) as payload:
+        with npfiles.load(value) as payload:
             fine = (np.asarray(payload["HGT_UNBLENDED"], dtype=np.float64)
                     if "HGT_UNBLENDED" in payload else None)
             return (np.asarray(payload["HGT"], dtype=np.float64),
@@ -2439,7 +2458,7 @@ def write_n1_static_npz(result: ChildInitResult, path) -> Path:
         raise ValueError("parent-only initialization has no N1 static fields")
     path = Path(path)
     path.parent.mkdir(parents=True, exist_ok=True)
-    np.savez_compressed(
+    npfiles.savez_compressed(
         path, HGT=_host(result.state.ht), MUB=_host(result.state.mub2d),
         HGT_UNBLENDED=np.asarray(result.static_fields["HGT_M"],
                                  dtype=np.float64))

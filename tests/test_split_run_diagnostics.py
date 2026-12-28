@@ -10,6 +10,15 @@ from gpuwm import prepared_single_domain_forecast as runner
 
 
 def test_fold_decodes_the_same_record_with_each_readers_clock(monkeypatch):
+    _check_fold_clock(monkeypatch, mapped=False)
+
+
+def test_mapped_fold_decodes_the_same_record_with_each_readers_clock(monkeypatch):
+    _check_fold_clock(monkeypatch, mapped=True)
+
+
+def _check_fold_clock(monkeypatch, *, mapped):
+    from contextlib import nullcontext
     fold = object.__new__(streaming.StreamedStability)
     fold.cfg = NS(dx=3000, dt=15)
     fold.boundary_width = 0
@@ -20,7 +29,28 @@ def test_fold_decodes_the_same_record_with_each_readers_clock(monkeypatch):
     fold._rank_partial = fold._partial = fold._report = None
     fold.folds = 0
     fold._result = np.array([20, 3, 2, 0, 0, 0.125, 0, 0], dtype=np.float32)
-    monkeypatch.setitem(sys.modules, "cupy", NS(asnumpy=np.copy))
+    fold._result_mapped_dev = fold._result if mapped else None
+    fold._result_mapped_host = None
+    fences = []
+
+    class Stream(nullcontext):
+        def synchronize(self):
+            fences.append("done")
+
+    class Mapped:
+        def copy(self):
+            assert fences == ["done"]
+            return fold._result.copy()
+
+    if mapped:
+        fold._fold_stream = Stream()
+        fold._result_mapped_host = Mapped()
+
+    def download(array):
+        assert not mapped
+        return np.copy(array)
+
+    monkeypatch.setitem(sys.modules, "cupy", NS(asnumpy=download))
     monkeypatch.setitem(sys.modules, "gpuwm.core.kernels", NS(
         get_kernel=lambda *args: lambda *args: None))
     monkeypatch.setitem(sys.modules, "gpuwm.core.dycore", NS(
@@ -28,6 +58,7 @@ def test_fold_decodes_the_same_record_with_each_readers_clock(monkeypatch):
     assert fold(None, NS(dx=3000, dt=18))["cfl"] == 2.25
     assert fold()["cfl"] == 1.875
     assert fold.folds == 1
+    assert fences == (["done"] if mapped else [])
 
 
 def test_report_takes_domain_counts_and_first_global_carrier_value():

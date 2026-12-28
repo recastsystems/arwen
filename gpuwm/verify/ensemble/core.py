@@ -13,6 +13,7 @@ import numpy as np
 from . import baselines as base_mod
 from . import members as mem_mod
 from . import native, obs as obs_mod
+from gpuwm.io import npfiles
 
 # Bumped when the gridded observation readers change what they write (cache key).
 OBS_CODE = "mrms-noecho-v2"
@@ -79,7 +80,7 @@ class Lattice:
         if name not in self._maps:
             path = self.work / f"map-{name}.i32"
             native.run("regrid", self.lat_path, self.lon_path, self.ny, self.nx, src, path, max_km or self.dx_km)
-            self._maps[name] = np.fromfile(path, "<i4")
+            self._maps[name] = npfiles.fromfile(path, "<i4")
         return self._maps[name]
 
     def same_grid(self, lat, lon):
@@ -390,7 +391,7 @@ def run(members_doc: dict, baselines_doc: dict, obs_doc: dict, out: Path, keep_f
         pieces, missing = [None] * nl, []
         for n, v in enumerate(valids):
             if path(v).exists():
-                with np.load(path(v), allow_pickle=False) as z:
+                with npfiles.load(path(v), allow_pickle=False) as z:
                     grid[n], pieces[n] = z["grid"], json.loads(str(z["receipt"]))
             else:
                 missing.append(n)

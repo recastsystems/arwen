@@ -453,6 +453,10 @@ _PSL_BODY_OPT = r'''#define R(x) (static_cast<ad_scalar_t>(x))
                     break;
                 }
             }
+#ifdef AD_PURE_FP32
+            ad_t flux_sum = ad_t(R(0.0)), prev_ls_weight = ad_t(R(0.0));
+            ad_scalar_t prev_bl_weight = R(0.0);
+#endif
             for (int k = kts; k <= km; ++k) {
                 ad_t dtfac_meso = ad_t(R(1.0));
                 if (_ad_v_prsl[(size_t)(k - 1) * nc + c] <= plolevmeso) {
@@ -469,9 +473,27 @@ _PSL_BODY_OPT = r'''#define R(x) (static_cast<ad_scalar_t>(x))
                 const ad_t dtauyb = TAUD_BL(k) * yn;
                 P_DUDT(k) = dtaux + dtauxb + P_DUDT(k);
                 P_DVDT(k) = dtauy + dtauyb + P_DVDT(k);
+#ifdef AD_PURE_FP32
+                // Sum the pressure-weighted flux divergence by parts on the reverse tape.
+                // DEL cancels the divisor in TAUD. Adjacent levels share the same flux,
+                // so apply their weight difference before accumulating its cotangent.
+                const ad_scalar_t cap = k >= lcap ? factop : R(1.);
+                const ad_t ls_weight = cap * dtfac_meso;
+                flux_sum += TAUP(k) * (prev_ls_weight - ls_weight)
+                          + TAUFB(k) * (prev_bl_weight - cap);
+                prev_ls_weight = ls_weight;
+                prev_bl_weight = cap;
+#else
                 dusfc_c = dusfc_c + (dtaux + dtauxb) * P_DEL(k);
                 dvsfc_c = dvsfc_c + (dtauy + dtauyb) * P_DEL(k);
+#endif
             }
+#ifdef AD_PURE_FP32
+            flux_sum += TAUP(km + 1) * prev_ls_weight + TAUFB(km + 1) * prev_bl_weight;
+            const ad_t stress = csg * dtfac * ls_taper * (R(1.) - rstoch) * flux_sum;
+            dusfc_c += xn * stress;
+            dvsfc_c += yn * stress;
+#endif
             dusfc_c = -invgrcs * dusfc_c;
             dvsfc_c = -invgrcs * dvsfc_c;
         }

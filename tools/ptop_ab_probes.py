@@ -24,16 +24,13 @@ from __future__ import annotations
 
 import argparse
 import json
+import sys
 from pathlib import Path
 
 import numpy as np
 
-try:
-    from netCDF4 import Dataset
-except ImportError as error:  # pragma: no cover - environment probe
-    raise SystemExit(
-        "ptop_ab_probes needs the netCDF4 package in this environment "
-        f"({error}); `pip install netCDF4` and rerun") from error
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))      # the gpuwm this tool belongs to
+from gpuwm.io.ncdata import Dataset  # noqa: E402
 
 G = 9.81
 ECHO_TOP_DBZ = 18.3

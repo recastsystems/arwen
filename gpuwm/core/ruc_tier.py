@@ -637,6 +637,75 @@ _RUC_AS_DEVICE_CLOSE = (
     "#define __global__ __location__(global)\n")
 
 
+def _skip_snow_work(source: str) -> str:
+    """Specialize the generated surface temperature stages for snow-free columns.
+
+    a184 is the positive snow depth flag at entry. It is still live during
+    the initial snow branches of stage 2. All land, ice and water paths
+    retain their original checks, flags and commit conditions.
+    """
+    def insert(before, code):
+        nonlocal source
+        if source.count(before) != 1:
+            raise RuntimeError(f"Unexpected RUC surface temperature code at {before!r}")
+        source = source.replace(before, code + before)
+
+    # Only the two snow mosaic branches use the temporary profiles and
+    # scalars a186..a211. Keep initialization on every snowy column.
+    insert("    if (true) { for (int k = 0; k < RUC_NZS; ++k) { a186[",
+           "    if (a184[c]) {\n")
+    insert("    if (true) { a212[c] =", "    }\n")
+    # Stage 0 has already produced all six branch masks, including those
+    # for bare land and ice, and finished checking the incoming fields.
+    insert("    if (a214[c]) { a226[c] =",
+           "    if (!a184[c]) { alive[c] = true; return; }\n")
+    # Stage 1's snow test a523 is false. Its two output selections still
+    # need to run, in order, because a525 reuses the storage of a147.
+    start = source.index("void ruc_sfctmp_stage1(")
+    end = source.index("    bool failed = false;", start)
+    source = source[:end] + """    if (!a184[c]) {
+        a524[c] = a147[c];
+        a525[c] = a181[c];
+        alive[c] = true;
+        return;
+    }
+""" + source[end:]
+    # Stage 2 rejoins at the snow-free solve, before the final checks.
+    insert("    if (a214[c]) { a526[c] =", "    if (a184[c]) {\n")
+    insert("    if (true) { a715[c] =", "    }\n")
+    return source
+
+
+def _private_sfctmp_scalars(source: str) -> str:
+    """Keep scratch scalars private to their one surface-temperature thread.
+
+    Each stage has one thread per column. Require all uses to be a direct
+    [c] access in exactly one stage. Tables, profiles, input bindings,
+    public outputs and cross-stage values keep the generated slab layout.
+    """
+    import re
+    from gpuwm.core.ruc_sfctmp_layout import _SFCTMP_ARRAYS, _SFCTMP_OUTPUTS
+
+    starts = [source.index(f"void ruc_sfctmp_stage{i}(") for i in range(3)]
+    end = source.index("\n}", starts[-1])
+    stages = [source[a:b] for a, b in zip(starts, starts[1:] + [end])]
+    names = [set(re.findall(r"\ba(\d+)\b", body)) for body in stages]
+    for i, body in enumerate(stages):
+        private = names[i] - names[(i + 1) % 3] - names[(i + 2) % 3]
+        private -= set(re.findall(r"\ba(\d+)\b(?!\[c\])", body))
+        declarations = []
+        for idx in sorted(map(int, private)):
+            binding, dtype, profile, slot = _SFCTMP_ARRAYS[idx]
+            if binding or profile or slot is None or idx in _SFCTMP_OUTPUTS.values():
+                continue
+            typ = {"float32": "real", "bool": "bool", "int32": "int"}[dtype]
+            declarations.append(f"    {typ} local{idx};")
+            body = body.replace(f"a{idx}[c]", f"local{idx}")
+        pos = body.index("    int c = blockIdx.x")
+        stages[i] = body[:pos] + "\n".join(declarations) + "\n" + body[pos:]
+    return source[:starts[0]] + "".join(stages) + source[end:]
+
+
 def ruc_fused_source(nzs: int, *, kernel_dir=None,
                      soilprop: str = RUC_SOILPROP_DEFAULT,
                      snow: str = RUC_SNOW_DEFAULT,
@@ -682,7 +751,14 @@ def ruc_fused_source(nzs: int, *, kernel_dir=None,
                   (kdir / "ruc_heat.cuh").read_text(encoding=_ENCODING)]
     parts += [resolve_ruc_guards((kdir / name).read_text(encoding=_ENCODING), fused=True, spp=spp)
               for name in RUC_FUSED_SOURCES]
-    return "".join(parts)
+    source = "".join(parts)
+    # Specialize the tested nine-level fused form only. The generated
+    # headers and the ordinary, closure and ensemble units stay intact.
+    if (fast_libm and nzs == 9 and not spp and not heat_books()
+            and not ruc_snow_closure_active() and soilprop == RUC_SOILPROP_DEFAULT
+            and snow == RUC_SNOW_DEFAULT):
+        return _private_sfctmp_scalars(_skip_snow_work(source))
+    return source
 
 
 def _ruc_fused_module_key(nzs: int, soilprop: str = RUC_SOILPROP_DEFAULT,

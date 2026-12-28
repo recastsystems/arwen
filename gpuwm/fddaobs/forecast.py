@@ -8,7 +8,6 @@ report/innovation/weight inventory and the device clock.
 from pathlib import Path
 import hashlib
 import json
-import subprocess
 import tempfile
 import numpy as np
 
@@ -54,7 +53,8 @@ def attach(state, cfg, driver, *, start_time, latitude, longitude):
                                    hours=cfg.obs_twindo,dt_minutes=cfg.dt/60.,
                                    interval=cfg.obs_ionf*cfg.obs_parent_grid_ratio**cfg.obs_levelidn,adaptive=cfg.use_adaptive_time_step))
         (directory/'request.json').write_text(json.dumps(request))
-        subprocess.run([str(binary),str(directory/'request.json')],check=True,capture_output=True,text=True)
+        from gpuwm.prep_output import run_tool
+        run_tool([str(binary),str(directory/'request.json')],about=inputfile,text=True)
         packed=(directory/'observations.pack').read_bytes()
     if packed[:8] != b'GPWMOBS1':
         raise ValueError('observation pack ABI differs from gpuwm-fddaobs-pack-v1')

@@ -35,9 +35,11 @@ def _priced(row, *, as_measured=False):
     now hold those bytes less: the peak compared is the measured one less
     what the estimator itself prices with and without the shared backing.
     Those builds also held every forcing interval of the root's edges, where
-    this one holds one.  ``as_measured`` returns the estimate as the measured
-    build priced it (one backing per component, every interval) and the peak
-    as measured.
+    this one holds one, and the four held lateral relaxation fields of every
+    specified domain, which this one holds only where the held form runs
+    (:func:`gpuwm.core.preflight.held_lateral_relaxation`).  ``as_measured``
+    returns the estimate as the measured build priced it (one backing per
+    component, every interval, the held relaxation) and the peak as measured.
     """
     from unittest import mock
 
@@ -61,6 +63,7 @@ def _priced(row, *, as_measured=False):
             mock.patch.object(physics_inventory,
                               "held_zero_cumulus_components",
                               lambda cfg: ("ru", "rv") if cfg.cu_physics == 1 else ()), \
+            mock.patch.object(pf, "held_lateral_relaxation", lambda: True), \
             mock.patch.object(pf, "CARD_FORCING_INTERVALS", intervals):
         measured_build = estimate()
     if as_measured:

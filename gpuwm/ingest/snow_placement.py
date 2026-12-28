@@ -323,12 +323,12 @@ def four_points(y, x, shape):
 def _clear_of_glaciers(index, beside, clear, shape, positions):
     """The source points ``index`` with each one ``beside`` a glacier replaced by the nearest ``clear`` land point."""
 
-    from scipy.spatial import cKDTree
+    from gpuwm.ingest import host_arrays
 
     candidates = np.flatnonzero(clear)
     wanted, back = np.unique(index[beside], return_inverse=True)
-    nearest = cKDTree(positions(*np.unravel_index(candidates, shape))).query(
-        positions(*np.unravel_index(wanted, shape)))[1]
+    nearest = host_arrays.nearest_points(positions(*np.unravel_index(candidates, shape)),
+                                         positions(*np.unravel_index(wanted, shape)))[1][:, 0]
     moved = index.copy()
     moved[beside] = candidates[nearest][back.reshape(-1)]
     return moved

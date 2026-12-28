@@ -9,6 +9,7 @@ import hashlib,json
 import numpy as np
 from gpuwm.core.fast_sbm_contract import (CUDA_OPTIONS,FLAG_FIELDS,TABLE_ORDER,
                                         EXTRA_TABLES,STATE_FIELDS,corrected_flags)
+from gpuwm.io import npfiles
 
 KERNEL_DIR=Path(__file__).parent/"kernels"
 DATA=Path(__file__).parents[1]/"data/fast_sbm"
@@ -43,7 +44,7 @@ def tables(device,precision="float32"):
     if hashlib.sha256(path.read_bytes()).hexdigest()!=expected:
         raise RuntimeError(f"FAST_SBM initialiser table hash differs: {path}")
     dtype=np.float32 if precision=="float32" else np.float64
-    with cp.cuda.Device(device),np.load(path,allow_pickle=False) as data:
+    with cp.cuda.Device(device),npfiles.load(path,allow_pickle=False) as data:
         arrays=[cp.asarray(data[name],dtype=dtype) for name in TABLE_ORDER]
         for name in EXTRA_TABLES:
             key="ecoal_own" if name=="ecoalmassm" else name

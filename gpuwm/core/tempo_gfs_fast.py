@@ -1207,11 +1207,11 @@ extern "C" __global__ void tempo_gfs_fast_step(
                   + lfus2 * ocp_k * (pri_wfz + pri_rfz + prg_rfz + prs_scw + prg_scw + prg_gcw
                                      - prr_rcs + prr_rci - prr_rcg)) * orho;
         } else {
-          tten_k = (PS(lfus) * ocp_k * (-prr_sml - prr_gml - prr_rcg - prr_rcs)
+          tten_k = ((closed ? lfus2 : PS(lfus)) * ocp_k * (-prr_sml - prr_gml - prr_rcg - prr_rcs)
                   + lsub * ocp_k * (prs_sde + prg_gde)) * orho;
           // closed: the melting above takes heat for all the ice, collected cloud water included, so
           // freezing that cloud water gives its heat (tempo_column.cuh collected_cloud_fusion_heat)
-          if (closed) tten_k += PS(lfus) * ocp_k * (prs_scw + prg_scw + prg_gcw) * orho;
+          if (closed) tten_k += lfus2 * ocp_k * (prs_scw + prg_scw + prg_gcw) * orho;
         }
       }
 
@@ -1758,7 +1758,9 @@ extern "C" __global__ void tempo_gfs_fast_step(
         ncten_k += ni1d_k * odt_;
         qiten_k = -qi1d_k * odt_;
         niten_k = -ni1d_k * odt_;
-        tten_k -= PS(lfus) * ocp_k * xri * odt_;
+        // closed: the heat of its own temperature, as freeze_cloud_melt_ice has it
+        float melt = C.rain_snow_closed_flag ? PS(lsub) - (PS(lvap0) + (2106.0f - 4218.0f) * (temp_k - PS(t0))) : PS(lfus);
+        tten_k -= melt * ocp_k * xri * odt_;
       }
       float xrc = tmax(0.0f, qc1d_k + qcten_k * dt_);
       if (temp_k < PS(hgfrz) && xrc > 0.0f) {

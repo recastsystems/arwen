@@ -246,8 +246,8 @@ def test_only_the_schemes_a_file_leaves_out_are_filled(tmp_path, capsys):
     assert (run.mp_physics, run.bl_pbl_physics, run.cu_physics) == (8, 5, 0)
     assert (run.sf_sfclay_physics, run.sf_surface_physics) == (5, 3)
     assert (run.ra_lw_physics, run.ra_sw_physics) == (4, 4)
-    # Dynamics are the file's own business once it has chosen physics.
-    assert run.damp_opt == 0
+    # Omitted dynamics take WRF's values whatever physics the file chose.
+    assert run.damp_opt == 3
     err = capsys.readouterr().err
     assert "names no radiation, surface layer, land surface" in err
 
@@ -259,7 +259,9 @@ def test_an_idealised_file_and_a_written_zero_are_left_alone(
         tmp_path, capsys, shared, tail):
     run = load_experiment(_hand(tmp_path, shared=shared, tail=tail)).root.run
     assert (run.moist, run.mp_physics, run.bl_pbl_physics, run.ra_physics) == (False, 0, 0, 0)
-    assert "names no" not in capsys.readouterr().err
+    # No physics was filled (a real-data file's omitted dynamics take WRF's values, in their own line).
+    assert not [row for row in capsys.readouterr().err.splitlines()
+                if "names no" in row and "WRF's:" not in row]
 
 
 def test_every_shipped_forecast_file_names_its_own_physics(capsys):
@@ -296,3 +298,47 @@ cu_physics = 16
     path.write_text(base + "radt = 0\n", encoding="utf-8")
     cfg = load_config(path)
     assert (cfg.cudt_minutes, effective_radt_minutes(cfg)) == (0.0, 0.0)
+
+
+DYNAMICS = ("emdiv", "hypsometric_opt", "h_sca_adv_order", "damp_opt", "top_lid")
+
+
+@pytest.mark.parametrize("shared", ("", "mp_physics = 8\nbl_pbl_physics = 5\ncu_physics = 0\n"))
+def test_a_hand_written_real_data_file_runs_wrfs_dynamics_where_it_writes_none(
+        tmp_path, capsys, shared):
+    """Item 188: a hand-written file that left these out ran emdiv 0, hypsometric_opt 1, 2nd-order
+    geopotential advection and no damping layer under an open top."""
+    from gpuwm.written_settings import WRF_DYNAMICS_DEFAULTS
+
+    for node in load_experiment(_hand(tmp_path, shared=shared)).domains:
+        run = node.run
+        assert (run.emdiv, run.hypsometric_opt, run.h_sca_adv_order, run.damp_opt, run.top_lid) == (
+            0.01, 2, 5, 3, False)
+        assert (run.dampcoef, run.zdamp) == (0.2, 5000.0)
+        # hybrid_opt 0 was refused by the GFS preparation ("requires WRF hybrid_opt=2"), and
+        # terrain_opt 0 stopped it ("base state thb is 3-D but the state was allocated for 1-D profiles").
+        assert (run.hybrid_opt, run.etac, run.terrain_opt) == (2, 0.2, 1)
+    if shared:
+        (line,) = [row for row in capsys.readouterr().err.splitlines() if "WRF's" in row]
+        assert all(f"{key} = {value}" in line for key, value in WRF_DYNAMICS_DEFAULTS.items())
+
+
+def test_written_dynamics_are_kept_and_an_idealised_file_keeps_its_own(tmp_path, capsys):
+    written = ("emdiv = 0.0\nhypsometric_opt = 1\nh_sca_adv_order = 3\ndamp_opt = 0\ntop_lid = true\n"
+               "hybrid_opt = 0\n")
+    run = load_experiment(_hand(tmp_path, shared=written)).root.run
+    assert (run.emdiv, run.hypsometric_opt, run.h_sca_adv_order, run.damp_opt, run.top_lid,
+            run.hybrid_opt) == (0.0, 1, 3, 0, True, 0)
+    assert "WRF's:" not in capsys.readouterr().err
+    idealised = load_experiment(_hand(tmp_path, tail="")).root.run
+    assert (idealised.emdiv, idealised.hypsometric_opt, idealised.damp_opt, idealised.hybrid_opt,
+            idealised.terrain_opt) == (0.0, 1, 0, 0, 0)
+
+
+def test_a_nest_that_writes_a_dynamics_key_keeps_it_and_the_others_run_wrfs(tmp_path):
+    path = _hand(tmp_path)
+    text = path.read_text(encoding="utf-8")
+    path.write_text(text.replace("[projection]", NEST + "emdiv = 0.02\n\n[projection]", 1), encoding="utf-8")
+    parent, nest = (node.run for node in load_experiment(path).domains)
+    assert (parent.emdiv, nest.emdiv) == (0.01, 0.02)
+    assert parent.hypsometric_opt == nest.hypsometric_opt == 2

@@ -16,12 +16,11 @@ class LegacyFarm:
         self.advect=np.int32(cfg.bl_mynn_tkeadvect)
         if cfg.windturbines_spec=='ideal':
             # The rectangular row expansion is a Rust data path as well.
-            import subprocess
+            from gpuwm.prep_output import run_tool
             from gpuwm.wind_inputs import table_binary
             request={k:getattr(cfg,k) for k in DEFAULTS}
             request.update(nx=nx,ny=ny,grid_id=cfg.grid_id)
-            result=subprocess.run([str(table_binary()),'--wind-ideal',json.dumps(request)],
-                                  capture_output=True,check=True,timeout=90)
+            result=run_tool([str(table_binary()),'--wind-ideal',json.dumps(request)],timeout=90)
             data=json.loads(result.stdout)
             self.table_sha256=hashlib.sha256(result.stdout).hexdigest()
             rows=data['turbines'];col=cp.asarray([r['grid_y']*nx+r['grid_x'] for r in rows],cp.int32)

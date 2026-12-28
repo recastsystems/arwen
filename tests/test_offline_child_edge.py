@@ -198,3 +198,42 @@ def test_coarse_subhourly_default_preserves_a_passing_cell(tmp_path):
     result, report = serve_child_edge(table, selected, 900.)
     assert report["radius_columns"] == 3
     assert all(v == 0 for v in report["served_fraction_of_source"].values())
+
+
+@pytest.mark.parametrize("moist", (0, 1))
+@pytest.mark.parametrize("width", (1, 5))
+def test_the_edge_strips_are_the_whole_snapshots(moist, width, monkeypatch):
+    """The four strips coupled alone against the whole coupled volumes cut to them, byte for byte."""
+    from gpuwm import offline_child
+
+    rng = np.random.default_rng(3)
+    nz, ny, nx = 7, 23, 31
+
+    def field(*shape):
+        return rng.normal(size=shape).astype(np.float32)
+
+    fields = {"ZNW": np.linspace(1.0, 0.0, nz + 1) ** 1.2, "MUB": 9e4 + 1e3 * rng.random((ny, nx)), "MU": field(ny, nx) * 100,
+              "U": field(nz, ny, nx + 1), "V": field(nz, ny + 1, nx), "W": field(nz + 1, ny, nx), "T": field(nz, ny, nx),
+              "THM": field(nz, ny, nx), "PH": field(nz + 1, ny, nx), "MAPFAC_U": 1 + 0.01 * field(ny, nx + 1),
+              "MAPFAC_V": 1 + 0.01 * field(ny + 1, nx), "MAPFAC_M": 1 + 0.01 * field(ny, nx)}
+    told = dict.fromkeys(("valid_time", "geometry_sha256", "advisory_inferred_mp_physics", "source_physics_binding",
+                          "target_mp_physics", "backend", "positive_definite_clamp", "vertical_remap", "conversion",
+                          "terrain_policy"))
+    state = SimpleNamespace(
+        fields=fields, microphysics={"qv": abs(field(nz, ny, nx)), "nr": abs(field(nz, ny, nx)) * 1e5}, valid_time=None,
+        receipt={**told, "path": "frame", "source_mp_physics": 8, "hybrid_opt": 2, "etac": 0.2, "p_top": 5000.0})
+    monkeypatch.setattr(offline_child, "interpolate_parent_initial_state", lambda *args, **given: state)
+    child_cfg = SimpleNamespace(use_theta_m=moist)
+    donors = SimpleNamespace(info=SimpleNamespace(source_kind="history"))
+    whole = offline_child._own_geography_boundary_snapshot(
+        "frame", None, source_mp_physics=8, physics_binding=None, target_mp_physics=8, morr_rimed_ice=None, backend=None,
+        child_eta_levels=None, child_cfg=child_cfg, geography=None, _donors=donors)
+    strips, receipt = offline_child._own_geography_boundary_sides(
+        state, path="frame", child_cfg=child_cfg, spec_bdy_width=width, _donors=donors)
+    assert list(strips) == ["west", "east", "south", "north"]
+    for side, held in strips.items():
+        expected = offline_child.extract_lateral_side(whole.fields, side, width)
+        assert set(held) == set(expected) and tuple(held) == receipt["field_inventory"]
+        for name in held:
+            assert held[name].dtype == np.float32
+            assert held[name].tobytes() == expected[name].astype(np.float32).tobytes(), (side, name)

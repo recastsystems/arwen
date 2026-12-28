@@ -40,7 +40,8 @@ class Detector:
     def read(self, directory):
         cp = self.cp
         import numpy as np
-        data = {key: cp.asarray(np.fromfile(Path(directory)/(key+'.f32'), dtype='<f4').reshape(self.shape)) for key in self.row['fields']}
+        from gpuwm.io import npfiles
+        data = {key: cp.asarray(npfiles.fromfile(Path(directory)/(key+'.f32'), dtype='<f4').reshape(self.shape)) for key in self.row['fields']}
         # SST may legitimately be missing over land. Rebuild the validity mask
         # from finite atmospheric fields and ocean-only SST on the GPU.
         data['mask'] = cp.ones(self.shape, dtype=bool)

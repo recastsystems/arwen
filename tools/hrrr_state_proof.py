@@ -158,7 +158,7 @@ def _frozen_d01_config():
 
 def _read_static(path: Path, *, expected_shape=(199, 199)
                  ) -> tuple[dict[str, np.ndarray], dict[str, object]]:
-    from netCDF4 import Dataset
+    from gpuwm.io.ncdata import Dataset
 
     names = (
         "HGT_M", "LANDMASK", "LU_INDEX", "SCT_DOM", "SOILTEMP",

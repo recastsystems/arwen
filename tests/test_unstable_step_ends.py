@@ -124,6 +124,9 @@ state.php[4:] -= state.php[4] - state.php[3]
 _apply_thompson_aerosol(state, cfg, dt, refl_10cm_due=False)
 cp.cuda.get_current_stream().synchronize()
 print("the step ended")
+from gpuwm.core.health import validate_fields_cpu
+report = validate_fields_cpu({{name: cp.asnumpy(getattr(state, name)) for name in ("p", "thp", "php", "qv", "qc", "qi", "nc")}})
+print("healthy", report.ok, "first", report.first_bad_field, report.first_bad_index)
 """
 
 
@@ -173,6 +176,8 @@ def test_a_step_on_a_broken_state_ends(poison, version="wrf_461"):
     done = subprocess.run([sys.executable, "-c", CASE.format(paths=paths, poison=poison, version=version)], env=env,
                           capture_output=True, text=True, timeout=240)
     assert "the step ended" in done.stdout or "FloatingPointError" in done.stderr, done.stderr[-2000:]
+    if poison and "the step ended" in done.stdout:  # and the health check says which field and which cell
+        assert re.search(r"healthy False first \w+ \(\d+", done.stdout), done.stdout[-500:]
 
 
 @requires_gpu
@@ -261,3 +266,37 @@ def test_ruc_read_at_once_refuses_as_the_ledger_does(monkeypatch):
     with pytest.raises(ValueError, match="ivgtyp") as stopped:
         ruc_fused._refuse_now(None, None, None)
     assert not isinstance(stopped.value, HEALTH_FAILURES)
+
+
+class _Validator:
+    """A domain's validator over one field on the host."""
+
+    def __init__(self, bad):
+        import numpy as np
+        self.pressure = np.full((3, 7, 9), 9.0e4, np.float32)
+        if bad:
+            self.pressure[0, 5, 2] = np.nan
+
+    def validate(self, *, phase=None):
+        from gpuwm.core.health import validate_fields_cpu
+        return validate_fields_cpu({"p": self.pressure}, phase=phase)
+
+
+def test_a_run_that_stops_names_the_field_and_the_cell():
+    from gpuwm.core.health import HealthCheckError, StepStabilityError, name_first_bad_cell
+    from gpuwm.core.health_ledger import deferred_error
+
+    gate = StepStabilityError("d01 integration produced a non-finite state by model step 1", grid_id=1, step=1, variable="w")
+    assert name_first_bad_cell(gate, {1: _Validator(bad=False)}) is gate and "first bad value" not in str(gate)
+    named = name_first_bad_cell(gate, {1: _Validator(bad=True)})
+    assert named is gate and "produced a non-finite state" in str(named) and "d01 p(0, 5, 2)" in str(named)
+    assert (named.phase, named.variable) == ("step.d01", "w")
+    refusal = ValueError("hfx must be finite")
+    assert name_first_bad_cell(refusal, {1: _Validator(bad=False)}) is refusal
+    named = name_first_bad_cell(refusal, {1: _Validator(bad=True)})
+    assert isinstance(named, HealthCheckError) and "p(0, 5, 2)" in str(named)
+    # A refusal the ledger has typed is a ValueError too: it keeps its own words and gains the cell.
+    typed = deferred_error(ValueError("the forecast has gone unstable: a shorter time step is the usual cure"), "ruc-fused")
+    named = name_first_bad_cell(typed, {1: _Validator(bad=True)})
+    assert named is typed and "shorter time step" in str(named) and "d01 p(0, 5, 2)" in str(named)
+    assert named.site == "ruc-fused"

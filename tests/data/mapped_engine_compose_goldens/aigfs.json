@@ -60,11 +60,11 @@
     "schema": "gpuwm-cross-source-binding-v1",
     "source_id": "gdas-pgrb2-0p25-analysis-donor-grib2-native",
     "status": "PASS",
-    "time_alignment": "source_cycle_analysis_broadcast"
+    "time_alignment": "source_cycle_window_start_broadcast"
   },
   "composition": {
     "name": "rw-wps-aigfs-gdas-hybrid-grib2.composition.json",
-    "sha256": "a7d1a0ed760d8eecd93ac2b888b743e8d2ec04b20534fc07847fc6da41d357dd"
+    "sha256": "923af20ee4a2ac8c3eaa1a5201c66d40a0a011181ca985dd90ffaaaf9eb6611a"
   },
   "contributing_sources": [
     {
@@ -129,7 +129,7 @@
         "schema": "gpuwm-cross-source-binding-v1",
         "source_id": "gdas-pgrb2-0p25-analysis-donor-grib2-native",
         "status": "PASS",
-        "time_alignment": "source_cycle_analysis_broadcast"
+        "time_alignment": "source_cycle_window_start_broadcast"
       },
       "binding": "physical_analysis_surface",
       "data": [
@@ -156,7 +156,7 @@
       },
       "provenance": {
         "path": "rw-wps-aigfs-gdas-hybrid-grib2.provenance.json",
-        "sha256": "d39f190c6a15f00a4671fc4a02b1d0fedbc2e68eab30dfa50be67748b3507113"
+        "sha256": "4d3523a132886462189fbc467b3cf0d15f3e61280ff5e0fbac09d0ef4f89e392"
       },
       "source_id": "gdas-pgrb2-0p25-analysis-donor-grib2-native"
     }
@@ -1094,7 +1094,7 @@
   ],
   "terrain_provenance": {
     "name": "rw-wps-aigfs-gdas-hybrid-grib2.provenance.json",
-    "sha256": "d39f190c6a15f00a4671fc4a02b1d0fedbc2e68eab30dfa50be67748b3507113"
+    "sha256": "4d3523a132886462189fbc467b3cf0d15f3e61280ff5e0fbac09d0ef4f89e392"
   },
   "verdict": "COMPOSED"
 }

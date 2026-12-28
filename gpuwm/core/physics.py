@@ -2258,24 +2258,62 @@ def _phy_prep_heights_kernel(phb_is_3d: bool):
     )
 
 
+@lru_cache(maxsize=32)
+def _moist_prep_kernel(species, base3d):
+    # A thread owns the descending subtraction chain. Each stored
+    # interface is the same float used for that layer's pressure mean.
+    inputs = ", ".join(f"raw float32 {name}" for name in species)
+    total = "\n        ".join(f"q = __fadd_rn(q, {name}[idx]);" for name in species)
+    body = f'''
+    float above = top;
+    pint[nz * plane + i] = above;
+    const float m = mu[i];
+    for (int k = nz - 1; k >= 0; --k) {{
+        const int idx = k * plane + i;
+        const float th = __fadd_rn(thb[{'idx' if base3d else 'k'}], thp[idx]);
+        const float den = __fadd_rn(1.0f, __fmul_rn(rvovrd, qv[idx]));
+        const float dry = __fdiv_rn(th, den);
+        const float pi = powf(__fdiv_rn(p[idx], p0), rcp);
+        theta[idx] = dry;
+        exner[idx] = pi;
+        temperature[idx] = __fmul_rn(dry, pi);
+        rho[idx] = __fdiv_rn(__fadd_rn(1.0f, qv[idx]), alt[idx]);
+        float q = 0.0f;
+        {total}
+        qtot[idx] = q;
+        const float cm = __fadd_rn(__fmul_rn(c1h[k], m), c2h[k]);
+        const float layer = __fmul_rn(__fmul_rn(__fadd_rn(1.0f, q), cm), dnw[k]);
+        const float below = __fsub_rn(above, layer);
+        pint[idx] = below;
+        pres[idx] = __fmul_rn(0.5f, __fadd_rn(below, above));
+        above = below;
+    }}
+    '''
+    return cp.ElementwiseKernel(
+        "raw float32 thb, raw float32 thp, raw float32 p, raw float32 alt, "
+        "raw float32 mu, raw float32 c1h, raw float32 c2h, raw float32 dnw, "
+        f"{inputs}, float32 p0, float32 rcp, float32 rvovrd, float32 top, "
+        "int32 plane, int32 nz",
+        "raw float32 theta, raw float32 exner, raw float32 temperature, "
+        "raw float32 rho, raw float32 qtot, raw float32 pint, raw float32 pres",
+        body, f"gpuwm_moist_prep_{int(base3d)}_{'_'.join(species)}")
+
+
 @_ad_seam('physics._prepare_atmosphere_fused')
 def _prepare_atmosphere_fused(state: DomainState):
-    """:func:`_prepare_atmosphere` with its mass-point chain in one launch
-    and its hydrostatic-pressure loop in one column launch, or ``None``
-    when an input is not a float32 device array (the unfused chain then
-    runs unchanged).
+    """Prepare float32 fields with the original order of ufunc roundings.
 
-    Same fields, same words: every fused statement is one ufunc of the
-    unfused chain on the same float32 operands in the same order
-    (_PHY_PREP_MASS_BODY, _PHY_PREP_COLUMN_BODY), and the Exner function,
-    the face winds and the interface heights stay the CuPy operations they
-    were.  Total theta and total mu come from the state's own
-    ``total_theta()`` / ``total_mu()``, exactly as the unfused chain reads
-    them, so a state that defines them differently (the compiled-WRF
-    phy_prep oracle's state carries WRF's T + 300 and no thb/thp) gets the
-    same fused words as the unfused chain would give it.  The two launches
-    replace 15 full-field ufuncs, the qtot fill, and the 1 + nz launches
-    of the pressure loop."""
+    The stock moist state in fast mode forms dry theta, Exner and the
+    hydrostatic interfaces in the same descending loop. The pressure
+    mean reads the two adjacent interface words from registers. This
+    avoids the field of layer weights and preserves the total-water
+    scratch that subsequent physics reads.
+
+    Other states use their own total_theta/total_mu methods and the
+    ordinary mass and column launches. In particular, the compiled WRF
+    oracle has T + 300 rather than the stock thb/thp pair. Return None
+    when the caller must use the original array expressions.
+    """
     if np.dtype(DTYPE) != np.float32 or getattr(cp, "ElementwiseKernel", None) is None:
         return None
     if WRF_EXACT:
@@ -2289,13 +2327,6 @@ def _prepare_atmosphere_fused(state: DomainState):
     if not _device_float32(state.p, state.c1h, state.c2h, state.dnw,
                            state.alt, *(getattr(state, n) for n in species)):
         return None
-    theta = cp.ascontiguousarray(state.total_theta())
-    mu = state.total_mu()
-    if (not _device_float32(theta, mu) or theta.shape != (nz, ny, nx)
-            or mu.shape != (ny, nx)):
-        return None
-    pressure_eos = state.p
-    exner = cp.ascontiguousarray(_physics_exner(pressure_eos))
     from gpuwm.core import launch_observer as _lo, regional_speed as _rs
     use_prep_fast = (
         _rs.phy_prep_reuse_enabled()
@@ -2306,6 +2337,29 @@ def _prepare_atmosphere_fused(state: DomainState):
         and state.php.shape == (nz + 1, ny, nx)
         and state.phb.shape in ((nz + 1,), (nz + 1, ny, nx))
     )
+    # Only the stock moist DomainState has this total_theta formula.
+    # Keep the methods of custom states, including per-instance overrides.
+    moist = (use_prep_fast and type(state) is DomainState
+             and state.use_theta_m and "qv" in species
+             and (nz + 1) * ny * nx < 2**31
+             and "total_theta" not in vars(state) and "prognostic_theta" not in vars(state)
+             and _device_float32(state.thb, state.thp)
+             and state.thb.shape in ((nz,), state.p.shape)
+             and state.thp.shape == state.alt.shape == state.p.shape
+             and state.c1h.shape == state.c2h.shape == state.dnw.shape == (nz,)
+             and all(getattr(state, name).shape == state.p.shape for name in species))
+    if not moist:
+        theta = cp.ascontiguousarray(state.total_theta())
+    mu = state.total_mu()
+    if not _device_float32(mu) or mu.shape != (ny, nx):
+        return None
+    if moist:
+        theta = cp.empty_like(state.p, order="C")
+        exner = cp.empty_like(state.p, order="C")
+    else:
+        if not _device_float32(theta) or theta.shape != (nz, ny, nx):
+            return None
+        exner = cp.ascontiguousarray(_physics_exner(state.p))
     if use_prep_fast:
         u = cp.empty((nz, ny, nx), dtype=DTYPE)
         v = cp.empty((nz, ny, nx), dtype=DTYPE)
@@ -2338,21 +2392,29 @@ def _prepare_atmosphere_fused(state: DomainState):
     qv = (state.qv if state.qv is not None
           else state.scratch((nz, ny, nx), "physics_dry_qv"))
     temperature = cp.empty((nz, ny, nx), dtype=DTYPE)
-    layer = (state.scratch((nz, ny, nx), "physics_prep_layer")
-             if use_prep_fast else cp.empty((nz, ny, nx), dtype=DTYPE))
     rho = cp.empty((nz, ny, nx), dtype=DTYPE)
-    _phy_prep_mass_kernel(species)(
-        theta, exner, *(getattr(state, n) for n in species),
-        mu, state.c1h[:, None, None], state.c2h[:, None, None],
-        state.dnw[:, None, None], qv, state.alt,
-        temperature, qtot, layer, rho)
     p_interface = cp.empty((nz + 1, ny, nx), dtype=DTYPE)
     pressure = cp.empty((nz, ny, nx), dtype=DTYPE)
-    _phy_prep_column_kernel()(
-        layer, np.float32(state.p_top), np.int32(nz), np.int32(ny),
-        np.int32(nx), p_interface, pressure, size=ny * nx)
-    if not use_prep_fast:
-        del layer
+    if moist:
+        _moist_prep_kernel(species, state.thb.ndim == 3)(
+            state.thb, state.thp, state.p, state.alt, mu, state.c1h, state.c2h,
+            state.dnw, *(getattr(state, name) for name in species),
+            DTYPE(c.P0), DTYPE(c.RCP), DTYPE(c.RVOVRD), DTYPE(state.p_top),
+            np.int32(ny * nx), np.int32(nz), theta, exner, temperature, rho, qtot,
+            p_interface, pressure, size=ny * nx)
+    else:
+        layer = (state.scratch((nz, ny, nx), "physics_prep_layer")
+                 if use_prep_fast else cp.empty((nz, ny, nx), dtype=DTYPE))
+        _phy_prep_mass_kernel(species)(
+            theta, exner, *(getattr(state, n) for n in species),
+            mu, state.c1h[:, None, None], state.c2h[:, None, None],
+            state.dnw[:, None, None], qv, state.alt,
+            temperature, qtot, layer, rho)
+        _phy_prep_column_kernel()(
+            layer, np.float32(state.p_top), np.int32(nz), np.int32(ny),
+            np.int32(nx), p_interface, pressure, size=ny * nx)
+        if not use_prep_fast:
+            del layer
 
     qc = (state.qc if state.qc is not None
           else state.scratch((nz, ny, nx), "physics_dry_qc"))
@@ -4173,9 +4235,11 @@ class PhysicsDriver:
         # the call stands for STEPBL steps, so the native total is that many
         # times too small (a tenth of the heat at bldt = 1 min, dt = 6 s).
         # Strict numerics keeps it; otherwise each call adds its own interval,
-        # as the land scheme and SFCEVP already do.
+        # as the land scheme and SFCEVP already do.  GPUWM_MULTIRATE_PHYSICS=1
+        # holds the call for several steps too, at bldt = 0.
+        from gpuwm.core.storm_scale_fast import multirate_pbl_steps
         seconds = cfg.dt
-        if cfg.bldt > 0:
+        if cfg.bldt > 0 or multirate_pbl_steps() > 1:
             from gpuwm.core.nwp_diagnostics import native_window
             if not native_window():
                 seconds = self.bldt_seconds
@@ -4332,6 +4396,9 @@ class PhysicsDriver:
             self.tendencies = self.pbl_tendencies
             return
         pbl = self.pbl_tendencies
+        if tendency_coupling.take_composed(pbl):
+            self.tendencies = pbl
+            return
         if self.fire_tendencies is None and physics_reuses_pbl_composition(cfg):
             # bldt=0 mechanically replaces pbl immediately before every call
             # to this composer.  Reusing that fresh stack is safe exactly
@@ -5109,6 +5176,9 @@ class PhysicsDriver:
         active_rates = (rates if (getattr(active_state, "qi", None) is not None
                                   or "dqi" not in rates) else
                         {name: value for name, value in rates.items() if name != "dqi"})
+        folded = tendency_coupling.couple_fresh_pbl(self, active_state, cfg, active_rates)
+        if folded is not None:
+            return folded
         # A literal zero cadence recomputes every PBL rate before composition.
         # All six coupled outputs are fully overwritten, so the old composed
         # values need no second volume stack. Positive cadence still owns its
@@ -5691,23 +5761,25 @@ class PhysicsDriver:
         f["rainbl"] += self._pending_rainbl
         if cfg.sf_surf_irr_scheme == 2:
             self.apply_irrigation(cfg, cfg.dt)
-        self.last_ruc_census = ruc_lsm_step(
-            f, atmosphere, params=self.ruc_params,
-            precipitation=SurfacePrecipitationForcing.from_fields(f),
-            dt=self.bldt_seconds, itimestep=itimestep,
-            mosaic_lu=cfg.mosaic_lu, mosaic_soil=cfg.mosaic_soil,
-            lakemodel=cfg.sf_lake_physics,
-            ruc_irrigation=cfg.ruc_irrigation,
-            ruc_soilprop=cfg.ruc_soilprop,
-            ruc_qvg_cold_start=cfg.ruc_qvg_cold_start,
-            ruc_2m_diagnostic=cfg.ruc_2m_diagnostic,
-            ruc_snow=cfg.ruc_snow,
-            ruc_snow_closure=cfg.ruc_snow_closure,
-            flag_sm_adj=cfg.flag_sm_adj, spp_lsm=cfg.spp_lsm,
-            alb_sol=int(getattr(cfg, "alb_sol", 0)),
-            pattern_spp_lsm=(self.spp_patterns.get("lsm")
-                             if cfg.spp_lsm else None),
-            field_sf=f.get("field_sf"))
+        from gpuwm.core.ruc_gpu import surface_workspace
+        with surface_workspace(self.state, cfg, f["tsk"].size, len(self.ruc_params.zs)):
+            self.last_ruc_census = ruc_lsm_step(
+                f, atmosphere, params=self.ruc_params,
+                precipitation=SurfacePrecipitationForcing.from_fields(f),
+                dt=self.bldt_seconds, itimestep=itimestep,
+                mosaic_lu=cfg.mosaic_lu, mosaic_soil=cfg.mosaic_soil,
+                lakemodel=cfg.sf_lake_physics,
+                ruc_irrigation=cfg.ruc_irrigation,
+                ruc_soilprop=cfg.ruc_soilprop,
+                ruc_qvg_cold_start=cfg.ruc_qvg_cold_start,
+                ruc_2m_diagnostic=cfg.ruc_2m_diagnostic,
+                ruc_snow=cfg.ruc_snow,
+                ruc_snow_closure=cfg.ruc_snow_closure,
+                flag_sm_adj=cfg.flag_sm_adj, spp_lsm=cfg.spp_lsm,
+                alb_sol=int(getattr(cfg, "alb_sol", 0)),
+                pattern_spp_lsm=(self.spp_patterns.get("lsm")
+                                 if cfg.spp_lsm else None),
+                field_sf=f.get("field_sf"))
         f["rainbl"][...] = 0.0
         self._pending_rainbl[...] = 0.0
         SurfacePrecipitationForcing.from_fields(f).clear()
@@ -6216,6 +6288,7 @@ class PhysicsDriver:
             column_chunk = resolve_mynn_tile_column_chunk(int(cfg.nz), walking=True)
         out = mynn_pbl_step(
             atmosphere, f, w=self.state.w, dx=self.cell_spacing(cfg),
+            check_tendencies=validate_mynn_tendencies,
             delt=self.bldt_seconds, itimestep=itimestep,
             mp_physics=cfg.mp_physics,
             qn_scalars=qn_scalars,
@@ -6278,7 +6351,6 @@ class PhysicsDriver:
                     cfg.bl_mynn_gsd41_unsquared_qtke,
                 "bl_mynn_cloud_tendency_form": cfg.bl_mynn_cloud_tendency_form}
                if cfg.bl_mynn_version != "wrf_461" else {}))
-        validate_mynn_tendencies(out)
         if self.wind_farm is not None:
             self.wind_farm.apply_mynn(atmosphere, f, out, step_seconds=self.bldt_seconds)
         self.pbl_tendencies = self._couple_pbl_slot(
@@ -6503,6 +6575,7 @@ class PhysicsDriver:
         topo = None
         if drag is not None and drag.topo_wind:
             topo = (drag.ctopo, drag.ctopo2)
+        from gpuwm.core.shinhong import resident_shinhong_storage
         out = launch_shinhong_480(
             atmosphere["u"], atmosphere["v"], atmosphere["theta"],
             atmosphere["qv"], atmosphere["qc"], atmosphere["qi"],
@@ -6519,7 +6592,7 @@ class PhysicsDriver:
             nonlocal_flux=cfg.shinhong_nonlocal_flux,
             scu_mixing=cfg.shinhong_scu_mixing,
             ke_dissipation=cfg.shinhong_ke_dissipation,
-            topo=topo)
+            topo=topo, _resident_slab=resident_shinhong_storage(self.state, cfg))
         invalid = invalid_shinhong480_outputs(
             out, self.state.scratch(
                 (1,), "physics_validation_status").view(cp.uint32))

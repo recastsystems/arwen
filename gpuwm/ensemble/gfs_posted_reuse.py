@@ -87,8 +87,10 @@ def prepare_posted_gfs_member(provider, member_index, *, input_plan,
     coord = make_vertical_coord(cfg.nz, hybrid_opt=cfg.hybrid_opt, etac=cfg.etac,
                                 eta_levels=exp.vertical.eta_levels)
     bindings = {}
+    from gpuwm.ingest.lateral_bc import ring_motion_plan
     forcing = gfs_direct.StateBoundaryFrames(spec_bdy_width=cfg.spec_bdy_width,
-                                   spec_zone=cfg.spec_zone, relax_zone=cfg.relax_zone)
+                                   spec_zone=cfg.spec_zone, relax_zone=cfg.relax_zone,
+                                   motion=ring_motion_plan(cfg, times))
 
     def build(index):
         frame, receipt = provider.resolve(member_index, times[index])

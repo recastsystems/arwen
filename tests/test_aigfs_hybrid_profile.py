@@ -96,7 +96,9 @@ def test_the_composition_binds_the_donor_by_the_packaged_pin():
     assert binding["data_role"] == DATA_ROLE
     assert binding["provenance_role"] == PROVENANCE_ROLE
     assert binding["grid_alignment"] == "exact_coordinate_subset"
-    assert binding["time_alignment"] == "source_cycle_analysis_broadcast"
+    # The record of the cycle valid when the run starts: the analysis for a
+    # start at the cycle, GFS f012 for a start 12 h in.
+    assert binding["time_alignment"] == "source_cycle_window_start_broadcast"
     assert binding["mapping_sha256"] \
         == profile["contributing_mappings"][MAPPING_ROLE]["sha256"]
     donor_path = packaged_contributing_mappings(PROFILE_ID)[MAPPING_ROLE]

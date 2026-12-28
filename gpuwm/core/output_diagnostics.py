@@ -30,10 +30,11 @@ from gpuwm.core.physics_tendency_output import (HISTORY as TENDENCY_HISTORY,
 from gpuwm.core.misc_diag_print import (PERSISTENT as PRINT_PERSISTENT,
     scratch_shapes as print_shapes, update as update_print)
 from gpuwm.core.uh_layers import HISTORY as UH_LAYERS_HISTORY, PERSISTENT as UH_LAYERS_PERSISTENT
+from gpuwm.core.severe_diagnostics import HISTORY as SEVERE_HISTORY, PERSISTENT as SEVERE_PERSISTENT
 HISTORY = SOLAR_HISTORY | RASM_HISTORY | CLWRF_HISTORY | TENDENCY_HISTORY | BUCKET_HISTORY | AFWA_HISTORY | NWP_HISTORY | PRECIP_HISTORY | GSD_HISTORY | CLIMATE_HISTORY
 # The fork's own UP_HELI_MAX02/03 rows (and their text) win where both name a slot.
-HISTORY = HISTORY | {slot: row for slot, row in UH_LAYERS_HISTORY.items() if slot not in HISTORY}
-PERSISTENT = tuple(dict.fromkeys((*PRINT_PERSISTENT, *TENDENCY_PERSISTENT, *BUCKET_PERSISTENT, *PRECIP_HISTORY, 'prec_acc_epoch', *GSD_PERSISTENT, *CLIMATE_PERSISTENT, *NWP_PERSISTENT, *AFWA_PERSISTENT, *CLWRF_PERSISTENT, *RASM_PERSISTENT, *SOLAR_PERSISTENT, *UH_LAYERS_PERSISTENT)))
+HISTORY = HISTORY | {slot: row for slot, row in UH_LAYERS_HISTORY.items() if slot not in HISTORY} | SEVERE_HISTORY
+PERSISTENT = tuple(dict.fromkeys((*PRINT_PERSISTENT, *TENDENCY_PERSISTENT, *BUCKET_PERSISTENT, *PRECIP_HISTORY, 'prec_acc_epoch', *GSD_PERSISTENT, *CLIMATE_PERSISTENT, *NWP_PERSISTENT, *AFWA_PERSISTENT, *CLWRF_PERSISTENT, *RASM_PERSISTENT, *SOLAR_PERSISTENT, *UH_LAYERS_PERSISTENT, *SEVERE_PERSISTENT)))
 
 def scratch_shapes(cfg):
     shapes = {slot: (cfg.ny, cfg.nx) for slot in PRECIP_HISTORY
@@ -48,6 +49,8 @@ def scratch_shapes(cfg):
     shapes.update(climate_shapes(cfg))
     from gpuwm.core.uh_layers import scratch_shapes as uh_layers_shapes
     shapes.update(uh_layers_shapes(cfg))
+    from gpuwm.core.severe_diagnostics import scratch_shapes as severe_shapes
+    shapes.update(severe_shapes(cfg))
     from gpuwm.core.clwrf import scratch_shapes as stock_shapes
     shapes.update(stock_shapes(cfg))
     from gpuwm.core.nwp_diagnostics import scratch_shapes as nwp_shapes

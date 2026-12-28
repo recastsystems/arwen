@@ -233,6 +233,16 @@ def _basename(placement):
             f"{p.child_nx}-{p.child_ny}-r{p.parent_grid_ratio}.gstrip")
 
 
+#: The child settings an edge table is made with. A table of a dry hour can be
+#: the same under two values of one of them and a later one not, so the setup
+#: fingerprint names them itself (test_parent_strip_fingerprint.py records what
+#: the builder reads).
+_TABLE_SETTINGS = (
+    "base_temp", "hypsometric_opt", "moist", "moist_cq", "morr_rimed_ice", "mp_physics",
+    "spec_bdy_width", "tempo_profile", "use_theta_m", "wdm6_ccn_conc", "wdm6_hail_opt",
+    "wsm6_hail_opt")
+
+
 def _encode(array):
     # Byte shuffle keeps adjacent exponents together. Both codecs are
     # lossless. Python before 3.14 has only the deflate codec built in.
@@ -490,11 +500,12 @@ class _Writer:
             self.pending.pop(0).result()
         host, ready = record, None
         if xp is not np:
-            host = np.frombuffer(xp.cuda.alloc_pinned_memory(record.nbytes), "<f4",
-                                 count=record.size)
-            record.get(out=host, blocking=False)
-            ready = xp.cuda.Event(disable_timing=True)
-            ready.record()
+            from gpuwm.core.optional_pinned import download_buffer
+            owner, host = download_buffer(xp, (record.size,), "<f4", "parent strip")
+            record.get(out=host, blocking=owner is None)
+            if owner is not None:
+                ready = xp.cuda.Event(disable_timing=True)
+                ready.record()
         self.pending.append(self.pool.submit(self._write, ready, host, step))
 
     def claim_output(self):
@@ -811,13 +822,50 @@ class ParentStrip:
         with self.path.open("rb") as stream:
             header = (_read_live(stream) if stream.read(len(_LIVE)) == _LIVE
                       else _sealed_header(stream))
-            for number in range(self.first, self.first + self.count + 1):
+            numbers = range(self.first, self.first + self.count + 1)
+
+            def checked_entry(number):
                 if number >= len(header["index"]):
                     raise ValueError(f"{self.path} lost parent strip record {number}")
                 entry = header["index"][number]
                 if entry[3] != self.header["index"][number][3]:
                     raise ValueError(f"{self.path} changed parent strip record {number}")
-                _payload(stream, entry)
+                return entry
+
+            if len(numbers) < 4 or not hasattr(os, "pread"):
+                for number in numbers:
+                    _payload(stream, checked_entry(number))
+                return
+
+            # Hash independent records on the same open file, even when a
+            # writer seals a live strip by renaming a new file over it.
+            def verify(number):
+                step, offset, remaining, expected = checked_entry(number)
+                digest = hashlib.sha256()
+                while remaining:
+                    block = os.pread(stream.fileno(), min(remaining, 1 << 20), offset)
+                    if not block:
+                        break
+                    digest.update(block)
+                    remaining -= len(block)
+                    offset += len(block)
+                if remaining or digest.hexdigest() != expected:
+                    raise ValueError(f"{stream.name} corrupt parent strip record at step {step}")
+
+            # Bound pending work on long archives. Consume in record order
+            # so the first failure is the same one as on a serial read.
+            try:
+                with ThreadPoolExecutor(max_workers=4, thread_name_prefix="strip-check") as pool:
+                    for first in range(0, len(numbers), 16):
+                        for _ in pool.map(verify, numbers[first:first + 16]):
+                            pass
+                return
+            except (MemoryError, OSError, RuntimeError) as exc:
+                from gpuwm.child_inputs import resource_refusal
+                if not resource_refusal(exc):
+                    raise
+            for number in numbers:
+                verify(number)
 
     def record(self, i, size):
         number = self.first + i
@@ -1239,7 +1287,8 @@ class _Window:
 class _Donors:
     """The starting history supplies static fields and the archive identity."""
 
-    def __init__(self, strip, contract, placement, *, geography, child_cfg, **kwargs):
+    def __init__(self, strip, contract, placement, *, geography, child_cfg,
+                 initial_donors=None, **kwargs):
         from gpuwm import offline_child as oc
 
         self.strip = strip
@@ -1253,15 +1302,19 @@ class _Donors:
         self.windows = [_Window(placement, self.width, i) for i in range(2)]
         self.options = dict(source_mp_physics=mp, physics_binding=contract.physics_binding,
                             child_cfg=child_cfg, geography=geography, **kwargs)
-        with oc._ParentHistory(self.info.path) as dataset:
-            self.raw, self.moisture = oc._raw_parent_state(dataset, mp, use_theta_m=moist)
-            extra = oc._INITIAL_CORE_FIELDS if geography is not None else ("PHB", "P", "PB")
-            if mp == 28 and geography is not None:
-                extra += oc._AEROSOL_SURFACE_EMISSION_WRF
-            for name in extra:
-                if name not in self.raw:
-                    self.raw[name] = oc._read_record(dataset, name)
-            self.vertical = oc._vertical_coefficients(self.raw, dataset)
+        held = None if initial_donors is None else initial_donors.take(self.info.path)
+        if held is not None:
+            self.raw, self.moisture, self.vertical = held
+        else:
+            with oc._ParentHistory(self.info.path) as dataset:
+                self.raw, self.moisture = oc._raw_parent_state(dataset, mp, use_theta_m=moist)
+                extra = oc._INITIAL_CORE_FIELDS if geography is not None else ("PHB", "P", "PB")
+                if mp == 28 and geography is not None:
+                    extra += oc._AEROSOL_SURFACE_EMISSION_WRF
+                for name in extra:
+                    if name not in self.raw:
+                        self.raw[name] = oc._read_record(dataset, name)
+                self.vertical = oc._vertical_coefficients(self.raw, dataset)
         mapping = oc._scheme_wrf_to_state(mp)
         self.arrays = {}
         for name, _, levels, _ in self.layout:
@@ -1269,6 +1322,54 @@ class _Donors:
                            (self.moisture, mapping[name]))
             fields[key] = fields[key].copy()
             self.arrays[name] = fields[key].reshape(levels, -1)
+        self.identity = self._identity(placement)
+
+    def _identity(self, placement):
+        """Digest of all that goes into a table beside its two records and its times.
+
+        The whole start frame counts, not only the donor columns: the clip of
+        interpolation undershoot is scaled by a field's peak over the parent.
+        On the child's own ground these rows keep the parent's terrain, so no
+        array of ``geography`` enters them.
+        """
+        from gpuwm import offline_child as oc
+        from gpuwm.checkpoint_identity import drop_unread_mp_switches
+        from gpuwm.ingest.handover_numbers import closure_active
+        from gpuwm.state_serialization_contract import _digest_array
+
+        options, header = self.options, self.strip.header
+        cfg, binding = options["child_cfg"], options["physics_binding"]
+        settings = {name: getattr(cfg, name, None) for name in _TABLE_SETTINGS}
+        drop_unread_mp_switches(settings)
+        levels = options.get("child_eta_levels")
+        hybrid_opt, etac, p_top = self.vertical[1:]
+        plain = dict(
+            strip={key: header[key] for key in ("width", "nz", "mp", "moist")},
+            placement=asdict(placement), settings=settings,
+            number_closure=closure_active(cfg),
+            source=oc._resolve_source_physics(
+                options["source_mp_physics"], binding, options.get("morr_rimed_ice")),
+            source_hail_opt=int(getattr(binding, "hail_opt", None) or 0),
+            target_mp_physics=options.get("target_mp_physics"),
+            child_eta_levels=None if levels is None else [float(v) for v in levels],
+            own_ground=options["geography"] is not None,
+            hybrid_opt=hybrid_opt, etac=etac, p_top=p_top,
+            # A processor and a card round differently.
+            backend=options["backend"])
+        arrays = sorted([*(("frame/" + name, value) for name, value in self.raw.items()),
+                         *(("species/" + name, value) for name, value in self.moisture.items())],
+                        key=lambda item: item[0])
+
+        def one(item):
+            digest = hashlib.sha256()
+            _digest_array(digest, *item)
+            return digest.digest()
+
+        digest = hashlib.sha256(json.dumps(plain, sort_keys=True, default=float).encode())
+        with ThreadPoolExecutor(max_workers=min(8, os.cpu_count() or 1)) as pool:
+            for part in pool.map(one, arrays):
+                digest.update(part)
+        return digest.digest()
 
     def sides(self, i):
         from gpuwm import offline_child as oc
@@ -1314,7 +1415,7 @@ class _Intervals:
         self.cache = {}
         self.pool = None
         self.pending = None
-        self.fingerprints = {}
+        self.first_table = None
 
     def start_prefetch(self):
         """Prepare one future seam while the solver advances the current one."""
@@ -1343,21 +1444,34 @@ class _Intervals:
         with cp.cuda.Device(self.device), self.stream:
             return self._build(i)
 
-    def setup_digest(self, digest):
-        """Hash every FP32 table once for each distinct setup and zone.
+    def setup_digest(self, digest, count=None):
+        """Name the whole series without building it.
 
-        Rebuilding every interval at every checkpoint would cost more than
-        integration. This series has immutable tables, each reconstructed
-        from the same verified records, including on a nonsequential read.
+        A table is made from two records, its times and what
+        :meth:`_Donors._identity` digests. A record that does not have its
+        checksum is refused when it is read, so the checksums stand for the
+        records. The first table is hashed too: it says what this program and
+        this card make of them. Building all the tables here held the card
+        idle at a run's first checkpoint, 184 s for 1040 intervals.
         """
-        from gpuwm.state_serialization_contract import _lateral_fingerprint_interval
+        from gpuwm.state_serialization_contract import STRIP_RECORDS_FINGERPRINT
 
-        key = digest.digest()
-        if key not in self.fingerprints:
-            for interval in self:
-                _lateral_fingerprint_interval(digest, interval)
-            self.fingerprints[key] = digest.hexdigest()
-        return self.fingerprints[key]
+        strip = self.donors.strip
+        count = len(self) if count is None else count
+        digest.update(self.donors.identity + self.first_table)
+        digest.update(repr(self.bounds[:count]).encode())
+        for row in strip.header["index"][strip.first:strip.first + count + 1]:
+            digest.update(bytes.fromhex(row[3]))
+        return STRIP_RECORDS_FINGERPRINT + digest.hexdigest()
+
+    def verify_records(self, count=None):
+        """Read every record against its checksum, as building all the tables did."""
+        strip = self.donors.strip
+        replace(strip, count=strip.count if count is None else count).verify_records()
+
+    def prefix(self, count):
+        """The first ``count`` tables, still built only when they are read."""
+        return _FirstIntervals(self, count)
 
     def __len__(self):
         return len(self.bounds)
@@ -1419,8 +1533,31 @@ class _Intervals:
         return oc.record_built_end_frame(replace(iv, ring_prepared=True), iv.end_frame_sha256)
 
 
+class _FirstIntervals:
+    """What a shorter run over the same strip had: a longer one is checked against it."""
+
+    def __init__(self, series, count):
+        self.series = series
+        self.bounds = series.bounds[:count]
+
+    def __len__(self):
+        return len(self.bounds)
+
+    def __getitem__(self, key):
+        numbers = range(len(self))[key]
+        return (tuple(self.series[i] for i in numbers) if isinstance(key, slice)
+                else self.series[numbers])
+
+    def setup_digest(self, digest):
+        return self.series.setup_digest(digest, len(self))
+
+    def verify_records(self):
+        self.series.verify_records(len(self))
+
+
 def strip_boundaries(strip, contract, placement, *, child_cfg, **options):
     from gpuwm import offline_child as oc
+    from gpuwm.state_serialization_contract import _lateral_fingerprint_interval
 
     started = time.perf_counter()
     donors = _Donors(strip, contract, placement, child_cfg=child_cfg, **options)
@@ -1428,7 +1565,9 @@ def strip_boundaries(strip, contract, placement, *, child_cfg, **options):
     report.update(near_zero=[], served_fraction_of_source={},
                   served_fraction_of_source_by_side={})
     intervals = _Intervals(donors, report)
-    intervals[0]
+    first = hashlib.sha256()
+    _lateral_fingerprint_interval(first, intervals[0])
+    intervals.first_table = first.digest()
     boundaries = oc.LateralBoundaries(intervals, child_cfg.spec_bdy_width,
                                       child_cfg.spec_zone, child_cfg.relax_zone)
     return oc.OfflineBoundaryResult(boundaries, (), time.perf_counter() - started), report

@@ -1140,6 +1140,8 @@ def run_static_history_fields(run) -> dict[str, np.ndarray]:
 def metadata_history_fields(grid, static: dict, run=None) -> dict[str, object]:
     """The fixed words of a domain's frames; with ``run``, its RunConfig,
     also the ones the configuration holds."""
+    from gpuwm.ingest import field_formula
+
     lat, lon = grid.latlon_mass()
     lat_u, lon_u = grid.latlon_u()
     lat_v, lon_v = grid.latlon_v()
@@ -1157,7 +1159,7 @@ def metadata_history_fields(grid, static: dict, run=None) -> dict[str, object]:
         "MAPFAC_UX": west_east, "MAPFAC_UY": west_east,
         "MAPFAC_VX": south_north, "MAPFAC_VY": south_north,
         "MF_VX_INV": (south_north if isinstance(south_north, _HistoryShape)
-                      else np.float32(1.0) / np.asarray(south_north, np.float32)),
+                      else field_formula.compute("1.0 / float32(factor)", factor=south_north)),
         "CLAT": lat,
         "SINALPHA": sina, "COSALPHA": cosa, "HGT": static["HGT_M"],
         "LANDMASK": static["LANDMASK"], "LU_INDEX": static["LU_INDEX"],

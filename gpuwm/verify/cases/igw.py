@@ -151,7 +151,7 @@ def run(outdir: Path | None = None) -> dict:
                                    state_frame(state))
 
     report = stability_report(state, cfg)
-    thp = cp.asnumpy(state.thp).astype(np.float64)     # (nz, ny, nx)
+    thp = cp.asnumpy(state.theta_perturbation()).astype(np.float64)     # (nz, ny, nx)
     x = (np.arange(cfg.nx) + 0.5) * cfg.dx - 0.5 * cfg.nx * cfg.dx
     z = state.height_half()
 

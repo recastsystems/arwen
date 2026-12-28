@@ -138,6 +138,7 @@ which passes ``nz=int(cfg.nz)`` for exactly this reason.
 
 from __future__ import annotations
 
+from contextlib import contextmanager
 from typing import Mapping
 
 import numpy as np
@@ -552,6 +553,477 @@ def streaming_inventory(obj, names=None) -> dict[str, object]:
     return {key: source[key] for key in keys if source.get(key) is not None}
 
 
+# Unlike a rank's permanent halo, a reused tile has a different owner on
+# every visit. In particular thp0 (theta_m) and ww_pp (forced columns) are
+# real inputs here, even though they can be left off a rank's seam.
+_EOS_OUTPUTS = frozenset(("state/p", "state/al", "state/alt", "fields/p_hyd"))
+_RADIATION_OUTPUTS = frozenset((
+    "diag/cldfra", "diag/rthraten", "diag/olr",
+    "driver/rthratenlw", "driver/rthratensw",
+))
+_UNUSED = frozenset(("fields/tke_pbl", "fields/smcrel"))
+# 3-D fields overwritten every step and read ONLY by RRTMGP radiation (which
+# runs before MYNN PBL and before NSSL2 microphysics) or checkpoints/history.
+_NSSL_EFF_RADII = frozenset(("state/effc", "state/effi", "state/effs"))
+_MYNN_RAD_CLOUD = frozenset(("fields/cldfra_bl", "fields/qc_bl", "fields/qi_bl"))
+# 2-D fields neither read nor written by any active scheme under _standalone_mynn.
+_STANDALONE_UNUSED_2D = frozenset((
+    "fields/dz8w1", "fields/sfcprs", "fields/sfctmp",
+    "fields/noahres", "fields/ebal", "fields/potevp", "fields/reslin",
+    "fields/snotime", "fields/snopcx",
+    "fields/fh", "fields/fm", "fields/rib",
+    "fields/refd_max", "fields/sstsk",
+    "fields/swnorm", "fields/qv1",
+))
+# Static 2-D fields never written under _standalone_mynn (excludes albbck/snoalb
+# because RUC's DRIVER_TARGET_NAMES includes them).
+_STANDALONE_STATIC_OUT = frozenset((
+    "fields/isltyp", "fields/ivgtyp", "fields/lakemask", "fields/landmask",
+    "fields/shdmax", "fields/shdmin", "fields/tmn", "fields/xland",
+    "fields/embck", "fields/vegfra", "fields/sst", "fields/xice", "fields/xicem",
+))
+# Radiation 2-D outputs written only on radiation steps and never read on
+# non-radiation steps under standalone MYNN/RUC (swint=0, slope_rad=0, urban=0).
+_RAD_ONLY_2D_IO = frozenset((
+    "fields/swddir", "fields/swddif", "fields/swddni", "fields/coszen",
+))
+# Radiation 2-D outputs read on non-radiation steps (by RUC or accumulators)
+# but written ONLY on radiation steps.
+_RAD_HELD_2D_OUT = frozenset((
+    "fields/lwdnb", "fields/lwdnbc", "fields/lwdnt", "fields/lwdntc",
+    "fields/lwupb", "fields/lwupbc", "fields/lwupt", "fields/lwuptc",
+    "fields/swdnb", "fields/swdnbc", "fields/swdnt", "fields/swdntc",
+    "fields/swupb", "fields/swupbc", "fields/swupt", "fields/swuptc",
+    "fields/swdown", "fields/glw", "fields/gsw",
+))
+# Pure-output MYNN wrf_461 surface-layer fields (excludes the 7 INOUT fields:
+# hfx, qfx, znt, qsfc, ust, mol, ustm) written unconditionally every step.
+_MYNN_PURE_SURFACE_OUT = frozenset((
+    "fields/br", "fields/cd", "fields/cda", "fields/ch", "fields/chs",
+    "fields/chs2", "fields/ck", "fields/cka", "fields/cpm", "fields/cqs2",
+    "fields/flhc", "fields/flqc", "fields/gz1oz0", "fields/lh",
+    "fields/psih", "fields/psim", "fields/q2", "fields/qgh", "fields/qstar",
+    "fields/regime", "fields/rmol", "fields/t2", "fields/th2",
+    "fields/u10", "fields/v10", "fields/wspd", "fields/wstar", "fields/zol",
+))
+_MYNN_PBL_DIAG_2D = frozenset((
+    "fields/kpbl", "fields/maxmf", "fields/maxwidth",
+    "fields/ztop_plume", "fields/ktop_plume",
+))
+_RUC_DIAG_2D = frozenset((
+    "fields/ruc_infiltr", "fields/ruc_smelt",
+    "fields/ruc_runoff1", "fields/ruc_runoff2",
+))
+_RUC_SURFACE_PREP_2D = frozenset(("fields/psfc", "fields/sr"))
+# HAILCAST stone-model arrays touched ONLY when hail.py's haildt cadence fires
+# (default every 60 s = 50 steps at dt=1.2 s); unread and unwritten otherwise.
+_HAILCAST_CADENCE_2D = frozenset((
+    "scratch/hailcast_dhail1", "scratch/hailcast_dhail2",
+    "scratch/hailcast_dhail3", "scratch/hailcast_dhail4",
+    "scratch/hailcast_dhail5", "scratch/hailcast_diam_max",
+    "scratch/hailcast_diam_mean", "scratch/hailcast_diam_std",
+    "scratch/hailcast_runmax",
+))
+
+
+def _standalone_mynn(cfg):
+    """Only the audited standalone MYNN/RUC path. No forecast policy changes."""
+    from gpuwm.core import regional_speed
+    from gpuwm.wrf_exact import ENABLED
+    return (not ENABLED and regional_speed.fast_defaults_active()
+            and not regional_speed._adjoint_attached()
+            and cfg.mp_physics in (8, 18) and cfg.bl_pbl_physics == 5
+            and cfg.sf_sfclay_physics == 5 and cfg.sf_surface_physics == 3
+            and cfg.bl_mynn_version == "wrf_461"
+            and cfg.wind_farm_scheme == "off"
+            and cfg.ra_physics == 4 and cfg.ra_rrtmg_variant == "rte-rrtmgp"
+            and cfg.ra_lw_physics == cfg.ra_sw_physics == -1
+            and not any(getattr(cfg, key, 0) for key in (
+                "cu_physics", "shcu_physics", "sf_ocean_physics", "nested",
+                "ifire", "chem_sets", "pbl3d_opt", "swint_opt", "spp_pbl",
+                "use_adaptive_time_step", "nwp_diagnostics", "lightning_option",
+                "afwa_diag_opt", "gsd_diagnostics", "diag_print",
+                "solar_diagnostics", "sf_urban_physics", "sst_skin", "slope_rad",
+                "mosaic_lu", "mosaic_soil", "sst_update", "tmn_update")))
+
+
+def _standalone_shin(cfg):
+    """Fast offline NSSL, Shin-Hong 4.8 and revised MM5 over four-layer Noah."""
+    if (getattr(cfg, "bl_pbl_physics", None) != 11
+            or getattr(cfg, "shinhong_version", None) != "wrf_480"):
+        return False
+    from gpuwm.core import regional_speed
+    from gpuwm.wrf_exact import ENABLED
+    return (not ENABLED and regional_speed.fast_defaults_active()
+            and not regional_speed._adjoint_attached()
+            and cfg.mp_physics == 18 and cfg.sf_sfclay_physics == 1
+            and cfg.sf_surface_physics == 2 and cfg.num_soil_layers == 4
+            and cfg.sf_surface_mosaic in (0, 1) and cfg.isfflx == 1
+            and cfg.specified and cfg.bldt == 0.0 and cfg.physics_order == "wrf"
+            and cfg.wind_farm_scheme == "off"
+            and cfg.ra_physics == 4 and cfg.ra_rrtmg_variant == "rte-rrtmgp"
+            and cfg.ra_lw_physics == cfg.ra_sw_physics == -1
+            and not any(getattr(cfg, key, 0) for key in (
+                "cu_physics", "shcu_physics", "sf_ocean_physics", "nested",
+                "ifire", "chem_sets", "pbl3d_opt", "swint_opt", "spp_pbl",
+                "use_adaptive_time_step", "nwp_diagnostics", "lightning_option",
+                "afwa_diag_opt", "gsd_diagnostics", "diag_print",
+                "solar_diagnostics", "sf_urban_physics", "sst_skin", "slope_rad",
+                "mosaic_lu", "mosaic_soil", "sst_update", "tmn_update",
+                "fractional_seaice", "shinhong_scu_mixing", "sf_surf_irr_scheme",
+                "ua_phys", "kim_tofd", "grav_settling", "hmix_k_diag",
+                "sf_lake_physics", "spp_lsm", "topo_shading", "surface_energy_diag")))
+
+
+def _standalone_transfers(cfg):
+    return _standalone_mynn(cfg) or _standalone_shin(cfg)
+
+
+# The Shin-Hong TKE that evolves is state/e_sgs. Both Registry diagnostics
+# below remain in the store at their initial or restored bit patterns.
+_SHIN_UNUSED = frozenset((
+    "fields/tke_pbl", "fields/el_pbl", "fields/refd_max",
+    "fields/sstsk", "fields/swnorm",
+))
+# Keep land categories and weights as inputs. Grid EMBCK is a mosaic
+# average. Tile EMBCK is a parameter retained unchanged. Soil stacks,
+# SMCREL, snow and even diagnostic land exports can carry on water or ice.
+_NOAH_STATIC = frozenset((
+    "fields/isltyp", "fields/ivgtyp", "fields/lakemask", "fields/landmask",
+    "fields/shdmax", "fields/shdmin", "fields/tmn", "fields/xland",
+    "fields/vegfra", "fields/sst", "fields/xice", "fields/xicem",
+    "fields/snoalb", "fields/mavail", "fields/mosaic_cat_index",
+    "fields/landusef2", "fields/embck_mosaic",
+))
+_NOAH_PREP = frozenset((
+    "fields/psfc", "fields/sfcprs", "fields/sfctmp", "fields/qv1",
+    "fields/dz8w1", "fields/rib", "fields/sr", "fields/chklowq",
+))
+_MM5_INOUT = frozenset(("znt", "ust", "ustm", "mol", "hfx", "qfx", "qsfc", "zol"))
+
+
+def _shin_outputs():
+    from gpuwm.core.physics_inventory import SFCLAY_OUTPUTS
+    from tilestream.seam_carriers import PBL_EVERY_STEP
+    return (PBL_EVERY_STEP | _NOAH_PREP
+            | {"fields/kpbl", "fields/exch_h", "fields/exch_m"}
+            | {"fields/" + key for key in SFCLAY_OUTPUTS if key not in _MM5_INOUT})
+
+
+def _all_zero_words(store, keys):
+    # Check the stored representation, including the sign of zero. Restarts
+    # need not have retained the tile's aliased zero backing. Fall back for
+    # the whole group on a missing or noncanonical component.
+    arrays = [store.get(key) for key in keys]
+    if any(a is None or getattr(a, "dtype", None) != np.float32
+           or not a.flags.c_contiguous for a in arrays):
+        return False
+    if all(isinstance(a, np.ndarray) for a in arrays):
+        return all(not a.view(np.uint32).any() for a in arrays)
+    if not all(hasattr(a, "__cuda_array_interface__") for a in arrays):
+        return False
+    import cupy as cp
+    if not all(isinstance(a, cp.ndarray) for a in arrays):
+        return False
+    # A compact device store can have many views of the same zero
+    # prefix. Test the longest at each address, then read one flag.
+    prefixes = {}
+    for a in arrays:
+        ptr = a.data.ptr
+        if ptr not in prefixes or a.size > prefixes[ptr].size:
+            prefixes[ptr] = a
+    return not bool(cp.stack([a.view(cp.uint32).any() for a in prefixes.values()]).any())
+
+
+class StepInventory:
+    """The full manifest plus directional copies during one normal step.
+
+    The store always holds all carriers. No abbreviated manifest is
+    exposed to restart, history, a direct TiledRun.sweep, or setup. The
+    copy plan is keyed on the *selected* names, never on stale pointers.
+    """
+
+    def __init__(self, inventory):
+        self.inventory = inventory
+        self.zeros = None
+        self.no_seaice_model = None
+        self.inputs = self.outputs = frozenset()
+        self.radiation_count = None
+        self.rad_held_out = frozenset()
+
+    def __call__(self, obj, names=None):
+        return self.inventory(obj, names)
+
+    def invalidate(self):
+        self.zeros = None
+        self.no_seaice_model = None
+
+    @staticmethod
+    def likely_skipped_keys(cfg) -> frozenset[str]:
+        """Keys skipped on ordinary steps, for duplex group byte balancing."""
+        if _standalone_shin(cfg):
+            from tilestream.seam_carriers import CUMULUS_TENDENCIES, SHARED_ZERO
+            return (CUMULUS_TENDENCIES | SHARED_ZERO | _SHIN_UNUSED
+                    | _shin_outputs() | _EOS_OUTPUTS | _NSSL_EFF_RADII
+                    | _RADIATION_OUTPUTS | _RAD_ONLY_2D_IO | {REFL_KEY})
+        if not _standalone_mynn(cfg):
+            return frozenset()
+        from gpuwm.core.physics_inventory import MYNN_SURFACE_OUTPUTS
+        from tilestream.seam_carriers import (
+            CUMULUS_TENDENCIES, PBL_EVERY_STEP, SHARED_ZERO)
+        skipped = (set(CUMULUS_TENDENCIES) | set(SHARED_ZERO) | set(_UNUSED)
+                   | set(_STANDALONE_UNUSED_2D) | set(_STANDALONE_STATIC_OUT)
+                   | set(_EOS_OUTPUTS) | set(_RADIATION_OUTPUTS)
+                   | set(_RAD_ONLY_2D_IO) | set(_RAD_HELD_2D_OUT)
+                   | {REFL_KEY} | set(PBL_EVERY_STEP)
+                   | {"fields/exch_h", "fields/exch_m",
+                      "fields/tsq", "fields/cov", "fields/sh3d",
+                      "fields/sm3d", "fields/el_pbl", "fields/rainbl"}
+                   | set(_MYNN_RAD_CLOUD) | set(_MYNN_PURE_SURFACE_OUT)
+                   | set(_MYNN_PBL_DIAG_2D) | set(_RUC_DIAG_2D)
+                   | set(_RUC_SURFACE_PREP_2D)
+                   | {"fields/" + key + "_sea" for key in MYNN_SURFACE_OUTPUTS})
+        if cfg.mp_physics == 18:
+            skipped |= _NSSL_EFF_RADII
+        if float(getattr(cfg, "haildt", 60.0) or 0.0) > 0.0:
+            skipped |= _HAILCAST_CADENCE_2D
+        return frozenset(skipped)
+
+    @contextmanager
+    def sweep(self, run, cfg, control, scalars, *, refl_due=False,
+              publish_ephemeral=True):
+        if (run.pre_step_hook is not None
+                or getattr(run, "_ensemble_stochastic_lease", None) is not None
+                or getattr(run, "_iau_sweep_lease", None) is not None
+                or not _standalone_transfers(cfg)
+                or any(t.physics.eclipse is not None for t in run.tiles)):
+            self.invalidate()
+            yield
+            return
+
+        from gpuwm.core.physics import (
+            _physics_interval_steps, _radiation_step_due)
+        from gpuwm.core.physics_inventory import (
+            MYNN_SURFACE_OUTPUTS, physics_reuses_pbl_composition)
+        from tilestream.seam_carriers import (
+            CUMULUS_TENDENCIES, PBL_EVERY_STEP, SHARED_ZERO)
+
+        if self.zeros is None:
+            # One scan at first use and after in-place restart, never
+            # per tile. NOTE: run.store drains the deferred seam, so NEVER
+            # access run.store outside this one-time initialization block!
+            store = run.store
+            self.no_seaice_model = not any(
+                str(k).startswith("fields/ice_") for k in store)
+            z = set()
+            held = CUMULUS_TENDENCIES | SHARED_ZERO
+            if _all_zero_words(store, held):
+                z.update(held)
+            if ("fields/rainbl" in store
+                    and _all_zero_words(store, ("fields/rainbl",))):
+                z.add("fields/rainbl")
+            if (self.no_seaice_model
+                    and "fields/xice" in store
+                    and "fields/xicem" in store
+                    and _all_zero_words(store, ("fields/xice", "fields/xicem"))):
+                z.update(("fields/xice", "fields/xicem"))
+            self.zeros = frozenset(z)
+
+        shin = _standalone_shin(cfg)
+        if shin:
+            static_out = _NOAH_STATIC
+            unused = _SHIN_UNUSED
+            if cfg.sf_surface_mosaic:
+                unused |= {"fields/ebal", "fields/reslin"}
+            else:
+                static_out |= {"fields/embck"}
+        else:
+            static_out = _STANDALONE_STATIC_OUT
+            unused = _UNUSED | _STANDALONE_UNUSED_2D
+        if not self.no_seaice_model:
+            static_out -= {"fields/sst", "fields/xice", "fields/xicem"}
+        skip_in = self.zeros | unused | _EOS_OUTPUTS
+        skip_out = self.zeros | unused | static_out | {"scratch/diff1_theta_initial"}
+        ephemeral_out = set(_EOS_OUTPUTS)
+
+        # HAILCAST stone-model arrays are untouched on non-haildt steps.
+        if scalars is not None and "elapsed_seconds" in scalars:
+            from gpuwm.core import hail as _hail
+            if _hail.integrates(cfg):
+                interval = float(getattr(cfg, "haildt", 60.0) or 0.0)
+                if interval > 0.0:
+                    _epoch = float(scalars.get(
+                        "domain_start_offset",
+                        getattr(run.tiles[0], "domain_start_offset", 0.0)) or 0.0)
+                    _start = float(scalars["elapsed_seconds"]) - _epoch
+                    _end = _start + float(cfg.dt)
+                    if _start != 0.0 and int(_end / interval) <= int(_start / interval):
+                        skip_in |= _HAILCAST_CADENCE_2D
+                        skip_out |= _HAILCAST_CADENCE_2D
+
+        # Lightning and hourly NWP have their own reflectivity triggers
+        # (excluded above). Keep both directions on output steps because
+        # microphysics may restore the old specified-boundary ring.
+        if not refl_due:
+            skip_in |= {REFL_KEY}
+            skip_out |= {REFL_KEY}
+
+        # The buffer has not yet received the current domain clock during
+        # prefetch. Use the override the driver WILL impose, not its stale
+        # value on the previous occupant.
+        values = dict(control.values) if control is not None else {}
+
+        # Exact radiation cadence check (fail-closed to rad_due=True on any
+        # override, forced refresh, missing clock, or dynamic solar modifier).
+        rad_clean = all(
+            getattr(t.physics, "swint", None) is None
+            and getattr(t.physics, "topo_shortwave", None) is None
+            and getattr(t.physics, "urban_coupler", None) is None
+            for t in run.tiles)
+        rad_due_now = True
+        rad_due_next = True
+        itimestep = None
+        if (rad_clean and scalars is not None and "elapsed_seconds" in scalars
+                and values.get("radiation_due_override") is None
+                and not values.get("force_radiation_next_step", False)
+                and not scalars.get("carriers_need_producer_refresh", False)
+                and all(
+                    getattr(t.physics, "radiation_due_override", None) is None
+                    and not getattr(t.physics, "force_radiation_next_step", False)
+                    and not getattr(t.physics, "carriers_need_producer_refresh", False)
+                    for t in run.tiles)):
+            carriers_state = scalars.get("carriers")
+            unsourced = False
+            if isinstance(carriers_state, dict):
+                for cname in ("glw", "swdown", "gsw"):
+                    row = carriers_state.get(cname)
+                    if row is None or row.get("source") in (None, "unwritten"):
+                        unsourced = True
+                        break
+            if not unsourced:
+                now = float(scalars["elapsed_seconds"])
+                epoch = float(scalars.get(
+                    "domain_start_offset",
+                    getattr(run.tiles[0], "domain_start_offset", 0.0)) or 0.0)
+                itimestep = int(np.floor((now - epoch) / cfg.dt + 0.5)) + 1
+                radt_minutes = float(run.tiles[0].physics.radt_minutes)
+                stepra = _physics_interval_steps(radt_minutes, cfg.dt)
+                rad_due_now = _radiation_step_due(
+                    itimestep, stepra, radt_minutes, cfg.ra_call_offset)
+                rad_due_next = _radiation_step_due(
+                    itimestep + 1, stepra, radt_minutes, cfg.ra_call_offset)
+
+        # NSSL2 unconditionally overwrites state/effc, effi, effs every step
+        # (preserving only the 1-cell spec_zone ring on specified domains).
+        # Only RRTMGP radiation (before MP) and checkpoints/history read them.
+        # Keep gather on pre-rad/publish steps so spec_zone ring restore is exact.
+        if cfg.mp_physics == 18:
+            if not rad_due_now and not rad_due_next and not publish_ephemeral:
+                skip_in |= _NSSL_EFF_RADII
+            if not rad_due_next:
+                ephemeral_out.update(_NSSL_EFF_RADII)
+
+        pbl_due = (
+            physics_reuses_pbl_composition(cfg)
+            and all(values.get("surface_pbl_due_override",
+                               t.physics.surface_pbl_due_override) in (None, True)
+                    for t in run.tiles))
+        if pbl_due and shin:
+            # The two suites share the same clock and publication rules,
+            # but only MM5/Noah owns this set of unconditional writes.
+            outputs = _shin_outputs()
+            skip_in |= outputs
+            ephemeral_out.update(outputs)
+        elif pbl_due:
+            # _run_mynn_pbl replaces its stack before composition. Exchange
+            # coefficients are written in full by mynn_pbl_step.
+            _pbl_ephem = (PBL_EVERY_STEP | {"fields/exch_h", "fields/exch_m"}
+                          | _MYNN_PBL_DIAG_2D | _RUC_DIAG_2D | _RUC_SURFACE_PREP_2D)
+            skip_in |= _pbl_ephem
+            ephemeral_out.update(_pbl_ephem)
+            # WRF 4.6.1 condenses using QSQ, then diagnoses fresh lengths,
+            # stability functions and variances. The wrapper stages the old
+            # arrays, but none of those five values reaches a CUDA input.
+            if (cfg.bl_mynn_closure == 2.6 and cfg.bl_mynn_cloudpdf == 2
+                    and cfg.bl_mynn_mixlength == 1 and not cfg.bl_mynn_tkeadvect):
+                _mynn_diag = {"fields/tsq", "fields/cov", "fields/sh3d",
+                              "fields/sm3d", "fields/el_pbl"}
+                skip_in |= _mynn_diag
+                ephemeral_out.update(_mynn_diag)
+                # Warm wrf_461 skips staging cldfra_bl/qc_bl/qi_bl and rewrites
+                # all three every step; only RRTMGP radiation reads them.
+                pbl_calls = int((scalars or {}).get("call_counts", {}).get("ysu", 0))
+                if pbl_calls > 0 and itimestep is not None and itimestep > 1:
+                    if not rad_due_now:
+                        skip_in |= _MYNN_RAD_CLOUD
+                    if not rad_due_next:
+                        ephemeral_out.update(_MYNN_RAD_CLOUD)
+            if cfg.mynn_sfclay_variant == "wrf_461":
+                skip_in |= _MYNN_PURE_SURFACE_OUT
+                ephemeral_out.update(_MYNN_PURE_SURFACE_OUT)
+                if all(t.physics.mynn_sfclay_sea_result is not None
+                       for t in run.tiles):
+                    # The ice wrapper seeds this second call from the ordinary
+                    # surface outputs. tsk_sea is a separate input, keep it.
+                    _sea_ephem = {"fields/" + key + "_sea" for key in MYNN_SURFACE_OUTPUTS}
+                    skip_in |= _sea_ephem
+                    ephemeral_out.update(_sea_ephem)
+
+        # On ordinary non-output/non-checkpoint steps, no consumer reads
+        # overwritten-every-step outputs from the store; output/checkpoint
+        # steps pass publish_ephemeral=True to publish them bit-identically.
+        if not publish_ephemeral:
+            skip_out |= ephemeral_out
+
+        # RRTMGP publishes these diagnostics but MYNN/RUC don't consume
+        # them. Keep the coupled radiation rtheta as an INPUT every step.
+        count = (scalars or {}).get("call_counts", {}).get("radiation")
+        rad_held_out = frozenset()
+        if count is not None:
+            skip_in |= _RADIATION_OUTPUTS
+            if rad_clean:
+                skip_in |= _RAD_ONLY_2D_IO
+                rad_held_out = _RAD_HELD_2D_OUT | _RAD_ONLY_2D_IO
+        self.inputs = skip_in
+        self.outputs = skip_out
+        self.radiation_count = count
+        self.rad_held_out = rad_held_out
+        try:
+            yield
+        finally:
+            self.inputs = self.outputs = frozenset()
+            self.radiation_count = None
+            self.rad_held_out = frozenset()
+
+    def select_transfers(self, direction, tile, src, dst, stream):
+        """Prune private transfer dictionaries, never the ring/store manifest."""
+        skip = self.inputs if direction == "gather" else self.outputs
+        if not skip:
+            return
+        if direction == "gather" and self.zeros:
+            # Re-establish +0 on the copy-in stream before the normal
+            # gather event. Several shapes are prefixes of the same buffer.
+            import cupy as cp
+            fills = {}
+            for key in self.zeros:
+                arr = dst.get(key)
+                if arr is None:
+                    continue
+                ptr = arr.data.ptr
+                fills[ptr] = max(fills.get(ptr, 0), arr.nbytes)
+            for ptr, size in fills.items():
+                cp.cuda.runtime.memsetAsync(ptr, 0, size, stream.ptr)
+        if (direction == "scatter" and self.radiation_count is not None
+                and tile.physics.call_counts["radiation"] == self.radiation_count):
+            # Count actual calls, including forced refreshes. The canonical
+            # store still has the previous words on held steps.
+            skip |= (_RADIATION_OUTPUTS | {"driver/radiation_tendencies/rtheta"}
+                     | self.rad_held_out)
+        for key in skip:
+            if key in src and key in dst:
+                del src[key], dst[key]
+
+
 def _scratch_slot(state, slot):
     return getattr(state, "_scratch", {}).get(slot)
 
@@ -712,6 +1184,13 @@ def carrier_scalars(state) -> dict[str, object]:
         if contract is not None:
             out["carriers"] = contract.state()
             out["surface_radiation_policy"] = str(contract.policy)
+            if getattr(driver, "carriers_need_producer_refresh", False):
+                # The domain starts on radiation older than its last due
+                # call (gpuwm.ingest.wrfrst._warm_start_driver_counters).
+                # THE BREAKAGE THIS PREVENTS: a WRF restart on the adaptive
+                # clock renewed those fluxes at its first step whole on the
+                # card, and kept the old ones in tiles.
+                out["carriers_need_producer_refresh"] = True
     return out
 
 
@@ -785,11 +1264,12 @@ def set_carrier_scalars(state, values) -> None:
     produced-at ledger is the streamed freshness defect: the buffer then
     holds hour-N fields under a contract that says every producer last ran
     at its own build time.  A ``values`` dict WITHOUT a ``carriers`` entry
-    is a pre-contract artifact (a legacy streamed checkpoint header); when
-    it also asks for it explicitly (``carriers_need_producer_refresh``,
-    set by :func:`tilestream.checkpoint.restart_scalars`), the driver is
-    marked to rerun its producers once before anything consumes them --
-    restart.py's own legacy remedy, one off-cadence radiation call.
+    is a pre-contract artifact (a legacy streamed checkpoint header).
+    ``carriers_need_producer_refresh`` (set by
+    :func:`tilestream.checkpoint.restart_scalars` for such a header, and by
+    :func:`carrier_scalars` for a domain whose driver asks for it) marks the
+    driver to rerun its producers once before anything consumes them, one
+    off-cadence radiation call.
     """
     state.elapsed_seconds = float(values["elapsed_seconds"])
     if "domain_start_offset" in values:
@@ -864,7 +1344,7 @@ def set_carrier_scalars(state, values) -> None:
                     "others.")
             contract.restore(merge_carrier_records(
                 driver, stored, elapsed=values["elapsed_seconds"]))
-        elif contract is not None and values.get(
+        if contract is not None and values.get(
                 "carriers_need_producer_refresh"):
             driver.carriers_need_producer_refresh = True
 

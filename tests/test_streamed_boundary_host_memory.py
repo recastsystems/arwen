@@ -403,7 +403,10 @@ def test_the_gate_refuses_a_series_the_host_budget_cannot_hold(
     is the same plan on a host whose budget holds the whole claim.
     """
     from gpuwm import go_cli
-    from tilestream import autoplan
+    from tilestream import autoplan, host_limit
+
+    monkeypatch.delenv("GPUWM_PINNED_CEILING_BYTES", raising=False)
+    monkeypatch.setattr(host_limit, "half_wall_system", lambda: True)
 
     def _probe(*_args, **_kwargs):
         return {"free_bytes": 15 * 1024 ** 3, "total_bytes": 16 * 1024 ** 3,

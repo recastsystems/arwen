@@ -99,30 +99,40 @@ def test_experiment_table_and_restart_identity(exp):
     assert restart_identity_payload(exp) == restart_identity_payload(split)
     catalog = SimpleNamespace(run_provenance={})
     assert experiment_fingerprint(exp, catalog) == experiment_fingerprint(split, catalog)
+    from gpuwm.core.devices import tiles_set_aside
     from gpuwm.core.streaming import StreamingOptions
-    with pytest.raises(DevicesRefused, match=r"count = 2 beside \[tiles\] mode"):
-        replace(split, tiles=StreamingOptions(mode="on"))
+    # [tiles] on beside a split of one domain streams it over the cards
+    # (tilestream.cards); it was refused here.  The table is kept for the
+    # forecast and binds no identity.
+    streamed = replace(split, tiles=StreamingOptions(mode="on"))
+    assert not streamed.tiles.enabled
+    assert tiles_set_aside(streamed.tiles, streamed.domains).mode == "on"
+    assert restart_identity_payload(streamed) == restart_identity_payload(split)
 
 
-def test_auto_tiles_beside_a_split_streams_nothing_and_says_so(exp, capsys):
+def test_auto_tiles_beside_a_split_is_kept_for_the_cards_and_said_once(exp, capsys):
     """8 of 8 launch lines that named both were refused at load.
 
-    Auto streams only what its card cannot hold; the cards of a split hold a
-    part each, so auto resolves to off with one line, wherever it is written.
+    Auto beside a split splits the domain, each card holding a part, and
+    streams it over the cards only when those parts cannot fit them; the
+    table is set aside for that, with one line, wherever it is written.
     """
     from gpuwm.core import devices
+    from gpuwm.core.devices import tiles_set_aside
     from gpuwm.core.streaming import StreamingOptions
 
     devices._SAID_ONCE.clear()
     split = replace(exp, devices=DeviceOptions(count=2),
                     tiles=StreamingOptions(mode="auto"))
     assert split.devices.enabled and not split.tiles.enabled
+    assert tiles_set_aside(split.tiles, split.domains).mode == "auto"
     per_domain = replace(
         exp, devices=DeviceOptions(count=2),
         domains=(replace(exp.root, tiles=StreamingOptions(mode="auto")),))
     assert not per_domain.root.tiles.enabled
+    assert tiles_set_aside(per_domain.tiles, per_domain.domains).mode == "auto"
     said = capsys.readouterr().err
-    assert said.count("so nothing streams") == 1
+    assert said.count("only if those parts cannot fit them") == 1
     assert "[tiles] auto beside [devices] count = 2" in said
     # The order the tables arrive in does not matter: --devices over a file
     # that already says auto is the same run.

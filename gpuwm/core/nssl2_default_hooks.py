@@ -142,6 +142,8 @@ def make_nssl2_default_runtime_hooks(
             workspace.field("qnn"),
             step,
             supersaturation_scratch=supersaturation_scratch,
+            **({"_kernel": fields.nucond_kernel} if fields.nucond_kernel is not None else {}),
+            **({"_prepared_ss": fields.dz} if fields.prepared_gs is fused_gs else {}),
             concentration_space=True,
             predicted_ccn=mode.predicted_ccn,
             nssl_cccn=nssl_cccn, shapes=shapes,
@@ -159,6 +161,7 @@ def make_nssl2_default_runtime_hooks(
     return NSSL2RuntimeHooks(
         fused_gs=fused_gs,
         nucond_qvexcess=nucond_qvexcess,
+        _ss_consumer=nucond_qvexcess,
     )
 
 

@@ -310,6 +310,9 @@ than the domain.
 
 `StochasticTimestepHook.before_timestep` advances once at a fixed model step.
 `after_nonmicrophysics` adds SKEBS before multiplying by SPPT, in WRF order.
+SPPT acts in full from 500 m above the ground and fades to nothing at the
+ground, so it does not switch the surface friction off; WRF has no such fade,
+and a strict run (`GPUWM_WRF_EXACT=1`) keeps WRF's form.
 Its returned tendencies must be held through the RK stages. Microphysics
 increments are outside this hook. Dry-mass-coupled tendencies require explicit
 factors in the caller's staggered convention. The full pattern domain is the

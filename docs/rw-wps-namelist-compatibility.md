@@ -127,7 +127,7 @@ the import both print what each one became:
 
 | WRF `&domains` | ArWen |
 |---|---|
-| `num_moves`, `move_id`, `move_interval` (minutes), `move_cd_x`, `move_cd_y` | one `[[relocation.move]]` row per move: `at_seconds` (the first root step at or after that minute), `di_parent_cells`, `dj_parent_cells` |
+| `num_moves`, `move_id`, `move_interval` (minutes), `move_cd_x`, `move_cd_y` | one `[[relocation.move]]` row per move: `at_seconds` (the first root step at or after that minute), `di_parent_cells`, `dj_parent_cells`. When the rows move several nests, each nest has its own as `moves = [...]` on its `[[domain]]` |
 | `vortex_interval` | `[relocation] cadence_seconds`, in whole root steps |
 | `track_level` (Pa) | `[relocation.follow] field = "pressure"`, `level_hpa`: the low of that surface's height, over WRF's 100 km radius |
 | `max_vortex_speed` | `[relocation] reach_speed_m_s`, and `max_shift_cells` for one interval |

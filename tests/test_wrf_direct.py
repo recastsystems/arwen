@@ -1966,7 +1966,7 @@ def test_hierarchy_export_publishes_every_input_and_root_boundary_atomically(
         wrf_direct, "grids_from_projection_config",
         lambda _exp: tuple(object() for _ in range(max_dom)))
     monkeypatch.setattr(wrf_direct, "_prepared_domain_context", fake_context)
-    monkeypatch.setattr(wrf_direct.np, "load", lambda *_a, **_k: nullcontext({}))
+    monkeypatch.setattr(wrf_direct.npfiles, "load", lambda *_a, **_k: nullcontext({}))
     monkeypatch.setattr(wrf_direct, "_wrfinput_fields", lambda *_a, **_k: {})
     monkeypatch.setattr(wrf_direct, "_write_wrfinput", fake_write)
     monkeypatch.setattr(
@@ -2181,7 +2181,7 @@ def test_the_tree_export_states_each_domains_recorded_physics(
     monkeypatch.setattr(wrf_direct, "grids_from_projection_config",
                         lambda _exp: (object(), object()))
     monkeypatch.setattr(wrf_direct, "_prepared_domain_context", fake_context)
-    monkeypatch.setattr(wrf_direct.np, "load", lambda *_a, **_k: nullcontext({}))
+    monkeypatch.setattr(wrf_direct.npfiles, "load", lambda *_a, **_k: nullcontext({}))
     monkeypatch.setattr(wrf_direct, "_wrfinput_fields", lambda *_a, **_k: {})
     monkeypatch.setattr(wrf_direct, "_write_wrfinput", fake_write)
     monkeypatch.setattr(wrf_direct, "_validate_file", fake_validate)

@@ -34,12 +34,18 @@ consumer for their requested increments. They refuse because their fields
 would stay unperturbed while the receipt claimed the selector. Turning the
 selector off is the remedy; changing an amplitude cannot supply its consumer.
 
-The shipped uniform-wind initial-condition kernel is also available through
+The seeded start change of a member is also available through
 `[ensemble.perturbation]`, `kind = "uniform-wind"`, `amplitude = 0.5` (m/s).
-It draws one seeded uniform increment per wind axis and member, applies it
-after physics initialization and before the first step, and records the seed,
-amplitude and kernel identity. This is an illustrative engine amplitude,
-separately labelled in the receipt; it does not implement WRF `rand_perturb`.
+The name is the one saved requests use; the change is no longer one constant
+wind, which the edges swept out of a domain in two hours. It is a smooth
+turning wind without divergence, 0.5 m/s in typical size, with 0.17 K of
+temperature and 1.7 percent of the vapour, in proportion to `amplitude`, and
+heights in balance with them. Its lengths are 140 km for the wind and 60 km
+for temperature and vapour, or the longest wave a smaller domain holds, and
+it fades to nothing over the outer five rows. It is applied after physics
+initialization and before the first step; the receipt records the seed, the
+sizes and the lengths. Each domain draws its own. The size is illustrative and
+does not implement WRF `rand_perturb`.
 Reconstruction and restart retain advanced states rather than applying it twice.
 
 Ordinary concurrent members may have different physics configurations on one
@@ -61,7 +67,7 @@ SKEBS clipping follows its original [T/U/V update calls](https://github.com/wrf-
 
 | WRF controls | Engine controls |
 | --- | --- |
-| `sppt`; `gridpt_stddev_sppt`, `stddev_cutoff_sppt`, `lengthscale_sppt`, `timescale_sppt` | SPPT enable, standard deviation, cutoff, length in metres, time in seconds |
+| `sppt`; `gridpt_stddev_sppt`, `stddev_cutoff_sppt`, `lengthscale_sppt`, `timescale_sppt` | SPPT enable, standard deviation, cutoff, length in metres, time in seconds. SPPT fades to nothing over the lowest 500 m; `GPUWM_WRF_EXACT=1` keeps WRF's full factor down to the ground |
 | `skebs`, obsolete `stoch_force_opt`; `tot_backscat_psi/t`, `ztau_psi/t`, `rexponent_psi/t` | Both SKEBS processes with their original backscatter, time and exponent |
 | `gridpt_stddev_sppt`, `stddev_cutoff_sppt` with SKEBS enabled | Also set SKEBS clipping, even when SPPT is off, following WRF's original T/U/V update calls |
 | `kmin/maxforc`, `lmin/maxforc`, corresponding `forct` controls | Shared k/l bounds per SKEBS process; unequal bounds refuse |

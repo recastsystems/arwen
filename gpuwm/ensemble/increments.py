@@ -67,6 +67,7 @@ from typing import Mapping
 
 import numpy as np
 from gpuwm.ensemble.state_sha import _host as _host
+from gpuwm.io import npfiles
 
 #: Versioned contract label recorded in every increment receipt.
 INCREMENT_CONTRACT = "gpuwm-da-increments.v1"
@@ -759,7 +760,7 @@ def apply_increments_to_checkpoint(
             f"{src}; pass a distinct destination")
     items = _sorted_items(increments)
 
-    with np.load(src, allow_pickle=False) as data:
+    with npfiles.load(src, allow_pickle=False) as data:
         payload = {key: data[key] for key in data.files}
 
     contract = set(serialized_state_attrs())
@@ -841,7 +842,7 @@ def apply_increments_to_checkpoint(
                            f"{uuid.uuid4().hex}.tmp")
     try:
         with open(tmp, "wb") as stream:
-            np.savez(stream, **payload)
+            npfiles.savez(stream, **payload)
             stream.flush()
             os.fsync(stream.fileno())
         tmp.replace(landed)

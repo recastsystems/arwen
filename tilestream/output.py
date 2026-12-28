@@ -1349,7 +1349,7 @@ class StoreHistoryWriter:
 def file_var_digests(path: Path) -> dict[str, str]:
     """Per-variable SHA-256 of a wrfout, so timestamps cannot mask a diff."""
     import hashlib
-    import netCDF4
+    from gpuwm.io import ncdata as netCDF4
 
     out: dict[str, str] = {}
     with netCDF4.Dataset(path, "r") as ds:

@@ -40,6 +40,8 @@ from pathlib import Path
 
 import numpy as np
 
+from gpuwm.io import npfiles
+
 #: The parent history variable each accumulated-precipitation slot is
 #: seeded from on fresh ground (WRF Registry names).
 STRIP_ACCUMULATOR_HISTORY = {
@@ -49,6 +51,11 @@ STRIP_ACCUMULATOR_HISTORY = {
     "mp_graupelnc": "GRAUPELNC",
     "mp_hailnc": "HAILNC",
 }
+
+#: RUC's vapour, cloud water and temperature at the ground.  Its first step,
+#: which every segment has, goes on from them when they are given and takes
+#: saturated ground when they are not.
+GROUND_FIELDS = ("qvg", "qcg", "soilt1")
 
 WARM_START_CONTRACT = "gpuwm.offline-child-warm-start.v1"
 
@@ -72,7 +79,7 @@ def parse_warm_shift(raw) -> tuple[int, int]:
 def _load(path: Path):
     from gpuwm.io.restart import _HEADER_KEY, _decode_header
 
-    with np.load(path, allow_pickle=False) as data:
+    with npfiles.load(path, allow_pickle=False) as data:
         header = _decode_header(data, path)
         stored = {key: data[key] for key in data.files if key != _HEADER_KEY}
     return header, stored
@@ -91,6 +98,25 @@ def _stamp(target, source, plan) -> int:
         chunk = cp.asarray(chunk)
     target[..., dst_j, dst_i] = chunk
     return int((dst_j.stop - dst_j.start) * (dst_i.stop - dst_i.start))
+
+
+def carry_ground(fields, stored, plan, names, own, checkpoint) -> dict:
+    """The earlier child's ``fields/`` arrays ``names`` on shared ground; ``own`` cells keep this child's start."""
+    land = {}
+    for name in names:
+        source = stored.get(f"fields/{name}")
+        target = fields.get(name) if hasattr(fields, "get") else None
+        if source is None or target is None:
+            continue
+        if tuple(source.shape) != tuple(target.shape):
+            raise WarmStartRefusal(
+                f"land field {name} is {tuple(source.shape)} in {checkpoint} "
+                f"and {tuple(target.shape)} on this child")
+        kept = None if own is None else target[..., own].copy()
+        land[name] = _stamp(target, source, plan)
+        if kept is not None:
+            target[..., own] = kept
+    return land
 
 
 def _lakes_of_another_ice(fields, stored, plan, cfg):
@@ -144,7 +170,7 @@ def _start_cold(child, cfg, *, checkpoint, header, plan, shift, strip) -> dict:
     """
     strip_values = {}
     if strip is not None:
-        with np.load(strip, allow_pickle=False) as data:
+        with npfiles.load(strip, allow_pickle=False) as data:
             strip_values = {key: data[key] for key in data.files}
     existing = getattr(child, "existing_scratch", None)
     accumulators = {}
@@ -195,15 +221,17 @@ def _start_cold(child, cfg, *, checkpoint, header, plan, shift, strip) -> dict:
 
 
 def apply_warm_start(child, cfg, driver, *, checkpoint, shift,
-                     strip=None) -> dict:
+                     strip=None, ground=False) -> dict:
     """Carry ``checkpoint``'s state onto ``child`` where the two overlap.
 
     Called by the offline runner after the cold-start child and its physics
     driver are built and before the stepper is made, so a streamed child's
-    store is filled from the warmed state.
+    store is filled from the warmed state.  ``ground`` carries RUC's
+    ``GROUND_FIELDS`` too (offline_child_run.takes_parent_ground).
     """
     from gpuwm.core.diagnostics import update_diagnostics
     from gpuwm.core.bucket_totals import MM_SLOTS, whole
+    from gpuwm.core.severe_diagnostics import FILTER_SLOTS, active as severe_active
     from gpuwm.core.nest_relocation import (
         HostStateSnapshot, Placement, plan_relocation, relocatable_attrs,
         transplant_overlap)
@@ -213,6 +241,12 @@ def apply_warm_start(child, cfg, driver, *, checkpoint, shift,
     checkpoint = Path(checkpoint)
     shift_i, shift_j = (int(shift[0]), int(shift[1]))
     header, stored = _load(checkpoint)
+    from gpuwm.offline_child_resume import wrong_strict_child
+    wrong = wrong_strict_child(checkpoint, header)
+    if wrong:
+        raise WarmStartRefusal(
+            f"--warm-from {checkpoint} cannot be used: {wrong}. Run the earlier child again, or start this one "
+            "without --warm-from")
     config = header.get("config") or {}
     for key, live in (("nx", cfg.nx), ("ny", cfg.ny), ("nz", cfg.nz)):
         if key in config and int(config[key]) != int(live):
@@ -258,9 +292,8 @@ def apply_warm_start(child, cfg, driver, *, checkpoint, shift,
     transplant = transplant_overlap(source_state=snapshot, target_state=child,
                                     plan=plan, attrs=names)
 
-    land = {}
     fields = getattr(driver, "fields", None) or {}
-    continuation = list(LAND_SURFACE_CONTINUATION_FIELDS)
+    continuation = [*LAND_SURFACE_CONTINUATION_FIELDS, *(GROUND_FIELDS if ground else ())]
     if getattr(cfg, "sf_surface_mosaic", 0):
         # Tile identity, weights and prognostics move together. Newly exposed
         # ground keeps the cold start built from the new land-use fractions.
@@ -275,24 +308,12 @@ def apply_warm_start(child, cfg, driver, *, checkpoint, shift,
                 "Use a checkpoint from a child with the same mosaic settings.")
         continuation.extend(tiles)
     own = _lakes_of_another_ice(fields, stored, plan, cfg)
-    for name in continuation:
-        source = stored.get(f"fields/{name}")
-        target = fields.get(name) if hasattr(fields, "get") else None
-        if source is None or target is None:
-            continue
-        if tuple(source.shape) != tuple(target.shape):
-            raise WarmStartRefusal(
-                f"land field {name} is {tuple(source.shape)} in {checkpoint} "
-                f"and {tuple(target.shape)} on this child")
-        kept = None if own is None else target[..., own].copy()
-        land[name] = _stamp(target, source, plan)
-        if kept is not None:
-            target[..., own] = kept
+    land = carry_ground(fields, stored, plan, continuation, own, checkpoint)
 
     accumulators = {}
     strip_values = {}
     if strip is not None:
-        with np.load(strip, allow_pickle=False) as data:
+        with npfiles.load(strip, allow_pickle=False) as data:
             strip_values = {key: data[key] for key in data.files}
     existing = getattr(child, "existing_scratch", None)
     for slot in STRIP_ACCUMULATOR_HISTORY:
@@ -328,6 +349,17 @@ def apply_warm_start(child, cfg, driver, *, checkpoint, shift,
             entry["strip_cells"] = int(mask.sum())
         accumulators[slot] = entry
 
+    # The running mean and variance a lightning jump is judged by.  Started
+    # again at every segment they held nothing to compare with, and LTG_JUMP
+    # differed from the unbroken run's.  The extremes themselves are zeroed by
+    # the frame every segment ends on, so there is nothing of them to carry.
+    filters = {}
+    for slot in FILTER_SLOTS if severe_active(cfg) else ():
+        target = existing(slot) if callable(existing) else None
+        source = stored.get(f"scratch/{slot}")
+        if target is not None and source is not None and tuple(source.shape) == tuple(target.shape):
+            filters[slot] = _stamp(target, source, plan)
+
     update_diagnostics(child, int(getattr(cfg, "hypsometric_opt", 1)))
     seeded = seed_rk_time_t_copies(child)
     return {
@@ -342,6 +374,7 @@ def apply_warm_start(child, cfg, driver, *, checkpoint, shift,
         "state_fields_skipped": dict(transplant["skipped"]),
         "land_fields_stamped": sorted(land),
         "accumulators": accumulators,
+        **({"severe_filters": filters} if filters else {}),
         "strip_accumulations": None if strip is None else str(strip),
         "rk_seeds_refreshed": list(seeded),
     }

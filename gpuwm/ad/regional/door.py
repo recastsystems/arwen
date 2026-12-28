@@ -24,6 +24,8 @@ import time
 
 import numpy as np
 
+from gpuwm.io import npfiles
+
 __all__ = ["parse_measure", "sensitivity", "check_wrfinput"]
 
 
@@ -273,21 +275,19 @@ def _latlon(case: str):
     folder = real[0] if real is not None else (real_case_folder(CASES[case].wrf) if CASES[case].wrf else None)
     if folder is None:
         return None
-    import netCDF4
-    from gpuwm.io.netcdf_serialization import netcdf4_session
-    with netcdf4_session(), netCDF4.Dataset(f"{folder}/wrfinput_d01") as nc:
+    from gpuwm.io import ncdata as netCDF4
+    with netCDF4.Dataset(f"{folder}/wrfinput_d01") as nc:
         return np.asarray(nc["XLAT"][0], dtype=np.float64), np.asarray(nc["XLONG"][0], dtype=np.float64)
 
 
 def _window_end(case: str, steps: int, dt: float):
     """The valid time of the window's end on a real case (its start folder's start, the spin-up and the window)."""
     import datetime as _dt
-    import netCDF4
-    from gpuwm.io.netcdf_serialization import netcdf4_session
+    from gpuwm.io import ncdata as netCDF4
     from gpuwm.ad.regional.cases import CASES, parse_real_case, real_case_folder
     real = parse_real_case(case)
     folder, spinup = real if real is not None else (real_case_folder(CASES[case].wrf), CASES[case].spinup)
-    with netcdf4_session(), netCDF4.Dataset(f"{folder}/wrfinput_d01") as nc:
+    with netCDF4.Dataset(f"{folder}/wrfinput_d01") as nc:
         start = _dt.datetime.strptime(str(nc.getncattr("START_DATE")), "%Y-%m-%d_%H:%M:%S")
     return start.replace(tzinfo=_dt.timezone.utc) + _dt.timedelta(seconds=(int(spinup) + int(steps)) * float(dt))
 
@@ -488,6 +488,6 @@ def sensitivity(case: str, steps: int | None, measure: str, *, slots: int | None
 
 
 def write(result: dict, path) -> None:
-    np.savez(path, __meta__=json.dumps(result["meta"]),
+    npfiles.savez(path, __meta__=json.dumps(result["meta"]),
              **{"g_" + f: v for f, v in result["gradients"].items()},
              **{"x_" + f: v for f, v in result["start"].items()})

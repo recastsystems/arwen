@@ -26,7 +26,7 @@ from pathlib import Path
 
 import numpy as np
 from gpuwm.ensemble.gust import INPUTS as GUST_INPUTS, OPTIONAL as GUST_OPTIONAL, host_gust
-from gpuwm.io.netcdf_serialization import netcdf4_session
+from gpuwm.io import npfiles
 
 RCP = 287.04 / 1004.5
 #: The model's ground (m) under the names the member files give it.
@@ -96,11 +96,9 @@ class WrfoutMember(Member):
         self.files = {parse_time(os.path.basename(f)): f for f in files}
 
     def _open(self, valid):
-        import netCDF4
+        from gpuwm.io import ncdata as netCDF4
         f = self.files.get(valid)
         return None if f is None else netCDF4.Dataset(f)
-
-    @netcdf4_session()
     def grid(self):
         d = self._open(min(self.files))
         try:
@@ -112,8 +110,6 @@ class WrfoutMember(Member):
             return g("XLAT"), g("XLONG"), land
         finally:
             d.close()
-
-    @netcdf4_session()
     def terrain(self):
         d = self._open(min(self.files))
         try:
@@ -123,8 +119,6 @@ class WrfoutMember(Member):
 
     def valid_times(self):
         return sorted(self.files)
-
-    @netcdf4_session()
     def fields(self, valid):
         d = self._open(valid)
         if d is None:
@@ -166,8 +160,6 @@ class WrfoutMember(Member):
             return out
         finally:
             d.close()
-
-    @netcdf4_session()
     def columns(self, valid, cells):
         d = self._open(valid)
         if d is None or not cells:
@@ -233,12 +225,12 @@ class PoolMember(Member):
         for f in files:
             t = None
             if f.endswith(".npz"):
-                with np.load(f, allow_pickle=False) as z:
+                with npfiles.load(f, allow_pickle=False) as z:
                     if "valid_time" in z.files:
                         t = str(z["valid_time"])
             else:
-                import netCDF4
-                with netcdf4_session(), netCDF4.Dataset(f) as d:
+                from gpuwm.io import ncdata as netCDF4
+                with netCDF4.Dataset(f) as d:
                     t = getattr(d, "valid_time", None)
                     if t is None and "Times" in d.variables:
                         t = b"".join(np.asarray(d.variables["Times"][0])).decode()
@@ -252,11 +244,11 @@ class PoolMember(Member):
         if f is None:
             return None
         if f.endswith(".npz"):
-            with np.load(f, allow_pickle=False) as z:
+            with npfiles.load(f, allow_pickle=False) as z:
                 data = {k: np.asarray(z[k]) for k in z.files}
         else:
-            import netCDF4
-            with netcdf4_session(), netCDF4.Dataset(f) as d:
+            from gpuwm.io import ncdata as netCDF4
+            with netCDF4.Dataset(f) as d:
                 data = {k: np.asarray(d.variables[k][:]).squeeze() for k in d.variables
                         if d.variables[k].dtype.kind == "f"}
                 # Run totals with what a run with bucket_mm emptied into its counters.
@@ -272,8 +264,8 @@ class PoolMember(Member):
     def grid(self):
         data = self._frame(min(self.files))
         if self.coordinates is not None and not any(k in data for k in ("XLAT", "latitude", "lat")):
-            import netCDF4
-            with netcdf4_session(), netCDF4.Dataset(self.coordinates) as d:
+            from gpuwm.io import ncdata as netCDF4
+            with netCDF4.Dataset(self.coordinates) as d:
                 data = {**data, "XLAT": np.asarray(d.variables["XLAT"][:]).squeeze(),
                         "XLONG": np.asarray(d.variables["XLONG"][:]).squeeze()}
         lat = next(data[k] for k in ("XLAT", "latitude", "lat") if k in data).astype(np.float32)
@@ -291,8 +283,8 @@ class PoolMember(Member):
             return np.asarray(data[name], np.float32)
         if self.coordinates is None:
             return None
-        import netCDF4
-        with netcdf4_session(), netCDF4.Dataset(self.coordinates) as d:
+        from gpuwm.io import ncdata as netCDF4
+        with netCDF4.Dataset(self.coordinates) as d:
             return np.asarray(d.variables["HGT"][:], np.float32).squeeze() if "HGT" in d.variables else None
 
     def valid_times(self):
@@ -338,7 +330,7 @@ class NpzExtractMember(Member):
 
     def __init__(self, row):
         super().__init__(row)
-        self.z = np.load(row["path"])
+        self.z = npfiles.load(row["path"])
         self.times = {parse_time(str(t)): k for k, t in enumerate(self.z["times"])}
 
     def grid(self):

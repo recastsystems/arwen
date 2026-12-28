@@ -774,7 +774,8 @@ def _clone_thompson_column_adapter(prepare):
 
     The original CuPy divide and power remain separate operations. Supplying
     ``out`` avoids the otherwise hidden full-volume division temporary.
-    This Python source transformation is restricted to two exact call sites.
+    The packed path must use the shared-base preparation hook, including
+    when the ordinary adapter can instead enter through its fused kernel.
     """
     from gpuwm.core import microphysics
     from gpuwm.core import constants as c
@@ -789,7 +790,7 @@ def _clone_thompson_column_adapter(prepare):
     source = textwrap.dedent(inspect.getsource(microphysics._apply_thompson_default))
     tree = ast.parse(source)
     original_assignment = ast.dump(ast.parse("pii[...] = cp.power(state.p / DTYPE(c.P0), DTYPE(c.RCP))").body[0], include_attributes=False)
-    counts = {"prepare": 0, "pii": 0}
+    counts = {"prepare": 0, "pii": 0, "fused_entry": 0}
 
     class Adapter(ast.NodeTransformer):
         def visit_Call(self, node):
@@ -799,14 +800,21 @@ def _clone_thompson_column_adapter(prepare):
             return self.generic_visit(node)
 
         def visit_Assign(self, node):
+            if (len(node.targets) == 1 and isinstance(node.targets[0], ast.Name)
+                    and node.targets[0].id == "fused_entry"):
+                # The fused kernel assumes full base slabs and bypasses the
+                # packed preparation hook. THB and PHB may span just one member.
+                counts["fused_entry"] += 1
+                node.value = ast.Constant(False)
+                return node
             if ast.dump(node, include_attributes=False) == original_assignment:
                 counts["pii"] += 1
                 return ast.parse("__ensemble_pii_into(state.p, pii)").body[0]
             return self.generic_visit(node)
 
     tree = Adapter().visit(tree)
-    if counts != {"prepare": 1, "pii": 1}:
-        raise ValueError("Thompson orchestration changed; column adapter needs a new call-site audit")
+    if counts != {"prepare": 1, "pii": 1, "fused_entry": 1}:
+        raise ValueError("gpuwm/core/microphysics.py:_apply_thompson_default: Thompson orchestration changed; column adapter needs a new call-site audit")
     ast.fix_missing_locations(tree)
 
     def pii_into(pressure, target):
@@ -982,6 +990,35 @@ def prepare_thompson_column_batch(state, cfg, *, members, ny, nx, dt,
     return launch
 
 
+def _member_coupling_body(source):
+    """Select the linear 64-bit kernel used by PreparedPhysicsCoupling.
+
+    The single-domain loader can instead define GPUWM_MASS_PLANES, which
+    changes both launch geometry and index width. The member loader uses
+    neither that definition nor the unrolled loop. Resolve these three
+    switches before applying its audited member-stripe substitutions.
+    """
+    where = "gpuwm/core/tendency_coupling.py:_SOURCE"
+    parts = source.split("#ifdef GPUWM_MASS_PLANES\n")
+    if len(parts) != 4:
+        raise ValueError(f"{where}: expected three GPUWM_MASS_PLANES sections, "
+                         f"found {len(parts) - 1}")
+    linear = [parts[0]]
+    for section, anchor in zip(parts[1:], (
+            "using RateIndex = long long;\n",
+            "    const RateIndex idx = (RateIndex)blockIdx.x * blockDim.x + threadIdx.x;\n",
+            "    for (int s = 0; s < nslot; ++s) {\n"), strict=True):
+        _, otherwise, branch = section.partition("#else\n")
+        body, end, rest = branch.partition("#endif\n")
+        if not otherwise or not end or not body.startswith(anchor) or "#" in body:
+            raise ValueError(f"{where}: missing or changed linear branch at {anchor.strip()!r}")
+        linear.extend((body.removeprefix("using RateIndex = long long;\n"), rest))
+    body = "".join(linear)
+    if body.count("RateIndex") != 10:
+        raise ValueError(f"{where}: expected ten RateIndex uses in the linear coupling kernel")
+    return body.replace("RateIndex", "long long")
+
+
 def physics_coupling_source(source, *, members, ny, nx):
     """Curate native mass/face coupling for column-packed member stripes.
 
@@ -991,6 +1028,7 @@ def physics_coupling_source(source, *, members, ny, nx):
     if the native family changes, so a source audit cannot silently drift.
     """
     members, ny, nx = _positive(members, "members"), _positive(ny, "ny"), _positive(nx, "nx")
+    source = _member_coupling_body(source)
     replacements = {
         "const long long j = cell / nx;": "const long long j = (cell / nx) % __ensemble_member_y;",
         "const long long i = cell - j * nx;": "const long long i = cell % nx;",
@@ -1014,7 +1052,7 @@ def physics_coupling_source(source, *, members, ny, nx):
         count = source.count(before)
         expected = 2 if before == "j == ny - 1" else 3 if before == "g == ny" else 1
         if count != expected:
-            raise ValueError(f"physics coupling indexing changed at {before!r}; member-stripe adapter needs a new audit")
+            raise ValueError(f"gpuwm/core/tendency_coupling.py:_SOURCE: physics coupling indexing changed at {before!r}; member-stripe adapter needs a new audit")
         source = source.replace(before, after)
     header = (f"#define __ensemble_members {members}\n"
               f"#define __ensemble_member_y {ny}\n"

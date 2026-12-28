@@ -15,7 +15,9 @@ import numpy as np
 
 
 def main(path: str, out: str, size: int = 32) -> None:
-    import netCDF4
+    from pathlib import Path
+    sys.path.insert(0, str(Path(__file__).resolve().parents[1]))      # the gpuwm this tool belongs to
+    from gpuwm.io import ncdata as netCDF4
 
     with netCDF4.Dataset(path) as nc:
         def var(name):

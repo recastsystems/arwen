@@ -184,7 +184,8 @@ def halo_radius(cfg) -> int:
     if int(cfg.cu_physics) == 1 and int(getattr(cfg, "kfeta_trigger", 1)) == 2:
         radius += 2
     if (int(getattr(cfg, "nwp_diagnostics", 0) or 0)
-            or int(getattr(cfg, "gsd_diagnostics", 0) or 0)):
+            or int(getattr(cfg, "gsd_diagnostics", 0) or 0)
+            or getattr(cfg, "enable_severe_diagnostics", False)):
         from gpuwm.core.uh_diag import UH_DIAGNOSTIC_HALO_CELLS
 
         radius += UH_DIAGNOSTIC_HALO_CELLS
@@ -239,8 +240,12 @@ def stage_halo_radius(cfg) -> int:
     if int(cfg.cu_physics) == 1 and int(getattr(cfg, "kfeta_trigger", 1)) == 2:
         radius += 2
     beyond = int(not LIMITED_TRANSPORT.isdisjoint(transport_options(cfg).values()))
+    # The gust reads final-stage moisture two cells away, beyond the scalar limiter.
+    if getattr(cfg, "enable_severe_diagnostics", False):
+        beyond += 2
     if (int(getattr(cfg, "nwp_diagnostics", 0) or 0)
-            or int(getattr(cfg, "gsd_diagnostics", 0) or 0)):
+            or int(getattr(cfg, "gsd_diagnostics", 0) or 0)
+            or getattr(cfg, "enable_severe_diagnostics", False)):
         from gpuwm.core.uh_diag import UH_DIAGNOSTIC_HALO_CELLS
 
         beyond = max(beyond, UH_DIAGNOSTIC_HALO_CELLS)
@@ -739,7 +744,8 @@ def declare_offline_gsw(driver, cfg) -> None:
 
 def make_physics_state(cfg, seed: int = DEFAULT_SEED, *,
                        geography: Geography | None = None, start_time=None,
-                       coord=None, poison: str = "noise", **initialize_kwargs):
+                       coord=None, poison: str = "noise", shared=None,
+                       **initialize_kwargs):
     """``(state, driver)`` on a real projection, real terrain and real lat/lon.
 
     ``geography=None`` delegates verbatim to
@@ -795,12 +801,12 @@ def make_physics_state(cfg, seed: int = DEFAULT_SEED, *,
 
     if geography is None:
         return _physics.default_builder(cfg, seed, start_time=start_time,
-                                        **initialize_kwargs)
+                                        shared=shared, **initialize_kwargs)
 
     from gpuwm.core.diagnostics import update_diagnostics
     from gpuwm.core.grid import make_base_state, make_vertical_coord
     from gpuwm.core.physics import initialize_physics, physics_driver_required
-    from gpuwm.core.state import init_at_rest
+    from gpuwm.core.state import DomainState, init_at_rest
     from gpuwm.verify.cases.wk82 import wk82_sounding
 
     if coord is None:
@@ -809,7 +815,12 @@ def make_physics_state(cfg, seed: int = DEFAULT_SEED, *,
     base = make_base_state(coord, lambda z: wk82_sounding(z)[0],
                            p_surf=cfg.p_surf, ztop=cfg.ztop,
                            terrain_z=geography.terrain)
-    state = init_at_rest(cfg, coord, base)
+    if shared is None:
+        state = init_at_rest(cfg, coord, base)
+    else:
+        state = DomainState(cfg, scratch_arena=shared.arena,
+                            dycore_state_workspace=shared.dycore)
+        state.load_base(coord, base)
     install_geography(state, geography)
     if poison not in ("noise", "constant"):
         raise ValueError(f"poison must be 'noise' or 'constant', got {poison!r}")
@@ -873,6 +884,9 @@ def make_physics_state(cfg, seed: int = DEFAULT_SEED, *,
         noahmp_latitude=geography.lat, noahmp_longitude=geography.lon,
         **{**declared_carrier_kwargs(cfg), **initialize_kwargs})
     declare_offline_gsw(driver, cfg)
+    if shared is not None:
+        from tilestream import shared_workspace as _shared
+        _shared.attach(state, shared)
     return state, driver
 
 

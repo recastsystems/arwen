@@ -13,6 +13,7 @@ import time
 
 import numpy as np
 
+from gpuwm.ingest import field_formula, host_arrays
 from gpuwm.native_wrf_contract import (
     native_geometry_contract,
     require_land_terrain,
@@ -24,6 +25,7 @@ from gpuwm.ingest.hrrr_target import (
     load_hrrr_target_domain,
     required_hrrr_source_window,
 )
+from gpuwm.io import npfiles
 
 
 MASS_SHAPE = (500, 500)
@@ -91,7 +93,7 @@ def validate_static(
     if missing:
         raise KeyError(f"native static build omitted fields: {missing}")
     for name, value in fields.items():
-        if not np.isfinite(value).all():
+        if not host_arrays.all_finite(value):
             raise FloatingPointError(f"native static field {name} is non-finite")
     for name in ("HGT_M", "LANDMASK", "LU_INDEX", "SCT_DOM", "SOILTEMP",
                  "SNOALB", "MAPFAC_M", "F", "E", "SINALPHA",
@@ -121,8 +123,8 @@ def validate_static(
             f"LU_INDEX is outside the MODIS-Noah categories 1..{categories}")
     if fields["SCT_DOM"].min() < 1 or fields["SCT_DOM"].max() > 16:
         raise ValueError("SCT_DOM is outside the Noah soil categories")
-    rotation_norm_error = np.max(np.abs(
-        fields["SINALPHA"] ** 2 + fields["COSALPHA"] ** 2 - 1.0))
+    rotation_norm_error = field_formula.greatest(
+        "abs(sine * sine + cosine * cosine - 1.0)", sine=fields["SINALPHA"], cosine=fields["COSALPHA"])
     if rotation_norm_error > 1.0e-12:
         raise ValueError(
             f"wind-rotation unit norm error {rotation_norm_error} is too large")
@@ -367,7 +369,7 @@ def main() -> None:
 
     args.output.parent.mkdir(parents=True, exist_ok=True)
     temporary = args.output.with_name(args.output.name + ".tmp.npz")
-    np.savez(temporary, **{name: np.asarray(value, dtype=np.float64)
+    npfiles.savez(temporary, **{name: np.asarray(value, dtype=np.float64)
                           for name, value in sorted(fields.items())})
     os.replace(temporary, args.output)
     array_hashes = {

@@ -256,6 +256,9 @@ tests/test_pxlsm_wrf461_parity.py  needs a CUDA device and CuPy for the Pleim-Xi
 tests/test_qnse_fast_numerics.py  needs a CUDA device, and is skipped under GPUWM_WRF_EXACT=1 because it bounds the production (fast numerics) QNSE error against the native strict fixture; the default GPU leg runs it (c24f1adba49).
 tests/test_surface_fdda_gpu.py  needs a CUDA device and CuPy; it is skipped without them, and the GPU shard leg (tools/battery/gpu_shard_files.txt) runs the surface nudging kernels.
 tests/test_version_byte_proof.py  needs the built Rust history writer (gpuwm.io.nc_writer_bridge, from tools/rustwx); a leg that builds or stages the bridges runs it (e68ccd91e73).
+tests/test_ncdata.py  needs the Rust NetCDF library (gpuwm.io.nc_writer_bridge, crate netcdf-writer in tools/rustwx); a leg that builds or stages the programs runs it.
+tests/test_netcdf_session_serialization.py  needs the Rust NetCDF library (gpuwm.io.nc_writer_bridge, crate netcdf-writer in tools/rustwx); a leg that builds or stages the programs runs it.
+tests/test_wrfout_native_validation.py  needs the Rust NetCDF library (gpuwm.io.nc_writer_bridge, crate netcdf-writer in tools/rustwx); a leg that builds or stages the programs runs it.
 # Module-level skips added on the 3.0.3 line without an entry here (declared by
 # lane/303-docs-pack): the Shin-Hong 4.8.0 replay, and two gates that need files
 # RELEASE-EXCLUDE.txt drops from the public snapshot.
@@ -273,6 +276,8 @@ tests/test_rrtmg_mcica_cloudy_gpu.py  needs a CUDA device and CuPy; it is skippe
 tests/test_streamed_analysis_refl_melting.py  is skipped under GPUWM_WRF_EXACT=1, where the streamed analysis frame is WRF's own initial array and no melting rule is diagnosed; the default stage-1 leg runs it (78524ecc55).
 # 3.0.20 module-level skips added without an entry here, each with the commit that added it.
 tests/test_noah_precip_heat.py  needs g++ on PATH: it compiles the Noah kernels' own text for the CPU and steps one column of each snow surface; every Linux leg with a C++ compiler runs it.
+tests/test_radar_receiver_card.py  needs a CUDA device and a C++ compiler: it holds every kernel of the radar receiver against the same text compiled for the CPU; the card suite runs it.
+tests/test_severe_kernel_card.py  needs a CUDA device and a C++ compiler: it holds the severe weather kernels against the same text compiled for the CPU; the card suite runs it.
 tests/test_ruc_drainage.py  needs g++ on PATH: it compiles RUC's own soil water solve for the CPU and closes the water of 2,000 columns; every Linux leg with a C++ compiler runs it.
 tests/test_ruc_leaf_transpiration.py  needs g++ on PATH: it compiles RUC's own transpiration for the CPU and reads the plant coefficient by leaf area; every Linux leg with a C++ compiler runs it.
 tests/test_noah_ice_snow.py  needs g++ on PATH: it compiles the Noah kernels' own text for the CPU and steps one column of each kind of ice; every Linux leg with a C++ compiler runs it.
@@ -284,5 +289,7 @@ tests/test_tempo_limit_order.py  needs a C++ compiler: it compiles TEMPO's own t
 tests/test_pbl_column_budgets_gpu.py  needs a CUDA device and CuPy; it is skipped without them, and the GPU shard leg (tools/battery/gpu_shard_files.txt) runs it.
 tests/test_rrtmg_fast_columns_gpu.py  needs a CUDA device, CuPy and GPUWM_NUMERICS=fast; it is skipped without them, and the battery's fast leg (tools/battery/fast_files.txt) runs it.
 tests/test_kf_table_edge.py  needs a C++ compiler on PATH: it compiles the Kain-Fritsch and Deng text for the CPU; every Linux leg with g++ runs it.
+tests/test_tempo_fusion_heat.py  needs a C++ compiler on PATH: it compiles TEMPO's own melting and freezing text for the CPU; every Linux leg with g++ runs it.
 tests/test_tempo_graupel_volume.py  needs a C++ compiler on PATH: it compiles TEMPO's own graupel volume text for the CPU; every Linux leg with g++ runs it.
 tests/test_tempo_melting_balance.py  needs a C++ compiler on PATH: it compiles TEMPO's own melting text for the CPU; every Linux leg with g++ runs it.
+tests/test_child_buffer_gpu.py  Needs Linux, CUDA and CuPy for host registration. GPU shard 1 runs both the accepted pin and the refused pin on every Linux CUDA cut. HIP does not provide this CUDA path.

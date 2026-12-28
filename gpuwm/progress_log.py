@@ -234,19 +234,14 @@ def is_history_frame(path) -> bool:
 def format_model_time(value) -> str:
     """One model instant, spelled the way WRF and every wrfout name do.
 
-    Refuses a sub-second instant rather than truncating one.  A log line
-    and a frame name must agree, ``wrfout_filename`` refuses the same
-    input, and a silently rounded valid time is the kind of small lie a
-    driving script cannot detect.
+    An instant between two seconds is named by the second it falls in, as
+    the frame's file, the step lines and WRF's own time string are.  It was
+    refused here: the frame at 121.5 s then had no log line and no ready
+    marker, and a checkpoint there ended the run.
     """
 
     if isinstance(value, str):
         return value
-    if getattr(value, "microsecond", 0):
-        raise ValueError(
-            f"model time {value!r} is not on a whole second; history "
-            "frames and their log lines are both named at whole-second "
-            "resolution")
     return value.strftime(WRF_TIME_FORMAT)
 
 

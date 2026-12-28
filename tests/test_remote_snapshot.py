@@ -225,9 +225,16 @@ def test_resume_review_resolves_exact_checkpoint_and_preserves_old_output(tmp_pa
     assert review["argv"][-2:] == ["--restart", str(checkpoint)]
     assert not (tmp_path / "new output").exists()
     assert list(output.iterdir()) == [checkpoint]
-    checkpoint.write_bytes(checkpoint.read_bytes() + b"different bytes, still readable")
+    reviewed = {**wanted, "expected_checkpoint_set_sha256": review["checkpoint_set_sha256"]}
+    # Another whole checkpoint under the same name is not the reviewed one.
+    whole = checkpoint.read_bytes()
+    _restart(checkpoint, written_mode={"mode": "streamed", "shape": [4, 4], "store": "host"})
     with pytest.raises(ValueError, match="checkpoint.*changed since review"):
-        rw._launch({**wanted, "expected_checkpoint_set_sha256": review["checkpoint_set_sha256"]}, tmp_path)
+        rw._launch(reviewed, tmp_path)
+    # Bytes behind the archive's end are damage, and no damaged file is resumed from.
+    checkpoint.write_bytes(whole + b"bytes that no writer put there")
+    with pytest.raises(ValueError, match="unreadable"):
+        rw._launch(reviewed, tmp_path)
 
 
 @pytest.mark.parametrize("explicit", [False, True])

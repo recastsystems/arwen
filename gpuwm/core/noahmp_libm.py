@@ -395,86 +395,20 @@ def logf(x) -> np.float32:
     return F(y)
 
 
-#: Elements per block of :func:`logf_array` scratch.  Bounds the binary64
-#: temporaries at a few MiB whatever the field's size.
-_LOGF_ARRAY_BLOCK = 1 << 20
-_LOGF_TAB_INVC = np.asarray([row[0] for row in _LOGF_TAB], dtype=np.float64)
-_LOGF_TAB_LOGC = np.asarray([row[1] for row in _LOGF_TAB], dtype=np.float64)
 
 
 def logf_array(x) -> np.ndarray:
-    """:func:`logf` over a NumPy array, the same bits element for element.
+    """:func:`logf` over an array, the same bits element for element, on the preparation library's workers.
 
-    e_logf.c's main path evaluated in binary64 and integer array arithmetic,
-    operation for operation as :func:`logf` evaluates it: each product and
-    sum rounded once, as in the C, and NumPy's elementwise loops never
-    contract a multiply and an add into one rounding.  Elements the C
-    handles specially (exactly 1, zero, negative, subnormal, infinite, NaN)
-    go through :func:`logf` itself; a physical field has none of them, so
-    the field pays the array path only.
-
-    Written for ``ruclsminit``'s freezing curve (:func:`gpuwm.core.ruc.
-    ruc_initialize_cold_start`), which took :func:`logf` once per soil level
-    per column: about 30 microseconds of CPython per column, which is a
-    minute of card idle on HRRR's 1.9 million columns at every launch.
+    Written for ``ruclsminit``'s freezing curve (:func:`gpuwm.core.ruc.ruc_initialize_cold_start`), one value per soil
+    level per column.
     """
-    value = np.asarray(x, dtype=np.float32)
-    out = np.empty(value.shape, dtype=np.float32)
-    flat = np.ascontiguousarray(value).reshape(-1)
-    flat_out = out.reshape(-1)
-    if flat.size == 0:
-        return out
-    block = min(_LOGF_ARRAY_BLOCK, flat.size)
-    for start in range(0, flat.size, block):
-        stop = min(start + block, flat.size)
-        _logf_block(flat[start:stop], flat_out[start:stop])
-    return out
+    return _library_array(0, x)
 
 
-def _logf_block(flat_x: np.ndarray, out: np.ndarray) -> None:
-    """:func:`logf` of one contiguous 1-D float32 block, into ``out``."""
-    ix = flat_x.view(np.uint32)
-    # e_logf.c: ``if (ix - 0x00800000 >= 0x7f800000 - 0x00800000)`` takes
-    # the special path; ``ix == 0x3f800000`` answers exactly zero.
-    ordinary = np.subtract(ix, np.uint32(0x00800000)) < np.uint32(
-        0x7F800000 - 0x00800000)
-    ordinary &= ix != np.uint32(0x3F800000)
-    if ordinary.all():
-        special = None
-        ixf = ix
-    else:
-        special = np.flatnonzero(~ordinary)
-        ixf = ix[ordinary]
-    tmp = np.subtract(ixf, np.uint32(_LOGF_OFF))
-    i = (tmp >> np.uint32(23 - 4)) & np.uint32(15)
-    k = tmp.view(np.int32) >> np.int32(23)
-    iz = np.subtract(ixf, tmp & np.uint32(0xFF800000))
-    invc = _LOGF_TAB_INVC[i]
-    logc = _LOGF_TAB_LOGC[i]
-    z = iz.view(np.float32).astype(np.float64)
-    r = z * invc
-    r -= 1.0
-    y0 = k.astype(np.float64) * _LOGF_LN2
-    y0 += logc
-    r2 = r * r
-    y = _LOGF_A[1] * r
-    y += _LOGF_A[2]
-    y = _logf_fma_free(_LOGF_A[0], r2, y)
-    y0 += r
-    y = _logf_fma_free(y, r2, y0)
-    if special is None:
-        out[...] = y.astype(np.float32)
-    else:
-        out[ordinary] = y.astype(np.float32)
-        for index in special:
-            out[index] = logf(flat_x[index])
-
-
-def _logf_fma_free(a, b, c):
-    """``a * b + c`` as two roundings, the way the C and :func:`logf` do it."""
-    product = a * b
-    product += c
-    return product
+def _library_array(which: int, x) -> np.ndarray:
+    from gpuwm.ingest import host_arrays
+    return host_arrays.glibc_unary(which, x)
 
 
 def log10f(x) -> np.float32:
@@ -542,53 +476,13 @@ def expf(x) -> np.float32:
 
 
 def expf_array(x) -> np.ndarray:
-    """:func:`expf` over a NumPy array, the same bits element for element.
+    """:func:`expf` over an array, the same bits element for element, on the preparation library's workers.
 
-    The main path of :func:`expf` evaluated in binary64 and integer array
-    arithmetic, operation for operation as :func:`expf` and
-    :func:`_exp2_core` evaluate it: each product and sum rounded once, and
-    NumPy's elementwise loops
-    never contract a multiply and an add into one rounding.  The two
-    saturating branches (overflow to +inf above 0x1.62e42ep6, underflow to
-    +0 below -0x1.9fe368p6) are applied as masks, exactly the C's tests;
-    infinities and NaN go through :func:`expf` itself.
-
-    Written for P3's rain-table generation (gpuwm/core/p3_tables.py), which
-    takes ``exp(-lamr*dia)`` three million times at start-up; NumPy's own
-    float32 ``exp`` is a different function there and moved the tables
+    Written for P3's rain-table generation (gpuwm/core/p3_tables.py), which takes ``exp(-lamr*dia)`` three million times
+    at start-up; NumPy's own float32 ``exp`` is a different function there and moved the tables
     (module_mp_p3.F:652-656).
     """
-    value = np.ascontiguousarray(np.asarray(x, dtype=np.float32))
-    flat = value.reshape(-1)
-    out = np.empty(flat.shape, dtype=np.float32)
-    if flat.size == 0:
-        return out.reshape(value.shape)
-    finite = np.isfinite(flat)
-    over = finite & (flat > _asfloat(0x42B17218))
-    under = finite & (flat < -_asfloat(0x42CFF1B4))
-    core = finite & ~over & ~under
-    xd = flat[core].astype(np.float64)
-    z = _EXP2F_INVLN2_SCALED * xd
-    kd = z + _EXP2F_SHIFT                       # kd = xd + shift
-    ki = kd.view(np.uint64).copy()
-    kd = kd - _EXP2F_SHIFT                      # kd -= shift
-    r = z - kd
-    t = _EXP2F_TAB_U64[(ki & np.uint64(_EXP2F_N - 1)).astype(np.intp)]
-    t = t + (ki << np.uint64(52 - 5))           # sign_bias 0
-    sd = t.view(np.float64)
-    zz = _EXP2F_POLY_SCALED[0] * r
-    zz = zz + _EXP2F_POLY_SCALED[1]
-    r2 = r * r
-    y = _EXP2F_POLY_SCALED[2] * r
-    y = y + 1.0
-    zz = zz * r2
-    y = zz + y
-    out[core] = (y * sd).astype(np.float32)
-    out[over] = np.float32(np.inf)
-    out[under] = np.float32(0.0)
-    for position in np.flatnonzero(~finite):
-        out[position] = expf(flat[position])
-    return out.reshape(value.shape)
+    return _library_array(1, x)
 
 
 def _powf_log2(ix: int) -> float:
@@ -673,10 +567,6 @@ def powf(x, y) -> np.float32:
     return F(_exp2_core(ylogx, _EXP2F_SHIFT_SCALED, _EXP2F_POLY, sign_bias))
 
 
-_POWF_INVC = np.array([row[0] for row in _POWF_TAB], dtype=np.float64)
-_POWF_LOGC = np.array([row[1] for row in _POWF_TAB], dtype=np.float64)
-_EXP2F_TAB_U64 = np.array(_EXP2F_TAB, dtype=np.uint64)
-_POWF_BIG_TOP = np.uint64(_asuint64(126.0) >> 47)
 
 #: Elements :func:`powf_array` evaluates at a time.  A call allocates one
 #: block of scratch (about 54 bytes per element: three uint32, one index and
@@ -713,13 +603,11 @@ def powf_array(x, y) -> np.ndarray:
 
     Arithmetic, including zero and special operands, is in Rust. Each
     worker retains only scalar scratch, and array broadcasting is marshalled
-    in bounded blocks. Older staged libraries keep the same reference bits.
+    in bounded blocks.
     """
-    from gpuwm.core import portable_math as pm
-    library = pm._load()
-    entry = getattr(library, "gpuwm_glibc239_powf_array_f32", None)
-    if entry is None:
-        return _powf_array_reference(x, y)
+    from gpuwm.ingest import host_arrays
+    pm, library = host_arrays._library()
+    entry = host_arrays._entry(library, "gpuwm_glibc239_powf_array_f32")
     import ctypes
     pointer, size = ctypes.c_void_p, ctypes.c_size_t
     entry.argtypes = [pointer, pointer, pointer, size, size, size, size]
@@ -753,172 +641,6 @@ def powf_array(x, y) -> np.ndarray:
         stop = min(start + block, out.size)
         apply(base_block(start, stop), exponent_block(start, stop), flat_out[start:stop])
     return out
-
-
-def _powf_array_reference(x, y) -> np.ndarray:
-    """:func:`powf` over NumPy arrays, the same bits element for element.
-
-    NumPy's own float32 ``power`` is whatever the host provides: the MSVC
-    runtime's ``powf`` on Windows, glibc's on Linux, and on an AVX-512 Linux
-    machine NumPy 2.5's vector loop, which rounds differently from both.
-    A value derived through it therefore depends on the machine it was
-    computed on.  This is glibc's algorithm evaluated in binary64 and
-    integer array arithmetic, operation for operation as :func:`powf`
-    evaluates it, so every host gets glibc's answer.  It runs over the
-    flattened operands :data:`_POWF_ARRAY_BLOCK` elements at a time in one
-    reused block of scratch, so its memory is its result plus that block,
-    not a multiple of the field.
-
-    The array path covers a positive normal base with a finite nonzero
-    exponent whose result lies inside the float32 range, which is every
-    element of a physical field.  Any other element (zero, negative,
-    subnormal, infinite or NaN operands, overflow and underflow) goes
-    through :func:`powf` itself.
-    """
-    base = np.asarray(x, dtype=np.float32)
-    exponent = np.asarray(y, dtype=np.float32)
-    out = np.empty(np.broadcast_shapes(base.shape, exponent.shape),
-                   dtype=np.float32)
-    flat_out = out.reshape(-1)
-    if flat_out.size == 0:
-        return out
-    block = min(_POWF_ARRAY_BLOCK, flat_out.size)
-    base_block = _flat_blocks(base, out.shape, block)
-    exponent_block = _flat_blocks(exponent, out.shape, block)
-    work = _PowfScratch(block)
-    for start in range(0, flat_out.size, block):
-        stop = min(start + block, flat_out.size)
-        _powf_block(base_block(start, stop), exponent_block(start, stop),
-                    flat_out[start:stop], work)
-    return out
-
-
-class _PowfScratch:
-    """One block of :func:`_powf_block` scratch, reused block after block."""
-
-    def __init__(self, size: int):
-        self.u32 = np.empty((3, size), dtype=np.uint32)
-        self.index = np.empty(size, dtype=np.intp)
-        self.f64 = np.empty((4, size), dtype=np.float64)
-        self.mask = np.empty((2, size), dtype=bool)
-
-
-def _powf_block(flat_base: np.ndarray, flat_exponent: np.ndarray,
-                out: np.ndarray, work: _PowfScratch) -> None:
-    """:func:`powf` of two contiguous 1-D float32 blocks, into ``out``.
-
-    Every value is the one :func:`powf` computes, by the same binary64 or
-    integer operation on the same operands (each product and sum rounded
-    once, as in the C), written into ``work``; only where the values live,
-    and the order of steps that do not depend on each other, differ from
-    the scalar transcription.
-    """
-    n = flat_base.size
-    ix = flat_base.view(np.uint32)
-    iy = flat_exponent.view(np.uint32)
-    ua, ub, uc = work.u32[:, :n]
-    ordinary, spare = work.mask[:, :n]
-    np.subtract(ix, np.uint32(0x00800000), out=ua)
-    np.less(ua, np.uint32(0x7F800000 - 0x00800000), out=ordinary)
-    np.multiply(iy, np.uint32(2), out=ua)
-    np.subtract(ua, np.uint32(1), out=ua)
-    np.less(ua, np.uint32((2 * 0x7F800000 - 1) & _U32), out=spare)
-    np.logical_and(ordinary, spare, out=ordinary)
-    # A field is ordinary throughout; only a field that is not pays for
-    # gathering its ordinary elements out and scattering them back.
-    if ordinary.all():
-        fast = None
-        ixf, yf = ix, flat_exponent
-    else:
-        fast = np.flatnonzero(ordinary)
-        ixf, yf = ix[fast], flat_exponent[fast]
-    m = ixf.size
-
-    # _powf_log2, vectorized.
-    tmp, i, top = ua[:m], ub[:m], uc[:m]
-    index = work.index[:m]
-    f0, f1, f2, f3 = work.f64[:, :m]
-    np.subtract(ixf, np.uint32(_POWF_OFF), out=tmp)
-    np.right_shift(tmp, np.uint32(23 - 4), out=i)
-    np.bitwise_and(i, np.uint32(15), out=index)
-    np.bitwise_and(tmp, np.uint32(0xFF800000), out=top)
-    iz = tmp
-    np.subtract(ixf, top, out=iz)                      # iz = ix - top
-    k = top.view(np.int32)
-    np.right_shift(k, np.int32(23), out=k)
-    np.copyto(f0, k)                                   # k, exact
-    np.copyto(f1, iz.view(np.float32))                 # z, exact
-    r = f2
-    np.take(_POWF_INVC, index, out=r, mode="clip")
-    np.multiply(f1, r, out=r)
-    np.subtract(r, 1.0, out=r)                         # r = z*invc - 1
-    q = f3
-    np.take(_POWF_LOGC, index, out=q, mode="clip")
-    np.add(q, f0, out=q)                               # y0 = logc + k
-    np.multiply(r, _POWF_A[4], out=f0)
-    np.add(f0, q, out=q)                               # q = A4*r + y0
-    r2 = f1
-    np.multiply(r, r, out=r2)                          # r2 = r*r
-    np.multiply(r, _POWF_A[2], out=f0)
-    np.add(f0, _POWF_A[3], out=f0)                     # p = A2*r + A3
-    np.multiply(f0, r2, out=f0)
-    np.add(f0, q, out=q)                               # q = p*r2 + q
-    np.multiply(r, _POWF_A[0], out=f0)
-    np.add(f0, _POWF_A[1], out=f0)                     # y = A0*r + A1
-    np.multiply(r2, r2, out=r2)                        # r4 = r2*r2
-    np.multiply(f0, r2, out=f0)
-    np.add(f0, q, out=f0)                              # logx = y*r4 + q
-    ylogx = f1
-    np.copyto(ylogx, yf)
-    np.multiply(ylogx, f0, out=ylogx)                  # ylogx = y * logx
-
-    # Overflow and underflow candidates take the scalar branch.
-    top16 = f0.view(np.uint64)
-    np.right_shift(ylogx.view(np.uint64), np.uint64(47), out=top16)
-    np.bitwise_and(top16, np.uint64(0xFFFF), out=top16)
-    inside = spare[:m]
-    np.less(top16, _POWF_BIG_TOP, out=inside)
-    if not inside.all():
-        keep = np.flatnonzero(inside)
-        fast = keep if fast is None else fast[keep]
-        ylogx = ylogx[keep]
-        m = ylogx.size
-        index = index[:m]
-        f0, f2, f3 = f0[:m], f2[:m], f3[:m]
-
-    # _exp2_core with sign_bias 0, vectorized.
-    ki = f0.view(np.uint64)
-    np.add(ylogx, _EXP2F_SHIFT_SCALED, out=f0)         # kd = ylogx + shift
-    kd = f2
-    np.subtract(f0, _EXP2F_SHIFT_SCALED, out=kd)       # kd -= shift
-    r = kd
-    np.subtract(ylogx, kd, out=r)                      # r = ylogx - kd
-    t = f3.view(np.uint64)
-    np.bitwise_and(ki, np.uint64(_EXP2F_N - 1), out=t)
-    np.copyto(index, t, casting="unsafe")              # 0 to 31
-    np.take(_EXP2F_TAB_U64, index, out=t, mode="clip")
-    np.left_shift(ki, np.uint64(52 - 5), out=ki)
-    np.add(t, ki, out=t)                               # t = tab + (ki << 47)
-    s = f3
-    zz = f0
-    np.multiply(r, _EXP2F_POLY[0], out=zz)
-    np.add(zz, _EXP2F_POLY[1], out=zz)                 # z = C0*r + C1
-    r2 = ylogx
-    np.multiply(r, r, out=r2)                          # r2 = r*r
-    yy = r
-    np.multiply(r, _EXP2F_POLY[2], out=yy)
-    np.add(yy, 1.0, out=yy)                            # y = C2*r + 1
-    np.multiply(zz, r2, out=zz)
-    np.add(zz, yy, out=yy)                             # y = z*r2 + y
-    np.multiply(yy, s, out=yy)                         # y * s
-    if fast is None:
-        np.copyto(out, yy)                             # one rounding to f32
-        return
-    out[fast] = yy
-    rest = np.ones(n, dtype=bool)
-    rest[fast] = False
-    for position in np.flatnonzero(rest):
-        out[position] = powf(flat_base[position], flat_exponent[position])
 
 
 # ---------------------------------------------------------------------------
@@ -1340,173 +1062,16 @@ def log1pf(x) -> np.float32:
                             + F(F(kf * _LOG1PF_LN2_LO) + c))) - f))
 
 
-#: Elements :func:`log1pf_array` evaluates at a time, through one reused
-#: block of scratch (six float32 and one uint32 array and two masks, about
-#: 30 bytes per element, 1.9 MiB), so a call on a physical field holds its
-#: result plus that block, as NumPy's own float32 ``log1p`` holds its
-#: result.  The same reason as :data:`_POWF_ARRAY_BLOCK`: the CPU equation
-#: of state calls it on a whole nested child, and the CPU preparation
-#: host-RAM model prices no per-cell transient there.
-_LOG1PF_ARRAY_BLOCK = 1 << 16
-
-
-class _Log1pfScratch:
-    """One block of :func:`_log1pf_block` scratch, reused block after block."""
-
-    def __init__(self, size: int):
-        self.u32 = np.empty(size, dtype=np.uint32)
-        self.f32 = np.empty((6, size), dtype=np.float32)
-        self.mask = np.empty((2, size), dtype=bool)
 
 
 def log1pf_array(x) -> np.ndarray:
-    """:func:`log1pf` over a NumPy array, the same bits element for element.
+    """:func:`log1pf` over an array, the same bits element for element, on the preparation library's workers.
 
-    NumPy's own float32 ``log1p`` is the host's: the C library's
-    ``log1pf`` (glibc 2.39's FDLIBM routine, glibc 2.41 and later a
-    correctly rounded one, the MSVC runtime's on Windows), and on an
-    AVX-512 Linux machine NumPy 2.5's vector loop, which rounds a fifth of
-    physical ratios differently from glibc.  This is glibc 2.39's algorithm
-    as float32 and integer array arithmetic, operation for operation as
-    :func:`log1pf` evaluates it (each operation rounded once, as the C
-    does), so every host gets the same answer.  It runs over the flattened
-    argument :data:`_LOG1PF_ARRAY_BLOCK` elements at a time in one reused
-    block of scratch.
-
-    Arguments in [-0.2929, 0.41422) with magnitude at least 2**-29, which
-    covers every ratio the equation of state takes, are a dozen float32
-    operations each.  The rest of the line is array arithmetic too, and
-    every special argument is a constant or ``x + x``; only the reduced
-    arguments whose mantissa lands on 1 (``hu == 0`` in the C, a handful
-    per binade) go through :func:`log1pf` itself.
+    NumPy's own float32 ``log1p`` is the host's: the C library's ``log1pf`` (glibc 2.39's FDLIBM routine, glibc 2.41 and
+    later a correctly rounded one, the MSVC runtime's on Windows), and on an AVX-512 Linux machine NumPy 2.5's vector
+    loop, which rounds a fifth of physical ratios differently from glibc.  This is glibc 2.39's on every host.
     """
-    values = np.asarray(x, dtype=np.float32)
-    out = np.empty(values.shape, dtype=np.float32)
-    flat_out = out.reshape(-1)
-    if flat_out.size == 0:
-        return out
-    block = min(_LOG1PF_ARRAY_BLOCK, flat_out.size)
-    source = _flat_blocks(values, values.shape, block)
-    work = _Log1pfScratch(block)
-    for start in range(0, flat_out.size, block):
-        stop = min(start + block, flat_out.size)
-        _log1pf_block(source(start, stop), flat_out[start:stop], work)
-    return out
+    from gpuwm.ingest import host_arrays
+    return host_arrays.log1pf(x)
 
 
-def _series_into(f, s, z, r) -> None:
-    """``s = f/(2+f)`` and ``R`` of the seven-term series, into s and r."""
-    lp1, lp2, lp3, lp4, lp5, lp6, lp7 = _LOG1PF_LP
-    np.add(f, F(2.0), out=s)
-    np.divide(f, s, out=s)                             # s = f/(2+f)
-    np.multiply(s, s, out=z)                           # z = s*s
-    np.multiply(z, lp7, out=r)
-    for coefficient in (lp6, lp5, lp4, lp3, lp2):
-        np.add(r, coefficient, out=r)
-        np.multiply(z, r, out=r)
-    np.add(r, lp1, out=r)
-    np.multiply(z, r, out=r)                           # R
-
-
-def _log1pf_k0(f: np.ndarray, out: np.ndarray, rows) -> None:
-    """s_log1pf.c's ``k == 0`` path (``f = x``, no reduction), into out."""
-    m = f.size
-    hfsq, s, z, r = (row[:m] for row in rows[:4])
-    np.multiply(f, F(0.5), out=hfsq)
-    np.multiply(hfsq, f, out=hfsq)                     # hfsq = 0.5*f*f
-    _series_into(f, s, z, r)
-    np.add(hfsq, r, out=r)
-    np.multiply(s, r, out=r)
-    np.subtract(hfsq, r, out=r)
-    np.subtract(f, r, out=out)                         # f-(hfsq-s*(hfsq+R))
-
-
-def _log1pf_block(flat_x: np.ndarray, out: np.ndarray, work) -> None:
-    """:func:`log1pf` of one contiguous 1-D float32 block, into ``out``."""
-    n = flat_x.size
-    hx = flat_x.view(np.uint32)
-    ua = work.u32[:n]
-    ordinary, spare = work.mask[:, :n]
-    # k == 0 and |x| >= 2**-29: 2**-29 <= x < 0.41422 (0x31000000 up to
-    # 0x3ED413D7) or -0.2929 <= x <= -2**-29 (0xB1000000 up to 0xBE95F61F).
-    np.subtract(hx, np.uint32(0x31000000), out=ua)
-    np.less(ua, np.uint32(0x3ED413D7 - 0x31000000), out=ordinary)
-    np.subtract(hx, np.uint32(0xB1000000), out=ua)
-    np.less_equal(ua, np.uint32(0xBE95F61F - 0xB1000000), out=spare)
-    np.logical_or(ordinary, spare, out=ordinary)
-    # A physical field is ordinary throughout; only a block that is not
-    # pays for gathering its elements by path and scattering them back.
-    if ordinary.all():
-        _log1pf_k0(flat_x, out, work.f32)
-        return
-    where = np.flatnonzero(ordinary)
-    if where.size:
-        result = work.f32[5, :where.size]
-        _log1pf_k0(flat_x[where], result, work.f32)
-        out[where] = result
-    rest = np.flatnonzero(~ordinary)
-    out[rest] = _log1pf_outside(flat_x[rest])
-
-
-def _log1pf_outside(x: np.ndarray) -> np.ndarray:
-    """:func:`log1pf` of arguments outside the ``k == 0`` band."""
-    bits = x.view(np.uint32)
-    magnitude = bits & np.uint32(0x7FFFFFFF)
-    negative = bits >= np.uint32(0x80000000)
-    value = np.empty_like(x)
-    tiny = magnitude < np.uint32(0x31000000)
-    value[tiny] = x[tiny]                              # |x| < 2**-29
-    quiet = (magnitude > np.uint32(0x7F800000)) | (
-        bits == np.uint32(0x7F800000))
-    with np.errstate(invalid="ignore"):
-        value[quiet] = x[quiet] + x[quiet]             # NaN, +inf
-    value[bits == np.uint32(0xBF800000)] = F(-np.inf)  # x = -1
-    invalid = negative & (magnitude > np.uint32(0x3F800000)) & (
-        magnitude <= np.uint32(0x7F800000))
-    value[invalid] = _LOG1PF_INVALID                   # x < -1 or -inf
-    # k != 0: u = 1+x with a correction term for 0.41422 <= x < 2**53 and
-    # for -1 < x < -0.2929, u = x for 2**53 <= x < inf.
-    through_sum = (~negative & (bits >= np.uint32(0x3ED413D7))
-                   & (bits < np.uint32(0x5A000000))) | (
-        negative & (bits > np.uint32(0xBE95F61F))
-        & (bits < np.uint32(0xBF800000)))
-    through_x = ~negative & (bits >= np.uint32(0x5A000000)) & (
-        bits < np.uint32(0x7F800000))
-    reduced = through_sum | through_x
-    if reduced.any():
-        value[reduced] = _log1pf_reduced(x[reduced], through_sum[reduced])
-    return value
-
-
-def _log1pf_reduced(x: np.ndarray, through_sum: np.ndarray) -> np.ndarray:
-    """s_log1pf.c's ``k != 0`` path; ``through_sum`` marks ``u = 1+x``."""
-    one = F(1.0)
-    u = np.where(through_sum, x + one, x)
-    hu = u.view(np.int32)
-    k = (hu >> 23) - np.int32(127)
-    # correction term, (k>0) ? 1-(u-x) : x-(u-1), over u; none for u = x.
-    c = np.where(k > 0, one - (u - x), x - (u - one))
-    c = np.where(through_sum, c / u, F(0.0))
-    hu = hu & np.int32(0x007FFFFF)
-    high = hu >= np.int32(0x3504F7)
-    k = k + high.astype(np.int32)
-    u = (hu | np.where(high, np.int32(0x3F000000), np.int32(0x3F800000))
-         ).view(np.float32)                            # u or u/2, normalized
-    hu = np.where(high, (np.int32(0x00800000) - hu) >> 2, hu)
-    f = u - one
-    hfsq = (F(0.5) * f) * f
-    s = np.empty_like(f)
-    z = np.empty_like(f)
-    r = np.empty_like(f)
-    _series_into(f, s, z, r)
-    kf = k.astype(np.float32)
-    t = s * (hfsq + r)
-    # The C tests the reduced k: an argument whose 1+x normalizes with
-    # k = 0 takes the k == 0 return and drops the correction term.
-    value = np.where(
-        k == 0, f - (hfsq - t),
-        kf * _LOG1PF_LN2_HI - ((hfsq - (t + (kf * _LOG1PF_LN2_LO + c))) - f))
-    # |f| < 2**-20, the mantissa landed on 1: the scalar routine's branch.
-    for position in np.flatnonzero(hu == 0):
-        value[position] = log1pf(x[position])
-    return value

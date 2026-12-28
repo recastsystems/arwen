@@ -46,6 +46,12 @@ def selected_records(records, instant):
     return selected
 
 
+def _series_identity(document):
+    """A growing series' identity: its whole document but the records."""
+    stable = {key: value for key, value in document.items() if key != "records"}
+    return hashlib.sha256(json.dumps(stable, sort_keys=True, separators=(",", ":")).encode()).hexdigest()
+
+
 def _read_plane(root, row, shape):
     path = (root / row["filename"]).resolve()
     if path.parent != root.resolve():
@@ -64,8 +70,16 @@ class SurfaceAnalysis:
         if start_time is None:
             raise ValueError("SST cycling needs an absolute model start time to select the correct analysis")
         self.path = Path(manifest).resolve()
-        self.sha256 = hashlib.sha256(self.path.read_bytes()).hexdigest()
-        self.document = json.loads(self.path.read_text(encoding="utf-8"))
+        raw = self.path.read_bytes()
+        self.raw_sha256 = hashlib.sha256(raw).hexdigest()
+        self.document = json.loads(raw.decode("utf-8"))
+        # A series written while the forecast runs (gpuwm/surface_series.py)
+        # declares its whole ``schedule`` up front and grows its records; it
+        # is identified by everything but the records, so a run resumed from
+        # a checkpoint binds the same identity from the finished manifest.
+        # Every plane is still checked against its record's sha256 on read.
+        self.growing = "schedule" in self.document
+        self.sha256 = (_series_identity(self.document) if self.growing else self.raw_sha256)
         if self.document.get("schema") != "gpuwm-surface-analysis-v1" or self.document.get("time_policy") != "hold-latest-no-lookahead":
             raise ValueError("SST cycling needs a Rust surface-analysis v1 manifest")
         if list(shape) != self.document.get("shape"):
@@ -86,8 +100,7 @@ class SurfaceAnalysis:
         if not self.records or not any(r["target"] == "SST" for r in self.records):
             raise ValueError("sst_update=1 needs at least one SST record; an ice-only stream cannot update water temperature")
         for row in self.records:
-            if row["target"] not in ("SST", "SEAICE", "VEGFRA", "ALBBCK") or row["mask"] not in ("water", "ocean", "lake", "all"):
-                raise ValueError("surface analysis has an unknown target or ownership mask")
+            self._check_row(row)
         selected_records(self.records, self.start)
         self.water = _read_plane(self.path.parent, self.document["water"], self.shape)
         self.lake = _read_plane(self.path.parent, self.document["lake"], self.shape)
@@ -109,12 +122,63 @@ class SurfaceAnalysis:
         # copies and column launches share a CUDA stream, without host reads.
         self.planes = {}
         for row in self.records:
-            data = _read_plane(self.path.parent, row, self.shape)
-            memory = cp.cuda.alloc_pinned_memory(data.nbytes)
-            host = np.frombuffer(memory, dtype="<f4", count=data.size).reshape(self.shape)
-            np.copyto(host, data)
-            self.planes[row["filename"]] = (memory, host)
+            self._pin(row)
         self.next_update = self.start
+
+    def _check_row(self, row):
+        if row["target"] not in ("SST", "SEAICE", "VEGFRA", "ALBBCK") or row["mask"] not in ("water", "ocean", "lake", "all"):
+            raise ValueError("surface analysis has an unknown target or ownership mask")
+        if self.growing and {"valid_time": row["valid_time"], "interval_seconds": row["interval_seconds"]} not in self.document["schedule"]:
+            raise ValueError("surface analysis series record is off its declared schedule")
+
+    def _pin(self, row):
+        import cupy as cp
+        data = _read_plane(self.path.parent, row, self.shape)
+        memory = cp.cuda.alloc_pinned_memory(data.nbytes)
+        host = np.frombuffer(memory, dtype="<f4", count=data.size).reshape(self.shape)
+        np.copyto(host, data)
+        self.planes[row["filename"]] = (memory, host)
+
+    def refresh(self):
+        """A growing series: take the records written since the last read.
+
+        THE BREAKAGE THIS NAMES: a forecast that starts while its preparation
+        still builds later forcing times bound the series as it stood at the
+        start and stopped one forcing interval later ("expired at its next
+        scheduled update").  A record once published never changes.
+        """
+        if not self.growing:
+            return
+        raw = self.path.read_bytes()
+        digest = hashlib.sha256(raw).hexdigest()
+        if digest == self.raw_sha256:
+            return
+        document = json.loads(raw.decode("utf-8"))
+        if _series_identity(document) != self.sha256:
+            raise ValueError("surface analysis series changed its grid, masks or schedule during the run")
+        known = {row["filename"]: row for row in self.records}
+        for row in document["records"]:
+            if row["filename"] in known:
+                if known[row["filename"]] != row:
+                    raise ValueError("surface analysis series rewrote a record it had published")
+                continue
+            self._check_row(row)
+            self._pin(row)
+        self.records = document["records"]
+        self.document = document
+        self.raw_sha256 = digest
+
+    #: An ensemble member's own sea temperature offset (one float32 on the card), None outside an ensemble.
+    member_offset = None
+
+    def carry_member_offset(self, offset):
+        """Keep a member's sea temperature offset on every record, not only on its start.
+
+        A record replaces the whole field, so an offset put on the start alone
+        was gone at the first step and every member ran over the same sea.
+        """
+        self.member_offset = offset
+        self.held.clear()
 
     def advance(self, fields, elapsed_seconds):
         import cupy as cp
@@ -122,8 +186,23 @@ class SurfaceAnalysis:
         instant = self.start + float(elapsed_seconds)
         n = int(np.prod(self.shape))
         if instant >= self.next_update:
-            selected = selected_records(self.records, instant)
+            self.refresh()
+            try:
+                selected = selected_records(self.records, instant)
+            except ValueError as error:
+                if not self.growing:
+                    raise
+                raise ValueError(
+                    f"{error}: the series in {self.path.parent} holds no record for this time; its "
+                    "preparation stopped before writing it") from error
+            offset = self.member_offset
             selected.sort(key=lambda row: row["target"] != "SST")
+            if offset is not None:
+                # The offset belongs on open water without ice, as at the start: this time's ice goes in
+                # first, and water the ice left takes its temperature again.
+                selected.reverse()
+                if any(self.held.get((row["target"], row["mask"])) != row["filename"] for row in selected):
+                    self.held.clear()
             for row in selected:
                 for other in selected:
                     if other is not row and other["target"] == row["target"] and (
@@ -134,6 +213,9 @@ class SurfaceAnalysis:
                 if self.held.get(key) == row["filename"]:
                     continue
                 self.uploaded.set(self.planes[row["filename"]][1], stream=cp.cuda.get_current_stream())
+                if offset is not None and row["target"] == "SST":
+                    open_water = (self.device[0] > .5) & (self.device[1] < .5) & (fields["xice"] == 0)
+                    self.uploaded[...] = cp.where(open_water, self.uploaded + offset, self.uploaded)
                 target = {"SST": "sst", "SEAICE": "xice", "VEGFRA": "vegfra", "ALBBCK": "albbck"}[row["target"]]
                 get_kernel("surface_analysis", "load_surface_field")(
                     ((n+255)//256,), (256,),
@@ -167,9 +249,19 @@ def bind_surface_analysis(driver, cfg, start_time, latitude=None, longitude=None
     # RUC mosaic_lu/mosaic_soil mix parameter tables. They do not create
     # separate prognostic surface temperatures (core/ruc_mosaic.py).
     # The common WRF SST update therefore consumes the same grid carriers.
-    driver.surface_analysis = SurfaceAnalysis(cfg.surface_analysis, shape=driver.fields["tsk"].shape,
-                                              start_time=start_time, cfg=cfg,
-                                              latitude=latitude, longitude=longitude)
+    schema = json.loads(Path(cfg.surface_analysis).read_text(encoding="utf-8")).get("schema")
+    if schema == "gpuwm-surface-nest-v1":
+        # A nest following the outer domain's series (gpuwm/surface_series.py),
+        # from its own start sea temperature and ice.
+        from gpuwm.surface_series import nested_series
+        driver.surface_analysis = nested_series(
+            cfg.surface_analysis, shape=driver.fields["tsk"].shape, start_time=start_time, cfg=cfg,
+            latitude=latitude, longitude=longitude,
+            start_sst=driver.fields["sst"], start_xice=driver.fields["xice"])
+    else:
+        driver.surface_analysis = SurfaceAnalysis(cfg.surface_analysis, shape=driver.fields["tsk"].shape,
+                                                  start_time=start_time, cfg=cfg,
+                                                  latitude=latitude, longitude=longitude)
     import cupy as cp
     analysis = driver.surface_analysis
     if cfg.sf_lake_physics:
@@ -184,9 +276,10 @@ def prepare_analysis(grid, inputs, output, *, table=SOURCE_TABLE, interval_secon
     """Prepare table rows through the existing Rust binary, returning its manifest."""
     import subprocess
     from gpuwm.netcdf_bridge import resolve_netcdf_bin
+    from gpuwm.prep_output import run_tool
     output = Path(output).resolve()
     binary = resolve_netcdf_bin()
-    abi = subprocess.run([str(binary), "--abi"], check=True, capture_output=True, text=True).stdout
+    abi = run_tool([str(binary), "--abi"], text=True).stdout
     if "surface_analysis_v4" not in abi:
         from gpuwm.netcdf_bridge import netcdf_remedy
         raise RuntimeError("the installed Rust reader predates revision 4 surface ownership; it cannot verify grid-aligned auxiliary inputs without coordinates and could apply forcing to the wrong grid. Rebuild the reader before preparing this SST stream.\n" + netcdf_remedy())
@@ -225,12 +318,12 @@ if __name__ == "__main__":
 
 def produce_wrflowinp(inputs, output, *, surface_physics=2):
     """WRF stream 4, produced by the shared rw-wps Rust implementation."""
-    import subprocess
     from gpuwm.netcdf_bridge import resolve_netcdf_bin
+    from gpuwm.prep_output import run_tool
     binary = resolve_netcdf_bin()
-    abi = subprocess.run([str(binary), "--abi"], check=True, capture_output=True, text=True).stdout
+    abi = run_tool([str(binary), "--abi"], text=True).stdout
     if "wrflowinp_v1" not in abi:
         raise RuntimeError("rebuild rw-netcdf with the rw-wps stream-4 producer")
-    result = subprocess.run([str(binary), "wrflowinp", "--sf-surface-physics", str(surface_physics), str(output), *map(str, inputs)],
-                            check=True, capture_output=True, text=True)
+    result = run_tool([str(binary), "wrflowinp", "--sf-surface-physics", str(surface_physics), str(output), *map(str, inputs)],
+                      about=Path(output).name, text=True)
     return json.loads(result.stdout)

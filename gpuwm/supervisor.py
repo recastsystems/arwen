@@ -2699,7 +2699,7 @@ def _worker_command(
         restart: Path | None, health_debug: bool,
         preprocess_backend: str | None = None, members: int | None = None,
         keep_member_files: bool | None = None,
-        restart_roster: Path | None = None) -> list[str]:
+        restart_roster: Path | None = None, tiles: str | None = None) -> list[str]:
     command = [sys.executable, "-m", "gpuwm.supervisor", "worker",
                "--config", str(config_path),
                "--config-payload", str(config_payload),
@@ -2710,6 +2710,8 @@ def _worker_command(
         command.append("--health-debug")
     if preprocess_backend is not None:
         command.extend(("--preprocess-backend", preprocess_backend))
+    if tiles is not None:
+        command.extend(("--tiles", tiles))
     if members is not None:
         command.extend(("--members", str(members)))
     if keep_member_files:
@@ -2946,13 +2948,15 @@ def supervise_experiment(
         on_progress: Callable[[Heartbeat], None] | None = None,
         preprocess_backend: str | None = None, members: int | None = None,
         keep_member_files: bool | None = None,
-        restart_roster: str | Path | None = None) -> SupervisorResult:
+        restart_roster: str | Path | None = None,
+        tiles: str | None = None) -> SupervisorResult:
     """Run an experiment under exclusive-GPU fresh-process supervision.
 
     ``preprocess_backend`` (``gpuwm run --preprocess-backend``) reaches
     every worker this run launches, recoveries included, and overrides the
     config's ``[case_data] preprocess_backend``; ``None`` leaves the
-    config's own.
+    config's own.  ``tiles`` (``gpuwm run --tiles``) does the same for the
+    config's ``[tiles]`` table.
     """
     if max_restarts < 0:
         raise ValueError("max_restarts must be nonnegative")
@@ -3085,7 +3089,8 @@ def supervise_experiment(
                 config_path, config_payload, outdir, restart=checkpoint,
                 health_debug=health_debug,
                 preprocess_backend=preprocess_backend, members=members,
-                keep_member_files=keep_member_files, restart_roster=roster)
+                keep_member_files=keep_member_files, restart_roster=roster,
+                tiles=tiles)
             # The worker dies with this supervisor (gpuwm.parent_death):
             # a `gpuwm run` killed by pid must not leave its worker on the
             # card as an orphan, as a killed `gpuwm go` left its forecast
@@ -3525,6 +3530,8 @@ def _worker_main(args: argparse.Namespace) -> int:
         if pinned_backend is not None:
             from dataclasses import replace
             data = replace(data, preprocess_backend=pinned_backend)
+        from gpuwm.core.streaming import with_tiles_mode
+        exp = with_tiles_mode(exp, getattr(args, "tiles", None))
         progress.preparing("prepare-case")
         from gpuwm.ensemble.door import request_for_payload, production_run_scope
         request = request_for_payload(config_bytes,
@@ -3685,6 +3692,7 @@ def supervise_from_cli(args: argparse.Namespace) -> int:
             directory_hash=getattr(args, "directory_input_hash", None),
             on_progress=progress,
             preprocess_backend=getattr(args, "preprocess_backend", None),
+            tiles=getattr(args, "tiles", None),
             members=getattr(args, "members", None),
             keep_member_files=getattr(args, "keep_member_files", None),
             **({"restart_roster": args.restart_roster}
@@ -3744,6 +3752,7 @@ def _parser() -> argparse.ArgumentParser:
     worker.add_argument("--health-debug", action="store_true")
     worker.add_argument("--preprocess-backend", choices=("cuda", "cpu", "auto"),
                         default=None)
+    worker.add_argument("--tiles", choices=("off", "auto", "on"), default=None)
     from gpuwm.ensemble.door import add_arguments
     add_arguments(worker)
     return parser

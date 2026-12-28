@@ -43,6 +43,7 @@ import numpy as np
 
 from gpuwm.core import constants as c
 from gpuwm.core.grid import compute_hybrid_coeffs
+from gpuwm.ingest import host_arrays
 
 
 class VerticalRemapRefusal(ValueError):
@@ -152,8 +153,7 @@ def dry_mass_edges(znw, *, hybrid_opt: int, etac: float, p_top: float,
     mu = np.asarray(mu, dtype=np.float64)
     hy = compute_hybrid_coeffs(znw, int(hybrid_opt), float(etac),
                                float(c.P0), float(p_top))
-    index = (slice(None),) + (None,) * mu.ndim
-    edges = hy["c3f"][index] * mu[None] + hy["c4f"][index]
+    edges, thinnest = host_arrays.ladder(hy["c3f"], hy["c4f"], mu)
 
     # WRF's own coordinate-validity check (compute_vcoord_1d_coeffs): the
     # reference dry pressure must decrease with k in every column.  At
@@ -161,12 +161,11 @@ def dry_mass_edges(znw, *, hybrid_opt: int, etac: float, p_top: float,
     # column over high terrain (small mu) can reach c1h*mu + c2h <= 0.  That
     # is a folded coordinate, and alt = dphi/dm would divide by it and carry
     # an inf into the child rather than raising.
-    dm = edges[:-1] - edges[1:]
-    if not np.all(dm > 0.0):
+    if not thinnest > 0.0:
         raise VerticalRemapRefusal(
             f"hybrid coordinate is folded (hybrid_opt={int(hybrid_opt)}, "
             f"etac={float(etac)}, p_top={float(p_top)} Pa): the smallest "
-            f"layer dry mass is {float(dm.min()):.2f} Pa, so the reference "
+            f"layer dry mass is {thinnest:.2f} Pa, so the reference "
             "dry pressure stops decreasing with height and the column is not "
             "orderable (WRF compute_vcoord_1d_coeffs validity check).  "
             "Terrain is too high for this etac -- reduce etac.  Refused "
@@ -195,43 +194,20 @@ def column_integral(edges, values) -> np.ndarray:
     return (values * dm).sum(axis=0)
 
 
-def _flatten(edges: np.ndarray, name: str):
-    """Interfaces as ``(n+1, ncol)`` measured UP from 0 at the surface."""
-
-    cols = _column_shape(edges, name)
-    ncol = int(np.prod(cols)) if cols else 1
-    flat = edges.reshape(edges.shape[0], ncol)
-    # Increasing from 0 at the surface; np.searchsorted-style logic below
-    # needs a monotonically increasing coordinate.
-    return (flat[:1] - flat), cols, ncol
-
-
-def _bin_index(x: np.ndarray, xs: np.ndarray, nbin: int) -> np.ndarray:
-    """Index of the source bin containing ``x``, per column."""
-
-    return np.clip(np.count_nonzero(xs <= x, axis=0) - 1, 0, nbin - 1)
-
-
-def _limited_slopes(v: np.ndarray, xs: np.ndarray) -> np.ndarray:
-    """Slope of each source layer, limited so its ends stay between its neighbours.
-
-    The centred difference where the layer lies between its neighbours, held
-    to twice the smaller one-sided jump across the layer; zero at an extremum
-    and in the first and last layer.  No new extremum and no sign change can
-    come out of a reconstruction built on it.
-    """
-
-    out = np.zeros_like(v)
-    if v.shape[0] < 3:
-        return out
-    centre = 0.5 * (xs[1:] + xs[:-1])
-    width = np.diff(xs, axis=0)[1:-1]
-    below, above = v[1:-1] - v[:-2], v[2:] - v[1:-1]
-    slope = (v[2:] - v[:-2]) / (centre[2:] - centre[:-2])
-    bound = 2.0 * np.minimum(np.abs(below), np.abs(above)) / width
-    out[1:-1] = np.where(below * above > 0.0,
-                         np.sign(slope) * np.minimum(np.abs(slope), bound), 0.0)
-    return out
+def _columns(src_edges, dst_edges, values, extra: int, what: str):
+    """Both ladders and the field in float64, their shapes checked."""
+    src, dst, values = (host_arrays.contiguous(value) for value in (src_edges, dst_edges, values))
+    cols, dcols = _column_shape(src, "src_edges"), _column_shape(dst, "dst_edges")
+    if cols != dcols:
+        raise VerticalRemapRefusal(
+            f"source columns {cols} and target columns {dcols} differ; a "
+            "remap moves one column between two ladders")
+    levels = (src.shape[0] - 1 + extra, *cols)
+    if values.shape != levels:
+        raise VerticalRemapRefusal(
+            f"{what} shape {values.shape} does not match the {levels} "
+            f"{'interfaces' if extra else 'layers'} of the source ladder")
+    return src, dst, values
 
 
 def remap_layer_means(src_edges, values, dst_edges, *,
@@ -246,68 +222,16 @@ def remap_layer_means(src_edges, values, dst_edges, *,
     child layer nests inside a parent layer.
 
     ``linear`` gives each source layer a limited slope
-    (:func:`_limited_slopes`) instead of one value.  It keeps every property
+    (the centred difference where the layer lies between its neighbours, held
+    to twice the smaller one-sided jump across it; zero at an extremum and in the first and last layer) instead of one value.  It keeps every property
     above; a layer that is refined is then a profile, not a stair, which a
     field with a vertical gradient the physics reads (potential temperature,
     vapour, wind) needs: a stair in potential temperature is neutral inside
     every parent layer and twice as stable at its edge.
     """
 
-    src = np.asarray(src_edges, dtype=np.float64)
-    dst = np.asarray(dst_edges, dtype=np.float64)
-    values = np.asarray(values, dtype=np.float64)
-    xs, cols, ncol = _flatten(src, "src_edges")
-    xd, dcols, dncol = _flatten(dst, "dst_edges")
-    if cols != dcols:
-        raise VerticalRemapRefusal(
-            f"source columns {cols} and target columns {dcols} differ; a "
-            "remap moves one column between two ladders")
-    ns, nd = xs.shape[0] - 1, xd.shape[0] - 1
-    if values.shape != (ns,) + cols:
-        raise VerticalRemapRefusal(
-            f"layer field shape {values.shape} does not match the "
-            f"{(ns,) + cols} layers of the source ladder")
-    v = values.reshape(ns, ncol)
-
-    # Exact piecewise-linear cumulative of the source density.
-    cum = np.empty((ns + 1, ncol), dtype=np.float64)
-    cum[0] = 0.0
-    np.cumsum(v * np.diff(xs, axis=0), axis=0, out=cum[1:])
-
-    col = np.arange(ncol)
-    slope = _limited_slopes(v, xs) if linear else None
-    out = np.empty((nd, ncol), dtype=np.float64)
-    for j in range(nd):
-        a, b = xd[j], xd[j + 1]
-        ia = _bin_index(a, xs, ns)
-        # A target layer that lies inside ONE source layer is that source
-        # value exactly -- no multiply, no divide, no rounding.
-        contained = (xs[ia, col] <= a) & (b <= xs[ia + 1, col])
-        ib = _bin_index(b, xs, ns)
-        lower = _cumulative_at(a, ia, xs, cum, col)
-        upper = _cumulative_at(b, ib, xs, cum, col)
-        inside = v[ia, col]
-        if slope is not None:
-            # The profile v + s*(x - centre): its mean over [a, b] inside one
-            # layer, and its integral from a layer's lower edge to x.
-            x0, x1 = xs[ia, col], xs[ia + 1, col]
-            whole = (a == x0) & (b == x1)
-            inside = np.where(whole, inside, inside
-                              + slope[ia, col] * 0.5 * ((a + b) - (x0 + x1)))
-            lower = lower - 0.5 * slope[ia, col] * (a - x0) * (x1 - a)
-            y0, y1 = xs[ib, col], xs[ib + 1, col]
-            upper = upper - 0.5 * slope[ib, col] * (b - y0) * (y1 - b)
-        out[j] = np.where(contained, inside, (upper - lower) / (b - a))
-    return out.reshape((nd,) + cols)
-
-
-def _cumulative_at(x: np.ndarray, idx: np.ndarray, xs: np.ndarray,
-                   cum: np.ndarray, col: np.ndarray) -> np.ndarray:
-    """Exact piecewise-linear cumulative integral evaluated at ``x``."""
-
-    x0, x1 = xs[idx, col], xs[idx + 1, col]
-    c0, c1 = cum[idx, col], cum[idx + 1, col]
-    return c0 + (c1 - c0) * (x - x0) / (x1 - x0)
+    src, dst, values = _columns(src_edges, dst_edges, values, 0, "layer field")
+    return host_arrays.remap_columns(src, values, dst, "profile" if linear else "mean")
 
 
 def remap_interface_values(src_edges, values, dst_edges) -> np.ndarray:
@@ -317,35 +241,8 @@ def remap_interface_values(src_edges, values, dst_edges) -> np.ndarray:
     at any interior interface the two ladders share.
     """
 
-    src = np.asarray(src_edges, dtype=np.float64)
-    dst = np.asarray(dst_edges, dtype=np.float64)
-    values = np.asarray(values, dtype=np.float64)
-    xs, cols, ncol = _flatten(src, "src_edges")
-    xd, dcols, _ = _flatten(dst, "dst_edges")
-    if cols != dcols:
-        raise VerticalRemapRefusal(
-            f"source columns {cols} and target columns {dcols} differ; a "
-            "remap moves one column between two ladders")
-    ns, nd = xs.shape[0] - 1, xd.shape[0] - 1
-    if values.shape != (ns + 1,) + cols:
-        raise VerticalRemapRefusal(
-            f"interface field shape {values.shape} does not match the "
-            f"{(ns + 1,) + cols} interfaces of the source ladder")
-    v = values.reshape(ns + 1, ncol)
-
-    col = np.arange(ncol)
-    out = np.empty((nd + 1, ncol), dtype=np.float64)
-    for j in range(nd + 1):
-        x = xd[j]
-        raw = np.clip(np.count_nonzero(xs <= x, axis=0) - 1, 0, ns)
-        # An interface the two ladders share takes the source value exactly.
-        exact = xs[raw, col] == x
-        idx = np.minimum(raw, ns - 1)
-        x0, x1 = xs[idx, col], xs[idx + 1, col]
-        v0, v1 = v[idx, col], v[idx + 1, col]
-        out[j] = np.where(exact, v[raw, col],
-                          v0 + (v1 - v0) * (x - x0) / (x1 - x0))
-    return out.reshape((nd + 1,) + cols)
+    src, dst, values = _columns(src_edges, dst_edges, values, 1, "interface field")
+    return host_arrays.remap_columns(src, values, dst, "interface")
 
 
 def remap_receipt(field: str, src_edges, values, dst_edges,
@@ -356,24 +253,21 @@ def remap_receipt(field: str, src_edges, values, dst_edges,
     printed is a conservation number nobody checked.
     """
 
-    src = np.asarray(src_edges, dtype=np.float64)
-    dst = np.asarray(dst_edges, dtype=np.float64)
-    before = np.atleast_1d(column_integral(src, values))
-    after = np.atleast_1d(column_integral(dst, remapped))
+    src, dst = host_arrays.contiguous(src_edges), host_arrays.contiguous(dst_edges)
+    before, after, drift, thin, thin_after, least = host_arrays.remap_receipt(src, values, dst, remapped)
     # A column whose integral is exactly zero (a species this scheme does not
     # carry) scales by 1 instead of dividing by zero; its drift is then an
     # absolute number, and for an all-zero field that is exactly 0.
-    scale = np.where(np.abs(before) > 0.0, np.abs(before), 1.0)
     return VerticalRemapReceipt(
         field=str(field),
         source_levels=int(src.shape[0] - 1),
         target_levels=int(dst.shape[0] - 1),
-        source_integral=float(before.sum()),
-        target_integral=float(after.sum()),
-        max_relative_drift=float(np.abs((after - before) / scale).max()),
-        min_source_layer_mass_pa=float(layer_masses(src).min()),
-        min_target_layer_mass_pa=float(layer_masses(dst).min()),
-        minimum_value=float(np.asarray(remapped).min()),
+        source_integral=before,
+        target_integral=after,
+        max_relative_drift=drift,
+        min_source_layer_mass_pa=thin,
+        min_target_layer_mass_pa=thin_after,
+        minimum_value=least,
     )
 
 
@@ -384,13 +278,13 @@ def geopotential_thickness_per_mass(phi, edges) -> np.ndarray:
     this at ``hypsometric_opt=1`` as ``-dphi*rdnw/(c1h*mu + c2h)``.
     """
 
-    phi = np.asarray(phi, dtype=np.float64)
-    dm = layer_masses(np.asarray(edges, dtype=np.float64))
-    if phi.shape != (dm.shape[0] + 1,) + dm.shape[1:]:
+    phi, edges = host_arrays.contiguous(phi), host_arrays.contiguous(edges)
+    _column_shape(edges, "edges")
+    if phi.shape != edges.shape:
         raise VerticalRemapRefusal(
             f"geopotential shape {phi.shape} does not match the "
-            f"{(dm.shape[0] + 1,) + dm.shape[1:]} interfaces of its ladder")
-    return (phi[1:] - phi[:-1]) / dm
+            f"{edges.shape} interfaces of its ladder")
+    return host_arrays.layer_rise(phi, edges)
 
 
 def rebuild_geopotential(phi_surface, alt, edges) -> np.ndarray:
@@ -404,17 +298,13 @@ def rebuild_geopotential(phi_surface, alt, edges) -> np.ndarray:
     ``alt`` inconsistent with the thermodynamics it was remapped alongside.
     """
 
-    alt = np.asarray(alt, dtype=np.float64)
-    dm = layer_masses(np.asarray(edges, dtype=np.float64))
-    if alt.shape != dm.shape:
+    alt, edges = host_arrays.contiguous(alt), host_arrays.contiguous(edges)
+    layers = (edges.shape[0] - 1, *_column_shape(edges, "edges"))
+    if alt.shape != layers:
         raise VerticalRemapRefusal(
-            f"alt shape {alt.shape} does not match the {dm.shape} layers of "
+            f"alt shape {alt.shape} does not match the {layers} layers of "
             "its ladder")
-    phi = np.empty((dm.shape[0] + 1,) + dm.shape[1:], dtype=np.float64)
-    phi[0] = phi_surface
-    for k in range(dm.shape[0]):
-        phi[k + 1] = phi[k] + alt[k] * dm[k]
-    return phi
+    return host_arrays.stack_rises(phi_surface, alt, edges)
 
 
 __all__ = [

@@ -32,6 +32,7 @@ from gpuwm.ingest.horiz import (_MASKED_SEARCH_RADIUS,
                                 source_axis_space,
                                 source_coordinate_transform)
 from gpuwm.static.geog import GeogDataset
+from gpuwm.io import npfiles
 
 
 _REQUIRED_PRESSURE = frozenset({"Z", "T", "U", "V", "RH"})
@@ -1768,7 +1769,7 @@ def _check_tables(case_data, exp=None) -> tuple[list[PreflightIssue], list[str]]
             "thetae_reciprocal": ((), np.dtype("float32")),
         }
         try:
-            with np.load(kf_path, allow_pickle=False) as archive:
+            with npfiles.load(kf_path, allow_pickle=False) as archive:
                 if set(archive.files) != set(expected):
                     issues.append(PreflightIssue(
                         "table-inventory",
@@ -1806,7 +1807,7 @@ def _check_tables(case_data, exp=None) -> tuple[list[PreflightIssue], list[str]]
             ))
 
     try:
-        import netCDF4
+        from gpuwm.io import ncdata as netCDF4
     except Exception as exc:
         issues.append(PreflightIssue(
             "table-read", f"netCDF4 is unavailable for RRTMGP checks: {exc}"
@@ -1818,8 +1819,7 @@ def _check_tables(case_data, exp=None) -> tuple[list[PreflightIssue], list[str]]
             if path is None or not present.get(path):
                 continue
             try:
-                from gpuwm.io.netcdf_serialization import netcdf4_session  # one thread in HDF5 at a time
-                with netcdf4_session(), netCDF4.Dataset(path) as dataset:
+                with netCDF4.Dataset(path) as dataset:
                     for dim, size in dimensions.items():
                         actual = (len(dataset.dimensions[dim])
                                   if dim in dataset.dimensions else None)

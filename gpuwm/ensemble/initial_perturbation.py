@@ -1,4 +1,4 @@
-"""Bind the shipped uniform-wind initializer to ordinary member start states."""
+"""Bind the seeded start change (kind ``uniform-wind``, its name in saved requests) to ordinary member start states."""
 from __future__ import annotations
 
 import math
@@ -42,7 +42,7 @@ def initial_perturbation_callback(value, *, member_id, seed, previous=None,
                  if model is not None else [(getattr(cfg, "grid_id", None), state, cfg)])
         from gpuwm.ensemble.batch_perturbation import initialize_member_winds
         from gpuwm.ensemble.surface_recipe import _advanced
-        from gpuwm.ensemble.tiled_start import carrier_store, winds
+        from gpuwm.ensemble.tiled_start import carrier_store, start_columns
         for domain_id, selected, run in nodes:
             if selected is None:
                 raise ValueError("uniform-wind initialization supplied no initialized state")
@@ -62,7 +62,9 @@ def initial_perturbation_callback(value, *, member_id, seed, previous=None,
                       file=sys.stderr, flush=True)
                 store = carrier_store(selected, model=model, domain_id=domain_id,
                                       prepared_case=kwargs.get("prepared_case"))
-                receipt = initialize_member_winds(state=selected if store is None else winds(store), cfg=run,
+                start = selected if store is None else start_columns(selected, store, model=model, domain_id=domain_id,
+                                                                     prepared_case=kwargs.get("prepared_case"))
+                receipt = initialize_member_winds(state=start, cfg=run,
                     member_indices=(member_id,), seeds=(seed,),
                     phase="after_physics_before_step", amplitude=value["amplitude"],
                     array_module=array_module)
@@ -73,5 +75,5 @@ def initial_perturbation_callback(value, *, member_id, seed, previous=None,
             record({"member_id": member_id, "seed": seed,
                     "options": value, "domains": list(receipts.values()),
                     "warning": "uncalibrated spread, WRF default amplitudes",
-                    "amplitude_origin": "illustrative engine uniform wind amplitude, not WRF rand_perturb"})
+                    "amplitude_origin": "illustrative engine start wind size, not WRF rand_perturb"})
     return initialize

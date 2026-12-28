@@ -4,6 +4,8 @@ import numpy as np
 import pytest
 
 from gpuwm.core import health, streaming
+from gpuwm.core.nest_relocation import relocate_child
+from test_nest_relocation_staging import _cpu_tree, _initializer
 from test_store_health_gate import _state, _store, NZ, NY, NX
 
 
@@ -105,3 +107,81 @@ def test_attached_gate_drains_the_owner_at_every_validation(monkeypatch):
     assert not report.ok
     assert report.first_bad_field == 'thp'
     assert report.first_bad_index == (NZ-1, NY-1, NX-1)
+
+
+@pytest.mark.parametrize('ranked', [False, True])
+def test_a_host_store_keeps_the_rim_rule_on_the_cells_a_move_carried(monkeypatch, ranked):
+    """Three cells south: row 7, the old edge, lies at row 4 until the next step."""
+    monkeypatch.setattr(health, 'WRF_EXACT', True)
+    state, carriers = _state(NY)
+    state.nr = np.zeros((NZ, NY, NX), np.float32)
+    state._health_spec_zone = 1
+    carriers['state/nr'] = state.nr
+    store = _store(**{'state/nr': np.zeros((NZ, NY, NX), np.float32)})
+    attached = SimpleNamespace(store=store)
+    if ranked:
+        attached.tiled_run = SimpleNamespace(
+            ranked=True, closed=True, raw_store=store, read_members=lambda names: None)
+    state._streamed_domain = attached
+    node = SimpleNamespace(
+        state=state, clock=SimpleNamespace(ticks=9), _carried_rim=(0, 3, 9),
+        cfg=SimpleNamespace(grid_id=2, run=SimpleNamespace(ny=NY, nx=NX)))
+    monkeypatch.setattr(streaming, 'streamed_store_inventory', lambda:
+                        lambda template, _: carriers)
+    gate = health.health_validator_for_domain(SimpleNamespace(_prepared_by_grid_id={}), node)
+    store['state/nr'][1, 4, 1] = -1.0e-7
+    gate.require_healthy(phase='post-relocation')
+    store['state/nr'][1, 3, 1] = -1.0e-7
+    assert gate.validate().first_bad_index == (1, 3, 1)
+    store['state/nr'][1, 3, 1] = 0.0
+    node.clock.ticks += 1
+    assert gate.validate().first_bad_index == (1, 4, 1)
+
+
+def test_exact_mode_accepts_the_nest_it_has_just_moved(monkeypatch):
+    """A move, then the check the runner makes: it stopped such runs at nr = -8.23e-08."""
+    monkeypatch.setattr(health, 'WRF_EXACT', True)
+    plane, _parent, child = _cpu_tree()
+    shape = child.state.qv.shape
+    child.state.nr = np.zeros(shape, np.float32)
+    child.state.nr[..., [0, -1]] = np.float32(-8.23e-8)
+    build = _initializer(plane)
+
+    def initializer(dc, parent_node, **kwargs):
+        built = build(dc, parent_node, **kwargs)
+        built.state.nr = np.zeros(shape, np.float32)
+        return built
+
+    relocate_child(child, i_parent_start=child.cfg.i_parent_start + 1,
+                   j_parent_start=child.cfg.j_parent_start, initializer=initializer,
+                   static_provenance='synthetic', state_digest=lambda s: 'digest', staging='host')
+    ratio, moved = int(child.cfg.parent_grid_ratio), child.state.nr
+    assert (moved[..., -1 - ratio] < 0).all() and (moved < 0).sum() == moved[..., 0].size
+    child.state._health_spec_zone = 1
+    child.state.thb, child.state.mub2d = np.zeros(shape, np.float32), np.zeros(shape[-2:], np.float32)
+    child.state._streamed_domain = SimpleNamespace(store={'state/nr': moved})
+    monkeypatch.setattr(streaming, 'streamed_store_inventory', lambda:
+                        lambda template, _: {'state/nr': template.nr})
+    gate = health.health_validator_for_domain(SimpleNamespace(_prepared_by_grid_id={}), child)
+    gate.require_healthy(phase='post-relocation')
+    moved[0, 4, 4] = np.float32(-8.23e-8)
+    assert gate.validate().first_bad_index == (0, 4, 4)
+
+
+@pytest.mark.parametrize('hosts', [None, ('a', 'b')])
+def test_a_stopped_run_does_not_wait_for_the_other_hosts_to_name_a_cell(monkeypatch, hosts):
+    """THE BREAKAGE: reading the store of a domain split over hosts is an exchange every host takes part in. A host that failed
+    alone began one, and waited up to an hour for the others before it said why it stopped."""
+    state, carriers = _state(NY)
+    store, reads = _store(), []
+    store['state/thp'][1, 4, 1] = np.nan
+    state._streamed_domain = SimpleNamespace(store=store, tiled_run=SimpleNamespace(
+        ranked=True, closed=False, hosts=hosts, raw_store=store, read_members=reads.append))
+    node = SimpleNamespace(state=state, cfg=SimpleNamespace(grid_id=1, run=SimpleNamespace(ny=NY, nx=NX)))
+    monkeypatch.setattr(streaming, 'streamed_store_inventory', lambda: lambda template, _: carriers)
+    gate = health.health_validator_for_domain(SimpleNamespace(_prepared_by_grid_id={}), node)
+    gate._slabs_healthy = lambda phase: None            # a card's own slab failed; the whole store names the cell
+    failure = health.StepStabilityError('the gate said why', grid_id=1, step=3)
+    assert health.name_first_bad_cell(failure, {1: gate}) is failure
+    assert bool(reads) is (hosts is None)
+    assert ('d01 thp(1, 4, 1)' in str(failure)) is (hosts is None)

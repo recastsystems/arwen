@@ -18,7 +18,7 @@ from gpuwm import gfs_v17_start as g  # noqa: E402
 
 
 def load_inputs(start, init=None):
-    from netCDF4 import Dataset
+    from gpuwm.io.ncdata import Dataset
     with Dataset(start) as ds, Dataset(init or start) as mesh:
         f = lambda k: np.asarray(ds[k][:], dtype=np.float64)
         inp = {"landfrac": f("gfs_landfrac"), "tsfcl": f("gfs_tsfcl"), "snowd": f("gfs_snowd"),

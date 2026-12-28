@@ -16,7 +16,7 @@ from pathlib import Path
 from types import MappingProxyType, SimpleNamespace
 from typing import Mapping, Sequence
 
-import netCDF4
+from gpuwm.io import ncdata as netCDF4
 
 from gpuwm import netcdf_bridge
 import numpy as np

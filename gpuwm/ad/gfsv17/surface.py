@@ -201,15 +201,37 @@ _DIAG_POST_REWRITES = (
 )
 
 
-def surface_source() -> str:
+def _fast_diff_source(fwd: str) -> str:
+    # Every virtual temperature in the Richardson number contains the same positive
+    # humidity factor. Cancel it before differentiating; express the original
+    # virtual-temperature floor in dry-temperature units.
+    fwd = _replace(fwd, "T& stress, T& ustar) {", "T& stress, T& ustar, T floor_scale = T(1)) {", 1)
+    fwd = _replace(fwd, "sm_abs(dtv), (T)0.001", "sm_abs(dtv), sm_div((T)0.001, floor_scale)", 1)
+    start = fwd.index("__device__ int gs_sfc_diff_col")
+    end = fwd.index("  return 0;\n}", start)
+    col = fwd[start:end]
+    col = _replace(col, "sm_mul(V(t1), virtfac)", "V(t1)", 1)
+    # thv1 and the six land/ice/water choices of tvs each have one outer multiply.
+    col, count = re.subn(r"(thv1|tvs) = sm_mul\(([^;]+), virtfac\);", r"\1 = \2;", col)
+    if count != 8:
+        raise ForwardChanged("the virtual-temperature products in sfc_diff changed")
+    col = _replace(col, "ch, stress, ustar);", "ch, stress, ustar, virtfac);", 3)
+    return fwd[:start] + col + fwd[end:]
+
+
+def surface_source(fast_diff: bool = False) -> str:
     """The derivative unit of gfs_surface.cu: the forward's exact module source, the AD types, the
     shims, and the derivative entries."""
     from gpuwm.core.kernels import module_source
     fwd = module_source("gfs_surface")
+    if fast_diff:
+        fwd = _fast_diff_source(fwd)
     for old, new, count in _DIAG_POST_REWRITES:
         fwd = _replace(fwd, old, new, count)
-    return (fwd + "\n" + _AD_HEADER.read_text(encoding="utf-8") + "\n"
-            + _SHIMS.read_text(encoding="utf-8") + "\n" + _SFC_DERIV)
+    header, entry = _AD_HEADER.read_text(encoding="utf-8"), _SFC_DERIV
+    if fast_diff:
+        header, entry = _accumulating_tape(header, entry, row="f")
+    return fwd + "\n" + header + "\n" + _SHIMS.read_text(encoding="utf-8") + "\n" + entry
 
 
 def surface_options() -> tuple:
@@ -330,15 +352,100 @@ def _nsst_point_twin(text: str) -> str:
     return body
 
 
-def nsst_source() -> str:
+def _accumulating_tape(header: str, entry: str, row: str = "k") -> tuple[str, str]:
+    """Use the same FP32 local partials for both products. Only the sum at a node is double."""
+    header = _replace(header, "TapeT* adj_lane;", """double* adj_lane;
+    const T* direction = nullptr;
+    size_t columns = 0;""", 1)
+    aos = header.index("struct RevTape {", header.index("// AoS RevTape:"))
+    prefix, body = header[:aos], header[aos:]
+    body = _replace(body, "T* global_adj,", "double* global_adj,", 1)
+    header = prefix + _replace(body, "reinterpret_cast<TapeT*>(global_adj) + wbase", "global_adj + wbase", 1)
+    entry = _replace(entry, "GFSAD_REAL* adj,", "double* adj,", 1)
+    header = _replace(header, "const TapeT a = adj_lane[", "const double a = adj_lane[", 1)
+    insert = "void store_node(uint32_t id, const RevNode<T>& nd) {"
+    header = _replace(header, insert, insert + """
+        if (direction) {
+            const size_t off = (size_t)id * AD_NODE_STRIDE;
+            if (nd.p0 == AD_LEAF_TAG) {
+                adj_lane[off] = direction[nd.p1 * columns + nd.leaf.global_idx];
+            } else {
+                const double x = nd.p0 == AD_NONE ? 0.0 : adj_lane[(size_t)nd.p0 * AD_NODE_STRIDE];
+                const double y = nd.p1 == AD_NONE ? 0.0 : adj_lane[(size_t)nd.p1 * AD_NODE_STRIDE];
+                adj_lane[off] = (x == 0 ? 0.0 : x * nd.op.w0) + (y == 0 ? 0.0 : y * nd.op.w1);
+            }
+            return;
+        }""", 1)
+    entry = _replace(entry, "unsigned int* peak,",
+                     "unsigned int* peak, int transpose,", 1)
+    ctor = "max_nodes, overflow, nn, peak);"
+    entry = _replace(entry, ctor, ctor + " tape.direction = transpose ? nullptr : ad_Yb; tape.columns = n;", 1)
+    seed = f"tape.seed(r.idx, ad_Yb[(long long){row} * n + i]);"
+    entry = _replace(entry, seed, f"if (transpose) {seed} else ad_G[{row}][i] = "
+                     "r.idx == ad::AD_NONE ? 0.0f : tape.adj_lane[(size_t)r.idx * AD_NODE_STRIDE];", 1)
+    entry = _replace(entry, "tape.reverse_sweep(ad_G, false);",
+                     "if (transpose) tape.reverse_sweep(ad_G, false);", 1)
+    return header, entry
+
+
+def _fast_nsst_source(fwd: str) -> str:
+    # At onset the initial current is zero. Both stress components are the
+    # scalar stress times a unit direction, and the first current is parallel
+    # to the stress. Evaluate the norms and dot products from their magnitudes.
+    start = fwd.index("__device__ void dtm_onset(")
+    end = fwd.index("// eulerm:", start)
+    onset = fwd[start:end]
+    onset = _replace(onset, "R tox, R toy,", "R tox, R toy, R stress_mag,", 1)
+    onset = _replace(onset, "m::sqrt_(p2(tox) + p2(toy))", "stress_mag", 1)
+    onset = _replace(onset, "R fz0 =", "const R current_mag = timestep * (stress_mag / rho);\n    R fz0 =", 1)
+    onset = _replace(onset, "tox * xu1 + toy * xv1", "stress_mag * current_mag", 2)
+    onset = _replace(onset, "xu1 * xu1 + xv1 * xv1", "current_mag * current_mag", 2)
+    fwd = fwd[:start] + onset + fwd[end:]
+    # Differentiate the smaller wind component divided by the larger. This
+    # avoids subtracting two almost equal terms in the along-wind component.
+    fwd = _replace(fwd, "const R cosa = u1 * tem, sina = v1 * tem;", """
+      R cosa, sina;
+      if (wndmag > R(0)) {
+        if (fabs(u1) > fabs(v1)) {
+          const R r = v1 / u1;
+          cosa = (u1 > R(0) ? R(1) : R(-1)) / m::sqrt_(R(1) + r*r);
+          sina = r * cosa;
+        } else {
+          const R r = u1 / v1;
+          sina = (v1 > R(0) ? R(1) : R(-1)) / m::sqrt_(R(1) + r*r);
+          cosa = r * sina;
+        }
+      } else {
+        cosa = u1 * tem;
+        sina = v1 * tem;
+      }""", 1)
+    # Share the temperature sensitivity in the two warm-layer coefficients.
+    # Form their differences before the final thickness scaling.
+    fwd = _replace(fwd, "w_0 = R(2.0) * (d.xtts - d.xt * d.xzts / d.xz) / d.xz;",
+                   "const R shift = (d.xt / d.xz) * d.xzts;\n"
+                   "        w_0 = R(2) * (d.xtts - shift) / d.xz;", 1)
+    fwd = _replace(fwd, "w_d = (R(2.0) * d.xt * d.xzts / (d.xz * d.xz) - w_0) / d.xz;",
+                   "w_d = R(2) * ((shift + shift) - d.xtts) / (d.xz * d.xz);", 1)
+    # Preserve the forward's singular direction at zero wind.
+    return _replace(fwd, "dtm_onset(timestep, rich, taux, tauy,",
+                    "dtm_onset(timestep, rich, taux, tauy, wndmag > R(0) ? fmax_(stressv, R(tau_min))"
+                    " : m::sqrt_(p2(taux) + p2(tauy)),", 1)
+
+
+def nsst_source(fast: bool = False) -> str:
     from gpuwm.ocean import nsst
     fwd = nsst.module_source(False)
+    if fast:
+        fwd = _fast_nsst_source(fwd)
     # Work around CUDA 13.2 cicc mis-folding fmin_(fmin_(fmax_(x, 1), 7501), 7500) on RevVar<double>
     # into (x > 1 ? 7500 : 1); integer clamping after truncation is identical on [1, 7501].
     fwd = _replace(fwd, "int jx = (int)fmin_(xj, R(7500.));",
                    "int jx = (int)xj; if (jx < 1) jx = 1; if (jx > 7500) jx = 7500;", 1)
-    return (fwd + "\n" + _AD_HEADER.read_text(encoding="utf-8") + "\n#define GFSAD_NO_SM 1\n"
-            + _SHIMS.read_text(encoding="utf-8") + "\n" + _NSST_M + "\n" + _nsst_point_twin(fwd) + "\n" + _NSST_DERIV)
+    header, entry = _AD_HEADER.read_text(encoding="utf-8"), _NSST_DERIV
+    if fast:
+        header, entry = _accumulating_tape(header, entry)
+    return (fwd + "\n" + header + "\n#define GFSAD_NO_SM 1\n"
+            + _SHIMS.read_text(encoding="utf-8") + "\n" + _NSST_M + "\n" + _nsst_point_twin(fwd) + "\n" + entry)
 
 
 # ------------------------------------------------------------------------------------------------
@@ -404,7 +511,7 @@ _SICE_TIE_REWRITES = (
 )
 
 
-def sice_source(mode: str, precision: str = "float64") -> str:
+def sice_source(mode: str, precision: str = "float64", fast: bool = False) -> str:
     """mode 'tl' or 'ad': the derivative unit of gfs_sice_ocean.cu (T = Dual or RevVar)."""
     from gpuwm.core import gfs_sice_ocean as so
     fwd = Path(so.__file__).resolve().parent.joinpath("kernels", "gfs_sice_ocean.cu").read_text(encoding="utf-8")
@@ -417,11 +524,21 @@ def sice_source(mode: str, precision: str = "float64") -> str:
     fwd = _replace(fwd, 'extern "C" __global__ void gfs_sfc_ocean(', "__device__ void gfsad_ocean_body(", 1)
     for old, new, count in _SICE_TIE_REWRITES:
         fwd = _replace(fwd, old, new, count)
+    if fast:
+        # rch * (1/rho) * (1/cp) = ch * wind. Keep rch for the ice energy
+        # budget but remove the cancelling density from the kinematic flux.
+        fwd = _replace(fwd, "T hflxi_i, hflxw_i;", "T hflxi_i, hflxw_i; const T transfer = ch[i] * wind[i];", 1)
+        for flux in ("hflxi", "hflxw"):
+            fwd = _replace(fwd, f"{flux}_i = rch *", f"{flux}_i = transfer *", 2)
+            fwd = _replace(fwd, f"{flux}[i] = ({flux}_i * tem) * cpinv;", f"{flux}[i] = {flux}_i;", 1)
     sc = "float" if precision == "float32" else "double"
     typ = f"ad::Dual<{sc}>" if mode == "tl" else f"ad::RevVar<{sc}>"
-    head = _AD_HEADER.read_text(encoding="utf-8") + "\n#define GFSAD_NO_SM 1\n" + _SHIMS.read_text(encoding="utf-8")
+    header, entry = _AD_HEADER.read_text(encoding="utf-8"), _SICE_DERIV
+    if fast:
+        header, entry = _accumulating_tape(header, entry)
+    head = header + "\n#define GFSAD_NO_SM 1\n" + _SHIMS.read_text(encoding="utf-8")
     return (head + f"\n#define SIO_T {typ}\n#define GFSAD_SICE_MODE {1 if mode == 'tl' else 2}\n"
-            + fwd + "\n" + _SICE_DERIV)
+            + fwd + "\n" + entry)
 
 
 SICE_OPTIONS = ("-std=c++17", "--fmad=false", "-DGPUWM_AD_NO_CONTRACTION=1")
@@ -432,29 +549,35 @@ _SHARED_TAPES: dict = {}
 _SHARED_WORK: dict = {}
 
 
+def _fast_surface(precision):
+    from gpuwm.ad.gfs_v17.step import _is_analytical_fast
+    return precision == "float32" and _is_analytical_fast()
+
+
 def _module(kind: str, precision: str = "float64"):
     import cupy as cp
     _check_pins_cached()
     f32 = (precision == "float32")
-    key = (int(cp.cuda.Device().id), kind, precision)
+    fast = _fast_surface(precision)
+    key = (int(cp.cuda.Device().id), kind, precision, fast)
     if key not in _MODS:
         extra = ("-DGFSAD_REAL=float", "-DAD_PURE_FP32=1") if f32 else ()
-        if kind == "surface":
+        if kind in ("surface", "diff"):
             opts = surface_options()
             if f32:
                 opts = tuple(o for o in opts if o != "--fmad=false") + ("--fmad=true",) + extra
-            _MODS[key] = cp.RawModule(code=surface_source(), options=opts)
+            _MODS[key] = cp.RawModule(code=surface_source(fast_diff=kind == "diff" and fast), options=opts)
         elif kind == "nsst":
             from gpuwm.ocean import nsst
             opts = tuple(nsst.STRICT_OPTIONS) + ("-DGPUWM_AD_NO_CONTRACTION=1",)
             if f32:
                 opts = tuple(o for o in opts if o != "--fmad=false") + ("--fmad=true",) + extra
-            _MODS[key] = cp.RawModule(code=nsst_source(), options=opts)
+            _MODS[key] = cp.RawModule(code=nsst_source(fast=fast), options=opts)
         elif kind in ("sice_tl", "sice_ad"):
             opts = SICE_OPTIONS
             if f32:
                 opts = tuple(o for o in opts if o != "--fmad=false") + ("--fmad=true",) + extra
-            _MODS[key] = cp.RawModule(code=sice_source(kind[5:], precision=precision), options=opts)
+            _MODS[key] = cp.RawModule(code=sice_source(kind[5:], precision=precision, fast=fast), options=opts)
         else:
             raise KeyError(kind)
     return _MODS[key]
@@ -467,7 +590,7 @@ class Tape:
         self.n, self.max_nodes, self.precision = int(n), int(max_nodes), str(precision)
         self.node_bytes = 16 if self.precision == "float32" else 24
         self.adj_dtype = np.float32 if self.precision == "float32" else np.float64
-        self.adj_bytes = 4 if self.precision == "float32" else 8
+        self.adj_bytes = np.dtype(self.adj_dtype).itemsize
         self._alloc()
 
     def _alloc(self):
@@ -483,10 +606,16 @@ class Tape:
             self.n = int(n)
             self._alloc()
 
-    def args(self):
+    def args(self, wide: bool = False):
+        if wide and self.adj_bytes < 8:
+            import cupy as cp
+            self.adj = cp.empty(self.n * self.max_nodes, dtype=cp.float64)
+            self.adj_dtype = np.float64
+            self.adj_bytes = 8
+        adj = self.adj if wide else self.adj.view(self.precision)
         self.overflow[...] = 0
         self.peak[...] = 0
-        return (self.nodes, self.adj, np.uint32(self.max_nodes), self.overflow, self.nn, self.peak)
+        return (self.nodes, adj, np.uint32(self.max_nodes), self.overflow, self.nn, self.peak)
 
     def grow(self) -> None:
         self.max_nodes *= 2
@@ -546,6 +675,25 @@ def _launch(fn, n, args, block=128):
 
 
 # ------------------------------------------------------------------------------------------------
+def _fast_product(twin, module, kernel, X, seed, nout, scalars, transpose, prefix=()):
+    """Stream a JVP or reverse a VJP with identical taped float32 partials."""
+    import cupy as cp
+    n = twin.n
+    X = cp.ascontiguousarray(X, dtype=cp.float32)
+    seed = cp.ascontiguousarray(seed, dtype=cp.float32)
+    Y = cp.empty((nout, n), dtype=cp.float32)
+    work = _get_shared_work(X.size * twin.rev_bytes)
+    fn = _module(module, twin.precision).get_function(kernel)
+    while True:
+        result = cp.zeros_like(X) if transpose else cp.empty_like(Y)
+        rows = _grad_table(result, len(result), n)
+        args = (X, seed, Y, work, rows) + prefix + twin.tape.args(wide=True)
+        _launch(fn, n, args + (np.int32(transpose),) + tuple(scalars))
+        if not twin.tape.overflowed():
+            return Y, result
+        twin.tape.grow()
+
+
 class SurfaceTwin:
     """TL and AD of one gfs_surface.cu scheme on the whole surface buffer S (fields x columns)."""
 
@@ -558,6 +706,9 @@ class SurfaceTwin:
         self.tape = _get_shared_tape(self.n, precision=self.precision, start_nodes=1024)
 
     def tl(self, scheme: str, X, dX, args):
+        if scheme == "gfs_sfc_diff" and _fast_surface(self.precision):
+            return _fast_product(self, "diff", scheme + "_ad", X, dX, self.nf,
+                                 (np.int64(self.n),) + tuple(args), transpose=False, prefix=(np.int32(self.nf),))
         import cupy as cp
         dt = cp.float32 if self.precision == "float32" else cp.float64
         Sd = cp.stack([cp.asarray(X, dtype=dt), cp.asarray(dX, dtype=dt)], axis=-1).copy()
@@ -565,6 +716,9 @@ class SurfaceTwin:
         return Sd[..., 0].copy(), Sd[..., 1].copy()
 
     def ad(self, scheme: str, X, Yb, args):
+        if scheme == "gfs_sfc_diff" and _fast_surface(self.precision):
+            return _fast_product(self, "diff", scheme + "_ad", X, Yb, self.nf,
+                                 (np.int64(self.n),) + tuple(args), transpose=True, prefix=(np.int32(self.nf),))
         import cupy as cp
         dt = cp.float32 if self.precision == "float32" else cp.float64
         Xc = cp.ascontiguousarray(X, dtype=dt)
@@ -604,6 +758,8 @@ class NsstTwin:
                 np.int32(nstf_name5), np.int32(bool(lseaspray)), np.int32(bool(thsfc_loc)), np.int32(flags.size))
 
     def tl(self, X, dX, scal):
+        if _fast_surface(self.precision):
+            return _fast_product(self, "nsst", "gfs_nsst_ad", X, dX, self.nst, scal, transpose=False)
         import cupy as cp
         dt = cp.float32 if self.precision == "float32" else cp.float64
         Xc, dXc = cp.ascontiguousarray(X, dtype=dt), cp.ascontiguousarray(dX, dtype=dt)
@@ -613,6 +769,8 @@ class NsstTwin:
         return Y, dY
 
     def ad(self, X, Yb, scal):
+        if _fast_surface(self.precision):
+            return _fast_product(self, "nsst", "gfs_nsst_ad", X, Yb, self.nst, scal, transpose=True)
         import cupy as cp
         dt = cp.float32 if self.precision == "float32" else cp.float64
         Xc, Ybc = cp.ascontiguousarray(X, dtype=dt), cp.ascontiguousarray(Yb, dtype=dt)
@@ -648,6 +806,8 @@ class SiceTwin:
                 np.int32(bool(thsfc_loc)), tb, np.float64(c1), np.float64(c2), np.int64(self.n))
 
     def tl(self, X, dX, scal):
+        if _fast_surface(self.precision):
+            return _fast_product(self, "sice_ad", "gfs_sfc_sice_ad", X, dX, 20, scal, transpose=False)
         import cupy as cp
         dt = cp.float32 if self.precision == "float32" else cp.float64
         Xc, dXc = cp.ascontiguousarray(X, dtype=dt), cp.ascontiguousarray(dX, dtype=dt)
@@ -657,6 +817,8 @@ class SiceTwin:
         return Y, dY
 
     def ad(self, X, Yb, scal):
+        if _fast_surface(self.precision):
+            return _fast_product(self, "sice_ad", "gfs_sfc_sice_ad", X, Yb, 20, scal, transpose=True)
         import cupy as cp
         dt = cp.float32 if self.precision == "float32" else cp.float64
         Xc, Ybc = cp.ascontiguousarray(X, dtype=dt), cp.ascontiguousarray(Yb, dtype=dt)

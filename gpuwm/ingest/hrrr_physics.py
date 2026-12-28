@@ -14,6 +14,8 @@ from types import MappingProxyType, SimpleNamespace
 
 import numpy as np
 
+from gpuwm.ingest import field_formula, host_arrays
+
 from gpuwm.config import soil_layer_count
 from gpuwm.core.noah import noah_initial_snow_albedo
 from gpuwm.ingest.hrrr_surface import surface_fields_to_device
@@ -67,12 +69,11 @@ def _validate_prepared_surface(surface, cfg) -> Mapping[str, object]:
                 f"expected {expected}")
         if (array.dtype.hasobject
                 or not np.issubdtype(array.dtype, np.number)
-                or not np.isfinite(array).all()):
+                or not host_arrays.all_finite(array)):
             raise ValueError(
                 f"prepared surface {name} must be finite numeric data")
-    if not np.array_equal(
-            host_fields["XLAND"],
-            np.where(host_fields["LANDMASK"] >= 0.5, 1.0, 2.0)):
+    if field_formula.count("xland != where(land >= 0.5, 1.0, 2.0)", xland=host_fields["XLAND"],
+                           land=host_fields["LANDMASK"]):
         raise ValueError(
             "prepared surface XLAND differs from its canonical LANDMASK")
     return fields
@@ -116,19 +117,17 @@ def _seeded_initial_pblh(landuse, met):
             f"source PBLH has shape {array.shape}, expected {expected}; a "
             "PBL height on another grid would seed the wrong columns")
     if (array.dtype.hasobject or not np.issubdtype(array.dtype, np.number)
-            or not np.isfinite(array).all()):
+            or not host_arrays.all_finite(array)):
         raise ValueError("source PBLH must be finite numeric data")
-    if array.min() < -1.0 or array.max() > 10_000.0:
-        raise ValueError(
-            "source PBLH is outside 0..10000 m: observed "
-            f"{float(array.min()):.6g}..{float(array.max()):.6g}")
+    least, most = (reading("height", height=array) for reading in (field_formula.smallest, field_formula.greatest))
+    if least < -1.0 or most > 10_000.0:
+        raise ValueError(f"source PBLH is outside 0..10000 m: observed {least:.6g}..{most:.6g}")
     message = ("physics init: PBLH seeded from the initial source's own PBL "
                "height (as a cycled HRRR wrfinput carries it)")
     if message not in _PBLH_LOGGED:
         _PBLH_LOGGED.add(message)
         print(message, flush=True)
-    return replace(landuse, pblh=np.ascontiguousarray(
-        np.maximum(array, 0.0), dtype=np.float32))
+    return replace(landuse, pblh=field_formula.compute("maximum(height, 0.0)", height=array, dtype=np.float32))
 
 
 def _validate_prepared_near_surface(result, met, cfg) -> Mapping[str, np.ndarray]:
@@ -163,10 +162,11 @@ def _validate_prepared_near_surface(result, met, cfg) -> Mapping[str, np.ndarray
                 f"expected {expected_shape}")
         if (array.dtype.hasobject
                 or not np.issubdtype(array.dtype, np.number)
-                or not np.isfinite(array).all()):
+                or not host_arrays.all_finite(array)):
             raise ValueError(
                 f"prepared near-surface {name} must be finite numeric data")
-        if array.min() < lower or array.max() > upper:
+        least, most = (reading("values", values=array) for reading in (field_formula.smallest, field_formula.greatest))
+        if least < lower or most > upper:
             # Name the numbers.  This refusal used to say only which field
             # and which range, and a field report ("surface_qv is outside
             # the physical range 0.0..0.2") cost a full re-run of a
@@ -174,15 +174,13 @@ def _validate_prepared_near_surface(result, met, cfg) -> Mapping[str, np.ndarray
             # cells at -1.8e-05 rather than, say, a unit error.  The
             # observed extremes and the offending-cell count are already
             # in hand here and decide which of those it is on sight.
-            outside = int(np.count_nonzero(
-                (array < lower) | (array > upper)))
+            outside = field_formula.count("(values < lower) | (values > upper)", values=array, lower=lower, upper=upper)
             raise ValueError(
                 f"prepared near-surface {name} is outside the physical "
                 f"range {lower}..{upper}: {outside} of {array.size} "
-                f"cell(s) are out, observed range "
-                f"{float(array.min()):.6g}..{float(array.max()):.6g}")
+                f"cell(s) are out, observed range {least:.6g}..{most:.6g}")
         validated[name] = array
-    if not np.isin(validated["LANDSEA"], (0.0, 1.0)).all():
+    if field_formula.count("(land != 0.0) & (land != 1.0)", land=validated["LANDSEA"]):
         raise ValueError("prepared near-surface LANDSEA must be exactly binary")
     return MappingProxyType(validated)
 
@@ -310,10 +308,8 @@ def initialize_prepared_physics(
                             mminlu=landuse_attrs["MMINLU"]),
         dtype=cp.float32)
     driver.fields["lai"][...] = cp.asarray(lai, dtype=cp.float32)
-    driver.fields["shdmin"][...] = cp.asarray(
-        100.0 * static["GREENFRAC"].min(axis=0), dtype=cp.float32)
-    driver.fields["shdmax"][...] = cp.asarray(
-        100.0 * static["GREENFRAC"].max(axis=0), dtype=cp.float32)
+    for name, share in zip(("shdmin", "shdmax"), host_arrays.column_extremes(static["GREENFRAC"])):
+        driver.fields[name][...] = cp.asarray(field_formula.compute("100.0 * share", share=share, dtype=np.float32))
     driver.fields["psfc"][...] = cp.asarray(
         near_surface_host["surface_pressure"], dtype=cp.float32)
     near_surface = surface_fields_to_device(

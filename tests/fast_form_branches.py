@@ -9,6 +9,7 @@ fast form with a new branch needs a new receipt, and a side nothing takes needs 
 
     python tests/fast_form_branches.py                    # runs the column tests, prints what is new, writes the receipt
     python tests/fast_form_branches.py --from A.json B.json    # writes it from outcomes counted before
+    python tests/fast_form_branches.py --only FILE ... --from A.json B.json    # rerun only the named forms
 
 Every ``if``, ``while``, ``for`` and ``?:`` of a unit is wrapped in a function that stores a byte for each outcome.
 """
@@ -232,6 +233,28 @@ def preprocessed(src, options):
     return re.sub(r"(?m)^\s*GPUCOV_INCLUDE\s+(\S+).*$", r"#include \1", r.stdout)
 
 
+# The ordinary and sparse modules share entry names. Label their distinct
+# launch layouts before OR-ing any counters. The compiler can rewrite
+# literals or prefix math helpers after nssl2_fast has generated the source.
+_NSSL_UNITS = (
+    ("nssl2_fused_gs", 1, "if (raw_qc <= 0.0f && raw_qr <="),
+    ("nssl2_prepare_ice", 1, "target[idx] = primary_ice_target(qv[idx]"),
+    ("nssl2_nucond_scatter", 1, "out_qvolh[idx] = qvolh[idx] / rho;"),
+    ("nssl2_scatter_radii", 1, "re_cloud[idx] = cloud_radius *"),
+    ("nssl2_driver_support", 4, "const int col = blockIdx.x * 4 + threadIdx.x;"),
+    ("nssl2_registry_fall", 8, "const int col = blockIdx.x * 8 + threadIdx.x;"),
+    ("nssl2_driver_support", 1, "__syncthreads_or(level < nz && state[species * n + level * ncol + col] > floor)"),
+)
+
+
+def nssl_tag(text):
+    if "nssl2_" in text:
+        for unit, width, marker in _NSSL_UNITS:
+            if marker in text:
+                return f"[{unit}:{width}] "
+    return ""
+
+
 def install(root):
     """Instrument every unit compiled in this process; ``root`` keeps the site lists by image hash."""
     import hashlib
@@ -246,7 +269,7 @@ def install(root):
         text = source.decode() if isinstance(source, bytes) else source
         if "__cov_buf" in text or "__global__" not in text or "template <typename T>\n__global__" in text:
             return raw(source, options, *a, **k)
-        label = "+".join(re.findall(r'__global__[^(;]*?(\w+)\s*\(', blank(text))[:400])
+        label = nssl_tag(text) + "+".join(re.findall(r'__global__[^(;]*?(\w+)\s*\(', blank(text))[:400])
         try:
             new, sites = instrument(preprocessed(expanded(text, options), options))
             out = raw(new, options, *a, **k)
@@ -308,6 +331,108 @@ def pytest_sessionfinish(session, exitstatus):
 
 
 # -- the receipt ---------------------------------------------------------------------------------------------------------
+_NSSL_FILE = "core/nssl2_fast.py"
+
+
+def _nssl_sources():
+    """Build fast text in isolation even in a strict or WRF-exact CPU test."""
+    import subprocess
+
+    env = {k: v for k, v in os.environ.items() if not k.startswith("GPUWM_")}
+    env.update(GPUWM_NUMERICS="fast", GPUWM_FAST_DEFAULTS="1",
+               GPUWM_NO_LOCAL_GPU="1", CUDA_VISIBLE_DEVICES="-1")
+    script = ("import json, os, runpy, sys; sys.path.insert(0, os.getcwd()); "
+              "print(json.dumps(list(runpy.run_path(sys.argv[1])['_nssl_raw_sources']())))")
+    return json.loads(subprocess.check_output([sys.executable, "-I", "-B", "-c", script, str(Path(__file__).resolve())],
+                                              env=env, cwd=PACKAGE.parent))
+
+
+def _nssl_raw_sources():
+    """Compare each generated module with its original, at matching macro settings."""
+    from gpuwm.core import nssl2_fast, kernels
+
+    for unit, width, _ in _NSSL_UNITS:
+        if unit == "nssl2_prepare_ice":
+            old = kernels.module_source_int_defines("nssl2_prepare", (("NSSL2_INLINE_EXNER", 1),))
+        elif unit == "nssl2_nucond_scatter":
+            old = kernels.module_source_int_defines("nssl2_nucond", (("NSSL2_GRAUPEL_INTERCEPT", 1),))
+        else:
+            old = kernels.module_source("nssl2_fused_gs" if unit == "nssl2_fused_gs" else "nssl2_driver_support")
+        new = nssl2_fast._source(unit, width)
+        tag = f"[{unit}:{width}] "
+        if nssl_tag(old) or nssl_tag(new) != tag:
+            raise ValueError(f"unrecognized NSSL specialization {tag}")
+        yield tag, old, new
+
+
+def _nssl_digest():
+    """Pin the actual generated edits, including .cuh insertions and repeated sites.
+
+    CPU validation needs no C++ preprocessor. The generated edits also
+    retain the tails of long guards abbreviated in the counter labels.
+    """
+    from difflib import SequenceMatcher
+
+    changes = []
+    for tag, old, new in _nssl_sources():
+        a, b = old.splitlines(), new.splitlines()
+        for op, i, j, u, v in SequenceMatcher(None, a, b, autojunk=False).get_opcodes():
+            if op != "equal":
+                changes.append((tag, a[i:j], b[u:v]))
+    return hashlib.sha256(repr(changes).encode()).hexdigest()[:16]
+
+
+def _nssl_sites(src):
+    """Keep collect()'s occurrence numbers even where a guard repeats."""
+    from collections import Counter, defaultdict
+
+    src = preprocessed(src, ())
+    bodies = {fn: src[a:b] for a, b, fn in functions(blank(src))}
+    rows, seen = defaultdict(list), Counter()
+    for fn, line, kind, cond in instrument(src)[1]:
+        base = f"{fn}|{kind}|{cond}"
+        seen[base] += 1
+        rows[fn].append((line, base, f"{base}#{seen[base]}"))
+    return bodies, {fn: sorted(row) for fn, row in rows.items()}
+
+
+def _nssl_open_sides(counted):
+    """Count new guards in their own image, never in the plain image of the same name."""
+    from difflib import SequenceMatcher
+
+    total, missing = 0, set()
+    for tag, old, new in _nssl_sources():
+        images = [row for label, row in counted.items() if label.startswith(tag)]
+        if not images:
+            raise ValueError(f"missing counters for {tag}")
+        previous, before = _nssl_sites(old)
+        generated, after = _nssl_sites(new)
+        for fn, now in after.items():
+            if generated[fn] == previous.get(fn):
+                continue
+            entry = f"{fn}|fn|entered#1"
+            if not any(row.get(entry, (0, 0))[1] for row in images):
+                raise ValueError(f"no call to generated {tag}{fn}")
+            # A new duplicate can sit between two inherited copies of the
+            # same condition. Align in source order, then use its own key.
+            edits = SequenceMatcher(None, [s[1] for s in before.get(fn, ())],
+                                    [s[1] for s in now], autojunk=False)
+            for op, _, _, i, j in edits.get_opcodes():
+                if op == "equal":
+                    continue
+                for _, _, key in now[i:j]:
+                    if not any(key in row for row in images):
+                        raise ValueError(f"missing counter {tag}{key}")
+                    _, kind, condition = key.split("|", 2)
+                    if kind == "fn":
+                        continue
+                    total += 2
+                    for side, label in enumerate(("false", "true")):
+                        if not any(row.get(key, (0, 0))[side] for row in images):
+                            missing.add(f"{tag}{fn}: {condition}: never {label}")
+    return total, sorted(missing)
+
+
 def texts(name):
     """The kernel text ``name`` (a file from gpuwm/) adds, and the functions of it that are the form's own."""
     import ast
@@ -331,6 +456,8 @@ def texts(name):
 def digest(name):
     """Of the conditions in the form's own functions: a new or changed branch needs a count, while a changed number is
     what the column tests judge."""
+    if name == _NSSL_FILE:
+        return _nssl_digest()
     source, own = texts(name)
     if name.endswith(".diff"):
         from gpuwm.core.regional_speed import apply_fast_diff
@@ -342,6 +469,8 @@ def digest(name):
 
 def open_sides(name, counted):
     """``(number of condition sides, those no column took)`` of the form in the file ``name``."""
+    if name == _NSSL_FILE:
+        return _nssl_open_sides(counted)
     own, sides = texts(name)[1], {}
     for unit, outcomes in counted.items():
         if unit == "errors":
@@ -368,11 +497,40 @@ def held():
     """The files of the table's forms that run unasked and bring kernel text of their own (the converter's is other units')."""
     from fast_forms import FORMS
     return [name for form in FORMS.values() if form.runs != "asked" for name in form.holds
-            if "." in name and name != "fp32_source.py" and texts(name)[1]]
+            if "." in name and name != "fp32_source.py" and (name == _NSSL_FILE or texts(name)[1])]
 
 
 #: Sides no column can take whatever it holds, by file, function and condition: a reason written once for all of a kind.
 WHY = [
+    (r"/rrtmgp_rte_default[.]cu[.]diff$", r"rrtmgp_sw_2stream_pair|rrtmgp_fused_sw_pair",
+     r"^[(]mu0_(lay|top) > 0[.]0f[)]#[1-4]: never false$|^lit_sfc#[12]: never false$|^mu0_lay <= 0[.]0f#1: never true$",
+     "the driver supplies a positive solar cosine in daylight and 1 in inactive columns, broadcast over levels"),
+    (r"/rrtmgp_rte_default[.]cu[.]diff$", r"rrf_compute_flavor_weight", r"^[(]g0 == 0[)]#1: never true$",
+     "the v1.9 LW and SW tables have no zero in the first flavor gas slot"),
+    (r"/rrtmgp_rte_default[.]cu[.]diff$", r"rrtmgp_fused_(lw|sw)_pair", r"^[(]im == 0[)]#1: never true$",
+     "the v1.9 tables give a minimum gas index of 1 in both the lower and upper minor gas maps"),
+    (r"/rrtmgp_rte_default[.]cu[.]diff$", r"rrtmgp_fused_(lw|sw)_pair", r"^b < nband#[12]: never false$",
+     "the published tables have 16 LW and 14 SW bands, exactly the respective indexing widths"),
+    (r"/mynn_pbl[.]cu[.]diff$", r"mynn_condensation_default_columns", r"^q1k >= -2[.]5f#1: never false$",
+     "the preceding fmaxf clips q1k at -2.5 over water and at -2.0 over land"),
+    (r"/mynn_pbl[.]cu[.]diff$", r"mynn_expm1f", r"^never called$",
+     "its only caller mynn_tanhf returns tanhf immediately in the MYNN_FAST_MATH build"),
+    (r"nssl2_fast", r"\[nssl2_nucond_scatter:1\] nssl2_nucond_default",
+     r"^cloud_mass > qxmin && nc > cxmin#1: never true$",
+     "The dry NUCOND return requires cloud and input_cloud_number both zero before the first radius calculation."),
+    (r"core/scalar_pack[.]py$", r"scalar_pack_sweep", r"^nz > begin[+]1#1: never false$",
+     "validate_run_config requires nz >= 4. An unmasked sweep begins at 0, an empty mask returns and any first "
+     "occupied level is <= nz - 1, so max(first - 3, 0) leaves at least four levels"),
+    (r"core/arwen_plus_rk3_slow[.]py$", r"arwen_plus_slow_pgf_buoy_cor", r"^has_msf#[12]: never false$",
+     "slow_applies routes domains without map factors to separate launches"),
+    (r"core/arwen_plus_rk3_slow[.]py$", r"arwen_plus_slow_pgf_buoy_cor", r"^do_coriolis#[12]: never false$",
+     "slow_applies requires has_msf, which sets rotational in DomainState.set_map_coriolis even with zero f and e"),
+    (r"core/arwen_plus_rk3_slow[.]py$", r"arwen_plus_slow_pgf_buoy_cor", r"^k > nz#1: never true$",
+     "k is blockIdx.z and launch_slow_forcing_fused launches exactly nz + 1 planes, including the top face"),
+    (r"core/rk_stage_fused[.]py$", r"stage_b", r"^i == (0|nx)#1: never true$",
+     "boundary_x is fixed to 1 and the mapped U rotation only enters for 0 < i < nx, excluding periodic wrap"),
+    (r"core/rk_stage_fused[.]py$", r"stage_b", r"^j == (0|ny)#1: never true$",
+     "boundary_y is fixed to 1 and the mapped V rotation only enters for 0 < j < ny, excluding periodic wrap"),
     (r"", r".*", r"(i|j|k|idx|id|col|tid)(\[\w+\])? >= n\w*( \|\| (i|j|k|idx|id|col|tid) >= n\w*)*#\d+: never true$",
      "the launch grid ends with the array here, so no thread falls outside it"),
     (r"arwen_plus_mixing", r"arwen_plus_diff6_mass_batch4|ap_d6_\w+", r"", "no code calls apply_diff6_rows_batched"),
@@ -388,11 +546,22 @@ def why(name, side):
                  if re.search(file, name) and re.fullmatch(function, fn) and re.search(condition, rest)), "")
 
 
-def written(counted, before):
+def written(counted, before, only=None):
     """The receipt of ``counted``, with the reasons ``before`` gave for the sides that are still open, or :data:`WHY`."""
     out = {}
-    for name in held():
+    files = held()
+    if only is not None and (not only or only - set(files) or set(before) - set(files)):
+        raise ValueError("unknown, empty or retired fast form in a selective replay")
+    for name in files:
+        if only is not None and name not in only:
+            # Never carry a prior count forward across a changed condition.
+            if before.get(name, {}).get("conditions") != digest(name):
+                raise ValueError(f"{name} also requires new measurements")
+            out[name] = before[name]
+            continue
         total, missing = open_sides(name, counted)
+        if only is not None and not total:
+            raise ValueError(f"{name} has no counted branch outcomes")
         reasons = before.get(name, {}).get("open", {})
         out[name] = {"conditions": digest(name), "sides": total, "open": {side: reasons.get(side) or why(name, side) for side in missing}}
     return out
@@ -403,9 +572,15 @@ def main(argv):
     import tempfile
     from fast_forms import FORMS
     counted = {}
+    only = None
+    if argv[:1] == ["--only"]:
+        pos = argv.index("--from")
+        only, argv = set(argv[1:pos]), argv[pos:]
     if argv[:1] == ["--from"]:
         for path in argv[1:]:
             for unit, outcomes in json.loads(Path(path).read_text()).items():
+                if only is not None and unit == "errors" and outcomes:
+                    raise ValueError(f"{path}: failed to read CUDA branch counters")
                 known = counted.setdefault(unit, {})
                 for key, value in outcomes.items():
                     if unit != "errors":
@@ -424,7 +599,7 @@ def main(argv):
                                env=env, cwd=TESTS.parent, check=False)
             counted = json.loads(out.read_text())
     before = json.loads(RECEIPT.read_text()) if RECEIPT.exists() else {}
-    receipt = written(counted, before)
+    receipt = written(counted, before, only)
     RECEIPT.write_text(json.dumps(receipt, indent=1, sort_keys=True) + "\n")
     for name, row in receipt.items():
         new = [side for side, reason in row["open"].items() if not reason]

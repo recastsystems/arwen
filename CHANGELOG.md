@@ -1,5 +1,163 @@
 # Changelog
 
+## 3.1.2 (2026-12-28)
+
+Install or upgrade with `python -m pip install --upgrade "gpuwm[all-cu13]==3.1.2"`, or `all-cu12` on Windows (docs/install.md).
+
+Domains larger than the card (docs/public/TILES.md):
+- **Tiles by themselves.** `gpuwm go`, `gpuwm run` and `gpuwm downscale` keep a domain that does not fit on the card in system
+  memory and take it through the card in tiles, and say so in one line. `--tiles off` keeps it whole. A run that fits is not
+  changed.
+- **Faster tiles.** Two tiles share the card's working memory, copies go in batches, and the next tile loads while the last one
+  is checked.
+- The memory a run may lock is read from the computer: half of it on Windows and WSL2, what is free on Linux.
+- The page names the largest domain for 12, 16, 24 and 32 GB cards with 32, 64 and 128 GB of system memory.
+- A run in tiles says so in one line: how many tiles, that the steps are slower, and whether the fields stay on the card.
+- A run in tiles goes on in tiles: `gpuwm resume` and `gpuwm go --restart` take the `[tiles]` of the run they continue, and `--tiles`
+  sets another.
+- The `gpuwm resume` line a stopped run prints goes on beside that run, also after `gpuwm go --prepare-only`.
+- `gpuwm go` on one HRRR domain hands `[devices]` and `[tiles]` on to its forecast, also when the forecast starts at the prepared head.
+- A forecast that stops by itself first finishes the checkpoint it is writing.
+- `gpuwm domain --grid` offers `--tiles auto` for a grid the card can only run in tiles, and says so when even tiles do not take it.
+- The soil download reports its progress, and a run says when it is writing its last soundings.
+
+Faster runs and starts:
+- **Joined kernels** for the Runge-Kutta stage, the acoustic step, MYNN, NSSL and radiation shorten a step and use less card
+  memory. docs/public/SWITCHES.md lists the switches.
+- **Quicker starts and history.** gpuwm's own Rust programs read and write the files (see "Files without C libraries" below).
+
+New, off by default:
+- **Severe weather fields**, `enable_severe_diagnostics = true`: updraft helicity of the step and its anticyclonic minima, a
+  derived 10 m gust, lightning rate, potential and jump, and hail size, with maxima between history frames and maps for each,
+  in one piece, in tiles and split over several cards.
+- **A radar like the real one.** `gpuwm simulated-radar --receiver wsr88d` records as a WSR-88D does: Level II volumes of VCP 212
+  with noise, folded velocity, range folding and attenuation, from finished histories or during a run. `--serve` hands them to
+  GR2Analyst (docs/simulated-radar.md).
+
+Downscaling (docs/public/DOWNSCALE.md):
+- **Larger children on the same card.** `gpuwm downscale` builds a streamed child (`[tiles]`) through host memory, so its size is
+  set by its tiles and the memory of the computer. `--dry-run` names a host memory, a card and a child size that fit.
+- **Faster children in one piece.** A child with NSSL microphysics, Shin-Hong, the MM5 surface layer and Noah takes the joined
+  kernels by itself, with the values it had before, and 699 x 630 cells with 49 levels run in one piece on a 16 GB card. Where it
+  needs tiles, a tile carries only what a step reads. The child of a run with our default physics takes its joined kernels by
+  itself too, whole and in tiles, with the values it had before.
+- **A child brings its own land data.** `gpuwm downscale` downloads the terrain, land use and soil under the child, as `gpuwm go`
+  does for its domains, and names the size first. `--geog-root` and `--parent-terrain` work as before.
+- Lakes, sea ice and the land beside them start from their own kind in the parent, in a child and in a nest that starts during
+  the run.
+- A finished TEMPO or Thompson graupel-hail (38) run can be downscaled, to the same scheme or another.
+- `--physics-profile` starts a Noah-MP child from a parent with HRRR's monthly albedo and leaf area, and `--dry-run` checks the
+  parent's soil levels against the child's land surface scheme.
+- The first checkpoint of a child on a parent strip is written at once, however many intervals the strip has.
+- Downscaled runs carry their own grid center in the file header, and a streamed child closes with its `report.json`.
+- `gpuwm downscale --dry-run` says whether the child will run whole, in how many tiles, or be refused, and exits 2 when it would be
+  refused. Memory is checked before the land data are downloaded, and a run refused before it starts leaves no `--out` folder behind.
+- `gpuwm check child.toml` prices a downscaled child from its file.
+- **A child file that leaves `mix_isotropic` out gets the model's choice**, as a forecast's file does: 1 for `km_opt` 2 or 3
+  where the layers are too deep for the grid spacing, so such a child's results differ from those of 3.1.1. A written value is
+  kept, and `--dry-run` names the value and who chose it.
+- **`--les-below-m` turns on `diff_opt = 2`**, for a downscaled child and for the nests `gpuwm domain` writes, so the closure
+  mixes the columns and brings the surface heat into the air under a parent with `diff_opt = 1` too. A child file without a
+  boundary-layer scheme that writes 1 keeps it, and one line names what such a run leaves out.
+- `gpuwm downscale --hours` takes a rounded length such as 0.3333 as whole seconds.
+- A child with `use_theta_m = 1` can be the parent of the next child.
+- With `gpuwm downscale --follow`, the severe weather maxima count from the start of the whole forecast.
+- **`gpuwm downscale --follow` downloads the soil under its whole path once**, before the first segment. A soil
+  window inside one already on disk is cut from it on every route, with the same values.
+- **A followed nest keeps the ground's vapour and the water on its leaves at a move** (`gpuwm downscale --follow` with
+  `sf_surface_physics = 3`): shared ground goes on, new ground and the first start take the parent's.
+- An LES child (`--les-below-m`) runs without the parent's cumulus scheme also with `--physics-profile parent`.
+- A nest that runs with `inflow_perturbation = true` can be the parent of a downscale.
+- A nest's files say from which minute its severe weather maxima count (`SEVERE_DIAGNOSTICS_START_MINUTES`).
+- **Light files between whole ones, for a child too.** `[output] full_history_interval_s` in a child's file writes a whole history
+  file at that interval and the `between_preset` set in between. The disk estimate counts them so, and a folder with both kinds
+  can be a parent: its whole files are used.
+
+Nests, starts and output:
+- **Cloud and rain cross the edge with the wind.** Between two forcing frames the outermost rows of a domain take the source's
+  cloud, rain, snow, ice and graupel from where the wind brings them, in steps of at most ten minutes. A shower that crosses the
+  edge within the hour comes in, and one an hourly frame caught on the edge moves on. `GPUWM_RING_MOTION=off` keeps the rule of
+  3.1.1, and so do ensemble members batched on one card, a digital filter's passes, WRF input files and preparations made before
+  3.1.2 (docs/public/CONFIGURATION.md, `lbc_hydrometeor_envelope_km`).
+- History and checkpoint intervals can fall between two steps on every route: a history every 60 s with an 18 s step.
+- `nwp_diagnostics = 1` takes a history interval of any whole number of steps, such as 15 s at a 1.5 s step. Strict numerics
+  takes whole minutes.
+- `gpuwm go CONFIG --lake-state era5-land` prepares HRRR runs with nests, nests that start during the run included.
+- The running totals of surface energy (`ACHFX`, `ACLHF`, `ACGRDFLX`) count every step with `GPUWM_MULTIRATE_PHYSICS=1`, as they do
+  without it.
+- One nest can start during the run and then move: `spawn` and `[relocation]` go together.
+- A WRF namelist whose move list (`num_moves`, `move_id`) moves several nests imports and runs, each nest on its own rows.
+- A TEMPO or Thompson graupel-hail (38) nest runs under a parent of another scheme, and the other way round
+  (docs/public/PHYSICS.md). A TEMPO nest that starts during a run or moves takes its first step with its graupel volume.
+- `GPUWM_WRF_EXACT=1` covers nests on every route, moving nests, downscaled children and the cases of `gpuwm verify`.
+- A run with a step such as 1.2 s goes on from its own checkpoint, in one domain, a downscaled child or an ensemble member.
+- **A hand-written forecast file runs WRF's dynamics where it writes none:** `emdiv`, `hypsometric_opt`, `h_sca_adv_order`,
+  `damp_opt` and `hybrid_opt` take WRF's values and `terrain_opt` is 1, named in one line. A written key is kept.
+- A WRF restart (`--restart-from`) and a strict start from WRF files, streamed with `--tiles`, load straight to host memory, so
+  the tiles have all of the card's free memory.
+- A run that an unstable step stopped ends with the reason, any advice on the step, and the domain, field and cell of the first bad
+  value (no cell for a domain split over several machines).
+- A nest with another microphysics scheme than its parent moves in a run that writes checkpoints, and `gpuwm downscale` reads a
+  parent run with TEMPO.
+- A WRF restart on the adaptive time step renews radiation older than its last due call at its first step, in tiles as on the card.
+- **Sea temperature and sea ice follow the forcing in long GFS and ERA5 runs.** `gpuwm domain` writes `sst_update = 1` for a run
+  over 24 h (`--sst-update auto`, `on`, `off`): open sea takes each forcing time's values from data the run already downloads.
+  Existing files keep the start's values, and so does a run with a domain in tiles or over several cards, which says so.
+- An AIGFS or AIGEFS run that starts at a later lead takes soil, skin temperature and 2 m humidity from the GFS valid at its
+  start, not from the cycle's first hour.
+- The Great Lakes start from NOAA's lake models when the GLSEA server does not answer, or from a site's own daily copy of it
+  (docs/lake-state-initialization.md).
+- **The members of an ensemble run together where the card holds them**, priced as members of one process, and start from one lake
+  analysis. Each member's forecast is bit for bit what it is alone.
+
+Files without C libraries:
+- `gpuwm go`, `resume`, `downscale` and `render` load no netCDF, HDF5, eccodes, PROJ or GDAL library. gpuwm's own Rust programs and
+  the card read the weather files, prepare the start, and write history, checkpoints and maps, with the same values as before.
+- `gpuwm.io.ncdata` reads classic, 64-bit offset, CDF-5 and NetCDF4 files with the calls of netCDF4-python that gpuwm uses:
+  `from gpuwm.io import ncdata as netCDF4`. A damaged or cut-off file is refused.
+- A run stops and names a Rust library that is missing or too old. `GPUWM_WRFOUT_WRITER=python` still names the old writer.
+
+Maps, soundings and products:
+- `gpuwm point RUN --point PLACE` prints a finished run's forecast at a place, hour by hour, and draws its meteogram
+  (docs/public/CLI-OPTIONS.md).
+- A hodograph is sized to its winds and marks 0.5, 1, 3, 6 and 9 km on the trace.
+- A colour bar under a map writes every number whole, and one beside a map keeps its numbers inside the picture.
+- Lightning maps say that they show one minute, and the 0-1, 0-2 and 0-3 km rotation maps that they show the largest value since
+  the last frame. The 0-1 km rotation bar ends at 50 m2/s2.
+- Ensemble stamps name the start day where it is not the valid day, and pages with fitted colours say so. The combined
+  file gives its forecast hour and map projection.
+
+Ensembles (docs/public/ENSEMBLE.md):
+- **Members added to a run start with a wind that lasts.** Each starts with its own smooth turning wind, 0.5 m/s in typical size,
+  with temperature and vapour in proportion and heights in balance, where it had one constant wind over the whole domain.
+  `--wind-amplitude` sets its size.
+- SPPT fades toward the ground over the lowest 500 m, to nothing at the surface. `GPUWM_WRF_EXACT=1` keeps WRF's form.
+- A roster's GEFS members: each file is checked to be the member, run and hour asked for, the edges follow GEFS every 3 h, and a
+  pair of members changes moist air by equal amounts up and down.
+
+Physics:
+- **Ice that melts in TEMPO takes the heat it gave when it froze.** Above 0 C it took the heat of 0 C, 3 % too little at 5 C and
+  6 % at 10 C, and what was left warmed the column. On a March squall line (300 x 300 at 3 km, 6 h) the air at 2 m is 0.003 K
+  cooler on average, rain is within 0.1 % and the match with radar is the same. Strict numerics keeps TEMPO's own heat.
+- **TEMPO's rain that falls by the semi-Lagrangian method** (`tempo_sedi_semi = 1`, and `gfs_v17` with
+  `GPUWM_TEMPO_GFS_FAST=0`) keeps its speed in a level that evaporation and the first step of the fall empty. In a synthetic
+  shaft up to 31 % of a column's rain was missing against 64 bits; now they agree to 5 in a million. The explicit fall, the
+  default at 3 km, is as it was.
+
+Installs and tools:
+- The base install no longer brings netCDF4 and cftime; `python -m pip install "gpuwm[netcdf4]"` adds them.
+- The download of the ready-made kernels shows its size, share and speed.
+- A forecast or child with `mp_physics = 28` takes its activation table from the package, also after a run with `mp_physics = 8`.
+- The ready-made kernels cover more of a first run with CuPy 14.3, and the land data download carries repaired terrain heights
+  just east of 180 degrees.
+- A tool that stops says why in one line: the tool, its file and its own reason.
+- `pip install "gpuwm[fast-adjoint]"` (Linux) brings the compiler that the experimental fast derivative of GFS v17 needs
+  (`GPUWM_GFS_V17_ANALYTICAL_AD=1`, off by default), and a computer without one is told so before the forecast starts
+  (docs/adjoint.md).
+
+Upgrading: runs, children and checkpoints of 3.1 go on as they are. With `GPUWM_WRF_EXACT=1`, prepare and start a run anew.
+A hand-written file that leaves out one of the six keys above starts anew: its 3.1 start and checkpoint hold other settings.
+
 ## 3.1.1 (2026-12-25)
 
 - `gpuwm[gpu-cu12]` and `gpuwm[gpu-cu13]` install the full set of CUDA libraries CuPy asks for, cuRAND, cuSOLVER and cuSPARSE
@@ -207,7 +365,7 @@ Known limits:
   1.4 to 1.9 C too low in Georgia.
 - GFS's and ECMWF's own 2 m air is too moist in places (1.7 and 2.0 F at 13 stations on the Gulf coast), and a start keeps it.
 - Frozen soil of HRRR, RRFS and RAP is 4 to 6 C too cold at stations, and a start keeps it.
-- The WENO options and `damp_opt = 1` have no derivative and are not in 4D-Var; `damp_opt = 1` is not in the ideal cases.
+- The WENO options and `damp_opt = 1` have no derivative, and `damp_opt = 1` is not in the ideal cases.
 - Snow maps count the rain that falls earlier in an hour that ends as snow as snow too. In ten members on 22 December 2026 the area
   with 2 inches or more was 30 % too large.
 - The kernels for compute capability 7.5 and 8.0 have not been run on such a card.

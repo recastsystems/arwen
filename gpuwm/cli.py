@@ -232,6 +232,11 @@ def combined_check_main(args):
     if args.config is None:
         print('gpuwm check: CONFIG or --met-em DIR is required for preflight; bare inventory uses gpuwm check --json', file=sys.stderr)
         return 2
+    # A downscaled child's file is priced as the child it describes: every
+    # leg below reads a forecast of its own.
+    from gpuwm.child_check import child_check_main, is_child_config
+    if is_child_config(args.config):
+        return child_check_main(args)
     # A known source ceiling must refuse before ingest can decode files or
     # memory preflight can probe a GPU, even when those later legs cannot run.
     import tomllib
@@ -710,12 +715,12 @@ def _register_run_parser(sub):
                      help="met_em: native, wrf-auto, or explicit:PATH eta grid")
     run.add_argument("--vertical-levels", type=int, default=None,
                      help="met_em: requested level count for the selected vertical grid")
-    run.add_argument("--tiles", choices=("on", "auto"), default=None,
-                     help="met_em and WRF inputs: write [tiles] mode into the run's configuration, as "
-                          "gpuwm downscale --tiles does: 'on' always streams each domain "
-                          "through host memory a tile at a time, 'auto' streams a domain "
-                          "only when tilestream.autoplan says the card cannot hold it. "
-                          "Absent: no [tiles] table (a CONFIG carries its own)")
+    run.add_argument("--tiles", choices=("off", "auto", "on"), default=None,
+                     help="run each domain in tiles, one after another: 'auto' when "
+                          "the card cannot hold it whole, 'on' always, 'off' never, so "
+                          "a domain too big for the card is refused with what it needs "
+                          "and what is free. Default: auto, unless CONFIG has its own "
+                          "[tiles] table, which this option replaces")
     run.add_argument("--tiles-vram-gib", type=float, default=None, metavar="GIB",
                      help="with --tiles: the card memory the tile planner may use "
                           "([tiles] vram_budget_bytes), for a card shared with other work; "
@@ -768,7 +773,8 @@ def apply_history_compression(args) -> None:
 
 
 def build_parser(*, render_only: bool = False, preset_only: bool = False,
-                 run_only: bool = False, go_only: bool = False, race_only: bool = False) -> argparse.ArgumentParser:
+                 run_only: bool = False, go_only: bool = False, race_only: bool = False,
+                 downscale_only: bool = False) -> argparse.ArgumentParser:
     """The whole gpuwm command surface, assembled.
 
     Split out of :func:`main` so the parser can be inspected without
@@ -791,6 +797,12 @@ def build_parser(*, render_only: bool = False, preset_only: bool = False,
     if race_only:
         race_register_cli(sub)
         add_explain_flag(sub.choices["race"])
+        return parser
+    if downscale_only:
+        downscale_register_cli(sub)
+        add_explain_flag(sub.choices["downscale"])
+        from gpuwm.core import arwen_plus
+        arwen_plus.add_argument(sub.choices["downscale"])
         return parser
     if go_only:
         # Use the complete go registrar without importing unrelated products.
@@ -875,6 +887,8 @@ def build_parser(*, render_only: bool = False, preset_only: bool = False,
     ml_export_register_cli(sub)
     _lazy_register("gpuwm.earth2_export")(sub)
     _lazy_register("gpuwm.soundings")(sub)
+    # A run's forecast at a place, from its point-forecast series (item 395).
+    _lazy_register("gpuwm.point_forecast")(sub)
     _lazy_register("gpuwm.ncep_suite.doors")(sub)
     scoreboard_register_cli(sub)
     grib2_export_register_cli(sub)
@@ -1110,9 +1124,8 @@ def build_parser(*, render_only: bool = False, preset_only: bool = False,
     imp.add_argument("--tiles", choices=("on", "auto"), default=None,
                      help="write a [tiles] table with this mode into the TOML, as "
                           "gpuwm run --met-em --tiles and gpuwm downscale --tiles do: "
-                          "'on' always streams each domain through host memory a tile "
-                          "at a time, 'auto' streams a domain only when the card cannot "
-                          "hold it. Absent: no [tiles] table")
+                          "'on' always runs each domain in tiles, one after another, "
+                          "'auto' only a domain the card cannot hold whole. Absent: no [tiles] table")
     imp.add_argument("--tiles-vram-gib", type=float, default=None, metavar="GIB",
                      help="with --tiles: the table's vram_budget_bytes, the card memory "
                           "the tile planner may use")
@@ -1171,7 +1184,23 @@ def build_parser(*, render_only: bool = False, preset_only: bool = False,
 
 #: The commands that run a forecast, whose door checks the experimental switches
 #: (:func:`gpuwm.core.regional_speed.door`).
-FORECAST_COMMANDS = frozenset(("go", "ensemble", "run", "sim", "resume", "branch"))
+FORECAST_COMMANDS = frozenset(("go", "ensemble", "run", "sim", "resume", "branch", "downscale"))
+
+
+def _old_writer_without_its_package(tokens) -> str | None:
+    """One sentence when the environment names an old writer and the netCDF4 package is not installed, else None.
+
+    The breakage: the base install brings no netCDF4, and a forecast with ``GPUWM_WRFOUT_WRITER=python`` ended with an
+    import error at its first history frame, after its preparation.
+    """
+    import importlib.util
+    named = [name for name in ("GPUWM_WRFOUT_WRITER", "GPUWM_WRFINPUT_WRITER", "GPUWM_OBS_GRID_WRITER")
+             if os.environ.get(name, "").strip().lower() == "python"]
+    if not named or not tokens or tokens[0].startswith("-") or tokens[0] == "doctor" \
+            or importlib.util.find_spec("netCDF4") is not None:
+        return None
+    return (f"{named[0]}=python writes with the netCDF4 package, which is not installed: python -m pip install netCDF4.  "
+            f"Without {named[0]}, gpuwm writes the file itself")
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -1214,6 +1243,10 @@ def main(argv: list[str] | None = None) -> int:
         check_argv(tokens)
     except ValueError as error:
         print(f"gpuwm: {error}", file=sys.stderr)
+        return 2
+    absent = _old_writer_without_its_package(tokens)
+    if absent is not None:
+        print(f"gpuwm {tokens[0]}: {absent}", file=sys.stderr)
         return 2
     if len(tokens) > 1 and tokens[1].endswith(".toml"):
         from gpuwm.toml_document import why_unreadable
@@ -1323,6 +1356,8 @@ def _dispatch_argv(argv: list[str] | None = None) -> int:
               if tokens and tokens[0] == "run" else
               build_parser(go_only=True)
               if tokens and tokens[0] == "go" else
+              build_parser(downscale_only=True)
+              if tokens and tokens[0] == "downscale" else
               build_parser(race_only=True)
               if tokens and tokens[0] == "race" else build_parser())
     if not tokens:
@@ -1445,9 +1480,9 @@ def _dispatch_argv(argv: list[str] | None = None) -> int:
             parser.error("--vertical-grid is for --met-em inputs")
         if getattr(args, "tiles_vram_gib", None) is not None and getattr(args, "tiles", None) is None:
             parser.error("--tiles-vram-gib sizes the [tiles] table --tiles writes; give --tiles too")
-        if getattr(args, "tiles", None) is not None and args.config is not None:
-            # CONFIG carries its own [tiles] table (docs/public/TILES.md).
-            parser.error("--tiles is for --met-em and --wrfinput inputs; a CONFIG sets [tiles] in its own table")
+        if getattr(args, "tiles_vram_gib", None) is not None and args.config is not None:
+            parser.error("--tiles-vram-gib is for --met-em and --wrfinput inputs; set "
+                         "vram_budget_bytes in CONFIG's [tiles] table")
         if args.wrfinput is None:
             # Breakage it prevents: the CONFIG and met_em routes have no
             # analysis hook, so the bundle would be read by nothing and an
@@ -1511,7 +1546,7 @@ def _dispatch_argv(argv: list[str] | None = None) -> int:
         # Check before the banner so a broken installation gets one refusal,
         # even on a machine without a GPU. Keep planning and repair available.
         if (args.command in FORECAST_COMMANDS or args.command in (
-                "downscale", "prep", "ingest", "static", "run-plan")):
+                "prep", "ingest", "static", "run-plan")):
             queries = ("dry_run", "readiness", "print_command")
             if args.command == "run-plan":
                 queries += ("catalog", "sources", "physics_profiles", "probe", "resolve", "estimate")
@@ -2301,9 +2336,17 @@ def _dispatch_with_outputs(args) -> int:
             # so the refusal costs the reader nothing.
             from gpuwm.config import validate_experiment_preparation
 
+            from gpuwm.core.streaming import with_tiles_mode
             from gpuwm.tables import _ensure_for_load as ensure
-            ensure(exp)
+            try:
+                exp = with_tiles_mode(exp, getattr(args, "tiles", None))
+            except ValueError as error:
+                print(f"gpuwm run: {error}", file=sys.stderr)
+                return 2
+            # What this machine cannot prepare is said before the physics tables
+            # (up to 315 MiB the first time) are fetched for it.
             validate_experiment_preparation(exp)
+            ensure(exp)
             if not args.no_supervise:
                 from gpuwm.supervisor import supervise_from_cli
                 return supervise_from_cli(args)

@@ -34,6 +34,8 @@ from pathlib import Path
 
 import numpy as np
 
+from gpuwm.io import npfiles
+
 
 #: The MODIS 21-class land-use attributes WRF writes when the geography
 #: names no other legend (wrfout and wrfinput globals). Lives here, in the
@@ -383,7 +385,7 @@ class GeogDataset:
         idx = self.index
         b = idx.tile_bdr
         ny, nx = idx.tile_y + 2 * b, idx.tile_x + 2 * b
-        raw = np.fromfile(f, dtype=idx.dtype)
+        raw = npfiles.fromfile(f, dtype=idx.dtype)
         plane_words = ny * nx
         expect = idx.nz * plane_words
         if raw.size != expect:

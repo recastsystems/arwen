@@ -144,9 +144,9 @@ nest's; they default to 3600 s and 900 s. Both map to new `gpuwm domain`
 flags (`--history-interval`, `--nest-history-interval`).
 
 The engine's rule is that a cadence must be a whole number of seconds
-**and** a whole number of *that domain's* time steps, judged against the
-exact rational `dt` — so a nest's cadence must divide the nest's step,
-not the root's. The wizard round-trips its emitted bytes through the
+**and** no shorter than one of *that domain's* time steps. One that is
+not a whole number of those steps is written on the first step at or
+after it, as WRF does, and the run says so. The wizard round-trips its emitted bytes through the
 real loader before writing, so a bad value is refused with the loader's
 own sentence and no file lands.
 

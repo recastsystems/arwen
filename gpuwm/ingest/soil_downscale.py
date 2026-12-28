@@ -456,50 +456,9 @@ def _frac_box_mean(values, valid, width_x, width_y):
     stamping the source mesh anywhere.  ``NaN`` is returned where the window
     contains no valid cell.
     """
-    numerator = np.where(valid, values, 0.0).astype(np.float64)
-    denominator = np.asarray(valid, dtype=np.float64)
+    from gpuwm.ingest import host_arrays
 
-    def one_axis(num, den, width, axis):
-        if axis == 1:
-            num, den = num.T.copy(), den.T.copy()
-        n = num.shape[0]
-        # A source cell NARROWER than one target cell along this axis has
-        # nothing to average: the window is the cell itself.  Clamped
-        # rather than refused because the two axes are independent -- a
-        # source can be coarser in latitude and finer in longitude than
-        # the target, and that is one legitimate window per axis, not an
-        # error.  Without the clamp the half-width goes negative and the
-        # cumulative-sum window inverts, which silently returns negative
-        # "means".
-        half = (max(float(width), 1.0) - 1.0) / 2.0
-        core = int(np.floor(half))
-        edge = half - core
-        cum_n = np.concatenate(
-            [np.zeros((1,) + num.shape[1:]), np.cumsum(num, axis=0)])
-        cum_d = np.concatenate(
-            [np.zeros((1,) + den.shape[1:]), np.cumsum(den, axis=0)])
-        index = np.arange(n)
-        low = np.clip(index - core, 0, n)
-        high = np.clip(index + core + 1, 0, n)
-        out_n = cum_n[high] - cum_n[low]
-        out_d = cum_d[high] - cum_d[low]
-        if edge > 0.0:
-            for offset in (-(core + 1), core + 1):
-                neighbour = index + offset
-                inside = (neighbour >= 0) & (neighbour < n)
-                clipped = np.clip(neighbour, 0, n - 1)
-                out_n = out_n + edge * np.where(
-                    inside[:, None], num[clipped], 0.0)
-                out_d = out_d + edge * np.where(
-                    inside[:, None], den[clipped], 0.0)
-        if axis == 1:
-            return out_n.T.copy(), out_d.T.copy()
-        return out_n, out_d
-
-    numerator, denominator = one_axis(numerator, denominator, width_y, 0)
-    numerator, denominator = one_axis(numerator, denominator, width_x, 1)
-    return np.where(denominator > 1e-9,
-                    numerator / np.maximum(denominator, 1e-30), np.nan)
+    return host_arrays.box_mean(values, valid, width_x, width_y)
 
 
 def soil_texture_bounds(soil_type, params):
@@ -591,29 +550,19 @@ def downscale_soil_moisture(soil_moisture, *, soil_type, terrestrial,
         receipt["reason"] = "no land cell has a usable source-cell texture"
         return soil_moisture, receipt
 
-    safe_span = np.where(active, span_cell, 1.0)
-    span_target = smcmax - smcdry
-    result = np.array(values, copy=True)
-    per_layer = {}
-    clipped_dry = clipped_wet = 0
-    for layer in range(values.shape[0]):
-        ratio = (values[layer] - smcdry_cell) / safe_span
-        below = active & (ratio < 0.0)
-        above = active & (ratio > 1.0)
-        clipped_dry += int(np.count_nonzero(below))
-        clipped_wet += int(np.count_nonzero(above))
-        ratio = np.clip(np.where(active, ratio, 0.0), 0.0, 1.0)
-        rebuilt = smcdry + ratio * span_target
-        result[layer] = np.where(active, rebuilt, values[layer])
-        delta = result[layer][active] - values[layer][active]
-        per_layer[f"SMOIS_L{layer + 1}"] = {
-            "mean_abs_change": float(np.abs(delta).mean()),
-            "max_abs_change": float(np.abs(delta).max()),
-            "sratio_mean": float(ratio[active].mean()),
-            "sratio_clipped_dry": int(np.count_nonzero(below)),
-            "sratio_clipped_saturated": int(np.count_nonzero(above)),
-        }
+    from gpuwm.ingest import host_arrays
 
+    thickness = (NOAH_DEFAULT_LAYER_THICKNESS_M if layer_thickness_m is None
+                 else np.asarray(layer_thickness_m, dtype=np.float64))
+    weighed = thickness.size == values.shape[0]
+    result, figures, water = host_arrays.texture_downscale(
+        values, active, smcdry, smcmax, smcdry_cell, smcmax_cell, thickness=thickness if weighed else None)
+    per_layer = {
+        f"SMOIS_L{layer + 1}": {
+            "mean_abs_change": float(mean), "max_abs_change": float(most), "sratio_mean": float(place),
+            "sratio_clipped_dry": int(dry), "sratio_clipped_saturated": int(wet)}
+        for layer, (mean, most, place, dry, wet) in enumerate(figures)}
+    clipped_dry, clipped_wet = (int(figures[:, column].sum()) for column in (3, 4))
     receipt.update({
         "applied": True,
         "fields": per_layer,
@@ -628,13 +577,10 @@ def downscale_soil_moisture(soil_moisture, *, soil_type, terrestrial,
     # weighted by the wrong column, and NEVER a NaN: the receipt is
     # canonicalized with ``allow_nan=False`` on its way into proof.json,
     # so a NaN here would refuse the whole preparation at the very end.
-    thickness = (NOAH_DEFAULT_LAYER_THICKNESS_M if layer_thickness_m is None
-                 else np.asarray(layer_thickness_m, dtype=np.float64))
     change = None
-    if thickness.size == values.shape[0] and values.shape[0] > 0:
+    if weighed and values.shape[0] > 0:
         cells = max(int(np.count_nonzero(active)), 1)
-        before = float(np.einsum("l,lij->ij", thickness, values)[active].sum())
-        after = float(np.einsum("l,lij->ij", thickness, result)[active].sum())
+        before, after = (float(value) for value in water)
         change = 100.0 * (after - before) / max(abs(before), 1e-30)
         receipt["soil_water_kg_m2"] = {
             "before": before * 1000.0 / cells,
@@ -748,23 +694,17 @@ def downscale_deep_soil_temperature(soil_temperature, *,
         receipt["applied"] = False
         receipt["reason"] = "no land cell has a usable deep-temperature mean"
         return soil_temperature, receipt
-    anomaly = np.where(active, deep - cell_mean, 0.0)
-    result = np.array(values, copy=True)
-    per_layer = {}
-    for layer in range(values.shape[0]):
-        weight = float(midpoints[layer]) / DEEP_SOIL_BOUNDARY_DEPTH_M
-        increment = weight * anomaly
-        result[layer] = np.where(active, values[layer] + increment,
-                                 values[layer])
-        per_layer[f"TSLB_L{layer + 1}"] = {
-            "weight": weight,
-            "rms_change_k": float(np.sqrt((increment[active] ** 2).mean())),
-            "max_abs_change_k": float(np.abs(increment[active]).max()),
-        }
+    from gpuwm.ingest import host_arrays
+
+    weights = [float(midpoint) / DEEP_SOIL_BOUNDARY_DEPTH_M for midpoint in midpoints]
+    result, figures, spread = host_arrays.deep_soil_downscale(values, active, deep, cell_mean, np.asarray(weights))
+    per_layer = {
+        f"TSLB_L{layer + 1}": {"weight": weight, "rms_change_k": float(rms), "max_abs_change_k": float(most)}
+        for layer, (weight, (rms, most)) in enumerate(zip(weights, figures))}
     receipt.update({
         "applied": True,
         "cells": int(np.count_nonzero(active)),
-        "deep_anomaly_std_k": float(anomaly[active].std()),
+        "deep_anomaly_std_k": spread,
         "fields": per_layer,
         "boundary_depth_m": DEEP_SOIL_BOUNDARY_DEPTH_M,
     })

@@ -43,6 +43,7 @@ from gpuwm.verify.metrics import (
 from gpuwm.verify.profiles import (
     AnalysisProfile, AnalysisRecipe, HealthProfile, OracleProfile,
     Threshold, VerificationProfile)
+from gpuwm.io import npfiles
 
 
 #: The environment variable that names this case's reference bundle.
@@ -589,7 +590,7 @@ def check_wrf_tooling_compatibility(path) -> tuple[tuple[str, ...], str]:
     netCDF4 handle.  Upstream wrf-python exposes no ``WrfFile``, so the same
     check uses its normal netCDF4 Dataset input when it is installable.
     """
-    import netCDF4
+    from gpuwm.io import ncdata as netCDF4
     import wrf
 
     names = ("slp", "tk", "uvmet10", "td2", "cape_2d")
@@ -865,7 +866,7 @@ def _write_npz(path, fields: dict[str, object]) -> Path:
     path = Path(path)
     path.parent.mkdir(parents=True, exist_ok=True)
     with path.open("wb") as stream:
-        np.savez_compressed(stream, **fields)
+        npfiles.savez_compressed(stream, **fields)
     return path
 
 

@@ -38,7 +38,7 @@ SCHEMA = "gpuwm.kernel-pack/v1"
 GROUPED_SCHEMA = "gpuwm.kernel-pack/v2"
 MAX_ENTRIES = 16000
 #: Bytes of images in one group before compression: what reading one image may unpack.  A larger image is a group alone.
-GROUP_RAW_BYTES = 8_000_000
+GROUP_RAW_BYTES = 16_000_000
 #: Bytes of unpacked groups kept for the next image: a first run reads the images of one unit one after another.
 GROUP_CACHE_BYTES = 96_000_000
 

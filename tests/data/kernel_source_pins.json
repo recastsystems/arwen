@@ -26,6 +26,8 @@
     "nssl1_mp19.cuh": "497719496eb732260a8c4678a2c09eb7a5312253008fb64ca748676dcd79068f",
     "nssl1_mp21.cuh": "710bf8cfc6caf046723dd4e32670d68fd7393f960b60021f71351f26339f959a",
     "nssl1_support.cuh": "6028987e943a83b5bd7bb252ce0fff6d654cd20792db17e23069a39934a88b05",
+    "nssl2_clear_cell.cuh": "550ef9c7c23f013b690b4b1813f292e012250bdbb38739b212b7939b5adf132f",
+    "nssl2_empty_fall.cuh": "c8b352eaf016123137a814fcd05fc2e086538d5ed5cb0c85e72832f4e244eec8",
     "ntu_parallel.cuh": "24778f06880ba750cc675208cc5e18ca20af83a2453b540196ef1109e0fd7c76",
     "p3_gnu239.cuh": "de99fb11c7f14f1b2dad93419c97e36bc0bc0e727a1c360e0572f7cfb658c9da",
     "sas_fast.cuh": "f966b0fb610f42d835b173814c8001bad6bded634cbebc2166a9ae9e533c8f76"
@@ -185,6 +187,9 @@
       "gsd_hail_bins.cuh"
     ],
     "gsd_helicity": [
+      "gsd_helicity_helpers.cuh"
+    ],
+    "severe_diagnostics": [
       "gsd_helicity_helpers.cuh"
     ],
     "hail": [
@@ -517,6 +522,7 @@
     "nextgen_reservoirs": "fad5eb9f40cfe10187f5c492294112b43a7ba7a1ce3a6d781d897878a3e21939",
     "nextgen_terrain": "f462ce4cbf0d989dd0c40216ef6bfe756e68e84da0e1838fada7e9d3c5643cb4",
     "nsas": "3b157e4b0a8365caa62715a1a62aa9b2ed3ac25f11c07965f59714117d731b12",
+    "nssl2_prepare": "fead9abd15863bffbcdc72eef99f952fddcb8f2a0fed14ed922179300987c3d1",
     "nssl2_shape_diagnostics": "d0732788fe942fe6adad2c621c17c76c1758cd27b70b5869c3a03386183f18a4",
     "nssl2_shape_driver": "ca15611e295efe2601960dbd3ad74ce0ce729d427f9fb404d751801f409dc16b",
     "nssl2_shape_gs": "e240d2b37be805ec766016f61655134dcb062c37fd1c91791c1ce2017af3cacd",
@@ -547,7 +553,7 @@
     "shcu_nscv": "16e5bf41636a92d5457169db58c04002744f02341b7491cf3d727bdc2d9e0a18",
     "slab": "b8eec66caf0178220a5cf9e44b43c8b54be6e62b9c18b697a3b6320309e7ddda",
     "smag2d_wfaces": "0b2e88e8ccff6941a963ad07e3ddb5870877ede92cfff5a4ff871b29b0fef3f3",
-    "smag_deform_fast": "0fddf3cf0a148f98792be49a9c22453d4ab638ba5e8dfea3a07324588ec35273",
+    "smag_deform_fast": "cbb9b1c9a2dcb9979f730f23cbc617f4ad447ebb8d0d83b4e37dffd63785c7d4",
     "soil_points": "50ec337be67c7f2d15bd031608622ccb72c503523cc8eeeb0040243eb31b888b",
     "solar_eclipse": "61705513ff6b75df038761c71206e8d36f2d692a271a729f56c695ca5d5be5f4",
     "ssib": "10b96633be3049e8ba3083d5e8d37296bb281609a309e31306720e2916701add",

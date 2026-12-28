@@ -181,7 +181,7 @@ ROUTE_TABLE_SHA256 = (
     # Moved by fix/ifs-open-levels: the IFS open-data publication of
     # 2024-02-28 06Z to 2024-03-05 06Z refuses with its soil gap named as
     # well as its missing levels (one soil temperature layer, no moisture).
-    "bf1977f6fab99a09044bd3ed908b31d725ffe2ddcdf5d2ad4d5caf2f9ec60841"
+    "b47e0b31df2cd09458a5a3df094fe8afef59e8b75de0e5f69753b1b696af8bcc"
 )
 
 #: Sources whose acquisition predates the route table and keeps its own

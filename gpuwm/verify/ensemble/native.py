@@ -23,8 +23,9 @@ def _checked(path: str) -> str:
     proc = subprocess.run([path, "--ensemble-score", "version"], capture_output=True, text=True)
     if proc.returncode != 0 or proc.stdout.strip() != CONTRACT:
         from gpuwm import bridges
-        raise NativeMissing(f"{path} has no ensemble scorer ({CONTRACT}): it was built from an older gpuwm. "
-                            f"{bridges.rustwx_build_hint()}")
+        from gpuwm.prep_output import why_it_stopped
+        raise NativeMissing(f"{path} has no ensemble scorer ({CONTRACT}): it was built from an older gpuwm."
+                            f"{why_it_stopped(proc, path)} {bridges.rustwx_build_hint()}")
     return path
 
 

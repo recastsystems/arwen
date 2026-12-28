@@ -208,8 +208,9 @@ def spawn_land_state_from_parent(child_dc, parent_node, *, static_fields,
 
     Returns ``{"fields": {name: host ndarray}, "receipt": {...}}``.
     """
-    from gpuwm.core.nest_interp import interp_mask_field
+    from gpuwm.ingest.moved_ground import ICE, LAKE, LAND, ground_kind
     from gpuwm.ingest.relocation_init import surface_continuation_fields
+    from gpuwm.offline_child import ice_thickness_on_child, surface_field_on_child
 
     if names is None:
         names = surface_continuation_fields(child_dc.run, interpolate=True)
@@ -232,12 +233,20 @@ def spawn_land_state_from_parent(child_dc, parent_node, *, static_fields,
     iswater = int(landuse_attrs["ISWATER"])
     isice = int(landuse_attrs["ISICE"])
     nri = int(child_dc.parent_grid_ratio)
+    kind = ground_kind({name: _host(static_fields[name]) for name in ("LU_INDEX", "LANDMASK") if name in static_fields},
+                       landuse_attrs)
+    ice = driver.fields.get("xice")
     geometry = {
         "nri": nri, "nrj": nri,
         "i_parent_start": int(child_dc.i_parent_start),
         "j_parent_start": int(child_dc.j_parent_start),
         "child_landuse": child_lu, "parent_landuse": parent_lu,
         "window": window,
+        # The parent's lakes and sea ice give nothing to the newborn's land, and its lakes take the parent's water, as in
+        # a downscaled child: the land beside a lake was born with the lake's soil moisture (1.0) and temperature.
+        "child_land": (kind == LAND) | (kind == ICE), "child_lake": kind == LAKE,
+        "parent_ice": None if ice is None else _host(ice),
+        "identity": {"ISWATER": iswater, "ISICE": isice, "ISLAKE": int(landuse_attrs.get("ISLAKE", -1))},
     }
 
     fields: dict[str, np.ndarray] = {}
@@ -258,13 +267,17 @@ def spawn_land_state_from_parent(child_dc, parent_node, *, static_fields,
         sea_ice = name in SEA_ICE_MASKED_FIELDS
         flag = isice if sea_ice else iswater
         label = "isice" if sea_ice else "iswater"
-        interpolated, counts = interp_mask_field(
-            coarse, flag_category=flag, **geometry)
+        interpolated, counts = surface_field_on_child(name.upper(), coarse, **geometry)
+        if name == "ice_thickness" and ice is not None:
+            # The mean over the parent's ice alone, as in a downscaled child: its open water holds the start's 1 m, and
+            # the newborn's ice beside it was born thinner or thicker than any ice of the parent.
+            interpolated = ice_thickness_on_child(
+                coarse, _host(ice), lambda part: surface_field_on_child("SEAICE", part, **geometry)[0])
         fields[name] = interpolated
         entry = by_flag.setdefault(label, {"flag_category": int(flag),
                                            "fields": [], "counts": counts})
         entry["fields"].append(name)
-        if entry["counts"] != counts:      # pragma: no cover - invariant
+        if entry["counts"] != counts and name != "psfc":    # pragma: no cover - invariant; pressure knows no lakes
             raise SpawnInitRefusal(
                 "the masked interpolator returned different class "
                 f"accounting for {name} than for its family; the mask "

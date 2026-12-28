@@ -62,11 +62,12 @@ def test_declared_metadata_uses_the_option_defaults():
     options = radar.SimulatedRadarOptions.from_mapping({}).to_mapping()
     # color_tables is declared with its default but left out of a default
     # request, so a table that does not name it writes the request it
-    # always did (re-recorded 2026-10-03 with the key).
-    assert set(rows) == set(options) | {"color_tables", "band", "wavelength_mm"}
+    # always did (re-recorded 2026-10-03 with the key).  receiver likewise.
+    assert set(rows) == set(options) | {"color_tables", "band", "wavelength_mm", "receiver"}
+    assert rows["receiver"]["default"] == "ideal"
     assert rows["color_tables"]["default"] == "standard"
     assert {name: row["default"] for name, row in rows.items()
-            if name not in {"color_tables", "band", "wavelength_mm"}} == options
+            if name not in {"color_tables", "band", "wavelength_mm", "receiver"}} == options
 
 
 @pytest.mark.parametrize("band,wavelength", [("S",107.068735),("C",53.5),("X",33.3)])

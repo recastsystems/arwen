@@ -225,7 +225,11 @@ def cadence_key(state, cfg) -> tuple:
         end = float(state.elapsed_seconds) + float(cfg.dt)
         remainder = abs(math.fmod(end, clock_dt))
         cu_clock = min(remainder, clock_dt - remainder) <= 1.0e-6 * clock_dt
-    return ("physics", itimestep == 1, radiation, surface, cumulus, cu_clock) + cold
+    # One radiation call outside the cadence (carriers_need_producer_refresh):
+    # captured under the ordinary key, it would run again on every later step.
+    renewed = (("radiation-renewed",)
+               if getattr(drv, "carriers_need_producer_refresh", False) else ())
+    return ("physics", itimestep == 1, radiation, surface, cumulus, cu_clock) + cold + renewed
 
 
 # ---------------------------------------------------------------------------

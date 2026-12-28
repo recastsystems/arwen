@@ -100,3 +100,20 @@ def test_the_publish_step_stops_on_a_dropped_item(tmp_path):
         "gpuwm-9.9.9-py3-none-any.whl", "gpuwm-9.9.9.tar.gz", "gpuwm_native-9.9.9-py3-none-win_amd64.whl"]
     with pytest.raises(preflight.SomethingDropped, match="lacks something"):
         preflight.nothing_dropped(tmp_path, packet, lambda argv: 1)
+
+
+def test_the_commands_are_those_of_the_wheels_not_of_the_folder_the_tool_runs_in(tmp_path, monkeypatch):
+    # The breakage: started inside a checkout, ``python -c`` found the checkout's package before the unpacked wheel, so
+    # both releases showed the checkout's options and a dropped one was not named.
+    def files(option):
+        return {"METADATA": [], "demo-1.0.dist-info/entry_points.txt": "[console_scripts]\ndemo = demo.run:main\n",
+                "demo/__init__.py": "", "demo/run.py": f"import argparse\ndef main():\n    p = argparse.ArgumentParser()\n"
+                                                       f"    p.add_argument('{option}')\n    p.parse_args()\n"}
+    tool = _load("compare_public_surface")
+    checkout = tmp_path / "checkout"
+    (checkout / "demo").mkdir(parents=True)
+    (checkout / "demo/__init__.py").write_text("")
+    (checkout / "demo/run.py").write_text(files("--checkout")["demo/run.py"])
+    monkeypatch.chdir(checkout)
+    rows = tool.started([_wheel(tmp_path / "old", "1.0", files("--hours"))], 1)
+    assert ("demo", "--hours") in rows and ("demo", "--checkout") not in rows

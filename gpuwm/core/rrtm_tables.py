@@ -52,6 +52,7 @@ import numpy as np
 
 from gpuwm.core.rrtm import (DATA_DIR, RRTM_NBANDS, RRTM_NGPT,
                              load_rrtm_raw_tables)
+from gpuwm.io import npfiles
 
 
 STATICS_PATH = DATA_DIR / "rrtm_lw_statics.npz"
@@ -345,7 +346,7 @@ def _corr_tables() -> tuple[np.ndarray, np.ndarray]:
 def load_rrtm_lw_statics() -> dict[str, np.ndarray]:
     """Read the packaged module-head ``DATA`` archive as read-only arrays."""
     from gpuwm.tables import table_path
-    with np.load(table_path("rrtm", STATICS_PATH)) as archive:
+    with npfiles.load(table_path("rrtm", STATICS_PATH)) as archive:
         statics = {name: np.array(archive[name]) for name in archive.files}
     for array in statics.values():
         array.setflags(write=False)

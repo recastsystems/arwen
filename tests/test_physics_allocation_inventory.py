@@ -457,6 +457,11 @@ _PHYSICS_ALLOCATION_INVENTORY = {
     'gpuwm/core/streaming.py': {
         # Ranked health adds one partial record allocation site per card.
         '__init__': 3,
+        # attach optionally retains one NSSL/MYNN forcing bank per streamed
+        # run. At most 12 FP32 rows of lbc_forcing_tables, shared as views.
+        # It requires twice its rounded size plus 512 MiB free and falls
+        # back to the existing live slot on allocation failure.
+        '_tile_forcing_bank': 1,
     },
     'gpuwm/core/diffusion.py': {
         'diffuse_only_test': 1,
@@ -882,7 +887,12 @@ _PHYSICS_ALLOCATION_INVENTORY = {
         'field': 1,
         'hydrometeor_paths': 2,
     },
+    # The fused RK stage launches kernels with caller-owned storage.
+    'gpuwm/core/rk_stage_fused.py': {},
     'gpuwm/core/ruc_gpu.py': {
+        # Standalone snow-books leaves without a mosaic bind one temporary
+        # bool per surface column. The model dispatcher supplies its mask.
+        '_snow_book_args': 1,
         '_soil_phase_partition_cuda': 1,
         'ruc_qsn_cuda': 1,
         'ruc_sea_ice_step_cuda': 3,
@@ -1763,7 +1773,7 @@ _PHYSICS_ALLOCATION_INVENTORY['gpuwm/core/mrf.py'] = {'launch_mrf': 6, 'validate
 _PHYSICS_ALLOCATION_INVENTORY['gpuwm/core/physics.py'] = {'couple_sase_w_tendency': 1, '_held_zero_tendency_views': 1, 'zero': 2, 'zeros': 1, 'materialize': 2, 'couple_column_tendencies': 1, '_physics_exner': 1, '_prepare_atmosphere': 1, '_prepare_atmosphere_fused': 5, '__init__': 23, 'zero_surface': 1, '_run_radiation': 1, '_run_cumulus': 8, '_compose_tendencies': 1, '_run_sfclay': 4, '_run_myj_pbl': 1, '_run_ysu': 2, '_scalar_pblmix_rates': 1, '_run_shinhong': 2, '_run_sase': 2, '_zero_accumulator': 1, '_attach_urban': 2, 'initialize_physics': 59, '_run_keps': 1, '_run_qnse_pbl': 1, '_skin_heat_with_rain': 1}
 
 # Streaming column cumulus packs one tile geography plane in float64 per call.
-_PHYSICS_ALLOCATION_INVENTORY['gpuwm/core/streaming.py'] = {'__init__': 3, '_twin_column_cumulus': 1}
+_PHYSICS_ALLOCATION_INVENTORY['gpuwm/core/streaming.py'].update(_twin_column_cumulus=1)
 
 # The echo of an NSSL start frame: one slab of the driver's 16 float32 fields, _NSSL_FIRST_FRAME_CELLS (2 Mi cells, 128 MB) at the
 # most, or one level where a level is larger. Made for the frame at the start hour and dropped with it. The other two are the
@@ -2151,6 +2161,7 @@ _PHYSICS_ALLOCATION_INVENTORY.update({
     'gpuwm/core/nssl2_shape.py': {}, 'gpuwm/core/nwp_diagnostics.py': {},
     'gpuwm/core/nwp_hail.py': {}, 'gpuwm/core/nwp_windows.py': {},
     'gpuwm/core/physics_tendency_output.py': {}, 'gpuwm/core/pxlsm.py': {},
+    'gpuwm/core/severe_diagnostics.py': {},
     'gpuwm/core/solar_diagnostics.py': {}, 'gpuwm/core/ssib_records.py': {},
     'gpuwm/core/tracer_pblmix.py': {}, 'gpuwm/core/trajectory.py': {},
 })
@@ -2214,7 +2225,9 @@ _PHYSICS_ALLOCATION_INVENTORY["gpuwm/core/ysu.py"]["_borrow_ysu_workspace"] = 2
 _PHYSICS_ALLOCATION_INVENTORY["gpuwm/core/mynn_pbl_runtime.py"]["_borrow_mynn_scalar_work"] = 2
 _PHYSICS_ALLOCATION_INVENTORY["gpuwm/core/dycore.py"]["_cached_unit_msf"] = 1
 _PHYSICS_ALLOCATION_INVENTORY["gpuwm/core/dycore.py"]["_cached_unit_msf_ready"] = 1
-_PHYSICS_ALLOCATION_INVENTORY["gpuwm/core/physics.py"]["_prepare_atmosphere_fused"] = 9
+# On the stock moist path two explicitly named returned fields (theta and
+# exner) replace the two corresponding ufunc outputs. No extra live fields.
+_PHYSICS_ALLOCATION_INVENTORY["gpuwm/core/physics.py"]["_prepare_atmosphere_fused"] = 11
 
 # 3.0.16, the opt-in physics options (docs/physics-options.md). Their field-sized work comes from named, priced
 # scratch slots (preflight.scratch_slot_registry); cloud_shadow_3d = 1 makes the two (ny, nx) fluxes it returns,
@@ -2240,3 +2253,9 @@ _PHYSICS_ALLOCATION_INVENTORY['gpuwm/core/satmedmf.py']['run_physics_fused'] -= 
 _PHYSICS_ALLOCATION_INVENTORY['gpuwm/core/physics.py']['initialize_physics'] += 1
 # 3.0.20: a nest edge between two schemes makes one float32 field of the edge strip for a drop or crystal number it closes from mass.
 _PHYSICS_ALLOCATION_INVENTORY['gpuwm/core/microphysics_transition.py']['_close_number_field'] = 1
+# 3.1.2: the 4.8.0 column work of Shin-Hong is a part of the resident child's slab where that is large enough; the site
+# that makes it otherwise moved from launch_shinhong_480 into _column_workspace, none added.
+_PHYSICS_ALLOCATION_INVENTORY['gpuwm/core/shinhong.py'].update(launch_shinhong_480=3, _column_workspace=1)
+# 3.1.2: the gusts of a start frame are made band by band, at most START_COLUMNS columns at a time; the band's work planes
+# (gust.memory_plan) go with the frame
+_PHYSICS_ALLOCATION_INVENTORY['gpuwm/core/severe_diagnostics.py']['fill_start'] = 1

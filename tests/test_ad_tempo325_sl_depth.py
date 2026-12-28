@@ -39,9 +39,33 @@ def test_generated_source_has_no_fixed_substep_limit():
     cu_txt = (Path(TF.__file__).resolve().parents[4] / "tools/ad/gfsv17/tempo325_ad_fast.cu").read_text(encoding="utf-8")
     assert cu_txt == gen_src, "tempo325_ad_fast.cu is stale: regenerate it with save_generated_cu()"
     assert "SL_MAX_SUB" not in gen_src
-    assert gen_src.count("int slab_ops, int slab_p, int slab_av, int sl_max_sub,") == 2
+    # The case-sized sub-step depth reaches the two semi-Lagrangian reverses (rain, graupel). Since the per-thread
+    # slabs (ad3x-tempo/frames) each is one templated body that several entry kernels call; every entry kernel that
+    # takes the depth must hand it to one of those bodies, and the bodies hold the only overflow checks.
+    sig = "int slab_ops, int slab_p, int slab_av, int sl_max_sub,"
+    assert gen_src.count(sig) >= 2
+    kernels = gen_src.split('extern "C" __global__')[1:]
+    takers = [k for k in kernels if sig in k.split("{", 1)[0]]
+    assert len(takers) >= 2
+    for k in takers:
+        body = k.split("{", 1)[1].split("\n}\n", 1)[0]
+        assert "_sl_ad_impl<" in body or "_sl_ad_impl(" in body, k.split("(", 1)[0]
     assert gen_src.count("col_retry[c] = 1; return;") == 8
     assert gen_src.count("if (substeps_sedi > sl_max_sub)") == 2
+
+
+def test_stage_a_takes_every_step_the_closed_forward_adds():
+    """Breakage: the closed forward gives collected cloud water its heat of fusion at and above 0 C; the fast twin's own
+    column driver left the call out, so it differentiated a melting layer that stays colder than the forecast's."""
+    import re
+    from gpuwm.ad.gfs_v17.analytical import tempo325_ad_fast as TF
+    from gpuwm.ad.tempo_gfs.generate import kernel_dir
+    main = (kernel_dir() / "tempo_column.cuh").read_text(encoding="utf-8").split(TF._ANCHOR_MAIN_START, 1)[1]
+    steps = set(re.findall(r"if \(C\.rain_snow_closed_flag\) (\w+)\(", main)) | {"fall_on_host_mass"}
+    assert "collected_cloud_fusion_heat" in steps and "fall_on_host_mass(" in main
+    source, _ = TF.generate_fast_f32_source(check=True)
+    cell = source.split("#define DEFINE_STAGE_A_CELL(", 1)[1].split("ya_out[YA_TEMP]", 1)[0]
+    assert not [name for name in sorted(steps) if f"NS::{name}(" not in cell]
 
 
 def test_generated_source_compiles_without_a_card():

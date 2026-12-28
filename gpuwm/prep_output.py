@@ -6,7 +6,9 @@ import contextvars
 import io
 import os
 from pathlib import Path
+import re
 import shlex
+import subprocess
 import sys
 import tempfile
 import threading
@@ -44,15 +46,46 @@ class hosted_by_chain:
         return False
 
 
+_TRACEBACK = "Traceback (most recent call last):"
+
+#: A line in which a tool says that it failed.
+_ERROR_LINE = re.compile(
+    r"^(?:\S+: )?(?:error|fatal)\b|\bpanicked at\b", re.M | re.I)
+_WARNING_LINE = re.compile(r"(?:\S+: )?(?:warning|note|info)\b", re.I)
+_STYLING = re.compile(r"\x1b\[[0-9;]*[A-Za-z]")
+
+
+def child_refusal(diagnostic):
+    """What a failed tool said before its launcher's ``CalledProcessError``, or "".
+
+    That exception names only a command and its exit code.  It comes last,
+    so a reader shown a stage's last lines never saw the tool's reason.
+    A launcher that kept its tool's text to itself leaves only lines of its
+    own there; with no error among them the exception is quoted as well.
+    """
+
+    said, found, launcher = str(diagnostic).rpartition(_TRACEBACK)
+    stopped = re.search(
+        r"^(?:subprocess\.)?CalledProcessError: .*", launcher, re.M)
+    if not found or not said.strip() or not stopped:
+        return ""
+    words = failure_summary(said).strip()
+    if _TRACEBACK in said or _ERROR_LINE.search(words):
+        return words
+    return f"{words}\n{stopped.group()}".strip()
+
+
 def failure_summary(diagnostic):
     """Keep a bounded refusal paragraph, omitting Python stack frames."""
-    import re
 
+    said = child_refusal(diagnostic)
+    if said:
+        return said
     lines = split(diagnostic)[0].rstrip().splitlines()
     # A traceback's final exception can itself have several lines. Keep
     # all of that message, including its cause and next action.
     tracebacks = [i for i, line in enumerate(lines)
-                  if line.startswith("Traceback (most recent call last):")]
+                  if line.startswith(_TRACEBACK)]
     if tracebacks:
         start = tracebacks[-1] + 1
         for index in range(start, len(lines)):
@@ -62,6 +95,96 @@ def failure_summary(diagnostic):
         else:
             lines = []
     return "\n".join(lines[-8:])
+
+
+def bounded_line(line, limit=1_000):
+    """``line`` cut to ``limit`` characters, keeping its start and its end."""
+
+    if len(line) <= limit:
+        return line
+    keep = (limit - len(" ... ")) // 2
+    return f"{line[:keep]} ... {line[-keep:]}"
+
+
+def tool_reason(said, tool=""):
+    """Why a tool stopped, from its error text: one bounded line, or "".
+
+    The line that says error, or else the last one under the tool's own
+    name, opens the reason.  Warnings and progress before it and the usage
+    text after it are left out: a reader shown the last lines of a tool
+    that prints its usage never saw what it refused.
+    """
+
+    if isinstance(said, bytes):
+        said = said.decode("utf-8", "replace")
+    lines = [line for line in _STYLING.sub("", said or "").splitlines()
+             if line.strip() and "RUST_BACKTRACE" not in line]
+    if not lines:
+        return ""
+    if _TRACEBACK not in lines:
+        opens = ([i for i, line in enumerate(lines) if _ERROR_LINE.search(line)]
+                 or [i for i, line in enumerate(lines)
+                     if tool and line.startswith(f"{tool}: ")
+                     and not _WARNING_LINE.match(line)])
+        if opens:
+            lines = lines[opens[-1]:]
+            usage = next((i for i, line in enumerate(lines)
+                          if i and line.lower().startswith("usage")), 8)
+            lines = lines[:min(usage, 8)]
+    reason = failure_summary("\n".join(lines)).strip() or lines[-1]
+    return bounded_line(" ".join(reason.split()))
+
+
+class ToolFailed(subprocess.CalledProcessError, RuntimeError):
+    """A tool stopped: its message is the tool's own reason.
+
+    ``CalledProcessError`` says a command and an exit code and never the
+    captured text.  Still one, for the callers that catch it.
+    """
+
+    def __init__(self, returncode, cmd, output=None, stderr=None, about=None):
+        super().__init__(returncode, cmd, output, stderr)
+        self.about = about
+
+    def __str__(self):
+        words = [self.cmd] if isinstance(self.cmd, (str, Path)) else self.cmd
+        tool = Path(str(words[0])).name
+        reason = tool_reason(self.stderr, tool.removesuffix(".exe"))
+        if not reason:
+            reason = "it gave no reason"
+        elif _WARNING_LINE.match(reason):
+            reason = f"it gave no reason; its last words: {reason}"
+        how = (f"exit {self.returncode}" if self.returncode >= 0
+               else f"signal {-self.returncode}")
+        about = f" on {self.about}" if self.about is not None else ""
+        return f"{tool} stopped{about} ({how}): {reason}"
+
+
+def why_it_stopped(done, tool):
+    """The sentence a refusal adds when ``tool`` failed its probe, or "".
+
+    A refusal that only says "too old, rebuild it" is wrong for a tool that
+    cannot start at all, on a missing system library for example.
+    """
+
+    if not done.returncode:
+        return ""
+    stopped = ToolFailed(done.returncode, [tool], stderr=getattr(done, "stderr", None))
+    return f" {str(stopped).rstrip('.')}."
+
+
+def run_tool(command, *, about=None, **options):
+    """``subprocess.run`` for a tool whose text is kept.
+
+    A failure raises :class:`ToolFailed`.  ``about`` names the file the
+    tool was given, which its own message often leaves out.
+    """
+
+    try:
+        return subprocess.run(command, check=True, capture_output=True, **options)
+    except subprocess.CalledProcessError as error:
+        raise ToolFailed(error.returncode, error.cmd, error.stdout,
+                         error.stderr, about) from None
 
 
 #: Characters a PowerShell word may carry unquoted.  Anything else is

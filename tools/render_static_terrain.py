@@ -5,7 +5,7 @@ from datetime import date
 from pathlib import Path
 
 import numpy as np
-from netCDF4 import Dataset
+from gpuwm.io.ncdata import Dataset
 
 sys.path.insert(0, str(Path(__file__).resolve().parent / "wt-intl"))
 sys.path.insert(0, str(Path(__file__).resolve().parent / "wt-intl" / "tools"))

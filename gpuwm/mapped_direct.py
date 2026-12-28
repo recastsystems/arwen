@@ -2895,9 +2895,11 @@ def prepare_mapped_wrf(
         initial_source_evidence = None
         initial_soil_contract = bundle.soil_layer_contract
         initial_soil_mesh = None
+        from gpuwm.ingest.lateral_bc import ring_motion_plan
         forcing = StateBoundaryFrames(
             spec_bdy_width=cfg.spec_bdy_width,
-            spec_zone=cfg.spec_zone, relax_zone=cfg.relax_zone)
+            spec_zone=cfg.spec_zone, relax_zone=cfg.relax_zone,
+            motion=ring_motion_plan(cfg, times))
         coord = make_vertical_coord(
             cfg.nz, hybrid_opt=cfg.hybrid_opt, etac=cfg.etac,
             eta_levels=exp.vertical.eta_levels,

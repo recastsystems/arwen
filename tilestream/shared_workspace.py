@@ -236,7 +236,9 @@ class SharedTileWorkspaces:
 def build(tile_cfg, *, scratch: bool = True, dycore: bool = True,
           rrtmgp: bool = True, rrtmgp_column_chunk: int | None = None,
           p_top: float | None = None,
-          force_slots: tuple[str, ...] = ()) -> SharedTileWorkspaces:
+          force_slots: tuple[str, ...] = (),
+          tile_buffer: bool = False,
+          lazy_scratch: bool = False) -> SharedTileWorkspaces:
     """Allocate the shared workspaces for tiles of shape ``tile_cfg``.
 
     Each part can be switched off independently so the probe can price them
@@ -262,14 +264,23 @@ def build(tile_cfg, *, scratch: bool = True, dycore: bool = True,
     out = SharedTileWorkspaces(tile_cfg=tile_cfg,
                                forced_slots=tuple(force_slots))
     if scratch:
-        shapes = arena_shapes(tile_cfg, force_slots=force_slots)
-        aliases = shared_scratch_arena_aliases(shim)
+        from contextlib import nullcontext
+        if tile_buffer:
+            from gpuwm.core.mynn_pbl_scratch import (
+                mynn_pricing_resident_chunk, resolve_mynn_tile_column_chunk)
+            _mynn_ctx = mynn_pricing_resident_chunk(
+                resolve_mynn_tile_column_chunk(int(tile_cfg.nz)))
+        else:
+            _mynn_ctx = nullcontext()
+        with _mynn_ctx:
+            shapes = arena_shapes(tile_cfg, force_slots=force_slots)
+            aliases = shared_scratch_arena_aliases(shim)
         # A forced slot must not also be aliased onto another slot's
         # backing: the control has to demonstrate ONE defect (a carrying
         # slot shared between buffers), not two.
         aliases = {slot: target for slot, target in aliases.items()
                    if slot not in out.forced_slots}
-        out.arena = ScratchArena(shapes, slot_aliases=aliases)
+        out.arena = ScratchArena(shapes, slot_aliases=aliases, lazy=lazy_scratch)
         out._sizes["scratch_arena"] = int(out.arena.nbytes)
     if dycore:
         out.dycore = SharedDycoreStateWorkspace(

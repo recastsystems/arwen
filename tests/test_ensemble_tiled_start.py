@@ -47,11 +47,8 @@ def _model(state, case=None, ny=6, nx=7, nz=4):
     return SimpleNamespace(walk_parent_first=lambda: iter((node,)), _prepared_by_grid_id={1: case})
 
 
-def _callback(kind, record):
-    from gpuwm.ensemble.initial_perturbation import initial_perturbation_callback
+def _callback(record):
     from gpuwm.ensemble.surface_recipe import surface_initialization_callback
-    if kind == "wind":
-        return initial_perturbation_callback(WIND, member_id=3, seed=77, record=record)
     return surface_initialization_callback(SimpleNamespace(perturbation=LAND), member_id=3, seed=77, record=record)
 
 
@@ -71,27 +68,77 @@ def test_the_store_is_found_on_every_road_that_steps_in_tiles():
 @pytest.mark.gpu
 @pytest.mark.parametrize("home", ["main memory", "card"])
 @pytest.mark.parametrize("road", ["store before its tiles", "attached tiles"])
-@pytest.mark.parametrize("kind", ["wind", "land"])
-def test_a_tiled_member_starts_with_the_words_of_the_whole_one(kind, road, home):
+def test_a_tiled_member_starts_with_the_land_of_the_whole_one(road, home):
     cp = _cupy()
     arrays, receipts = _start(), []
     whole = _state(arrays, cp.asarray)
-    _callback(kind, receipts.append)(model=_model(whole))
+    _callback(receipts.append)(model=_model(whole))
     store = {key: cp.asarray(value) if home == "card" else value.copy() for key, value in arrays.items()}
     beside = _state(arrays, cp.asarray)                  # as tall as the domain: nothing refused it
     if road == "attached tiles":
         beside._streamed_domain, case = SimpleNamespace(store=store), None
     else:
         case = SimpleNamespace(streamed_store=SimpleNamespace(store=store))
-    start = _callback(kind, receipts.append)
+    start = _callback(receipts.append)
     start(model=_model(beside, case))
     expected = {"state/u": whole.u, "state/v": whole.v, **{"fields/" + n: a for n, a in whole.physics.fields.items()}}
     changed = {key for key in arrays if not np.array_equal(cp.asnumpy(store[key]), arrays[key])}
-    assert changed == ({"state/u", "state/v"} if kind == "wind" else
-                       {"fields/smois", "fields/sh2o", "fields/smfr3d", "fields/tsk", "fields/tsk_sea"})
+    assert changed == {"fields/smois", "fields/sh2o", "fields/smfr3d", "fields/tsk", "fields/tsk_sea"}
     for key, value in store.items():
         np.testing.assert_array_equal(cp.asnumpy(value).view(np.uint32), cp.asnumpy(expected[key]).view(np.uint32), key)
     assert receipts[0] == receipts[1] and receipts[1]["domains"][0]["applied"]
     start(model=_model(beside, case))                    # asked again at a rebuild: once is enough
     for key, value in store.items():
         np.testing.assert_array_equal(cp.asnumpy(value), cp.asnumpy(expected[key]), key)
+
+
+@pytest.mark.gpu
+@pytest.mark.parametrize("home", ["main memory", "card"])
+@pytest.mark.parametrize("road", ["store before its tiles", "attached tiles"])
+def test_a_tiled_member_starts_with_the_wind_and_balance_of_the_whole_one(road, home, monkeypatch):
+    """Its winds, temperature, vapour, heights, pressure and density, in slabs of a few rows, are the whole one's words."""
+    cp = _cupy()
+    from gpuwm.core.diagnostics import update_diagnostics
+    from gpuwm.ensemble import batch_perturbation
+    from gpuwm.ensemble.initial_perturbation import initial_perturbation_callback
+    from test_ensemble_start_change import run_config, start_state
+    cfg, receipts = run_config(nx=24, ny=20, nz=8), []
+    whole = start_state(cfg, cp)
+    update_diagnostics(whole, cfg.hypsometric_opt)
+    move = (lambda value: value.copy()) if home == "card" else (lambda value: value.get())
+    arrays = {name: value for name, value in vars(whole).items() if isinstance(value, cp.ndarray)}
+    store = {"state/" + name: move(arrays[name]) for name in
+             ("u", "v", "thp", "qv", "qc", "qr", "qi", "qs", "qg", "php", "mup", "p", "al", "alt") if name in arrays}
+    started = {key: cp.asnumpy(value).copy() for key, value in store.items()}
+    base = {"setup/" + name: move(arrays[name]) for name in batch_perturbation.COLUMNS if name != "mup" and arrays[name].ndim > 1}
+    flat = {name: arrays[name].copy() for name in batch_perturbation.COLUMNS if arrays[name].ndim == 1}
+    tile = SimpleNamespace(**flat, p_top=whole.p_top, use_theta_m=whole.use_theta_m, elapsed_seconds=0.0)
+
+    def model(state, case=None):
+        node = SimpleNamespace(cfg=SimpleNamespace(grid_id=1, run=cfg), state=state)
+        return SimpleNamespace(walk_parent_first=lambda: iter((node,)), _prepared_by_grid_id={1: case})
+
+    start = lambda: initial_perturbation_callback(WIND, member_id=3, seed=77, record=receipts.append)
+    start()(model=model(whole))
+    if road == "attached tiles":
+        tile._streamed_domain, case = SimpleNamespace(store=store, _geography=base), None
+    else:
+        case = SimpleNamespace(streamed_store=SimpleNamespace(store=store, geography=base))
+    monkeypatch.setattr(batch_perturbation, "SLAB_BYTES", 1 << 18)                       # five rows a slab
+    tiled = start()
+    tiled(model=model(tile, case))
+    changed = {key for key in store if not np.array_equal(cp.asnumpy(store[key]), started[key])}
+    assert changed == {"state/" + name for name in batch_perturbation.WRITTEN}
+    for _ in range(2):                                   # asked again at a rebuild: once is enough
+        for key, value in store.items():
+            np.testing.assert_array_equal(cp.asnumpy(value).view(np.uint32), getattr(whole, key[6:]).get().view(np.uint32), key)
+        tiled(model=model(tile, case))
+    assert receipts[0]["domains"][0]["applied"] and receipts[1]["domains"][0]["applied"]
+
+
+def test_a_tiled_domain_whose_base_is_not_at_hand_is_refused_by_name():
+    from gpuwm.ensemble.tiled_start import start_columns
+    store = {"state/p": np.zeros((4, 6, 7), np.float32)}
+    case = SimpleNamespace(streamed_store=SimpleNamespace(store=store, geography={}))
+    with pytest.raises(ValueError, match="only one tile of mup"):
+        start_columns(SimpleNamespace(mup=np.zeros((3, 7), np.float32), p_top=5000.0), store, prepared_case=case)

@@ -10,6 +10,8 @@ import sys
 
 import numpy as np
 
+from gpuwm.ingest import field_formula, host_arrays
+
 #: Snow water (kg m-2) and depth (m), each mapped alike, so that a cell keeps the density of the source's pack.
 FIELDS = ("SNOW", "SNOWH")
 #: The source's sea-ice thickness (m, 0 where it has no ice), by NCEP's own name for the record.
@@ -26,12 +28,16 @@ _REPORTED: set = set()
 
 
 def _host(value):
-    return np.asarray(value.get() if hasattr(value, "get") else value, dtype=np.float64)
+    return host_arrays.contiguous(value.get() if hasattr(value, "get") else value)
 
 
 def _ice(fields, names):
     name = next((name for name in names if name in fields), None)
     return None if name is None else _host(fields[name])
+
+
+def _ice_cells(land, ice):
+    return field_formula.compute("~land & (ice > 0.0) & (ice <= 1.0)", land=field_formula.flags(land), ice=ice)
 
 
 def thickness(source, mapped, *, source_land, target_land, target_y, target_x, chain, native, workers=None,
@@ -47,19 +53,18 @@ def thickness(source, mapped, *, source_land, target_land, target_y, target_x, c
     source_ice, ice = _ice(source, ("SEAICE", "XICE")), _ice(mapped, ("XICE", "SEAICE"))
     if THICKNESS not in source or source_ice is None or ice is None or not beyond_wps(policy):
         return {}
-    targets = ~np.asarray(_host(target_land), dtype=bool) & np.isfinite(ice) & (ice > 0.0) & (ice <= 1.0)
-    out = np.zeros(targets.shape, dtype=np.float32)
+    targets = _ice_cells(target_land, ice)
     thick = _host(source[THICKNESS])
-    donors = (~np.asarray(_host(source_land), dtype=bool) & np.isfinite(source_ice) & (source_ice > 0.0)
-              & (source_ice <= 1.0) & np.isfinite(thick) & (thick > 0.0))
-    if targets.any() and donors.any():
+    donors = field_formula.compute("ice & isfinite(thick) & (thick > 0.0)", ice=_ice_cells(source_land, source_ice),
+                                   thick=thick)
+    if host_arrays.flagged(targets) and host_arrays.flagged(donors):
         values, _ = native.wps_masked_chain(
             thick[None], donors, None, target_y, target_x, targets, chain, mode="plain", fill_value=np.nan,
             workers=workers)[:2]
-        values = values.reshape(targets.shape)
-        found = targets & np.isfinite(values)
-        out[found] = values[found]
-    return {THICKNESS: out}
+        return {THICKNESS: field_formula.compute(
+            "where(targets & isfinite(values), values, 0.0)", targets=targets, values=values.reshape(targets.shape),
+            dtype=np.float32)}
+    return {THICKNESS: np.zeros(targets.shape, dtype=np.float32)}
 
 
 def column(source, mapped, *, temperature, source_land, target_land, target_y, target_x, chain, native, workers=None,
@@ -79,22 +84,22 @@ def column(source, mapped, *, temperature, source_land, target_land, target_y, t
     layers = source[temperature]
     if getattr(layers, "ndim", 0) != 3 or layers.shape[0] != COLUMN_DEPTHS_M.size:
         return {}
-    targets = ~np.asarray(_host(target_land), dtype=bool) & np.isfinite(ice) & (ice > 0.0) & (ice <= 1.0)
-    donors = (~np.asarray(_host(source_land), dtype=bool) & np.isfinite(source_ice) & (source_ice > 0.0)
-              & (source_ice <= 1.0))
-    if not targets.any() or not donors.any():
+    targets = _ice_cells(target_land, ice)
+    donors = _ice_cells(source_land, source_ice)
+    if not host_arrays.flagged(targets) or not host_arrays.flagged(donors):
         return {}
     layers = _host(layers)
-    donors &= np.isfinite(layers).all(axis=0) & (layers >= 170.0).all(axis=0) & (layers <= MELTING_K).all(axis=0)
-    if not donors.any():
+    donors = host_arrays.without(donors, host_arrays.either(*host_arrays.column_band(layers, 170.0, MELTING_K)))
+    if not host_arrays.flagged(donors):
         return {}
     values, _ = native.wps_masked_chain(
         layers, donors, None, target_y, target_x, targets, chain, mode="plain", fill_value=np.nan, workers=workers)[:2]
     values = values.reshape((layers.shape[0], *targets.shape))
-    found = targets & np.isfinite(values).all(axis=0)
-    if not found.any():
+    found = host_arrays.without(targets, host_arrays.column_band(values, -np.inf, np.inf)[0])
+    if not host_arrays.flagged(found):
         return {}
-    return {COLUMN: np.where(found, np.minimum(values, ICE_BOTTOM_K), 0.0).astype(np.float32)}
+    return {COLUMN: field_formula.compute("where(found, minimum(values, bottom), 0.0)", found=found, values=values,
+                                          bottom=ICE_BOTTOM_K, dtype=np.float32)}
 
 
 def _on_ruc_levels(contract):
@@ -124,23 +129,25 @@ def with_column(state, fields, scheme, contract=None):
     given = fields.get(COLUMN)
     if given is None or scheme in (0, 1, 7) or not _on_ruc_levels(contract):
         return state
-    given, soil = _host(given), np.array(state.soil_temperature, copy=True)
-    ice = np.asarray(state.sea_ice_cells if state.sea_ice_cells is not None else np.asarray(state.xice) > 0.0, dtype=bool)
-    here = ice & (given[0] > 0.0)
-    if not here.any():
+    given, soil = _host(given), host_arrays.duplicate(np.asarray(state.soil_temperature))
+    ice = (field_formula.flags(state.sea_ice_cells) if state.sea_ice_cells is not None
+           else field_formula.compute("ice > 0.0", ice=np.asarray(state.xice)))
+    here = field_formula.compute("ice & (top > 0.0)", ice=ice, top=given[0])
+    if not host_arrays.flagged(here):
         return state
     n = soil.shape[0]
     depths = (np.asarray(state.level_depths, dtype=np.float64) if scheme == 3
               else (np.arange(n) + 0.5) * (COLUMN_DEPTHS_M[-1] / n))
-    source = given[:, here]
     for k, depth in enumerate(depths):
         upper = int(np.clip(np.searchsorted(COLUMN_DEPTHS_M, depth + 1e-6, side="right"), 1, COLUMN_DEPTHS_M.size - 1))
         top, bottom = COLUMN_DEPTHS_M[upper - 1], COLUMN_DEPTHS_M[upper]
         weight = min(max((float(depth) - top) / (bottom - top), 0.0), 1.0)
-        soil[k, here] = (1.0 - weight) * source[upper - 1] + weight * source[upper]
+        soil[k] = field_formula.compute(
+            "where(here, (1.0 - weight) * above + weight * below, soil)", here=here, weight=weight, above=given[upper - 1],
+            below=given[upper], soil=soil[k], dtype=soil.dtype)
     if soil.shape not in _REPORTED:
         _REPORTED.add(soil.shape)
-        print(f"note: ice temperature: {int(here.sum())} of {int(ice.sum())} ice cells start with the source's own "
+        print(f"note: ice temperature: {host_arrays.flagged(here)} of {host_arrays.flagged(ice)} ice cells start with the source's own "
               "temperatures below the surface", file=sys.stderr, flush=True)
     return dataclasses.replace(state, soil_temperature=soil)
 
@@ -160,23 +167,24 @@ def taken(source, mapped, *, source_land, target_land, target_y, target_x, chain
     if ice_name is None or "SNOW" not in names or not beyond_wps(policy):
         return {}
     ice = next((_host(mapped[name]) for name in ("XICE", "SEAICE") if name in mapped), None)
-    target_land = np.asarray(_host(target_land), dtype=bool)
-    targets = None if ice is None else ~target_land & np.isfinite(ice) & (ice > 0.0) & (ice <= 1.0)
-    if targets is None or not targets.any():
+    targets = None if ice is None else _ice_cells(target_land, ice)
+    if targets is None or not host_arrays.flagged(targets):
         return {}
-    source_ice, layers = _host(source[ice_name]), np.stack([_host(source[name]) for name in names])
-    donors = (~np.asarray(_host(source_land), dtype=bool) & np.isfinite(source_ice) & (source_ice > 0.0) & (source_ice <= 1.0)
-              & np.isfinite(layers).all(axis=0) & (layers >= 0.0).all(axis=0))
-    if not (donors & (layers[0] > 0.0)).any():
+    source_ice, layers = _host(source[ice_name]), host_arrays.stack([_host(source[name]) for name in names])
+    donors = host_arrays.without(_ice_cells(source_land, source_ice),
+                                 host_arrays.either(*host_arrays.column_band(layers, 0.0, np.inf)))
+    if not field_formula.count("donors & (snow > 0.0)", donors=donors, snow=layers[0]):
         return {}
     values, _ = native.wps_masked_chain(
         layers, donors, None, target_y, target_x, targets, chain, mode="plain", fill_value=np.nan, workers=workers)[:2]
     values = values.reshape((len(names), *targets.shape))
-    found = targets & np.isfinite(values).all(axis=0)
-    out = {name: np.where(found, values[k], _host(mapped[name])).astype(np.float32) for k, name in enumerate(names)}
-    if found.any() and targets.shape not in _REPORTED:
+    found = host_arrays.without(targets, host_arrays.column_band(values, -np.inf, np.inf)[0])
+    out = {name: field_formula.compute("where(found, new, old)", found=found, new=values[k], old=_host(mapped[name]),
+                                       dtype=np.float32) for k, name in enumerate(names)}
+    if host_arrays.flagged(found) and targets.shape not in _REPORTED:
         _REPORTED.add(targets.shape)
-        depth = f" in {float(out['SNOWH'][found].mean()):.2f} m" if "SNOWH" in out else ""
-        print(f"note: snow on ice: {int(found.sum())} ice cells start with the source's own snow, "
-              f"{float(out['SNOW'][found].mean()):.0f} mm of water{depth} on average", file=sys.stderr, flush=True)
+        mean = {name: host_arrays.flagged_range(field, found)[-1] for name, field in out.items()}
+        depth = f" in {mean['SNOWH']:.2f} m" if "SNOWH" in out else ""
+        print(f"note: snow on ice: {host_arrays.flagged(found)} ice cells start with the source's own snow, "
+              f"{mean['SNOW']:.0f} mm of water{depth} on average", file=sys.stderr, flush=True)
     return out

@@ -8,6 +8,7 @@ from typing import Mapping
 
 import numpy as np
 
+from gpuwm.ingest import host_arrays
 from gpuwm.ingest.quantization import clamp_bound_kissing
 from gpuwm.ingest.soil_contract import (
     MAPPED_SOIL_MOISTURE,
@@ -41,7 +42,7 @@ HRRR_SOIL_NODE_DEPTHS_M = np.array(
 def _host(value) -> np.ndarray:
     if hasattr(value, "get"):
         value = value.get()
-    return np.asarray(value, dtype=np.float64)
+    return host_arrays.contiguous(value)
 
 
 def _nonphysical_tsk_message(tsk: np.ndarray, land: np.ndarray) -> str:
@@ -55,18 +56,17 @@ def _nonphysical_tsk_message(tsk: np.ndarray, land: np.ndarray) -> str:
     The divergence is deliberate; this message carries the diagnosis the
     WRF print carries, for every offending cell at once.
     """
-    bad = ~np.isfinite(tsk) | (tsk < 170.0) | (tsk > 400.0)
-    total = int(bad.sum())
-    on_land = int((bad & land).sum())
+    bad = host_arrays.neither(host_arrays.compare(tsk, "within", 170.0, 400.0))
+    total = host_arrays.flagged(bad)
+    on_land = host_arrays.flagged(host_arrays.every(bad, land))
     on_water = total - on_land
-    finite = tsk[bad & np.isfinite(tsk)]
     detail = ""
-    if finite.size:
-        values = np.unique(finite)
+    values = host_arrays.flagged_distinct(tsk, bad, 5)
+    if values:
         shown = ", ".join(f"{value:g}" for value in values[:4])
         detail = (f"; values {shown}"
-                  + ("..." if values.size > 4 else ""))
-        if values.size == 1 and values[0] == 0.0:
+                  + ("..." if len(values) > 4 else ""))
+        if len(values) == 1 and values[0] == 0.0:
             detail += (
                 ".  0 K is METGRID.TBL fill_missing for SKINTEMP, which "
                 "means the masked interpolation found no usable source "
@@ -154,13 +154,11 @@ def seaice_threshold_cells(skin, water, seaice_threshold, *, fallback=None):
     threshold = np.float32(seaice_threshold)
     if not np.isfinite(threshold) or threshold <= np.float32(170.0):
         return np.zeros(water.shape, dtype=bool)
-    test = np.asarray(skin, dtype=np.float32)
+    test = host_arrays.contiguous(skin, np.float32)
     if fallback is not None:
-        valid = (np.isfinite(test) & (test >= np.float32(170.0))
-                 & (test <= np.float32(400.0)))
-        test = np.where(valid, test,
-                        np.asarray(fallback, dtype=np.float32))
-    return water & np.isfinite(test) & (test < threshold)
+        test = host_arrays.choose(host_arrays.compare(test, "within", 170.0, 400.0), test,
+                                  host_arrays.contiguous(fallback, np.float32))
+    return host_arrays.every(water, host_arrays.compare(test, "finite"), host_arrays.compare(test, "below", threshold))
 
 
 _TEMP_NAMES = ("ST000007", "ST007028", "ST028100", "ST100289")
@@ -469,25 +467,18 @@ def _interp_nodes(nodes, zsource, ztarget):
     float64 blend rounded once at the end and left 1,270 of 9,404 land SMOIS
     words one unit off native WRF on the January 2000 tutorial case.
     """
-    f32 = np.float32
     zh = _wrf_source_depths(zsource)
     zs = _wrf_target_depths(ztarget)
-    values = np.asarray(nodes, dtype=f32)
-    out = []
+    levels = []
     for z in zs:
-        lower = None
-        for level in range(len(zh) - 1):
-            if zh[level] <= z <= zh[level + 1]:
-                lower = level
-                break
+        lower = next((level for level in range(len(zh) - 1) if zh[level] <= z <= zh[level + 1]), None)
         if lower is None:
             lower = int(min(max(np.searchsorted(zh, z) - 1, 0), len(zh) - 2))
-        upper_gap = zh[lower + 1] - z
-        lower_gap = z - zh[lower]
-        span = zh[lower + 1] - zh[lower]
-        out.append(((values[lower] * upper_gap
-                     + values[lower + 1] * lower_gap) / span).astype(f32))
-    return np.stack(out)
+        levels.append(lower)
+    under = [level + 1 for level in levels]
+    above, below = zh[levels], zh[under]
+    return host_arrays.blend_fields(host_arrays.contiguous(nodes, np.float32), levels, under,
+                                    (below - zs, zs - above, below - above))
 
 
 def _remap_declared_soil(
@@ -537,16 +528,11 @@ def _remap_declared_soil(
             [(top + bottom) / 2.0 for top, bottom in target],
             dtype=np.float64,
         )
-        temperature_parts = [temperature]
-        moisture_parts = [moisture]
-        if plan.top_anchor:
-            temperature_parts.insert(0, tsk[None, ...])
-            moisture_parts.insert(0, moisture[:1])
-        if plan.bottom_anchor:
-            temperature_parts.append(deep[None, ...])
-            moisture_parts.append(moisture[-1:])
-        temperature_nodes = np.concatenate(temperature_parts, axis=0)
-        moisture_nodes = np.concatenate(moisture_parts, axis=0)
+        temperature_nodes = host_arrays.stack([
+            *([tsk] if plan.top_anchor else []), *temperature, *([deep] if plan.bottom_anchor else [])])
+        last = len(moisture) - 1
+        moisture_nodes = host_arrays.take_levels(moisture, [
+            *([0] if plan.top_anchor else []), *range(last + 1), *([last] if plan.bottom_anchor else [])])
         return (
             _interp_nodes(temperature_nodes, source_depths, target_depths),
             _interp_nodes(moisture_nodes, source_depths, target_depths),
@@ -556,7 +542,7 @@ def _remap_declared_soil(
         # matrix multiply in that common case so the former copy path remains
         # bit-for-bit identical.
         if source == target:
-            return temperature.copy(), moisture.copy()
+            return host_arrays.duplicate(temperature), host_arrays.duplicate(moisture)
         weights = conservative_overlap_weights(source, target)
         return (
             np.tensordot(weights, temperature, axes=(1, 0)),
@@ -611,11 +597,7 @@ def _soil_temperature_elevation_delta(terrain, source_orography, terrestrial):
         raise ValueError(
             "terrain/source_orography/landmask shapes differ for the "
             "soil-temperature elevation adjustment")
-    difference = ter - toposoil
-    usable = (terrestrial
-              & (toposoil >= -1000.0) & (toposoil <= 10000.0)
-              & (np.abs(difference) <= 3000.0))
-    return np.where(usable, -0.0065 * difference, 0.0)
+    return host_arrays.height_lapse(ter, toposoil, terrestrial, -1000.0, 10000.0, 3000.0, -0.0065)
 
 
 def _snow_undershoot_fraction() -> float:
@@ -710,17 +692,18 @@ def _admitted_snow_field(name: str, value: np.ndarray, shape,
         raise ValueError(
             f"{name} must be a 2-D field shaped {tuple(shape)}, got "
             f"{value.shape}")
-    if not np.isfinite(value).all():
+    found = host_arrays.scan(value, above=ceiling)
+    if found.non_finite:
         raise ValueError(
-            f"{name} carries {int(np.count_nonzero(~np.isfinite(value)))} "
+            f"{name} carries {found.non_finite} "
             f"non-finite value(s) of {value.size}")
-    largest = float(np.max(value))
+    largest = found.greatest
     if largest > ceiling:
         raise ValueError(
             f"{name} is above the plausibility ceiling of {ceiling:.6g} "
-            f"{unit}: {int(np.count_nonzero(value > ceiling))} value(s) "
+            f"{unit}: {found.above} value(s) "
             f"of {value.size}, field maximum {largest:.6g} {unit}")
-    smallest = float(np.min(value))
+    smallest = found.least
     if smallest >= 0.0:
         return value
     fraction = _snow_undershoot_fraction()
@@ -730,10 +713,10 @@ def _admitted_snow_field(name: str, value: np.ndarray, shape,
             f"{name} is negative beyond the interpolation-overshoot band, "
             f"{fraction:.6g} of the field maximum, as far below zero as "
             f"interpolating a non-negative field can reach: "
-            f"{int(np.count_nonzero(value < floor))} value(s) of "
+            f"{host_arrays.how_many(value, 'below', floor)} value(s) of "
             f"{value.size}, most negative {smallest:.6g}, field maximum "
             f"{largest:.6g}; a fill value or a broken decode, not snow")
-    return np.maximum(value, 0.0)
+    return host_arrays.choose(host_arrays.compare(value, "above", 0.0), value, 0.0)
 
 
 def clamp_soil_moisture_overshoot(moisture, *, land=None, subject: str):
@@ -768,37 +751,27 @@ def clamp_soil_moisture_overshoot(moisture, *, land=None, subject: str):
     """
     from gpuwm.ingest.horiz import parabolic_reach
 
-    moisture = np.asarray(moisture, dtype=np.float64)
-    finite = np.isfinite(moisture)
-    outside = finite & ((moisture < 0.0) | (moisture > 1.0))
-    if not outside.any():
-        return moisture, 0
-    counted = outside if land is None else (
-        outside & np.broadcast_to(np.asarray(land, dtype=bool),
-                                  moisture.shape))
     where = "value(s)" if land is None else "land value(s)"
     lowest, highest = parabolic_reach(0.0, 1.0)
-    beyond = counted & ((moisture < lowest) | (moisture > highest))
-    if beyond.any():
+    moisture, _, moved, beyond, smallest, largest, exceedance = host_arrays.put_on_unit_range(
+        moisture, land, lowest, highest)
+    if beyond:
         raise ValueError(
-            f"{subject}: {int(np.count_nonzero(beyond))} {where} outside "
+            f"{subject}: {beyond} {where} outside "
             f"{lowest:.4f}..{highest:.4f}, as far as interpolating a 0..1 "
             "field can reach (smallest "
-            f"{float(np.min(moisture[beyond])):.6g}, largest "
-            f"{float(np.max(moisture[beyond])):.6g}); a fill value or soil "
+            f"{smallest:.6g}, largest "
+            f"{largest:.6g}); a fill value or soil "
             "moisture in another unit, which put on 0..1 would initialize "
             "that land saturated or bone dry")
-    moved = int(np.count_nonzero(counted))
     if moved:
-        exceedance = float(np.max(np.where(
-            counted, np.maximum(-moisture, moisture - 1.0), 0.0)))
         print(
             f"{subject}: {moved} {where} outside 0..1 (largest "
             f"exceedance {exceedance:.4f}) put on the range; interpolation "
             "overshoot on a sharp soil-moisture edge, inside the "
             f"{lowest:.4f}..{highest:.4f} a 0..1 field can be carried to",
             file=sys.stderr)
-    return np.where(outside, np.clip(moisture, 0.0, 1.0), moisture), moved
+    return moisture, moved
 
 
 #: DIVERGENCE, deliberate (no-inherited-bugs): sub-physical LAND soil
@@ -923,18 +896,16 @@ def snow_soil_below_skin_columns(temperature, land, *, skin, snow_water):
     model with 8,082 of 17,978 land top soils below 240 K, and its 2 m
     temperature over snow ran 2.5 K cold against ASOS.
     """
-    values = np.asarray(temperature, dtype=np.float64)
+    values = host_arrays.contiguous(temperature)
     if values.ndim != 3 or values.shape[0] < 1:
         raise ValueError(
             "soil temperature samples must be (samples, ny, nx)")
-    skin = np.asarray(skin, dtype=np.float64)
-    snow = np.asarray(snow_water, dtype=np.float64)
-    finite = np.isfinite(values).all(axis=0)
-    snow_covered = np.isfinite(snow) & (snow >= SNOW_COVER_WATER_KG_M2)
-    with np.errstate(invalid="ignore"):
-        deficit = skin - values[0]
-    return (np.asarray(land, dtype=bool) & finite & snow_covered
-            & np.isfinite(skin) & (deficit > SNOW_SOIL_SKIN_DEFICIT_K))
+    missing, _ = host_arrays.column_band(values, *SOIL_TEMPERATURE_BAND_K)
+    skin = host_arrays.contiguous(skin)
+    return host_arrays.without(host_arrays.every(
+        land, host_arrays.compare(snow_water, "finite"),
+        host_arrays.compare(snow_water, "at least", SNOW_COVER_WATER_KG_M2), host_arrays.compare(skin, "finite"),
+        host_arrays.compare(host_arrays.less(skin, values[0]), "above", SNOW_SOIL_SKIN_DEFICIT_K)), missing)
 
 
 def unreasonable_land_soil_columns(temperature, land):
@@ -952,11 +923,8 @@ def unreasonable_land_soil_columns(temperature, land):
     every preparation whose domain reached them was refused.
     """
     low, high = SOIL_TEMPERATURE_BAND_K
-    values = np.asarray(temperature, dtype=np.float64)
-    finite = np.isfinite(values)
-    outside = finite & ((values < low) | (values > high))
-    return (outside.any(axis=0) & finite.all(axis=0)
-            & np.asarray(land, dtype=bool))
+    missing, outside = host_arrays.column_band(temperature, low, high)
+    return host_arrays.without(host_arrays.every(outside, land), missing)
 
 
 def tsk_tmn_soil_profile(depths_m, tsk, deep):
@@ -966,17 +934,13 @@ def tsk_tmn_soil_profile(depths_m, tsk, deep):
     ``tmn*(0-zs)``; the sign is corrected here (see
     ``_SOIL_TEMPERATURE_REPAIR_WRF_REFERENCE``).
     """
-    z = np.asarray(depths_m, dtype=np.float64).reshape((-1, 1, 1))
-    tsk = np.asarray(tsk, dtype=np.float64)[None]
-    deep = np.asarray(deep, dtype=np.float64)[None]
-    return (tsk * (3.0 - z) + deep * z) / 3.0
+    return host_arrays.depth_line(depths_m, tsk, deep, reach=3.0)
 
 
 def _grid_box(columns):
     """0-based inclusive ``rows`` (j) and ``columns`` (i) holding ``columns``."""
-    rows, cols = np.nonzero(columns)
-    return {"rows": [int(rows.min()), int(rows.max())],
-            "columns": [int(cols.min()), int(cols.max())]}
+    top, bottom, left, right = host_arrays.flag_box(columns)
+    return {"rows": [top, bottom], "columns": [left, right]}
 
 
 def soil_temperature_repair_receipt(temperature, columns, land, *,
@@ -999,15 +963,13 @@ def soil_temperature_repair_receipt(temperature, columns, land, *,
     columns = np.asarray(columns, dtype=bool)
     snow = (np.zeros_like(columns) if snow_columns is None
             else np.asarray(snow_columns, dtype=bool))
-    rebuilt = columns | snow
-    count = int(np.count_nonzero(rebuilt))
+    rebuilt = host_arrays.either(columns, snow)
+    count = host_arrays.flagged(rebuilt)
     if count == 0:
         return {}
-    samples = np.asarray(temperature, dtype=np.float64)
-    before = samples[:, rebuilt]
-    low, high = SOIL_TEMPERATURE_BAND_K
-    outside = (before < low) | (before > high)
-    land_cells = int(np.count_nonzero(np.asarray(land, dtype=bool)))
+    samples = host_arrays.contiguous(temperature)
+    _, _, outside, coldest, warmest, _ = host_arrays.flagged_range(samples, rebuilt, *SOIL_TEMPERATURE_BAND_K)
+    land_cells = host_arrays.flagged(land)
     receipt = {
         "policy": ("land-soil-column-rebuilt-tsk-to-tmn: a source sample "
                    "outside 170..400K, or under snow a top soil more than "
@@ -1015,29 +977,30 @@ def soil_temperature_repair_receipt(temperature, columns, land, *,
         "wrf_reference": dict(_SOIL_TEMPERATURE_REPAIR_WRF_REFERENCE),
         "repaired_land_columns": count,
         "land_cells": land_cells,
-        "source_samples": int(before.shape[0]),
-        "samples_outside_band": int(np.count_nonzero(outside)),
-        "pre_repair_min_k": float(before.min()),
-        "pre_repair_max_k": float(before.max()),
+        "source_samples": int(samples.shape[0]),
+        "samples_outside_band": outside,
+        "pre_repair_min_k": coldest,
+        "pre_repair_max_k": warmest,
         "grid_shape": [int(value) for value in columns.shape],
         "bounding_box": _grid_box(rebuilt),
     }
-    if np.any(columns):
-        band = samples[:, columns]
+    banded = host_arrays.flagged(columns)
+    if banded:
+        _, _, _, coldest, warmest, _ = host_arrays.flagged_range(samples, columns)
         receipt["outside_band"] = {
-            "columns": int(np.count_nonzero(columns)),
-            "pre_repair_min_k": float(band.min()),
-            "pre_repair_max_k": float(band.max()),
+            "columns": banded,
+            "pre_repair_min_k": coldest,
+            "pre_repair_max_k": warmest,
             "bounding_box": _grid_box(columns),
         }
-    snow = snow & ~columns
-    if np.any(snow):
+    snow = host_arrays.without(snow, columns)
+    if host_arrays.flagged(snow):
         if skin is None:
             raise ValueError(
                 "the snow-covered soil rebuild's receipt needs the skin "
                 "temperature its deficits are measured from")
-        top = samples[0][snow]
-        deficit = np.asarray(skin, dtype=np.float64)[snow] - top
+        found, _, _, coldest, warmest, mean = host_arrays.flagged_range(samples[0], snow)
+        deficit = host_arrays.flagged_range(host_arrays.less(host_arrays.contiguous(skin), samples[0]), snow)[4]
         receipt["snow_top_soil_below_skin"] = {
             "rule": (
                 "snow-covered land (snow water >= "
@@ -1046,11 +1009,11 @@ def soil_temperature_repair_receipt(temperature, columns, land, *,
                 f"{SNOW_SOIL_SKIN_DEFICIT_K:g} K below its skin temperature"),
             "snow_cover_water_kg_m2": SNOW_COVER_WATER_KG_M2,
             "deficit_limit_k": SNOW_SOIL_SKIN_DEFICIT_K,
-            "columns": int(np.count_nonzero(snow)),
-            "top_soil_min_k": float(top.min()),
-            "top_soil_max_k": float(top.max()),
-            "top_soil_mean_k": float(top.mean()),
-            "largest_deficit_k": float(deficit.max()),
+            "columns": found,
+            "top_soil_min_k": coldest,
+            "top_soil_max_k": warmest,
+            "top_soil_mean_k": mean,
+            "largest_deficit_k": deficit,
             "bounding_box": _grid_box(snow),
         }
     return receipt
@@ -1152,30 +1115,30 @@ def _count_land_deep_soil_repair(deep, land, valid_deep, tsk):
     silence-when-healthy discipline :func:`_floor_land_moisture_at_smcdry`
     uses, so the presence of any key is itself the signal.
     """
-    repaired = np.asarray(land, dtype=bool) & ~np.asarray(valid_deep, dtype=bool)
-    count = int(np.count_nonzero(repaired))
+    repaired = host_arrays.without(land, valid_deep)
+    count = host_arrays.flagged(repaired)
     if count == 0:
         return {}
-    land_cells = int(np.count_nonzero(np.asarray(land, dtype=bool)))
-    before = np.asarray(deep, dtype=np.float64)[repaired]
-    finite = before[np.isfinite(before)]
+    land_cells = host_arrays.flagged(land)
+    _, missing, _, coldest, warmest, _ = host_arrays.flagged_range(deep, repaired)
+    _, _, _, skin_least, skin_most, _ = host_arrays.flagged_range(tsk, repaired)
     receipt = {
         "policy": "land-tmn-outside-170..400K-replaced-by-tsk",
         "wrf_reference": dict(_DEEP_SOIL_REPAIR_WRF_REFERENCE),
         "repaired_land_cells": count,
         "land_cells": land_cells,
         "land_fraction_repaired": count / land_cells if land_cells else 0.0,
-        "non_finite_cells": int(np.count_nonzero(~np.isfinite(before))),
-        "min_pre_repair": float(np.min(finite)) if finite.size else None,
-        "max_pre_repair": float(np.max(finite)) if finite.size else None,
-        "tsk_applied_min": float(np.min(np.asarray(tsk)[repaired])),
-        "tsk_applied_max": float(np.max(np.asarray(tsk)[repaired])),
+        "non_finite_cells": missing,
+        "min_pre_repair": coldest,
+        "max_pre_repair": warmest,
+        "tsk_applied_min": skin_least,
+        "tsk_applied_max": skin_most,
     }
     whole_domain = (" -- that is EVERY land cell in the domain, so the "
                     "deep-soil source did not decode at all and this "
                     "forecast has no seasonal thermal reservoir under the "
                     "soil column" if count == land_cells else "")
-    span = ("all non-finite" if finite.size == 0
+    span = ("all non-finite" if coldest is None
             else f"[{receipt['min_pre_repair']:.6g}, "
                  f"{receipt['max_pre_repair']:.6g}] K")
     print(
@@ -1240,12 +1203,6 @@ def _floor_land_moisture_at_smcdry(soil_m, pre_clip, terrestrial,
     """
     from gpuwm.core.noah import SOIL_COLS
 
-    categories = np.asarray(soil_type)
-    in_table = (np.isfinite(categories)
-                & (categories == np.floor(categories))
-                & (categories >= 1) & (categories <= params.slcats))
-    rows = np.where(in_table, categories, 1).astype(np.int64) - 1
-    smcdry = params.soil[rows, SOIL_COLS.index("smcdry")]
     # A land cell whose SOIL CATEGORY is water (SOILPARM's WATER row,
     # DRYSMC 0.0) is not exotic: geogrid's landmask and its dominant soil
     # category are independent fields, and they disagree along coastlines
@@ -1267,32 +1224,20 @@ def _floor_land_moisture_at_smcdry(soil_m, pre_clip, terrestrial,
     # floor has nothing to say.  No new threshold is invented: real land
     # keeps SMCDRY, and category-less land gets the number stock real.exe
     # would have given the whole column.
-    floor = np.where(in_table & (smcdry > 0.0),
-                     smcdry, _WRF_ZERO_SOIL_MOISTURE)
-    usable = np.asarray(terrestrial, dtype=bool)
-    needs = usable[None, ...] & (soil_m < np.where(usable, floor, 0.0))
-    if not needs.any():
+    result, told = host_arrays.moisture_floor(
+        soil_m, pre_clip, soil_type, terrestrial, params.soil[:params.slcats, SOIL_COLS.index("smcdry")],
+        _WRF_ZERO_SOIL_MOISTURE)
+    raised = [(level, row) for level, row in enumerate(told.tolist(), 1) if row[0]]
+    if not raised:
         return soil_m, {}
-    categorical = in_table & (smcdry > 0.0)
-    result = np.array(soil_m, copy=True)
-    per_level = {}
-    for level in range(soil_m.shape[0]):
-        mask = needs[level]
-        count = int(np.count_nonzero(mask))
-        if count == 0:
-            continue
-        no_category = mask & ~categorical
-        per_level[f"SMOIS_L{level + 1}"] = {
-            "floored_cells": count,
-            "min_pre_floor": float(np.min(pre_clip[level][mask])),
-            "smcdry_applied_min": float(np.min(floor[mask])),
-            "smcdry_applied_max": float(np.max(floor[mask])),
+    per_level = {
+        f"SMOIS_L{level}": {
+            "floored_cells": int(count), "min_pre_floor": before, "smcdry_applied_min": least, "smcdry_applied_max": most,
             # Cells with no air-dry value of their own, floored at WRF's
             # constant instead.  A land/soil-category disagreement count.
-            "wrf_constant_cells": int(np.count_nonzero(no_category)),
-        }
-        result[level][mask] = floor[mask]
-    constant_cells = int(np.count_nonzero(needs & ~categorical[None, ...]))
+            "wrf_constant_cells": int(constant),
+        } for level, (count, constant, before, least, most) in raised}
+    constant_cells = sum(int(row[1]) for _, row in raised)
     # The policy string stays exactly what it was whenever only the
     # category floor fired, so existing receipts keep reading unchanged;
     # the fallback clause appears only when it actually applied.
@@ -1304,9 +1249,9 @@ def _floor_land_moisture_at_smcdry(soil_m, pre_clip, terrestrial,
         "policy": policy,
         "wrf_reference": dict(_MOISTURE_FLOOR_WRF_REFERENCE),
         "fields": per_level,
-        "total_floored_cells": int(np.count_nonzero(needs)),
+        "total_floored_cells": sum(int(row[0]) for _, row in raised),
         "wrf_constant_cells": constant_cells,
-        "min_pre_floor": float(np.min(np.asarray(pre_clip)[needs])),
+        "min_pre_floor": float(np.min([row[2] for _, row in raised])),
     }
     detail = (f"; {constant_cells} of them on land whose soil category is "
               f"water (no air-dry value) floored to WRF's "
@@ -1482,15 +1427,13 @@ def preprocess_noah_soil(fields: Mapping[str, object], *, soil_type,
         # A land column outside 170..400 K is rebuilt below, as real.exe
         # rebuilds it; what is left outside the band after that is refused
         # there.  A missing node is refused here.
-        if not np.isfinite(soil_temperature_nodes).all():
+        if not host_arrays.all_finite(soil_temperature_nodes):
             raise ValueError("HRRR SOILT nodes are non-finite")
         # Saturated soil is stored AT 1.0 and decodes a hair above it;
         # that is the decode rounding, not a broken node.
         soil_moisture_nodes, _ = clamp_bound_kissing(
             soil_moisture_nodes, minimum=0.0, maximum=1.0)
-        if (not np.isfinite(soil_moisture_nodes).all()
-                or np.any((soil_moisture_nodes < 0.0)
-                          | (soil_moisture_nodes > 1.0))):
+        if host_arrays.outside(soil_moisture_nodes, 0.0, 1.0):
             raise ValueError("HRRR SOILW nodes are outside 0..1")
     elif gfs_layers:
         shape = _require_same_shape(
@@ -1502,13 +1445,12 @@ def preprocess_noah_soil(fields: Mapping[str, object], *, soil_type,
         decision = _host(landmask)
         if decision.shape != shape:
             raise ValueError("landmask shape differs from soil fields")
-        if (not np.isfinite(decision).all()
-                or np.any((decision != 0.0) & (decision != 1.0))):
+        if host_arrays.how_many(decision, "zero or one") != decision.size:
             raise ValueError("landmask must contain only boolean/0/1 values")
-        terrestrial = decision >= 0.5
+        terrestrial = host_arrays.compare(decision, "at least", 0.5)
     else:
-        terrestrial = _host(fields["LANDSEA"]) >= 0.5
-    skin = _host(fields["SKINTEMP"]).copy()
+        terrestrial = host_arrays.compare(_host(fields["LANDSEA"]), "at least", 0.5)
+    skin = _host(fields["SKINTEMP"])
     sst = _host(fields.get("SST", skin))
     if any(value.shape != shape for value in (terrestrial, skin, sst)):
         raise ValueError("surface and soil input shapes differ")
@@ -1520,18 +1462,16 @@ def preprocess_noah_soil(fields: Mapping[str, object], *, soil_type,
         lake_temperature = _host(lake_skin_temperature)
         if raw_lakes.shape != shape or lake_temperature.shape != shape:
             raise ValueError("lake surface override shape differs from soil fields")
-        if (not np.isfinite(raw_lakes).all()
-                or np.any((raw_lakes != 0.0) & (raw_lakes != 1.0))):
+        if host_arrays.how_many(raw_lakes, "zero or one") != raw_lakes.size:
             raise ValueError("lake_mask must contain only boolean/0/1 values")
-        lakes = raw_lakes.astype(bool)
-        if (not np.isfinite(lake_temperature[lakes]).all()
-                or np.any((lake_temperature[lakes] < 170.0)
-                          | (lake_temperature[lakes] > 400.0))):
+        lakes = host_arrays.compare(raw_lakes, "above", 0.0)
+        if host_arrays.outside(host_arrays.choose(lakes, lake_temperature, 273.15), 170.0, 400.0):
             raise ValueError(
                 "lake_skin_temperature is non-finite or outside 170..400 K")
-        terrestrial = terrestrial.copy()
-        terrestrial[lakes] = False
-        skin[lakes] = lake_temperature[lakes]
+        terrestrial = host_arrays.without(terrestrial, lakes)
+        skin = host_arrays.choose(lakes, lake_temperature, skin)
+        if "SST" not in fields:     # the skin stands in for it, its lakes included
+            sst = skin
     if (terrain is None) != (source_orography is None):
         raise ValueError(
             "terrain and source_orography must be provided together for the "
@@ -1539,7 +1479,7 @@ def preprocess_noah_soil(fields: Mapping[str, object], *, soil_type,
     if terrain is not None:
         elevation_delta = _soil_temperature_elevation_delta(
             terrain, source_orography, terrestrial)
-        skin = skin + elevation_delta
+        skin = host_arrays.plus(skin, elevation_delta)
     else:
         elevation_delta = None
     raw_xice = fields.get("XICE", fields.get("SEAICE"))
@@ -1547,37 +1487,36 @@ def preprocess_noah_soil(fields: Mapping[str, object], *, soil_type,
         xice = np.zeros(shape, dtype=np.float64)
     else:
         xice = _host(raw_xice)
-        if xice.shape != shape or not np.isfinite(xice).all():
+        if xice.shape != shape or not host_arrays.all_finite(xice):
             raise ValueError("XICE must be a finite sea-ice fraction in [0, 1]")
-        xice = xice.copy()
         # share/module_soil_pre.F:95-100 repairs GRIB flag values before
         # applying the physical fraction checks.
-        xice[xice > 200.0] = 0.0
-        if np.any((xice < 0.0) | (xice > 1.0)):
+        xice = host_arrays.choose(host_arrays.compare(xice, "above", 200.0), 0.0, xice)
+        if host_arrays.outside(xice, 0.0, 1.0):
             raise ValueError("XICE must be a finite sea-ice fraction in [0, 1]")
     # Land cannot simultaneously be sea ice.  At the Noah threshold, sea ice
     # must be XLAND=1; otherwise the driver's earlier open-water return masks
     # the xice branch.
-    xice[terrestrial] = 0.0
+    xice = host_arrays.choose(terrestrial, 0.0, xice)
     # The analysed fraction a seaice_threshold cell keeps under fractional
     # sea ice: adjust_for_seaice_post never reaches its XICE < 0.02 reset
     # for a cell it converted (:392-393 is the ELSE arm).
-    analysed_xice = xice.copy()
+    analysed_xice = xice
     if not isinstance(fractional_seaice, (bool, np.bool_)):
         raise TypeError("fractional_seaice must be boolean")
     # module_soil_pre.F uses REAL fractions and a REAL 0.02 threshold.
     # A float32 0.02 promoted to float64 is below the double literal 0.02;
     # comparing it there drops a cell the surface driver classifies as ice.
-    sea_ice = (~terrestrial) & (
-        xice.astype(np.float32) >= np.float32(0.02)
-        if fractional_seaice else xice >= 0.5)
+    sea_ice = host_arrays.without(
+        host_arrays.compare(host_arrays.contiguous(xice, np.float32), "at least", np.float32(0.02))
+        if fractional_seaice else host_arrays.compare(xice, "at least", 0.5), terrestrial)
     # WRF adjust_for_seaice_post preserves fractions in its fractional arm;
     # the historical/default binary arm snaps retained ice to one.
     if not fractional_seaice:
-        xice[sea_ice] = 1.0
-    xice[(~terrestrial) & (~sea_ice)] = 0.0
-    effective_land = terrestrial | sea_ice
-    landmask = effective_land.astype(np.float64)
+        xice = host_arrays.choose(sea_ice, 1.0, xice)
+    effective_land = host_arrays.either(terrestrial, sea_ice)
+    xice = host_arrays.choose(effective_land, xice, 0.0)
+    landmask = host_arrays.choose(effective_land, 1.0, 0.0)
     if water_temperature is None:
         # The structural seam.  A route that hands over a raw SST beside its
         # SKINTEMP and no assembled field is refused BY NAME here rather
@@ -1590,17 +1529,13 @@ def preprocess_noah_soil(fields: Mapping[str, object], *, soil_type,
         # The historical per-cell fuse between two differently-mapped
         # fields.  Reached by an SST-less mapping (where it reduces to
         # SKINTEMP on every water cell) and by a declared ``wrf_compat``.
-        water_temperature = np.where(np.isfinite(sst) & (sst >= 170.0)
-                                     & (sst <= 400.0), sst, skin)
+        water_temperature = host_arrays.choose(host_arrays.compare(sst, "within", 170.0, 400.0), sst, skin)
     else:
         water_temperature = _host(water_temperature)
         if water_temperature.shape != shape:
             raise ValueError(
                 "water_temperature shape differs from soil fields")
-        open_water = ~(terrestrial | sea_ice)
-        candidate = water_temperature[open_water]
-        if (not np.isfinite(candidate).all()
-                or np.any((candidate < 170.0) | (candidate > 400.0))):
+        if host_arrays.outside(host_arrays.choose(effective_land, 273.15, water_temperature), 170.0, 400.0):
             raise ValueError(
                 "assembled water_temperature is non-finite or outside "
                 "170..400 K on open water")
@@ -1608,23 +1543,21 @@ def preprocess_noah_soil(fields: Mapping[str, object], *, soil_type,
     # :341-342): open water whose input skin is below the threshold becomes
     # ice whatever its XICE says.  Default 100 K converts nothing.
     cold_water = seaice_threshold_cells(
-        skin, (~terrestrial) & (~sea_ice), seaice_threshold,
+        skin, host_arrays.neither(effective_land), seaice_threshold,
         fallback=water_temperature)
-    if cold_water.any():
-        sea_ice = sea_ice | cold_water
+    if host_arrays.flagged(cold_water):
+        sea_ice = host_arrays.either(sea_ice, cold_water)
         # Binary: XICE = 1 (:247-249, :343-344).  Fractional: as analysed.
-        xice[cold_water] = (1.0 if not fractional_seaice
-                            else analysed_xice[cold_water])
-        effective_land = terrestrial | sea_ice
-        landmask = effective_land.astype(np.float64)
+        xice = host_arrays.choose(cold_water, analysed_xice if fractional_seaice else 1.0, xice)
+        effective_land = host_arrays.either(terrestrial, sea_ice)
+        landmask = host_arrays.choose(effective_land, 1.0, 0.0)
         # :240-243: an out-of-band saved skin is replaced by the SST-filled
         # skin before the cell takes it.
-        skin = np.where(
-            cold_water & ~(np.isfinite(skin) & (skin >= 170.0)
-                           & (skin <= 400.0)), water_temperature, skin)
-    tsk = np.where(terrestrial | sea_ice, skin, water_temperature)
-    if not np.isfinite(tsk).all() or np.any((tsk < 170.0) | (tsk > 400.0)):
-        raise ValueError(_nonphysical_tsk_message(tsk, terrestrial | sea_ice))
+        skin = host_arrays.choose(
+            host_arrays.without(cold_water, host_arrays.compare(skin, "within", 170.0, 400.0)), water_temperature, skin)
+    tsk = host_arrays.choose(effective_land, skin, water_temperature)
+    if host_arrays.outside(tsk, 170.0, 400.0):
+        raise ValueError(_nonphysical_tsk_message(tsk, effective_land))
 
     if mapped_layers:
         temperatures = []
@@ -1642,11 +1575,14 @@ def preprocess_noah_soil(fields: Mapping[str, object], *, soil_type,
         # adjust_soil_temp_new applies the same lapse increment to every
         # soil temperature input level (module_soil_pre.F:1059-1067),
         # whether layer-form, level-form, or declaratively mapped.
-        temperatures = [value + elevation_delta for value in temperatures]
+        temperatures = [host_arrays.add_column(value, elevation_delta)
+                        for value in temperatures]
         if hrrr_nodes:
-            soil_temperature_nodes = soil_temperature_nodes + elevation_delta
+            soil_temperature_nodes = host_arrays.add_column(
+                soil_temperature_nodes, elevation_delta)
         if mapped_layers:
-            declared_temperature = declared_temperature + elevation_delta
+            declared_temperature = host_arrays.add_column(
+                declared_temperature, elevation_delta)
     if deep_soil_temperature is None:
         if "TMN" not in fields:
             raise KeyError("missing required 3 m deep-soil temperature field: TMN")
@@ -1657,11 +1593,11 @@ def preprocess_noah_soil(fields: Mapping[str, object], *, soil_type,
         raise ValueError("deep_soil_temperature shape differs from soil fields")
     deep = deep_input
     land = terrestrial
-    valid_deep = np.isfinite(deep) & (deep >= 170.0) & (deep <= 400.0)
+    valid_deep = host_arrays.compare(deep, "within", 170.0, 400.0)
     # module_initialize_real.F repairs an unreasonable land TMN from TSK and
     # sets water TMN to the selected SST/TSK before module_soil_pre consumes it.
     deep_repair = _count_land_deep_soil_repair(deep, land, valid_deep, tsk)
-    deep = np.where(land & valid_deep, deep, tsk)
+    deep = host_arrays.choose(host_arrays.every(land, valid_deep), deep, tsk)
     # dyn_em/module_initialize_real.F:517-543 reconciles the independently
     # optional SNOW (kg m-2 SWE) and SNOWH (m physical depth) fields.  Its
     # fixed 5:1 liquid-to-snow depth ratio is a 200 kg m-3 initial density.
@@ -1673,7 +1609,7 @@ def preprocess_noah_soil(fields: Mapping[str, object], *, soil_type,
     if "SNOW" in fields:
         snow = _host(fields["SNOW"])
     elif "SNOW_EC" in fields:
-        snow = 1000.0 * _host(fields["SNOW_EC"])
+        snow = host_arrays.scaled(_host(fields["SNOW_EC"]), 1000.0)
     else:
         snow = np.zeros(shape, dtype=np.float64)
     snowh = (_host(fields["SNOWH"]) if snowh_present
@@ -1684,14 +1620,14 @@ def preprocess_noah_soil(fields: Mapping[str, object], *, soil_type,
         _admitted_snow_field("snow depth", snowh, shape,
                              _SNOW_DEPTH_CEILING_M, "m"))
     if not snow_present and snowh_present:
-        snow = snowh * (1000.0 / 5.0)
+        snow = host_arrays.scaled(snowh, 1000.0 / 5.0)
     elif snow_present and not snowh_present:
-        snowh = snow / 1000.0 * 5.0
+        snowh = host_arrays.scaled(snow, 5.0, divisor=1000.0)
     from gpuwm.ingest.open_water import beyond_wps
     if beyond_wps(water_temperature_policy):
         # The source's snow on ice (gpuwm.ingest.ice_snow) goes where the
         # cell's ice is under WRF's threshold and the cell starts as water.
-        snow, snowh = (np.where(effective_land, value, 0.0) for value in (snow, snowh))
+        snow, snowh = (host_arrays.choose(effective_land, value, 0.0) for value in (snow, snowh))
     if inactive_soil_layers is not None:
         if inactive_soil_layers < 1:
             raise ValueError("inactive soil axis must have a positive extent")
@@ -1703,7 +1639,7 @@ def preprocess_noah_soil(fields: Mapping[str, object], *, soil_type,
             soil_temperature=inactive, soil_moisture=inactive.copy(),
             liquid_moisture=inactive.copy(), deep_soil_temperature=deep,
             tsk=tsk, landmask=landmask,
-            xland=np.where(effective_land, 1.0, 2.0), xice=xice,
+            xland=host_arrays.choose(effective_land, 1.0, 2.0), xice=xice,
             snow_water=snow, snow_depth=snowh,
             deep_soil_repair=deep_repair, sea_ice_cells=sea_ice)
     # real.exe's TSLB reasonableness rebuild, on every soil source alike:
@@ -1717,26 +1653,24 @@ def preprocess_noah_soil(fields: Mapping[str, object], *, soil_type,
     elif hrrr_nodes:
         samples = soil_temperature_nodes
     else:
-        samples = np.stack(temperatures)
+        samples = host_arrays.stack(temperatures)
     band_columns = unreasonable_land_soil_columns(samples, terrestrial)
     snow_columns = snow_soil_below_skin_columns(
         samples, terrestrial, skin=tsk, snow_water=snow)
-    rebuilt_columns = band_columns | snow_columns
+    rebuilt_columns = host_arrays.either(band_columns, snow_columns)
     temperature_repair = soil_temperature_repair_receipt(
         samples, band_columns, terrestrial, snow_columns=snow_columns,
         skin=tsk)
     if temperature_repair:
         _announce_soil_temperature_repair(temperature_repair)
-        samples = np.array(samples, copy=True)
-        samples[:, rebuilt_columns] = tsk[rebuilt_columns]
+        samples = host_arrays.choose(rebuilt_columns, tsk, samples)
         if mapped_layers:
             declared_temperature = samples
         elif hrrr_nodes:
             soil_temperature_nodes = samples
         else:
             temperatures = list(samples)
-    if hrrr_nodes and np.any((soil_temperature_nodes < 170.0)
-                             | (soil_temperature_nodes > 400.0)):
+    if hrrr_nodes and host_arrays.outside(soil_temperature_nodes, 170.0, 400.0):
         raise ValueError("HRRR SOILT nodes are outside 170..400 K")
     if target_geometry is not None:
         from gpuwm.ingest.soil_points import sample_points
@@ -1754,16 +1688,16 @@ def preprocess_noah_soil(fields: Mapping[str, object], *, soil_type,
             source_t, source_m = soil_temperature_nodes, soil_moisture_nodes
             source_depths = HRRR_SOIL_NODE_DEPTHS_M
         else:
-            source_t, source_m = np.stack(temperatures), np.stack(moistures)
+            source_t, source_m = host_arrays.stack(temperatures), host_arrays.stack(moistures)
             source_depths = NOAH_LAYER_MIDPOINTS_M if gfs_layers else ERA5_LAYER_MIDPOINTS_M
         if source_depths[0] > 0:
             source_depths = np.concatenate(([0.0], source_depths))
-            source_t = np.concatenate((tsk[None], source_t),axis=0)
-            source_m = np.concatenate((source_m[:1], source_m),axis=0)
+            source_t = host_arrays.stack([tsk, *source_t])
+            source_m = host_arrays.stack([source_m[0], *source_m])
         if source_depths[-1] < 3:
             source_depths = np.concatenate((source_depths,[3.0]))
-            source_t = np.concatenate((source_t,deep[None]),axis=0)
-            source_m = np.concatenate((source_m,source_m[-1:]),axis=0)
+            source_t = host_arrays.stack([*source_t, deep])
+            source_m = host_arrays.stack([*source_m, source_m[-1]])
         soil_t = sample_points(source_t,source_depths,target_depths)
         soil_m = sample_points(source_m,source_depths,target_depths)
     elif mapped_layers:
@@ -1781,18 +1715,17 @@ def preprocess_noah_soil(fields: Mapping[str, object], *, soil_type,
         declared_moisture, _ = clamp_soil_moisture_overshoot(
             declared_moisture, land=terrestrial,
             subject="mapped soil moisture")
-        land_temperature = declared_temperature[:, terrestrial]
-        land_moisture = declared_moisture[:, terrestrial]
-        if not np.isfinite(land_temperature).all() \
-                or np.any((land_temperature < 170.0) | (land_temperature > 400.0)):
+        _, missing, outside, *_ = host_arrays.flagged_range(declared_temperature, terrestrial, 170.0, 400.0)
+        if missing or outside:
             raise ValueError(
                 "declarative mapped soil temperature is missing or outside "
                 "170..400 K on land"
             )
-        if not np.isfinite(land_moisture).all():
+        _, missing, *_ = host_arrays.flagged_range(declared_moisture, terrestrial)
+        if missing:
             raise ValueError(
                 "declarative mapped soil moisture carries no value on "
-                f"{int(np.count_nonzero(~np.isfinite(land_moisture)))} land "
+                f"{missing} land "
                 "value(s): the horizontal mapping gives every land cell one, "
                 "so these fields reached the initializer without it"
             )
@@ -1818,33 +1751,28 @@ def preprocess_noah_soil(fields: Mapping[str, object], *, soil_type,
         # GFS supplies the exact four Noah slabs (0-10, 10-40, 40-100,
         # 100-200 cm).  They are layer values, not depth nodes, so copying is
         # the scientifically correct mapping and avoids ERA5 interpolation.
-        soil_t = np.stack(temperatures)
-        soil_m = np.stack(moistures)
+        soil_t = host_arrays.stack(temperatures)
+        soil_m = host_arrays.stack(moistures)
     else:
         # init_soil_2_real (module_soil_pre.F:1591-1608): layer values sit at
         # WRF's integer-cm layer midpoints, bracketed by TSK at 0 m and TMN
         # at 3 m; moisture repeats its shallow/deep layer at the endpoints.
         zsource = np.concatenate(([0.0], ERA5_LAYER_MIDPOINTS_M, [3.0]))
-        temp_nodes = np.stack([tsk, *temperatures, deep])
-        moist_nodes = np.stack([moistures[0], *moistures, moistures[-1]])
+        temp_nodes = host_arrays.stack([tsk, *temperatures, deep])
+        moist_nodes = host_arrays.stack([moistures[0], *moistures, moistures[-1]])
         soil_t = _interp_nodes(temp_nodes, zsource, target_depths)
         soil_m = _interp_nodes(moist_nodes, zsource, target_depths)
     if temperature_repair:
-        soil_t = np.array(soil_t, copy=True)
-        soil_t[:, rebuilt_columns] = tsk_tmn_soil_profile(
-            target_depths, tsk, deep)[:, rebuilt_columns]
-    non_terrestrial = ~terrestrial
-    soil_t[:, non_terrestrial] = tsk[non_terrestrial]
-    soil_m[:, non_terrestrial] = 1.0
+        soil_t = host_arrays.choose(
+            rebuilt_columns, tsk_tmn_soil_profile(target_depths, tsk, deep), soil_t, dtype=soil_t.dtype)
+    soil_t = host_arrays.choose(terrestrial, soil_t, tsk, dtype=soil_t.dtype)
+    soil_m = host_arrays.choose(terrestrial, soil_m, 1.0, dtype=soil_m.dtype)
     # LSMSCHEME adjust_for_seaice_post builds four equispaced layers through
     # a 3 m ice column (module_soil_pre.F:289-300).
-    tmn = np.array(deep, dtype=np.float64, copy=True)
-    tmn[sea_ice] = 271.4
+    tmn = host_arrays.choose(sea_ice, 271.4, deep)
     ice_midpoints = (np.arange(len(target_depths), dtype=np.float64) + 0.5) * (3.0 / len(target_depths))
-    for layer, midpoint in enumerate(ice_midpoints):
-        soil_t[layer, sea_ice] = (
-            (3.0 - midpoint) * tsk[sea_ice] + midpoint * tmn[sea_ice]
-        ) / 3.0
+    soil_t = host_arrays.choose(
+        sea_ice, tsk_tmn_soil_profile(ice_midpoints, tsk, tmn), soil_t, dtype=soil_t.dtype)
     # The deep-temperature half of the sub-source-cell reconstitution, after
     # the water and sea-ice columns are settled and before the physical
     # bound check -- it touches ONLY terrestrial cells, and every layer's
@@ -1859,7 +1787,7 @@ def preprocess_noah_soil(fields: Mapping[str, object], *, soil_type,
             plan=soil_mesh, layer_midpoints_m=target_depths)
     else:
         deep_downscale_receipt = {}
-    if (not np.isfinite(soil_t).all() or np.any((soil_t < 170.0) | (soil_t > 400.0))):
+    if host_arrays.outside(soil_t, 170.0, 400.0):
         raise ValueError("soil temperature is outside 170..400 K")
     # Sixteen-point source stencils overshoot the saturated ceiling
     # where source cells sit at exactly 1.0 next to dry land (GFS
@@ -1876,15 +1804,15 @@ def preprocess_noah_soil(fields: Mapping[str, object], *, soil_type,
     # sits at the reach, so it still catches a fill value or a unit error
     # on every route, the ones that never enter the masked mapping
     # included.  Values already inside [0, 1] are untouched.
-    if not np.isfinite(soil_m).all():
+    if not host_arrays.all_finite(soil_m):
         raise ValueError(
             "soil moisture carries no value on "
-            f"{int(np.count_nonzero(~np.isfinite(soil_m)))} of "
+            f"{soil_m.size - host_arrays.how_many(soil_m, 'finite')} of "
             f"{soil_m.size} layer value(s) after the vertical mapping")
     pre_clip_moisture = soil_m
     soil_m, _ = clamp_soil_moisture_overshoot(
         soil_m, land=terrestrial, subject="soil moisture")
-    if not np.isfinite(tmn).all() or np.any((tmn < 170.0) | (tmn > 400.0)):
+    if host_arrays.outside(tmn, 170.0, 400.0):
         raise ValueError("deep soil temperature is outside 170..400 K")
 
     from gpuwm.core.noah import load_tables, pack_params, sh2o_init
@@ -1935,7 +1863,7 @@ def preprocess_noah_soil(fields: Mapping[str, object], *, soil_type,
             "Noah texture buckets are not applied to the registered node state; "
             + target_geometry["wrf_source"])
     liquid_m = sh2o_init(soil_m, soil_t, soil_type, noah_params)
-    liquid_m[:, sea_ice] = 0.0
+    liquid_m = host_arrays.choose(sea_ice, 0.0, liquid_m)
 
     return NoahSoilState(
         soil_temperature=soil_t,
@@ -1944,7 +1872,7 @@ def preprocess_noah_soil(fields: Mapping[str, object], *, soil_type,
         deep_soil_temperature=tmn,
         tsk=tsk,
         landmask=landmask,
-        xland=np.where(effective_land, 1.0, 2.0),
+        xland=host_arrays.choose(effective_land, 1.0, 2.0),
         xice=xice,
         snow_water=snow,
         snow_depth=snowh,

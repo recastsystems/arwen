@@ -4,6 +4,7 @@ from concurrent.futures import ThreadPoolExecutor
 import numpy as np
 import pytest
 
+from gpuwm.io import npfiles
 from gpuwm.io.restart import _load_restart, RestartMismatchError
 from gpuwm.io.restart_prefetch import prefetch_restart, restart_payload_scope
 from gpuwm.supervisor import validate_manifest_checkpoint, CheckpointValidationError
@@ -24,7 +25,7 @@ def test_prefetched_manifest_is_still_validated_and_does_not_read_again(tmp_path
     # including chmod; prefetch the now archived input before using it.
     payload = prefetch_restart(path)
     with restart_payload_scope((payload,)):
-        monkeypatch.setattr(np, 'load', lambda *a, **k: pytest.fail('archive read on forecast path'))
+        monkeypatch.setattr(npfiles, 'load', lambda *a, **k: pytest.fail('archive read on forecast path'))
         assert validate_manifest_checkpoint(path) == path.resolve()
         header, arrays = _load_restart(path, with_arrays=True)
         assert not arrays['state/u'].flags.writeable
@@ -54,12 +55,12 @@ def test_payload_scope_is_not_shared_with_unrelated_thread(tmp_path, monkeypatch
     path = tmp_path/'parent.npz'
     checkpoint(path)
     payload = prefetch_restart(path)
-    original = np.load
+    original = npfiles.load
     opened = []
     def read(*args, **kwargs):
         opened.append(args[0])
         return original(*args, **kwargs)
-    monkeypatch.setattr(np, 'load', read)
+    monkeypatch.setattr(npfiles, 'load', read)
     with restart_payload_scope((payload,)):
         _load_restart(path, with_arrays=True)
         with ThreadPoolExecutor(1) as pool:
@@ -81,9 +82,9 @@ def test_beside_read_serves_the_restore_reads_and_is_released(tmp_path, monkeypa
     checkpoint(path)
     prefetch_beside(path)
     assert _beside_done(path) is not None
-    original = np.load
+    original = npfiles.load
     opened = []
-    monkeypatch.setattr(np, 'load', lambda *a, **k: opened.append(a[0]) or original(*a, **k))
+    monkeypatch.setattr(npfiles, 'load', lambda *a, **k: opened.append(a[0]) or original(*a, **k))
     assert validate_manifest_checkpoint(path) == path
     header, arrays = _load_restart(path, with_arrays=True)
     assert opened == []

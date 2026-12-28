@@ -62,6 +62,14 @@ def acoustic_source() -> str:
         r"__launch_bounds__(256, 2)\1", module_source("acoustic"), count=1)
     if found != 1:
         raise RuntimeError("ArWen+: the launch bounds of advance_mu_th_msf in kernels/acoustic.cu moved")
+    # The two-pass Thomas sweep needs no local column.  Allow five
+    # 128-thread blocks per SM here: on sm_120 the extra registers let
+    # independent reads overlap the recurrence without local spills.
+    source, found = re.subn(
+        r"__launch_bounds__\(128, 6\)(\s+void advance_w_phi_msf_fast\b)",
+        r"__launch_bounds__(128, 5)\1", source, count=1)
+    if found != 1:
+        raise RuntimeError("ArWen+: the launch bounds of advance_w_phi_msf_fast moved")
     return re.sub(r"\bsinf\s*\(", "__sinf(", _promote_fp64_literals_to_f32(source))
 
 
@@ -188,12 +196,15 @@ def get_sumflux_kernel(name: str):
 
 
 def prepare_fused_sumflux_stage(targets: tuple, sources: tuple, ref_sources: tuple, nsub: int, *,
-                                finish: bool = True):
+                                finish: bool = True, vertical_only: bool = False):
     """``launch()`` once after each of the stage's ``nsub`` substeps, in order (the stage's acoustic loop and its
     graph capture both call it so): the first copies, the middle ones add, the last adds, averages and puts the
     stage's reference flux back, so no separate zero or finish launch is needed.  ``finish=False`` leaves the
     averaging to the caller: the stage fluxes are still to change."""
-    sizes = tuple(np.uint64(a.size) for a in targets)
+    # A mapped UV pair has already consumed both raw faces. Leave those
+    # spans empty so the same vector kernels visit only the vertical flux.
+    sizes = tuple(np.uint64(0 if vertical_only and i < 2 else a.size)
+                  for i, a in enumerate(targets))
     nmax = max(int(s) for s in sizes)
     n_vec = (nmax + 3) // 4
     grid = ((n_vec + 255) // 256,)

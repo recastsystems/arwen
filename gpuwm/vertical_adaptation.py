@@ -681,9 +681,11 @@ def prepared_coordinate_refusal(*, label: str, configured_etac: float,
         return None
     floor = hybrid_surface_pressure_floor(
         np.asarray(znw, dtype=np.float64), 2, prepared_etac, float(p_top))
-    pressure = np.asarray(surface_pressure, dtype=np.float64)
-    if floor > 0.0 and np.any(pressure <= floor):
-        index = np.unravel_index(int(np.argmin(pressure)), pressure.shape)
+    from gpuwm.ingest import field_formula, host_arrays
+
+    pressure = host_arrays.contiguous(surface_pressure)
+    if floor > 0.0 and field_formula.count("pressure <= least", pressure=pressure, least=float(floor)):
+        index = field_formula.first_smallest("pressure", pressure=pressure)[1]
         return (
             f"{label} prepared etac {prepared_etac:g} does not order the "
             f"prepared column at mass point "
@@ -803,12 +805,13 @@ def prepared_domain_coordinate_refusal(*, label: str, vertical,
     mub = base_arrays.get("mub")
     if mub is None:
         return None
+    from gpuwm.ingest import field_formula
+
     return prepared_coordinate_refusal(
         label=label, configured_etac=float(vertical.etac),
         prepared_etac=float(stored_etac), znw=vertical.eta_levels,
         p_top=float(vertical.p_top),
-        surface_pressure=np.asarray(mub, dtype=np.float64)
-        + float(vertical.p_top))
+        surface_pressure=field_formula.compute("float64(mass) + top", mass=mub, top=float(vertical.p_top)))
 
 
 def refuse_tree_off_the_experiment_coordinate(exp, domains, *,

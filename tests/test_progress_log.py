@@ -94,11 +94,24 @@ def test_domain_and_run_lines_are_tagged_and_greppable():
         status="FAIL", steps=17, wall_seconds=1.0)
 
 
-def test_model_time_refuses_a_sub_second_valid_time():
-    """A frame name and a log line must agree; both are whole seconds."""
+def test_a_time_between_seconds_is_the_second_its_frame_is_named_by(tmp_path):
+    """The frame at 121.5 s had no line and no marker; a checkpoint there
+    ended the run."""
 
-    with pytest.raises(ValueError):
-        format_model_time(START + timedelta(microseconds=5))
+    valid = START + timedelta(seconds=121.5)
+    named = (START + timedelta(seconds=121)).strftime("%Y-%m-%d_%H:%M:%S")
+    assert format_model_time(valid) == named
+    path = tmp_path / "wrfout_d01"
+    path.write_bytes(b"frame")
+    log, _text = make_log(tmp_path)
+    log.output_committed(domain=1, valid_time=valid, path=path,
+                         wall_seconds=0.1)
+    log.restart_written(domain=1, valid_time=valid, path=path)
+    rows = [json.loads(line) for line in
+            (tmp_path / STEP_LOG_FILENAME).read_text().splitlines()]
+    assert [(row["event"], row["valid_time"]) for row in rows
+            if row["event"].endswith("_written")] == [
+        ("output_written", named), ("restart_written", named)]
 
 
 # ---------------------------------------------------------------------------

@@ -181,22 +181,40 @@ def _joined_acoustic(mapped, frame, sumflux, *shape):
         functions=(fusion.COLUMN_ENTRY,)) if shape else unit
 
 
+def _joined_uv(mapped, frame, sumflux, *shape):
+    """The joined unit up to its u/v entry, with that entry's row-by-row body (gpuwm.core.acoustic_fusion._mapped_uv)."""
+    return _factory("core.acoustic_fusion", "_mapped_uv", _joined_acoustic(mapped, frame, sumflux, *shape))
+
+
 def _thompson_aerosol_f32(unit):
     return _core("thompson_f32").rewrite_aerosol_source(unit, _core("kernels")._KDIR)
 
 
-def _factory(module, function, *arguments):
+def _factory(module, function, *arguments, **keywords):
     """A source assembler, a module loader or a CuPy kernel factory of its own module, past its result cache."""
     target = getattr(importlib.import_module("gpuwm." + module), function)
     while hasattr(target, "__wrapped__"):
         target = target.__wrapped__
     KernelText.built = None
-    result = target(*(tuple(item) if isinstance(item, list) else item for item in arguments))
+    result = target(*(tuple(item) if isinstance(item, list) else item for item in arguments), **keywords)
     # A factory that keeps its kernel builds none the second time: the text of its first call is the answer.
     key = json.dumps([module, function, *arguments])
     if KernelText.built:
         _BUILT[key] = KernelText.built
     return _BUILT.get(key, result)
+
+
+def _scalar_pack(count, weno, order, ordered, occupied=False):
+    """The tracer batch of ``count`` scalars (gpuwm.core.scalar_pack._kernel) in each of its layouts."""
+    return _factory("core.scalar_pack", "_kernel", "scalar_pack_stage", count, weno, order, ordered=ordered,
+                    **({"occupied": True} if occupied else {}))
+
+
+def _strip_unit():
+    """The boundary strip's unit (gpuwm.core.lbc_nest_units._strip_kernel), without its module cache."""
+    units = _core("lbc_nest_units")
+    base = _core("kernels").module_source("lbc_state")
+    return base[:base.index(units._KERNEL_HEAD)] + units._strip_source(base)
 
 
 _BUILT: dict = {}
@@ -260,11 +278,14 @@ COMPOSERS = {
     "diffusion": _kernels("_load_diffusion_module"),
     "no_ftz": _no_ftz,
     "joined_acoustic": _joined_acoustic,
+    "joined_uv": _joined_uv,
     "thompson_aerosol_f32": _thompson_aerosol_f32,
     "ruc": lambda nzs, soilprop, snow: _core("ruc_tier").ruc_kernel_source(nzs, soilprop, snow),
     "ruc_fused": lambda nzs, soilprop, snow: _core("ruc_tier").ruc_fused_source(nzs, soilprop=soilprop, snow=snow),
     "noahmp": lambda unit, preamble: _core("noahmp_kernel_sources").translation_unit_source(unit, preamble=preamble),
     "call": _factory,
+    "scalar_pack": _scalar_pack,
+    "strip": _strip_unit,
     "composed": lambda key: _rounding_check()["composed"][key],
     "adjoint": _adjoint,
     "literal": _literal,
@@ -272,7 +293,9 @@ COMPOSERS = {
     "spec": _spec,
     "fast": lambda unit, defines: _core("physics_fast").unit_source(unit, _pairs(defines)),
     # a source a module holds as text, and a unit's file as it stands (the ensemble's product kernels read both)
-    "constant": lambda module, name: getattr(importlib.import_module("gpuwm." + module), name),
+    # (``~``: a module of another package of this tree)
+    "constant": lambda module, name: getattr(importlib.import_module(
+        module[1:] if module.startswith("~") else "gpuwm." + module), name),
     "file": lambda unit: (_core("kernels")._KDIR / f"{unit}.cu").read_text(encoding="utf-8"),
 }
 
@@ -500,7 +523,9 @@ def prune(stale, whole=()) -> dict:
 GRIDS = ((49, 160, 200), (49, 380, 518), (49, 150, 150), (49, 16, 16), (49, 48, 60), (49, 64, 64), (49, 316, 424),
          (49, 128, 160), (49, 112, 140),
          (49, 168, 210), (35, 32, 32), (34, 60, 73), (34, 16, 16), (20, 24, 24), (28, 61, 74), (50, 151, 151), (50, 150, 150), (39, 48, 48),
-         (49, 256, 320), (49, 176, 208))     # a domain split into tiles of 160 x 128, and one tile with its halo
+         (49, 256, 320), (49, 176, 208),     # a domain split into tiles of 160 x 128, and one tile with its halo
+         (49, 369, 450), (49, 630, 699),                     # a 3 km domain of 450 x 369 and a 300 m one of 699 x 630
+         (49, 331, 255), (49, 347, 265))                     # two tiles of the 300 m one
 
 
 def candidates():
@@ -537,9 +562,10 @@ def candidates():
              "mynn_surface": [(), one("MYNN_SFCLAY_GSL_WRF39")]}
     # A domain's columns run whole or in equal pieces with a shorter last one (gpuwm.core.mynn_pbl_scratch).
     chunks = {256} | {ny * nx for _, ny, nx in GRIDS}
-    for count, pieces in itertools.product(sorted(chunks - {256}), range(2, 9)):
-        piece = -(-count // pieces)
-        chunks |= {piece, count - (pieces - 1) * piece}
+    for count in sorted(chunks - {256}):
+        for pieces in {*range(2, 13), max(2, -(-count // 16384))}:
+            piece = -(-count // pieces)
+            chunks |= {piece, count - (pieces - 1) * piece}
     chunks = sorted(count for count in chunks if count > 0)
     for unit, functions in shape.FUNCTIONS.items():
         shapes = set()
@@ -589,6 +615,7 @@ def candidates():
             yield ["no_ftz", unit, defines]
     for flags in itertools.product((True, False), repeat=3):
         yield ["joined_acoustic", *flags]
+        yield ["joined_uv", *flags]
         for grid in GRIDS if flags[0] else ():
             yield ["joined_acoustic", *flags, *grid]
     for path in sorted(kernels._KDIR.glob("thompson_aerosol_*.cu")):
@@ -610,6 +637,7 @@ def candidates():
         yield ["call", "core.udm", "module_source", count]
     for unit in ("UNIT", "F32_UNIT"):
         yield ["call", "core.thompson_fast_pow", "unit_source", getattr(_core("thompson_fast_pow"), unit)]
+        yield ["call", "core.thompson_fast_pow", "_module", getattr(_core("thompson_fast_pow"), unit)]
     yield ["call", "core.gfl_873b414", "cuda_source", True]
     yield ["call", "table_kernels", "source"]
     for module, function in (("core.gfl_873b414", "cuda_source"), ("core.p3_device", "p3_module"),
@@ -624,6 +652,37 @@ def candidates():
     for flag in (False, True):
         yield ["call", "core.arwen_plus_mixing", "_smag_module", flag]
     yield ["call", "core.arwen_plus_advection", "_kernels", 0]
+    for flag in (False, True):
+        yield ["call", "core.arwen_plus_advection", "_mapped_momentum", 0, flag]
+        for grid in GRIDS:
+            for fresh in (False, True):
+                yield ["call", "core.arwen_plus_rk3_slow", "_moist_unit", 0, list(grid), flag, *([fresh] if fresh else [])]
+    yield ["call", "core.dycore", "_diff6_interior", 0]
+    for count in range(1, 17):
+        yield ["call", "core.coordinate_filter", "_kernel", 0, count]
+    for module, function in (("core.rk_increments", "_kernel"), ("core.rk_increments", "_thermal_module"),
+                             ("core.arwen_plus_rk3_slow", "mapped_deformation"),
+                             ("core.arwen_plus_rk3_slow", "bounded_coordinate_kernel"),
+                             ("core.arwen_plus_rk3_slow", "ordered_stage_init"), ("ingest.lateral_bc", "_finalize_kernels")):
+        yield ["call", module, function, 0]
+    yield ["call", "core.mynn_pbl_runtime", "_stage_kernels"]
+    yield ["call", "core.hail_fast", "psd_kernel"]
+    for grid, wide, first in itertools.product(GRIDS, (True, False), (True, False)):
+        yield ["call", "core.rk_stage_fused", "source", list(grid), wide, first]
+    yield ["strip"]
+    for count, weno, order, ordered in itertools.product((1, 2, 3, 4), (False, True), (0, 3, 5), (False, True)):
+        yield ["scalar_pack", count, weno, order, ordered]
+        if ordered and order == 3:
+            yield ["scalar_pack", count, weno, order, ordered, True]
+    for name in ("_compact_source", "_stage_source", "_coefficient_source"):
+        yield ["call", "core.acoustic_columns", name]
+    for unit, width in itertools.product(("nssl2_fused_gs", "nssl2_driver_support", "nssl2_scatter_radii", "nssl2_diagnostics",
+                                          "nssl2_registry_fall", "nssl2_prepare_ice", "nssl2_nucond_scatter"), (1, 4, 8)):
+        yield ["call", "core.nssl2_fast", "_source", unit, width]
+    yield from tier("nssl2_prepare", one("NSSL2_INLINE_EXNER"))
+    for unit in ("thompson", "thompson_f32"):
+        yield from tier(unit, one("GPUWM_USE_THETA_M"))
+    yield ["constant", "~tilestream.gather", "_COPY_WORDS"]
     yield ["call", "core.arwen_plus_acoustic", "get_sumflux_kernel", "copy_sumflux_vec4"]
     yield ["call", "core.arwen_plus_acoustic", "get_hail_f32_kernel", "nwp_hail"]
     yield ["call", "core.hail_fast", "_kernel", "hailcast_active"]

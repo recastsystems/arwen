@@ -9,6 +9,7 @@ import numpy as np
 
 from gpuwm.core.fp32_ulp import fp32_ulp_distance
 from gpuwm.verify.wrf471_fixtures import require_fixture_dir
+from gpuwm.io import npfiles
 
 # Test data in a source checkout, not package data (gpuwm.verify.wrf471_fixtures).
 ORACLE_DIR = Path(__file__).resolve().parents[2] / "tests" / "data" / "wrf471_bigstep"
@@ -21,7 +22,7 @@ PHY_MAPPING = {"rho":"rho", "th_phy":"theta", "p_phy":"eos_pressure", "pi_phy":"
 
 def load_prep_fixture(case):
     directory = require_fixture_dir(ORACLE_DIR, "big-step prep")
-    with np.load(directory / f"prep-{case}.npz", allow_pickle=False) as f:
+    with npfiles.load(directory / f"prep-{case}.npz", allow_pickle=False) as f:
         return dict(f)
 
 

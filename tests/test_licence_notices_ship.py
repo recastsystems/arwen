@@ -967,7 +967,6 @@ def test_simulated_radar_dependency_grants_include_native_library_notices() -> N
     notice = _read(LICENSES / "THIRD-PARTY-LICENSES-bridge-binaries.txt")
     assert inventory["schema"] == "woof.simulated-radar-dependency-grants/v1"
     assert inventory["packages"], "radar dependency notice inventory is empty"
-    nested_native_grants = []
     for package in inventory["packages"]:
         assert f"{package['name']} {package['version']} | {package['license']}" in notice
         if package["name"] == "wrf-core":
@@ -983,9 +982,9 @@ def test_simulated_radar_dependency_grants_include_native_library_notices() -> N
             for line in _read(source).splitlines():
                 if line:
                     assert line.rstrip() in notice, f"binary notice omits grant text from {grant['path']}"
-            if "/libdeflate/" in grant["path"]:
-                nested_native_grants.append(grant["path"])
-    assert nested_native_grants, "native libdeflate grant is missing from radar notices"
+    # The radar reader unpacks with zlib-rs, not with the C library libdeflate.
+    names = {package["name"] for package in inventory["packages"]}
+    assert "zlib-rs" in names and "libdeflate-sys" not in names
 
 
 def test_simulated_radar_bzip2_table_grant_reaches_binary_consumers() -> None:

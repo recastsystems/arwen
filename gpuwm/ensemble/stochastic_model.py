@@ -307,6 +307,10 @@ class StochasticModelProvider:
         hook = StochasticTimestepHook((cfg.ny + 1, cfg.nx + 1), dx=cfg.dx, dy=cfg.dy,
             dt=cfg.dt, member_seed=seed, sppt=self.sppt, skebs_psi=self.skebs_psi,
             skebs_theta=self.skebs_theta, spp=bool(levels), spp_levels=levels, **explicit)
+        if self.sppt is not None:
+            from gpuwm.ensemble.stochastic import sppt_level_weights
+            znu = state.znu.get() if hasattr(state.znu, "get") else state.znu
+            hook.sppt_level_weights = sppt_level_weights(znu, state.p_top)
         binding = StochasticPhysicsBinding(hook, member_id=member_id, clock=clock,
             recipe_sha256=None if prepared_member is None else prepared_member.recipe_sha256)
         state._ensemble_stochastic = binding

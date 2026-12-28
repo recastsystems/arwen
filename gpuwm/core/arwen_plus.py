@@ -29,7 +29,7 @@ ENV = "ARWEN_PLUS"
 OPTION = "--arwen-plus"
 
 #: The commands that take :data:`OPTION`.
-COMMANDS = ("go", "run", "sim", "resume", "branch", "ensemble")
+COMMANDS = ("go", "run", "sim", "resume", "branch", "ensemble", "downscale")
 
 #: The parts ``ARWEN_PLUS=1`` turns on; each is turned off by its own name set to 0.
 PARTS = {
@@ -286,6 +286,81 @@ def environment_scope():
                 os.environ[name] = value
 
 
+@contextmanager
+def offline_child_scope():
+    """Keep plan review, tile sizing and the child solver on the same settings."""
+    from gpuwm.core import regional_speed
+    global _CHILD_PARTS
+    saved = set(_RUN_OFF), list(_DOMAINS), list(_SETTLED), _CHILD_PARTS
+    _CHILD_PARTS = None
+    with environment_scope():
+        try:
+            # The CLI has entered arwen_door_scope already. A library caller
+            # that never entered it must keep its original arithmetic.
+            if (asked() or regional_speed.strict_requested()
+                    or os.environ.get(regional_speed.FAST_DEFAULTS_ENV, "").strip()):
+                regional_speed.door()
+            yield
+        finally:
+            _RUN_OFF.clear()
+            _RUN_OFF.update(saved[0])
+            _DOMAINS[:] = saved[1]
+            _SETTLED[:] = saved[2]
+            _CHILD_PARTS = saved[3]
+
+
+def _automatic_child(cfg) -> bool:
+    """Check the child itself, including a resumed or tiled run, at both doors."""
+    if not getattr(cfg, "use_theta_m", 0):
+        return (getattr(cfg, "mp_physics", None) == 28
+                and cfg.specified and not cfg.nested and not cfg.dfi_opt and not cfg.chem_sets
+                and cfg.moist and cfg.moist_cq and cfg.momentum_adv_opt == 1
+                and cfg.moist_adv_opt == cfg.scalar_adv_opt == 1
+                and not cfg.use_adaptive_time_step and not cfg.obs_nudge_opt
+                and not cfg.cu_physics and not cfg.shcu_physics
+                and _child_set(cfg) is not None)
+    # The general forecast gates also allow other orders, WENO, implicit
+    # vertical transport and different physics. Those combinations have
+    # no child equivalence check against the ordinary forecast yet.
+    return (moist_coordinates(cfg)
+            and _child_set(cfg) is not None
+            and cfg.moist and cfg.moist_adv_opt == cfg.scalar_adv_opt == 1
+            and cfg.v_sca_adv_order == cfg.v_mom_adv_order == 3
+            and not cfg.zadvect_implicit and not cfg.use_adaptive_time_step
+            and not cfg.cu_physics and not cfg.shcu_physics and not cfg.obs_nudge_opt
+            and cfg.ra_physics == 4 and cfg.ra_rrtmg_variant == "rte-rrtmgp"
+            and cfg.ra_lw_physics in (-1, 4) and cfg.ra_sw_physics in (-1, 4))
+
+
+def settle_child(cfg) -> None:
+    """Settle on the actual adapted RunConfig, before either card decision."""
+    from types import SimpleNamespace
+    global _CHILD_PARTS
+    automatic = not asked() and _word(ENV) is not False
+    _CHILD_PARTS = None
+    if automatic and not _automatic_child(cfg):
+        # Unset still permits mapped UV, interior diff6, MYNN replay and
+        # moist_part. Pin all of them off inside offline_child_scope, even
+        # when the parent exported its own implicit "default" decision.
+        os.environ[ENV] = "0"
+        _DOMAINS.clear()
+        _SETTLED[:] = ["this downscale configuration requires an explicit ArWen+ request"]
+        return
+    if automatic and cfg.mp_physics == 28:
+        # Preserve the row across the inventory's nested priced_for
+        # call, the child launcher, and libraries built without cfg.
+        _CHILD_PARTS = _child_set(cfg)[0]
+    validate_experiment(SimpleNamespace(domains=(cfg,)))
+
+
+def settled_aerosol_child(cfg) -> bool:
+    """Whether ``cfg`` is the child of a run with the default suite that :func:`settle_child` gave its row.
+
+    Its joined kernels carry the ordinary order of terms (its row's words).  A forecast of its own with the same
+    schemes has the same configuration and keeps the joined kernels of its own domain, which are quicker."""
+    return _CHILD_PARTS is not None and getattr(cfg, "mp_physics", None) == 28
+
+
 def refuse_command(command: str) -> None:
     """No forecast command is refused: an ensemble decides for its members together (:func:`settle_members`), and
     ``gpuwm branch`` is one trajectory.  Kept for its callers."""
@@ -312,7 +387,6 @@ def refuse_conflicts(environ=None) -> None:
 #: What every part needs of a run: ``key: (accepted values, what reads it)``.  Another value on any domain keeps the
 #: whole run on the ordinary kernels.
 RUN_SUITE = {
-    "use_theta_m": ((0, False), "dry potential temperature"),
     "chem_sets": (("",), "no chemistry or smoke"),
 }
 
@@ -338,7 +412,7 @@ class _Other:
 PART_SUITE = {
     "ARWEN_PLUS_ADVECTION": {"h_sca_adv_order": _FIFTH, "h_mom_adv_order": _FIFTH},
     "ARWEN_PLUS_MIXING": {
-        "diff_opt": ((2,), "mixing on model surfaces, full form (2)"),
+        "diff_opt": ((1, 2), "coordinate or full horizontal mixing"),
         "km_opt": ((4,), "two-dimensional Smagorinsky (4)"),
         "bl_pbl_physics": (_Other(0), "a boundary-layer scheme"),
         "damp_opt": ((0, 3), "no diffusive upper damping layer (damp_opt 0 or 3)")},
@@ -381,6 +455,7 @@ _PHYSICS = (("mp_physics", "microphysics", ("ARWEN_PLUS_TEMPO",)),
 #: part does not hold turns the part off for every domain (:func:`_settle_parts`).
 _RUN_WIDE = {"ARWEN_PLUS_MYNN": ("bl_pbl_physics", "bl_mynn_version")}
 _RUN_OFF: set[str] = set()
+_CHILD_PARTS: frozenset[str] | None = None
 
 
 def _run_of(domain):
@@ -397,9 +472,83 @@ def _misses(rows, run) -> list[str]:
     return said
 
 
+# Moist potential temperature is the transported thermal variable. Only
+# admit parts whose launchers consume that representation directly. Parts
+# without a domain argument also need a run-wide decision in _settle_parts.
+_MOIST_PARTS = frozenset(("ARWEN_PLUS_ADVECTION", "ARWEN_PLUS_MIXING", "ARWEN_PLUS_RK3_SLOW",
+                          "ARWEN_PLUS_ACOUSTIC", "ARWEN_PLUS_SCALARS", "ARWEN_PLUS_LAND"))
+
+#: Each row names the required parts and the schemes of one offline child.
+#: The two moist-coordinate rows reproduce the ordinary checkpoint and
+#: history words. The dry-theta aerosol row uses the same fast arithmetic
+#: as its parent, including GSD MYNN and legacy longwave.
+_CHILD_SETS = (
+    (frozenset((
+        "ARWEN_PLUS_ACOUSTIC", "ARWEN_PLUS_MIXING", "ARWEN_PLUS_SCALARS",
+        "ARWEN_PLUS_LAND", "ARWEN_PLUS_RADIATION",
+    )), {
+        "mp_physics": (28,), "thompson_version": ("wrf_39_noaa",), "use_theta_m": (0,),
+        "bl_pbl_physics": (5,), "bl_mynn_version": ("gsd_41",), "scalar_pblmix": (1,),
+        "mynn_sfclay_variant": ("gsl_wrf39",), "sf_sfclay_physics": (5,),
+        "sf_surface_physics": (3,), "num_soil_layers": (9,), "sf_urban_physics": (0,),
+        "sf_surface_mosaic": (0,), "mix_full_fields": (False,),
+        "ra_physics": (0,), "ra_lw_physics": (4,), "ra_sw_physics": (4,),
+        "ra_rrtmg_variant": ("rrtmg_legacy",),
+        "h_mom_adv_order": (5,), "h_sca_adv_order": (5,),
+        "v_mom_adv_order": (5,), "v_sca_adv_order": (5,),
+        "zadvect_implicit": (1,), "zadvect_implicit_variant": ("wrf_471",),
+        "diff_opt": (2,), "km_opt": (4,), "diff_6th_form": ("noaa_wrf39",),
+        "diff_6th_opt": (2,), "diff_6th_slopeopt": (1,)}),
+    (_MOIST_PARTS, {
+        "mp_physics": (8, 18), "bl_pbl_physics": (5,), "bl_mynn_version": ("wrf_461",),
+        "sf_sfclay_physics": (5,), "sf_surface_physics": (3,)}),
+    (frozenset(DYNAMICS), {
+        "mp_physics": (18,), "bl_pbl_physics": (11,), "shinhong_version": ("wrf_480",),
+        "sf_sfclay_physics": (1,), "sf_surface_physics": (2,),
+        "sf_surface_mosaic": (0, 1), "sf_urban_physics": (0,)}),
+)
+
+
+def _child_set(cfg):
+    """The row of :data:`_CHILD_SETS` that ``cfg`` runs, or None."""
+    for parts, schemes in _CHILD_SETS:
+        if (all(getattr(cfg, key) in values for key, values in schemes.items())
+                and all(holds(part, cfg) for part in parts)):
+            return parts, schemes
+    return None
+
+
+def moist_coordinates(cfg) -> bool:
+    """The mapped regional moist-theta suites with model-coordinate mixing."""
+    return (getattr(cfg, "use_theta_m", 0) == 1
+            and getattr(cfg, "diff_opt", None) == 1 and getattr(cfg, "km_opt", None) == 4
+            and getattr(cfg, "mp_physics", None) in (8, 18)
+            and getattr(cfg, "specified", False) and not getattr(cfg, "nested", False)
+            and not getattr(cfg, "dfi_opt", 0) and not getattr(cfg, "chem_sets", ""))
+
+
+def moist_part(part, cfg) -> bool:
+    """Also cover the downscale child, which sets fast defaults without settling an experiment."""
+    if not moist_coordinates(cfg) or part not in _MOIST_PARTS or not holds(part, cfg):
+        return False
+    if _word(ENV) is not None:
+        return on(part, cfg)
+    if _word(part) is False or part in _RUN_OFF:
+        return False
+    from gpuwm.core import regional_speed
+    return (regional_speed.fast_defaults_active() and not regional_speed._adjoint_attached()
+            and regional_speed._mode_now() != "strict" and not regional_speed.wrf_exact_requested()
+            and not any(os.environ.get(name, "").strip().lower() in _TRUTHY for name in CONFLICTS))
+
+
 def holds(part: str, cfg) -> bool:
     """Whether ``part`` has the terms of the domain ``cfg`` configures."""
     run = _run_of(cfg)
+    if getattr(run, "use_theta_m", 0):
+        if part not in _MOIST_PARTS or not moist_coordinates(run):
+            return False
+    elif part == "ARWEN_PLUS_MIXING" and getattr(run, "diff_opt", 2) != 2:
+        return False
     for key, (values, _what) in PART_SUITE[part].items():
         value = getattr(run, key, None)
         if value is not None and value not in values:
@@ -410,6 +559,10 @@ def holds(part: str, cfg) -> bool:
 def _settle_parts(exp) -> None:
     """Turn off for the whole run the parts one of its domains runs in a form they do not hold."""
     _RUN_OFF.clear()
+    if _CHILD_PARTS is not None:
+        _RUN_OFF.update(PARTS.keys() - _CHILD_PARTS)
+    if any(getattr(_run_of(dc), "use_theta_m", 0) for dc in getattr(exp, "domains", ())):
+        _RUN_OFF.update(part for part in PARTS if part not in DYNAMICS and part not in _MOIST_PARTS)
     for part, scheme in _RUN_WIDE.items():
         rows = PART_SUITE[part]
         for dc in getattr(exp, "domains", ()):
@@ -428,6 +581,9 @@ def unsupported(exp) -> list[str]:
             said.append("boundaries other than specified or nested ones")
         if getattr(run, "dfi_opt", 0):
             said.append("dfi_opt (no digital-filter start)")
+        if getattr(run, "use_theta_m", 0) and not moist_coordinates(run):
+            said.append(f"use_theta_m = {run.use_theta_m} (moist transport needs a specified MP8 or MP18 "
+                        "domain with diff_opt = 1 and km_opt = 4)")
         said.extend(_misses(RUN_SUITE, run))
     if domains and not said and not any(holds(part, dc) and _word(part) is not False
                                         for dc in domains for part in DYNAMICS):
@@ -474,14 +630,17 @@ def tile_bytes_per_cell(cfg) -> float:
 
 def scratch_slots(cfg) -> dict[str, tuple[int, ...]]:
     """The fused steps' work planes on one domain, for the memory estimate; ``{}`` with the switch off."""
-    if not requested():
+    if not requested() and not (moist_part("ARWEN_PLUS_RK3_SLOW", cfg)
+                                or moist_part("ARWEN_PLUS_SCALARS", cfg)):
         return {}
     nz, ny, nx = int(cfg.nz), int(cfg.ny), int(cfg.nx)
     mass, u, v, w = (nz, ny, nx), (nz, ny, nx + 1), (nz, ny + 1, nx), (nz + 1, ny, nx)
     slots = {}
-    if on("ARWEN_PLUS_RK3_SLOW", cfg):
+    if ((on("ARWEN_PLUS_RK3_SLOW", cfg) or moist_part("ARWEN_PLUS_RK3_SLOW", cfg))
+            and not (moist_coordinates(cfg) and not getattr(cfg, "obs_nudge_opt", 0)
+                     and getattr(cfg, "bl_pbl_physics", 0) != 0)):
         slots.update(arwen_plus_fix_ru=u, arwen_plus_fix_rv=v, arwen_plus_fix_rw=w, arwen_plus_fix_rth=mass)
-    if on("ARWEN_PLUS_SCALARS", cfg) and getattr(cfg, "moist", False):
+    if (on("ARWEN_PLUS_SCALARS", cfg) or moist_part("ARWEN_PLUS_SCALARS", cfg)) and getattr(cfg, "moist", False):
         # gpuwm.core.scalar_pack: the lateral tendencies of a step in a packed frame, a row a forced scalar.
         rings = min(max(int(cfg.spec_zone), int(cfg.relax_zone)), (min(ny, nx) + 1) // 2)
         frame = sum(2 * max(nx - 2 * d, 0) + 2 * max(ny - 2 * d - 2, 0) for d in range(rings))
@@ -490,7 +649,7 @@ def scratch_slots(cfg) -> dict[str, tuple[int, ...]]:
             # WENO without a limiter has no face arrays of its own; its launches keep their results in these.
             from gpuwm.core.scalar_pack import _shape, work_slots
             slots.update({slot: _shape(slot, mass) for slot in work_slots({3})})
-    if on("ARWEN_PLUS_MIXING", cfg):
+    if on("ARWEN_PLUS_MIXING", cfg) and getattr(cfg, "diff_opt", 2) == 2:
         slots.update(arwen_plus_phiw=w, arwen_plus_rho3d=mass, arwen_plus_m0=mass, arwen_plus_m1=mass,
                      arwen_plus_m2=mass, arwen_plus_t12=(nz, ny + 1, nx + 1), arwen_plus_cx=u,
                      arwen_plus_zfx=u, arwen_plus_cy=v, arwen_plus_zfy=v)

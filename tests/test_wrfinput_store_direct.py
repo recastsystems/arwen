@@ -36,9 +36,42 @@ def test_what_starts_from_the_whole_domain_keeps_its_restore(case):
     assert not door.WrfInitialization.loads_store_direct(_exp(**case))
 
 
-def test_a_wrf_restart_and_an_analysis_keep_the_whole_domain():
+def test_strict_numerics_loads_straight_to_host_memory(monkeypatch):
+    """Strict numerics kept the whole-domain restore on the card, so a domain
+    the card could only step in tiles was refused before its first step."""
+    from gpuwm import wrf_exact
+    monkeypatch.setattr(wrf_exact, "ENABLED", True)
+    monkeypatch.setattr(wrf_exact, "DIAGNOSTICS_ENABLED", True)
+    assert door.WrfInitialization.loads_store_direct(_exp())
+    assert not door.WrfInitialization.loads_store_direct(_exp(domains=2))
+
+
+def test_a_wrf_restart_loads_straight_to_host_memory():
+    """A restart kept the whole domain on the card: its carriers were laid
+    over the whole domain's physics there.  Each slab now takes its own."""
+    assert door.WrfRestartInitialization.loads_store_direct(_exp())
+    assert not door.WrfRestartInitialization.loads_store_direct(_exp(domains=2))
+    assert not door.WrfRestartInitialization.loads_store_direct(_exp(nudging=object()))
+
+
+def test_the_restart_checks_read_a_host_store_as_they_read_the_card():
+    from gpuwm.ingest.wrfrst import OverlayReport, record_eos_checks
+    rng = np.random.default_rng(5)
+    raw = {"P": rng.random((3, 4, 5)), "PB": rng.random((3, 4, 5)) + 1e5,
+           "ALT": rng.random((3, 4, 5))}
+    live = {"p": (raw["P"] + raw["PB"] + .5).astype(np.float32),
+            "alt": raw["ALT"].astype(np.float32)}
+    report = OverlayReport()
+    record_eos_checks(live, raw, report)
+    assert abs(report.checks["eos_p_max_abs"] - .5) < 1e-2
+    assert report.checks["eos_alt_max_abs"] < 1e-6
+    absent = OverlayReport()
+    record_eos_checks({"p": None, "alt": None}, raw, absent)
+    assert absent.checks == {}
+
+
+def test_an_analysis_keeps_the_whole_domain():
     from gpuwm.da.analysis_door import AnalysisInitialization
-    assert not door.WrfRestartInitialization.loads_store_direct(_exp())
     wrapped = object.__new__(AnalysisInitialization)
     wrapped.__dict__["_base"] = object.__new__(door.WrfInitialization)
     assert not wrapped.loads_store_direct(_exp())
@@ -113,7 +146,7 @@ def test_run_and_the_worker_take_tiles_on_a_wrf_folder(monkeypatch):
     assert door.main([*base, "--tiles", "auto"]) == 0
     assert calls[-1]["tiles"] == "auto"
     with pytest.raises(SystemExit):
-        cli.main(["run", "case.toml", "--tiles", "on"])
+        cli.main(["run", "case.toml", "--tiles", "on", "--tiles-vram-gib", "6"])
 
 
 def test_go_takes_tiles_on_a_wrf_folder():
@@ -167,8 +200,31 @@ def _case(ny=29, nx=23, nz=12):
 
 
 @pytest.mark.gpu
-def test_the_slabs_hold_the_words_of_a_whole_domain_restore():
+@pytest.mark.parametrize("strict", [False, True], ids=["fast", "strict"])
+def test_the_slabs_hold_the_words_of_a_whole_domain_restore(strict, request):
     pytest.importorskip("cupy")
+    from gpuwm import wrf_exact
+    # Strict numerics restores WRF's T carrier on thb = 300, T_INIT for
+    # diff_opt = 1 and WRF's P beside the full pressure.
+    if strict != wrf_exact.ENABLED:
+        # A process runs one numerics, fixed when it starts, as a strict run is
+        # (GPUWM_WRF_EXACT=1).  Switched inside this process, the modules this
+        # arm imported first kept strict for every later test: the next file's
+        # first step on the card (tests/test_tiles_over_cards_gpu.py) stopped
+        # with an illegal address, then with a negative Exner in radiation.
+        import os
+        import subprocess
+        import sys
+        env = dict(os.environ, GPUWM_WRF_EXACT="1" if strict else "0")
+        done = subprocess.run(
+            [sys.executable, "-m", "pytest", "-q", "-p", "no:cacheprovider",
+             f"{request.node.path}::{request.node.name}"],
+            cwd=str(request.config.rootpath), env=env, capture_output=True, text=True,
+            timeout=900)
+        assert done.returncode == 0, done.stdout[-4000:] + done.stderr[-4000:]
+        assert "1 passed" in done.stdout, done.stdout[-4000:]
+        return
+    assert wrf_exact.DIAGNOSTICS_ENABLED == strict
     from datetime import datetime
     from gpuwm.core.landuse import initialize_landuse
     from gpuwm.core.streaming import prime_lazy_carriers, streamed_store_inventory
@@ -193,8 +249,15 @@ def test_the_slabs_hold_the_words_of_a_whole_domain_restore():
                                     constant_glw_wm2=300.)
         return state
 
+    if strict:
+        cfg = replace(cfg, diff_opt=1)
     whole = build(0, cfg.ny)
     prime_lazy_carriers(whole, cfg)
+    if strict:
+        import cupy as cp
+        assert bool((whole.thb == cp.float32(300.)).all())
+        assert whole.existing_scratch("diff1_theta_initial") is not None
+        assert getattr(whole, "p_perturbation", None) is not None
     coord, base = wrf_coordinate_and_base(restored)
     loaded = store_from_slab_states(
         cfg, coord=coord, base=base, boundaries=None, slab_state=build,
@@ -209,6 +272,9 @@ def test_the_slabs_hold_the_words_of_a_whole_domain_restore():
         assert not wrong, f"{kind}: {wrong}"
     compare("carrier", streamed_store_inventory()(whole, None), loaded.store)
     compare("geography", geography_inventory(whole), loaded.geography)
+    if strict:
+        held = {name.rsplit("/", 1)[-1] for name in loaded.store}
+        assert {"p_perturbation", "diff1_theta_initial"} <= held, sorted(held)
     # The start-up vertical velocity reads its neighbours: without the rows
     # around each slab the seams hold another word.
     bare = store_from_slab_states(

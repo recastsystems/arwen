@@ -478,21 +478,49 @@ MYNN_PBL_CONSTANT_ZERO_SLOTS = frozenset((
     SLOT_PLUME_ZERO_FACE, SLOT_TENDENCY_ZERO, SLOT_ZERO_COLUMN,
 ))
 
-#: Kernel-private work vectors, grouped by the one kernel launch that uses
-#: them (``mynn_pbl_gpu``: level-2 pairs, mixing length, predict, initialize,
-#: GSD condensation, tendencies, the mass-flux plumes).  Nothing outside that
-#: launch reads them, so on a borrowed workspace every group starts at the
-#: same offset (:meth:`MynnPblScratch.from_state`): 13.3 KB a column of the
-#: 55.7 KB the gsd_41 workspace held at nz = 49.
-MYNN_PBL_KERNEL_PRIVATE_PHASES = (
-    (SLOT_LEVEL2_PAIRS,),
-    (SLOT_MIXLENGTH_WORK,),
-    (SLOT_PREDICT_WORK,),
-    (SLOT_INITIALIZE_WORK,),
+# Each tuple below is a disjoint set of buffers within one phase. The
+# phases run on the same stream. Initialization is copied back into the
+# staging slots before condensation, and the plume march exports only its
+# separate layer, face and column products. Its private histories can
+# therefore back the entire turbulence / prediction / tendency chain.
+# Keep the same offsets for all chunk lengths, including a short tail.
+_EARLY_PHASES = (
+    (SLOT_INITIALIZE, SLOT_INITIALIZE_WORK),
     (SLOT_GSD41_CONDENSATION_WORK,),
-    (SLOT_TENDENCY_WORK, SLOT_TENDENCY_FACE),
     (SLOT_PLUME_WORK, SLOT_PLUME_SCRATCH),
 )
+# These products stay live across calls in the chain, some through the
+# final wrapper writeback. Give them disjoint ranges, then one common
+# tail for the temporaries of each successive kernel. Level 2 consumes
+# both its pairs and their results before mixing length starts.
+_LATE_PRODUCTS = (
+    SLOT_LEVEL2_FULL, SLOT_MIXLENGTH, SLOT_TURBULENCE, SLOT_PREDICT,
+    SLOT_DISS_HEAT, SLOT_TENDENCY, SLOT_EXCHANGE,
+)
+_LATE_PHASES = (
+    (SLOT_LEVEL2_PAIRS, SLOT_LEVEL2_OUT),
+    (SLOT_MIXLENGTH_WORK,),
+    (SLOT_PREDICT_WORK,),
+    (SLOT_TENDENCY_WORK, SLOT_TENDENCY_FACE),
+)
+
+
+def _borrowed_region(shapes):
+    """Byte offsets and size shared by sizing and the lease constructor."""
+    offsets = {}
+
+    def place(slots, start=0):
+        for slot in slots:
+            if slot in shapes:
+                offsets[slot] = start
+                start += -(-4 * prod(shapes[slot]) // 512) * 512
+        return start
+
+    early = max(place(phase) for phase in _EARLY_PHASES)
+    tail = place(_LATE_PRODUCTS)
+    late = max(place(phase, tail) for phase in _LATE_PHASES)
+    return offsets, max(early, late)
+
 
 #: int32 slots.  ``ScratchArena`` is float32-only, so these are priced by
 #: the registry and allocated per state rather than shared.
@@ -538,6 +566,11 @@ def mynn_pbl_scratch_shapes(chunk: int, nz: int, *,
         shapes[slot] = (count * chunk * (nz + 1),)
     for slot, (count, _names) in _COLUMN_GROUPS.items():
         shapes[slot] = (count * chunk,)
+    if bl_mynn_version == "gsd_41":
+        # GSD carries cloud profiles into the warm call, so it needs a
+        # separate, aligned address table. WRF 4.6.1 can reuse their
+        # unused staging space (mynn_pbl_runtime._bind_sources).
+        shapes[SLOT_STAGE_DX] = (chunk + (chunk & 1) + 64,)
     if bl_mynn_version == "wrf_480":
         from gpuwm.core.mynn480_gpu import scratch_shapes as scratch_shapes_480
         shapes = {slot: shapes[slot] for slot in
@@ -581,11 +614,8 @@ def mynn_pbl_borrowed_bytes(chunk: int, nz: int, *,
         return -(-4 * prod(shapes[slot]) // 512) * 512
 
     declared = sum(rounded(slot) for slot in borrowed)
-    phases = [[slot for slot in phase if slot in borrowed]
-              for phase in MYNN_PBL_KERNEL_PRIVATE_PHASES]
-    private = {slot for phase in phases for slot in phase}
-    held = (max((sum(rounded(slot) for slot in phase) for phase in phases), default=0)
-            + sum(rounded(slot) for slot in borrowed if slot not in private))
+    offsets, region = _borrowed_region(shapes)
+    held = region + sum(rounded(slot) for slot in borrowed if slot not in offsets)
     return declared, held
 
 
@@ -628,12 +658,13 @@ def mynn_pbl_scratch_bytes(chunk: int, nz: int, *, bl_mynn_version: str = "wrf_4
 def mynn_pbl_column_bytes(nz: int, *, bl_mynn_version: str = "wrf_461") -> int:
     """Device bytes one more column of MYNN workspace costs at ``nz``.
 
-    The difference of two widths rather than a division, so the flag words
-    (which do not scale with the chunk) are not smeared across the columns.
-    62,952 bytes at nz = 59; 52,352 at nz = 49.
+    Compare two even widths to cancel the fixed flag block and any
+    aligned address table. One odd-to-even increment includes a change
+    in padding. At nz = 59 the WRF 4.6.1 slope is 62,952 B, at 49 it
+    is 52,352 B.
     """
-    return (mynn_pbl_scratch_bytes(2, nz, bl_mynn_version=bl_mynn_version)
-            - mynn_pbl_scratch_bytes(1, nz, bl_mynn_version=bl_mynn_version))
+    return (mynn_pbl_scratch_bytes(4, nz, bl_mynn_version=bl_mynn_version)
+            - mynn_pbl_scratch_bytes(2, nz, bl_mynn_version=bl_mynn_version)) // 2
 
 
 def mynn_pbl_card_chunk_ceiling(
@@ -693,7 +724,9 @@ def mynn_pbl_vram_chunk_ceiling(
     per_column = mynn_pbl_column_bytes(nz)
     budget = min(int(total_bytes) * float(total_fraction),
                  max(0, int(free_bytes)) * MYNN_PBL_CHUNK_FREE_VRAM_FRACTION)
-    columns = int(budget // per_column)
+    # Quantum widths are even. Reserve the fixed words before dividing.
+    fixed = mynn_pbl_scratch_bytes(2, nz) - 2 * per_column
+    columns = int((budget - fixed) // per_column)
     quantum = int(MYNN_PBL_CHUNK_VRAM_QUANTUM)
     return max(0, columns // quantum * quantum)
 
@@ -1421,28 +1454,16 @@ class MynnPblScratch:
             def rounded(slot):
                 return -(-4 * prod(shapes[slot]) // 512) * 512
 
-            # Kernel-private work vectors: each phase's slots are read and
-            # written inside one kernel launch only, and the launches are
-            # ordered on the domain's stream, so every phase starts at the
-            # same offset of one shared region.
-            phases = [tuple(slot for slot in phase if slot in borrowed)
-                      for phase in MYNN_PBL_KERNEL_PRIVATE_PHASES]
-            phases = [phase for phase in phases if phase]
-            private = {slot for phase in phases for slot in phase}
-            region = max((sum(rounded(slot) for slot in phase)
-                          for phase in phases), default=0)
+            offsets, region = _borrowed_region(shapes)
             need = region + sum(rounded(slot) for slot in borrowed
-                                if slot not in private)
+                                if slot not in offsets)
             lease = state.transient_block().lease("mynn_pbl", need)
             if region:
                 base = lease.take(region)
-                for phase in phases:
-                    offset = 0
-                    for slot in phase:
-                        count = prod(shapes[slot])
-                        buffers[slot] = base[offset:offset + 4 * count].view(
-                            DTYPE).reshape(shapes[slot])
-                        offset += rounded(slot)
+                for slot, offset in offsets.items():
+                    count = prod(shapes[slot])
+                    buffers[slot] = base[offset:offset + 4 * count].view(
+                        DTYPE).reshape(shapes[slot])
         shared_zero = None
         if borrowed:
             # The constant-zero feeds are read-only zeros: on a borrowing

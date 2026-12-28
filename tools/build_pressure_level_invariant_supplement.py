@@ -148,7 +148,7 @@ def _write_supplement(
     here that changes.
     """
 
-    import netCDF4
+    from gpuwm.io import ncdata as netCDF4
 
     output.parent.mkdir(parents=True, exist_ok=True)
     handle, temporary_name = tempfile.mkstemp(

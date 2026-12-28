@@ -25,7 +25,7 @@ def main():
     parser.add_argument('--build', type=Path, required=True)
     parser.add_argument('--output', type=Path, required=True)
     args = parser.parse_args()
-    from netCDF4 import Dataset
+    from gpuwm.io.ncdata import Dataset
     import cupy as cp
     from gpuwm.wrf_exact import ENABLED
     from gpuwm.core.uh_diag import device_uh_step

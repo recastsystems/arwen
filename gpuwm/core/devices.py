@@ -515,17 +515,18 @@ def validate_ranked_physics(cfg):
     """Refuse physics whose full-domain state the rank factory cannot build."""
     grid = int(getattr(cfg, "grid_id", 0))
     chem_sets = getattr(cfg, "chem_sets", "")
-    # Only profiles with a tested domain ledger owner can run on ranks.
-    from tilestream.sfire_smoke import ranked_accepts
-    fire_smoke_only = bool(chem_sets) and ranked_accepts(cfg)
-    if chem_sets and not fire_smoke_only:
+    # A split grid runs the chemistry processes a rank gate proved: each slab
+    # runs them on its own columns and the domain ledger adds the slabs'
+    # interior masses (tilestream.sfire_smoke.RANKED_PROCESSES).
+    from tilestream.sfire_smoke import ranked_accepts, ranked_unqualified
+    if chem_sets and not ranked_accepts(cfg):
+        missing = ranked_unqualified(cfg)
         raise DevicesRefused(
-            f"[devices] grid_id = {grid} enables chem_sets: chemistry carries "
-            "per-domain (species,) ledger vectors and reduces mass over the "
-            "complete domain. These chemistry profiles have no qualified rank ledger "
-            "owner, so halo copies would duplicate mass accounting and the "
-            "gather would slice those vectors as grid fields. Run this grid "
-            "resident by leaving it out of [devices] domains.")
+            f"[devices] grid_id = {grid} sets chem_sets = {chem_sets!r}, which runs "
+            f"{', '.join(missing) or 'a process'}: no rank gate has proved "
+            f"{'it' if len(missing) == 1 else 'them'} split against the whole "
+            "domain, so a slab could book mass its halo copies also book. "
+            "Run this grid resident by leaving it out of [devices] domains.")
     # slope_rad = 1 runs: each slab's halo is as wide as the shadow scan
     # reaches (gpuwm.core.streaming.ranked_halo), and its held radiation-time
     # fields live in the slab driver's fields, which a split checkpoint
@@ -568,53 +569,123 @@ def _say_once(line: str) -> None:
 def tiles_beside_split(options, tiles, domains=(), *, log=_say_once):
     """``(tiles, domains)`` as a run split over several cards uses them.
 
-    ``[tiles] mode = "auto"`` streams a domain only when its card cannot hold
-    it, and a split run's cards hold one part each: the memory check prices
-    every part against its own card and refuses, with the figures, the one
-    that does not fit.  So under a split, auto is off and one line says so.
-    The pair used to be refused at load, which stopped every launch that
-    named both, although streaming was only ever a fallback there.
-    ``mode = "on"`` asks for streaming whatever fits, and stays as written
-    for :func:`validate_device_road` to refuse.
+    Beside ``[devices]`` a ``[tiles]`` table no longer picks the road on its
+    own: it is set aside (the table reads OFF, and keeps the user's table as
+    ``beside_cards``) and the single-domain forecast reads it there.
+    ``mode = "auto"`` splits the domain over the cards, each holding its
+    part, and streams it over the cards only when the split cannot fit them;
+    ``mode = "on"`` streams it over the cards (:mod:`tilestream.cards`):
+    each card sweeps its share of one tile plan out of one host store, so a
+    domain larger than all the cards together runs on all of them.  The
+    pair used to be refused at load, and before that ``auto`` was dropped,
+    so a domain too big for the cards' memory together could use one card.
+    A tree of several grids is split, never streamed over the cards:
+    ``mode = "on"`` there is refused by :func:`validate_device_road`.
     """
-    if not options.enabled:
-        return tiles, domains
     from dataclasses import replace
+
+    def restored(table):
+        kept = getattr(table, "beside_cards", None)
+        return table if kept is None else replace(
+            kept, radiation_context=table.radiation_context,
+            follower_context=table.follower_context)
+
+    if not options.enabled:
+        # The split was taken back (--devices 1 over a file that says 2):
+        # the table it set aside governs one card again.
+        settled = tuple(replace(dc, tiles=restored(dc.tiles))
+                        if getattr(getattr(dc, "tiles", None), "beside_cards", None)
+                        is not None else dc for dc in domains)
+        return restored(tiles), settled if domains else domains
 
     from gpuwm.core.streaming import OFF
 
-    def off(table):
-        return replace(OFF, radiation_context=table.radiation_context,
-                       follower_context=table.follower_context)
+    domains = tuple(domains)
+    if len(domains) > 1 and (
+            getattr(tiles, "mode", "off") == "on"
+            or any(getattr(getattr(dc, "tiles", None), "mode", "off") == "on"
+                   for dc in domains)):
+        return tiles, domains
 
-    dropped = False
-    if tiles is not None and tiles.mode == "auto":
-        tiles, dropped = off(tiles), True
+    def aside(table):
+        return replace(OFF, radiation_context=table.radiation_context,
+                       follower_context=table.follower_context,
+                       beside_cards=table)
+
+    said = set()
+    if tiles is not None and tiles.mode in ("auto", "on"):
+        said.add(tiles.mode)
+        tiles = aside(tiles)
     settled = []
     for dc in domains:
         table = getattr(dc, "tiles", None)
-        if table is not None and table.mode == "auto":
-            dc, dropped = replace(dc, tiles=off(table)), True
+        if table is not None and table.mode in ("auto", "on"):
+            said.add(table.mode)
+            dc = replace(dc, tiles=aside(table))
         settled.append(dc)
-    if dropped:
+    if "on" in said:
+        log(f"[tiles] on beside [devices] count = {options.count}: the domain "
+            "streams over the cards, each sweeping its share of the tiles from "
+            "one host store")
+    elif "auto" in said:
         log(f"[tiles] auto beside [devices] count = {options.count}: each card "
-            "holds its own part of the domain, so nothing streams")
+            + ("holds its own part of every split grid, so nothing streams"
+               if len(domains) > 1 else
+               "holds its own part of the domain; the domain streams over the "
+               "cards only if those parts cannot fit them"))
     return tiles, tuple(settled) if domains else domains
 
 
-def validate_device_road(options, tiles=None, domains=()):
+def tiles_set_aside(tiles, domains=()):
+    """The ``[tiles]`` table a split run set aside, or None (the root's first)."""
+    from dataclasses import replace
+
+    for table in (*(getattr(dc, "tiles", None) for dc in tuple(domains)[:1]), tiles):
+        kept = getattr(table, "beside_cards", None)
+        if kept is not None:
+            return replace(kept, radiation_context=table.radiation_context,
+                           follower_context=table.follower_context)
+    return None
+
+
+def tiles_as_written(exp):
+    """The ``[tiles]`` table to hand to a run's next stage, or None for off.
+
+    Beside a split the experiment's own table reads OFF; a launcher that
+    forwarded only an enabled table dropped the user's, and the forecast
+    could not stream over the cards.
+    """
+    if exp.tiles.enabled:
+        return exp.tiles
+    return tiles_set_aside(exp.tiles, getattr(exp, "domains", ()))
+
+
+def validate_device_road(options, tiles=None, domains=(), *,
+                         streams_over_cards=True):
+    """Refuse a split road that cannot run, by name.
+
+    ``streams_over_cards`` is False on a road that has no several-card
+    streaming (a downscale child): there ``[tiles] mode = "on"`` beside
+    ``[devices]`` is refused, as it is for a tree of several grids.
+    """
     if not options.enabled:
         return
     from gpuwm.core.storm_scale_fast import refuse_if_split_or_streamed
     refuse_if_split_or_streamed(road="[devices]")
-    if (getattr(tiles, "mode", "off") == "on"
-            or any(getattr(getattr(dc, "tiles", None), "mode", "off") == "on"
-                   for dc in domains)):
+    domains = tuple(domains)
+    asked_on = (getattr(tiles, "mode", "off") == "on"
+                or any(getattr(getattr(dc, "tiles", None), "mode", "off") == "on"
+                       for dc in domains))
+    if asked_on and (len(domains) > 1 or not streams_over_cards):
+        what = (f"this experiment has {len(domains)} grids, and a tree is split "
+                "over the cards, never streamed over them"
+                if len(domains) > 1 else
+                "this road splits its domain over the cards and streams nothing")
         raise DevicesRefused(
-            f"[devices] count = {options.count} beside [tiles] mode = \"on\": a "
-            "domain streams on one card or is held whole by several. Set "
+            f"[devices] count = {options.count} beside [tiles] mode = \"on\": "
+            f"one domain streams over several cards, and {what}. Set "
             "mode = \"auto\" (or --tiles auto) to split it and stream nothing, "
-            "or count = 1 to stream it.")
+            "or count = 1 to stream it on one card.")
     if domains:
         try:
             split = options.split_grid_ids(dc.grid_id for dc in domains)
@@ -924,6 +995,7 @@ def probe_devices():
     return json.loads(completed.stdout)
 
 __all__ += ["fit_split_cut"]
-__all__ += ["DevicesRefused", "tiles_beside_split", "validate_device_road", "refuse_unrouted_devices",
+__all__ += ["DevicesRefused", "tiles_beside_split", "tiles_set_aside", "tiles_as_written",
+            "validate_device_road", "refuse_unrouted_devices",
             "validate_device_count", "override_device_count", "override_hosts", "probe_devices",
             "validate_tree_devices"]

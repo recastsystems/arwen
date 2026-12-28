@@ -3,7 +3,7 @@ import sys
 from pathlib import Path
 import hashlib,json
 import numpy as np
-from netCDF4 import Dataset
+from gpuwm.io.ncdata import Dataset
 import cupy as cp
 from gpuwm.core.kernels import get_kernel,module_source
 

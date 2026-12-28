@@ -6,7 +6,6 @@ from __future__ import annotations
 from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime
 import errno
-import hashlib
 import json
 import math
 import os
@@ -137,15 +136,18 @@ def _render_failure(summary: str, diagnostics: dict[str, object]) -> str:
     removed = diagnostics.get("removed_after_report")
     if removed:
         lines.append(f"  staging removed AFTER this report: {removed}")
+    said = [line.strip() for line in str(tail or "").splitlines()
+            if line.strip() and "RUST_BACKTRACE" not in line]
+    if said:
+        # Last, because a failed stage is shown by its last lines.
+        lines.append(f"  the producer's last words: {said[-1]}")
     return "\n".join(lines)
 
 
 def _sha256(path: Path) -> str:
-    digest = hashlib.sha256()
-    with path.open("rb") as stream:
-        for block in iter(lambda: stream.read(8 * 1024 * 1024), b""):
-            digest.update(block)
-    return digest.hexdigest()
+    from gpuwm.io import npfiles
+
+    return npfiles.sha256_file(path)
 
 
 def _read_cgroup_limit(path: str) -> int | None:

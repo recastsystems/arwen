@@ -176,7 +176,7 @@ def reproduce(fixture: Path, receipt_path: Path) -> int:
 
 
 def _wrfout_column_band(path: Path, tops: np.ndarray) -> np.ndarray:
-    import netCDF4
+    from gpuwm.io import ncdata as netCDF4
 
     from gpuwm.terrain_clock import StartWinds
 

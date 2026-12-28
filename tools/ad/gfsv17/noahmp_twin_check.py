@@ -35,7 +35,7 @@ UNDEFINED_OUTPUTS = ("albedo_direct_snow_ccpp", "albedo_diffuse_snow_ccpp")
 
 
 def load_columns(paths, layout):
-    import netCDF4 as nc
+    from gpuwm.io import ncdata as nc
     arrays, scalars, classes = {}, {}, None
     ncols = []
     for p in paths:

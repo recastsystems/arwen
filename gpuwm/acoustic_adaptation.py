@@ -194,23 +194,25 @@ def steepest_slope(terrain, dx: float, dy: float, *, msfu=None,
     staggered factors the dynamics use; omitted, the factor is one.
     """
 
-    h = np.asarray(terrain, dtype=np.float64)
+    from gpuwm.ingest import field_formula, host_arrays
+
+    h = host_arrays.contiguous(terrain)
     if h.ndim != 2 or h.size == 0:
         raise ValueError(
             f"terrain for {label or 'a domain'} must be a non-empty (ny, nx) "
             f"array, got shape {h.shape}")
-    if not np.isfinite(h).all():
+    if not host_arrays.all_finite(h):
         raise ValueError(
             f"terrain for {label or 'a domain'} carries non-finite heights; "
             "its steepest slope cannot be read")
     slope_x, slope_y = face_slopes(h, dx, dy, msfu=msfu, msfv=msfv)
     candidates = []
     if slope_x is not None:
-        j, i = np.unravel_index(int(np.argmax(slope_x)), slope_x.shape)
-        candidates.append((float(slope_x[j, i]), ("x", int(j), int(i) + 1)))
+        j, i = field_formula.first_smallest("-slope", slope=slope_x)[1]
+        candidates.append((float(slope_x[j, i]), ("x", j, i + 1)))
     if slope_y is not None:
-        j, i = np.unravel_index(int(np.argmax(slope_y)), slope_y.shape)
-        candidates.append((float(slope_y[j, i]), ("y", int(j) + 1, int(i))))
+        j, i = field_formula.first_smallest("-slope", slope=slope_y)[1]
+        candidates.append((float(slope_y[j, i]), ("y", j + 1, i)))
     if not candidates:
         return SlopeReading(label, 0.0, ("x", 0, 0))
     slope, face = max(candidates, key=lambda item: item[0])
@@ -225,24 +227,9 @@ def face_slopes(terrain, dx: float, dy: float, *, msfu=None, msfv=None):
     terrain clock's local-face reading (:mod:`gpuwm.terrain_clock_local`)
     reads every face, not only the steepest."""
 
-    h = np.asarray(terrain, dtype=np.float64)
-    ny, nx = h.shape
-    across_x = (np.gradient(h, float(dx), axis=1) if nx > 1
-                else np.zeros_like(h))
-    across_y = (np.gradient(h, float(dy), axis=0) if ny > 1
-                else np.zeros_like(h))
-    slope_x = slope_y = None
-    if nx > 1:
-        slope_x = np.hypot(np.diff(h, axis=1) / float(dx),
-                           0.5 * (across_y[:, 1:] + across_y[:, :-1]))
-        if msfu is not None:
-            slope_x = slope_x * np.asarray(msfu, dtype=np.float64)[:, 1:-1]
-    if ny > 1:
-        slope_y = np.hypot(np.diff(h, axis=0) / float(dy),
-                           0.5 * (across_x[1:, :] + across_x[:-1, :]))
-        if msfv is not None:
-            slope_y = slope_y * np.asarray(msfv, dtype=np.float64)[1:-1, :]
-    return slope_x, slope_y
+    from gpuwm.ingest import host_arrays
+
+    return host_arrays.face_slopes(np.asarray(terrain), dx, dy, msfu, msfv)
 
 
 def offcentering_floor(slope: float) -> float | None:

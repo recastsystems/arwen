@@ -1,0 +1,94 @@
+"""One domain streamed over several cards, on the cards (tilestream.cards).
+
+Named breakage: the cards' shares of one tile plan, swept from one host store
+into one shadow, must give the one-card sweep byte for byte; a card reading a
+neighbour's half-written tile, or a clock stepped twice, changes a carrier.
+"""
+from __future__ import annotations
+
+import warnings
+
+import numpy as np
+import pytest
+
+cp = pytest.importorskip("cupy")
+
+
+def _cards():
+    try:
+        return cp.cuda.runtime.getDeviceCount()
+    except Exception:  # noqa: BLE001 - no card on this host
+        return 0
+
+
+@pytest.mark.skipif(_cards() < 1, reason="needs a card")
+@pytest.mark.parametrize("devices", [(0, 0), (0, 1)])
+def test_several_cards_sweep_one_plan_bit_for_bit(devices):
+    """Full-physics domain (radiation every step), 3 steps, 12 tiles:
+    the cards' shares of the plan give the one-card sweep's every carrier and
+    its clock, byte for byte."""
+    if max(devices) >= _cards():
+        pytest.skip("needs two cards")
+    from tilestream import driver, gather, harness, test_gate
+    from tilestream import physics_inventory as physinv
+    from tilestream.cards import CardsTiledRun
+
+    cp.cuda.Device(0).use()
+    nx, ny, nz, tile_nx, tile_ny, nsteps = 192, 128, 49, 64, 32, 3
+    cfg = test_gate.physics_cfg("full fast cadence", nx, ny, nz)
+    state, _drv = physinv.default_builder(cfg, harness.DEFAULT_SEED)
+    harness.run_steps(state, cfg, 1)
+    start = {k: (v.get() if hasattr(v, "get") else np.asarray(v)).copy()
+             for k, v in physinv.carrier_inventory(state).items()}
+    clock = physinv.carrier_scalars(state)
+    del state, _drv
+    halo = harness.halo_radius(cfg)
+
+    import threading
+    lock = threading.Lock()
+
+    def recorder(seen):
+        def hook(_tile, _tspec, index, _stream):
+            with lock:
+                seen.append(int(index))
+        return hook
+
+    def build(store, clock, seen, **extra):
+        kw = dict(tile_state_factory=driver.make_physics_tile_state,
+                  periodic_x=True, periodic_y=True,
+                  inventory_fn=physinv.carrier_inventory, nz=nz, scalars=clock,
+                  post_step_hook=recorder(seen))
+        if "devices" in extra:
+            return CardsTiledRun(store, cfg, tile_nx, tile_ny, halo, 2, **kw, **extra)
+        return driver.TiledRun(store, cfg, tile_nx, tile_ny, halo, 2,
+                               write_mode="shadow", **kw)
+
+    runs = {}
+    with warnings.catch_warnings():
+        warnings.simplefilter("ignore", RuntimeWarning)
+        for name, extra in (("one", {}), ("many", {"devices": devices})):
+            store = {k: gather.pinned_copy(v) for k, v in start.items()}
+            clock_now = dict(clock)
+            seen, observed = [], []
+            run = build(store, clock_now, seen, **extra)
+            run.observer = recorder(observed)
+            report = {}
+            try:
+                for _ in range(nsteps):
+                    run.sweep(1, report=report)
+                final = {k: np.array(v) for k, v in run.store.items()}
+            finally:
+                run.close()
+            runs[name] = (final, clock_now, sorted(seen), sorted(observed), report)
+    one, one_clock, one_seen, one_observed, _ = runs["one"]
+    many, many_clock, many_seen, many_observed, report = runs["many"]
+    assert report["tiles"] == 12 and report["tiles_per_card"] == [6, 6]
+    # Every hook and observer is handed the PLAN index of the tile, whichever
+    # card stepped it: tile k's tables, rows and ozone are tile k's.
+    every = sorted(list(range(12)) * nsteps)
+    assert one_seen == many_seen == every
+    assert one_observed == many_observed == every
+    differ = sorted(k for k in one if not np.array_equal(one[k], many[k], equal_nan=True))
+    assert differ == []
+    assert many_clock == one_clock
+    assert one_clock["call_counts"]["radiation"] > clock["call_counts"]["radiation"]

@@ -83,27 +83,12 @@ def clamp_bound_kissing(values, *, minimum=None, maximum=None):
         span = max(abs(low) if np.isfinite(low) else 0.0,
                    abs(high) if np.isfinite(high) else 0.0)
 
-    finite = np.isfinite(array)
-    clamps = 0
-    worst = 0.0
-    result = array
-    for bound, outside in (
-        (low, finite & (array < low)),
-        (high, finite & (array > high)),
-    ):
-        if not np.isfinite(bound) or not outside.any():
-            continue
-        tolerance = bound_tolerance(bound, span)
-        excursion = np.abs(array - bound)
-        kissing = outside & (excursion <= tolerance)
-        count = int(np.count_nonzero(kissing))
-        if count == 0:
-            continue
-        if result is array:
-            result = array.astype(np.float64, copy=True)
-        result[kissing] = bound
-        clamps += count
-        worst = max(worst, float(np.max(excursion[kissing])))
+    from gpuwm.ingest import host_arrays
+
+    result, clamps, worst = host_arrays.clamp_to_bounds(
+        array, low, high, *(bound_tolerance(bound, span) if np.isfinite(bound) else 0.0 for bound in (low, high)))
+    if not clamps:
+        return array, ClampReport(0, 0.0)
     return result, ClampReport(clamps, worst)
 
 

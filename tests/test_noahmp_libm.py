@@ -431,7 +431,7 @@ def test_powf_array_holds_its_result_and_one_block_not_the_field():
     """The array powf's memory is its result plus one block of scratch.
 
     Breakage prevented: the CPU equation of state
-    (``gpuwm.core.diagnostics._update_diagnostics_numpy``) calls
+    (``gpuwm.core.diagnostics._update_host_diagnostics``) calls
     ``powf_array`` on a whole nested child during every CPU preparation,
     and the host-RAM model the domain is sized against
     (``gpuwm.core.preflight`` CPU_PREPARATION_*) prices no per-cell
@@ -612,15 +612,13 @@ def test_double_then_round_log1p_is_a_different_function():
         "the vectors no longer discriminate and the gate is not doing its job")
 
 
-def test_log1pf_array_blocks_and_views_keep_log1pf_bits(monkeypatch):
-    """Block by block, through a transposed view and with special
-    arguments on the block seams, every element keeps log1pf's word."""
+def test_log1pf_array_blocks_and_views_keep_log1pf_bits():
+    """Through a transposed view and with special arguments among the workers' ranges, every element keeps log1pf's word."""
     import numpy as np
 
-    from gpuwm.core import noahmp_libm
     from gpuwm.core.noahmp_libm import log1pf, log1pf_array
 
-    shipped = noahmp_libm._LOG1PF_ARRAY_BLOCK
+    shipped = 1 << 16
     rng = np.random.default_rng(20260931)
     specials = np.array([np.nan, np.inf, -np.inf, -1.0, -2.0, 0.0, -0.0,
                          1.0, 3.0, 1e-40, 0.5, 1e30], dtype=np.float32)
@@ -636,16 +634,11 @@ def test_log1pf_array_blocks_and_views_keep_log1pf_bits(monkeypatch):
                             dtype=np.float32)
         return flat.reshape(values.shape).view(np.uint32)
 
-    for block in (1, 7, 257, shipped):
-        monkeypatch.setattr(noahmp_libm, "_LOG1PF_ARRAY_BLOCK", block)
-        for label, values in (("field", field), ("transposed", transposed)):
-            with np.errstate(invalid="ignore"):
-                got = log1pf_array(values)
-            assert got.shape == values.shape
-            assert np.array_equal(got.view(np.uint32), reference(values)), (
-                f"{label}, block {block}")
+    for label, values in (("field", field), ("transposed", transposed)):
+        got = log1pf_array(values)
+        assert got.shape == values.shape
+        assert np.array_equal(got.view(np.uint32), reference(values)), label
 
-    monkeypatch.setattr(noahmp_libm, "_LOG1PF_ARRAY_BLOCK", shipped)
     size = 2 * shipped + 5
     long_field = rng.uniform(0.0005, 0.2, size).astype(np.float32)
     for seam in (shipped, 2 * shipped):
@@ -670,7 +663,7 @@ def test_log1pf_array_holds_its_result_and_one_block_not_the_field():
 
     from gpuwm.core import noahmp_libm
 
-    block = noahmp_libm._LOG1PF_ARRAY_BLOCK
+    block = 1 << 16
     size = 32 * block + 123
     ratios = np.random.default_rng(5).uniform(
         0.0005, 0.2, size).astype(np.float32)

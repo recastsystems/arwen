@@ -42,10 +42,11 @@ def _derived(path):
     return derive_child_surface_from_parent(path, placement=PLACE, num_soil_layers=4)
 
 
-def _own_geography(path):
+def _own_geography(path, land_use=17):
     from gpuwm.offline_child_geography import surface_on_child_geography
     flat = np.zeros((9, 12), np.float32)
-    static = {"LU_INDEX": flat + 17, "LANDMASK": flat, "SCT_DOM": flat + 14, "TMN": flat + 271,
+    land = flat + (np.asarray(land_use) == 7)
+    static = {"LU_INDEX": flat + land_use, "LANDMASK": land, "SCT_DOM": np.where(land, 6, flat + 14), "TMN": flat + 271,
               "GREENFRAC": np.zeros((12, 9, 12), np.float32)}
     geography = SimpleNamespace(fields=static, landuse_attrs=dict(
         MMINLU="MODIFIED_IGBP_MODIS_NOAH", ISWATER=17, ISLAKE=21, ISICE=15))
@@ -68,6 +69,52 @@ def test_the_child_has_the_parents_thickness(tmp_path, surface):
 def test_a_history_without_a_thickness_is_read_as_before(tmp_path, surface):
     fields = surface(_parent(tmp_path / "wrfout_d01_2025-12-22_12_00_00", thickness=False)).fields
     assert "ICETHICK" not in fields and (fields["SEAICE"] > 0).any()
+
+
+@requires_netcdf_bridge
+@pytest.mark.parametrize("exact", (False, True))
+@pytest.mark.parametrize("own", (False, True))
+def test_the_parents_lakes_and_sea_ice_stay_off_the_childs_land(tmp_path, monkeypatch, own, exact):
+    """The land beside a lake started with the lake's soil moisture (1.0) and temperature, and a coast as sea ice.  The
+    child's lakes started with the land's."""
+    from gpuwm import wrf_exact
+    from gpuwm.core.nest_interp import interp_mask_field
+    monkeypatch.setattr(wrf_exact, "ENABLED", exact)
+    path = _parent(tmp_path / "wrfout_d01_2025-12-22_12_00_00")
+    parent = np.full((18, 20), 7.0, np.float32)
+    parent[:, :6], parent[:, 7] = 17, 21                        # sea, one column of land, a lake, land
+    ice = np.where(parent == 17, np.float32(0.9), 0)
+    ice[:6, 7] = 0.9                                            # the southern part of the lake is frozen
+    with netCDF4.Dataset(path, "a") as dataset:
+        dataset["LU_INDEX"][0], dataset["LANDMASK"][0], dataset["SEAICE"][0] = parent, parent == 7, ice
+        dataset["SMOIS"][0], dataset["TSLB"][0] = np.where(parent == 7, 0.25, 1), np.where(parent == 7, 285, 270)
+        moisture = np.asarray(dataset["SMOIS"][0])
+        pressure = np.linspace(9e4, 1e5, 360, dtype=np.float32).reshape(18, 20)
+        if "PSFC" not in dataset.variables:
+            dataset.createVariable("PSFC", "f4", ("Time", "south_north", "west_east"))
+        dataset["PSFC"][0] = pressure
+    child = np.repeat(np.array([7 if own else 17, 7, 21, 7], np.float32), 3)
+    fields = (_own_geography(path, child) if own else _derived(path)).fields
+    np.testing.assert_array_equal(fields["LU_INDEX"], np.tile(child, (9, 1)))
+    land = child == 7
+    land[0] = False                                             # four sea cells around it: WRF's one-cell island
+    south = 4 if exact else 0                                   # WRF feeds land from ice, frozen lakes too
+    assert (fields["SMOIS"][:, south:, land] == 0.25).all() and (fields["TSLB"][:, south:, land] == 285).all()
+    assert not exact or (fields["SMOIS"][:, :4, 5] > 0.4).all()
+    assert (fields["SEAICE"][:, land] == 0).all() and (fields["ICETHICK"][:, land] == 0).all()
+    assert exact or (fields["SEAICE"][:, child == 7] == 0).all()
+    before, before_pressure = (interp_mask_field(
+        value, nri=3, nrj=3, i_parent_start=6, j_parent_start=6, flag_category=17, child_landuse=np.tile(child, (9, 1)),
+        parent_landuse=parent)[0] for value in (moisture, pressure))
+    assert own or np.array_equal(fields["PSFC"], before_pressure)                       # no property of the ground
+    other = child == 17
+    np.testing.assert_array_equal(fields["SMOIS"][..., other], before[..., other])      # the child's sea
+    lake, open_water = child == 21, 1 if exact else 0           # to WRF the frozen part is ISICE, no water
+    assert (fields["SMOIS"][:, open_water:, lake] == 1).all() and (fields["TSLB"][:, open_water:, lake] == 270).all()
+    np.testing.assert_array_equal(fields["SMOIS"][:, :open_water, lake], before[:, :open_water, lake])
+    assert (before[:, :, lake] < 1).any()
+    iced = np.array([0.9, 0.45, 0.45, 0.45, 0, 0, 0, 0, 0], np.float32)[:, None] * (not exact)      # undiluted by the land
+    assert (fields["SEAICE"][open_water:, lake] == iced[open_water:]).all()
 
 
 def test_the_physics_start_is_given_it(monkeypatch):

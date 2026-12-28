@@ -1312,8 +1312,19 @@ FROZEN_MODULE_DIGESTS = {
         # sm_89 unchanged (the compute_89 PTX with __fdiv_rn spelled '/' is
         # identical to the base's); Blackwell cards now round these quotients
         # IEEE-correctly.  Previously 6584d2be/ab4befec.
-        '784e7c0e0b1f077bbccc9ceef2833c147548e6973a8aad6dc3001e64cfda7653',
-        'fa42d757b211f33157ef13e24cdd4b8fd743794024ddb4d2bf012bc07fddaab1'),
+        #
+        # Re-pinned for the Thompson graupel-hail (38) and TEMPO (900) mixed
+        # edges: thompson_family_edge_graupel_moment is new, and
+        # edge_plain_or_moment_field takes one arm for those two targets
+        # ahead of the mp=28 arm it then falls into.  The frozen
+        # mp8_to_mp18_mass_diagnosed_field entry point is unchanged, every
+        # other target takes the arm it took, and an all-mp8 run never
+        # launches the edge matrix.  Reading, RTX 4090: the edge tests of
+        # tests/test_microphysics_transition.py and
+        # tests/test_wsm5_wsm6r_nest_edges.py, the bitwise ones included.
+        # Previously 784e7c0e/fa42d757.
+        'd9ec55d40730f5838d76ba3bbb9bc4565fe501d7359077ce75da14ef5e5a5ad7',
+        '1c672a1ec8b6b69a59e05d7c5ed08b2a295dbffa1d20c34102155c3684a4a7b8'),
     'noah': (
         # Re-pinned by the cat6 fix, 2026-11-02: 51bb93111ee (export hygiene)
         # rewrote comments only in glibc_flt32.cuh, flt32_expf_fma.cuh, kf.cu,

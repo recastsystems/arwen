@@ -38,6 +38,8 @@ from pathlib import Path
 
 import numpy as np
 
+from gpuwm.io import npfiles
+
 #: Versioned reduction label, hashed in as a domain separator.
 STATE_SHA_CONTRACT = "gpuwm-ensemble-state-sha.v1"
 
@@ -184,7 +186,7 @@ def checkpoint_elapsed_seconds(path: str | Path) -> float | None:
     if not target.is_file():
         return None
     try:
-        with np.load(target, allow_pickle=False) as data:
+        with npfiles.load(target, allow_pickle=False) as data:
             if _ELAPSED_HEADER_KEY in data.files:
                 header = json.loads(
                     bytes(bytearray(data[_ELAPSED_HEADER_KEY])
@@ -216,7 +218,7 @@ def checkpoint_state_sha_receipt(path: str | Path, *,
     target = Path(path)
     if not target.is_file():
         raise ValueError(f"no checkpoint at {target}")
-    with np.load(target, allow_pickle=False) as data:
+    with npfiles.load(target, allow_pickle=False) as data:
         stored = {key: data[key] for key in data.files
                   if key.startswith("state/")}
     contract = serialized_state_attrs() + (("thp0",) if "state/thp0" in stored else ())

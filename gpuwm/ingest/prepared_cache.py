@@ -45,6 +45,7 @@ from gpuwm.vertical_contract import (
     validate_explicit_eta_grid,
 )
 from gpuwm.namelist_seal import validated_namelist_extension_invariant
+from gpuwm.io import npfiles
 
 
 PREPARED_CACHE_SCHEMA = "gpuwm-prepared-real-cache-v1"
@@ -469,7 +470,6 @@ DEFAULT_TOLERANT_IDENTITY_FIELDS = frozenset({
     # Each remaining field is read by the
     # forecast, not by the preparation that wrote an older tree, and its default is what such a tree was
     # run with; a non-default value is refused against an older header, which re-prepares (the safe side).
-    "run.lake_state_accept_licence", "run.lake_state_path", "run.lake_state_source",
     "run.seaice_initial_thickness", "run.seaice_new_ice_thickness", "run.seaice_ocean_heat_flux",
     # The operational HRRR output controls (2.9.4): interval precipitation
     # buckets and the fork's gsd_diagnostics maxima (the history cadence
@@ -1090,6 +1090,14 @@ PREPARATION_INERT_RUN_FIELDS = SFIRE_PREPARATION_INERT_RUN_FIELDS | frozenset({
     # under gpuwm/ingest names it, so one prepared bundle serves either value.
     # It stays in the restart identity (checkpoint_identity.SEAICE_RUN_KEYS).
     "run.seaice_prognostic",
+    # Where the lakes start from: the forecast's initialize_physics binds the
+    # analysis to every domain it builds (ingest/lake_state.py
+    # initialize_surface), a nest born during the run included; no preparation
+    # stage calls it.  Compared until now, a nested HRRR run that chose one was
+    # refused after its root was prepared ("trajectory controls differ from the
+    # sealed root preparation: run.lake_state_path, run.lake_state_source"):
+    # the WRF namelists the hierarchy reads have no word for it.
+    "run.lake_state_source", "run.lake_state_path", "run.lake_state_accept_licence",
     # Stability policy is read only when the forecast advances: epssm by
     # core/acoustic.py and forecast-door acoustic_adaptation.py, and the
     # sixth-order selectors by core/dycore.py. initialize_real constructs
@@ -1639,6 +1647,31 @@ def refuse_old_southern_winds(header, projection, config="CONFIG.toml") -> None:
         "Leave --prepare-only out to run the forecast at once.")
 
 
+#: d01's user metadata in a tree prepared under GPUWM_WRF_EXACT=1: its theta is the root preparation's own word.
+ROOT_THETA_KEY = "root_theta"
+
+
+def refuse_twice_converted_theta(header, config="CONFIG.toml") -> None:
+    """Refuse an exact-mode domain tree whose d01 the nest stage had already converted.
+
+    THE BREAKAGE THIS PREVENTS: 3.1.1 and older sealed d01's theta minus 300 beside the root's own base, and the
+    forecast's restore converts it again: 140 K too warm at the model top, 10 K too cold at the ground.  Such a run
+    ends with exit 0 and wrong fields.  A tree prepared without GPUWM_WRF_EXACT=1 (no ``p_perturbation``) is right.
+    """
+    from gpuwm.wrf_exact import ENABLED
+
+    metadata = header.get("metadata") or {}
+    user = metadata.get("user") or {}
+    if (not ENABLED or "root_preparation" not in user or ROOT_THETA_KEY in user
+            or "p_perturbation" not in (metadata.get("state_names") or ())):
+        return
+    raise PreparedCacheMismatchError(
+        "this tree was prepared under GPUWM_WRF_EXACT=1 by a gpuwm that stored d01's temperature wrongly: over 100 K "
+        "too warm at the model top. Prepare it again with this command, which makes a new run folder:\n"
+        f"  GPUWM_WRF_EXACT=1 gpuwm go {config} --prepare-only\n"
+        "Leave --prepare-only out to run the forecast at once.")
+
+
 def compare_prepared_domain_config(cached, live, *, not_in_use=None
                                    ) -> tuple[list[str], list[str]]:
     """``(tolerated, differing)`` field paths between two domain identities.
@@ -1841,19 +1874,22 @@ def select_prepared_met_fields(met, *, surface=None):
     allocations without changing cache or physics inputs.
     """
     names = _prepared_met_names(met, surface=surface)
-    selected = {
-        name: np.array(
-            _host(met.fields[name]), copy=True, order="C", subok=False)
-        for name in names
-    }
+    from gpuwm.ingest import host_arrays
+
+    def detached(value):
+        value = np.asarray(_host(value))
+        block = host_arrays.contiguous(value, value.dtype)
+        # A device field came home as a copy of its own; a view of it is one already too.
+        return host_arrays.duplicate(block) if np.shares_memory(block, value) else block
+
+    selected = {name: detached(met.fields[name]) for name in names}
     # Surface assembly is carried beside fields on HorizontalSnapshot. The
     # native preparation path solves Noah only after this detachment, so
     # dropping that completed field silently restores the raw skin fallback.
     water = {}
     for name in ("water_temperature", "water_temperature_source"):
         value = getattr(met, name, None)
-        water[name] = (None if value is None else
-                       np.array(_host(value), copy=True, order="C", subok=False))
+        water[name] = None if value is None else detached(value)
     receipt = getattr(met, "water_temperature_receipt", None)
     water["water_temperature_receipt"] = (
         None if receipt is None else _json_copy(dict(receipt)))
@@ -1966,7 +2002,7 @@ class _BundleWriter:
         # a reader must never see half an array under its final name.
         partial = path.with_name(filename + ".tmp")
         with partial.open("wb") as stream:
-            np.save(stream, array, allow_pickle=False)
+            npfiles.save(stream, array, allow_pickle=False)
         _replace_file(partial, path)
         self.manifest[key] = {
             "file": filename,
@@ -2050,7 +2086,7 @@ def read_manifest_array(directory, key: str, spec) -> np.ndarray:
     path = Path(directory) / filename
     try:
         with path.open("rb") as stream:
-            array = np.load(stream, allow_pickle=False)
+            array = npfiles.load(stream, allow_pickle=False)
     except (OSError, EOFError, ValueError) as exc:
         _raise_if_resource_limit(exc, context=f"prepared cache array {key!r}")
         raise PreparedCacheCorruptError(
@@ -2828,6 +2864,8 @@ class PreparedCacheStream:
         before_keys = set(writer.manifest)
         before_bytes = writer.payload_bytes
         field_names = sorted(interval.fields)
+        from gpuwm.ingest.lateral_bc import interval_ring_motion
+        motion = interval_ring_motion(interval)
         with writer.immutable_batch():
             for name in field_names:
                 field = interval.fields[name]
@@ -2840,6 +2878,10 @@ class PreparedCacheStream:
                         for coefficient in ("quadratic", "denominator_rate"):
                             writer.add(f"{prefix}/rational_time_v1/{coefficient}",
                                        getattr(side.time_law, coefficient))
+                    knots = (None if motion is None
+                             else motion.knots.get((name, side_name)))
+                    if knots is not None:
+                        writer.add(f"{prefix}/{RING_MOTION_KEY}", knots)
         # The frame this interval's tendency was built toward, as its
         # builder recorded it (A140b): kept in the interval's row and in its
         # segment marker, because no array holds it (the last interval's is
@@ -2855,6 +2897,8 @@ class PreparedCacheStream:
         }
         if built is not None:
             interval_row[END_FRAME_KEY] = built
+        if motion is not None:
+            interval_row[RING_MOTION_PIECES_KEY] = int(motion.pieces)
         self._intervals.append(interval_row)
         if self._digest is not None:
             _lateral_fingerprint_interval(self._digest, interval)
@@ -2879,6 +2923,8 @@ class PreparedCacheStream:
         }
         if built is not None:
             segment[END_FRAME_KEY] = built
+        if motion is not None:
+            segment[RING_MOTION_PIECES_KEY] = int(motion.pieces)
         return segment
 
     def seal(self, *, identity=None,
@@ -3044,6 +3090,39 @@ def _reader_boundary_side(reader, prefix):
 #: its intervals hash in the rebuilt end-frame identity, as they always did.
 END_FRAME_KEY = "end_frame_sha256"
 
+#: An interval row's (and segment marker's) count of pieces in its moved
+#: hydrometeor ring (gpuwm.ingest.lateral_bc.RingMotion), and the array key,
+#: under ``lbc/<interval>/<field>/<side>/``, of each side's interior knots.
+#: Absent from a held ring's interval.
+RING_MOTION_PIECES_KEY = "ring_motion_pieces"
+RING_MOTION_KEY = "ring_motion_v1/knots"
+
+
+def read_ring_motion(row, interval, index, has, read):
+    """Attach the moved ring a cache row records to ``interval``.
+
+    ``has(key)`` and ``read(key)`` look up and read a cache array."""
+    pieces = row.get(RING_MOTION_PIECES_KEY) if isinstance(row, Mapping) else None
+    if pieces is None:
+        return interval
+    if isinstance(pieces, bool) or not isinstance(pieces, int) or pieces < 2:
+        raise PreparedCacheCorruptError(
+            f"prepared cache LBC interval {index} records {pieces!r} ring pieces")
+    from types import MappingProxyType
+    from gpuwm.ingest.lateral_bc import RingMotion, attach_ring_motion
+    knots = {}
+    for name in interval.fields:
+        for side_name in ("west", "east", "south", "north"):
+            key = f"lbc/{index}/{name}/{side_name}/{RING_MOTION_KEY}"
+            if has(key):
+                array = read(key)
+                if array.shape != (pieces - 1,) + tuple(
+                        getattr(interval.fields[name], side_name).value.shape):
+                    raise PreparedCacheCorruptError(
+                        f"prepared cache {key} is {array.shape}")
+                knots[(name, side_name)] = array
+    return attach_ring_motion(interval, RingMotion(pieces, MappingProxyType(knots)))
+
 
 def interval_built_end_frame(row, *, where: str):
     """The built end frame one LBC interval row records, or ``None``."""
@@ -3073,7 +3152,8 @@ def _reader_boundaries(reader: PreparedCacheReader):
         if (not isinstance(row, dict)
                 or not {"start_seconds", "end_seconds", "fields"}
                 <= set(row)
-                <= {"start_seconds", "end_seconds", "fields", END_FRAME_KEY}
+                <= {"start_seconds", "end_seconds", "fields", END_FRAME_KEY,
+                    RING_MOTION_PIECES_KEY}
                 or not isinstance(row["fields"], list)
                 or not row["fields"]):
             raise PreparedCacheCorruptError(
@@ -3085,10 +3165,11 @@ def _reader_boundaries(reader: PreparedCacheReader):
                 prefix = f"lbc/{index}/{name}/{side_name}"
                 sides[side_name] = _reader_boundary_side(reader, prefix)
             fields[name] = FieldBoundary(**sides)
-        intervals.append(record_built_end_frame(BoundaryInterval(
+        intervals.append(read_ring_motion(row, record_built_end_frame(BoundaryInterval(
             float(row["start_seconds"]), float(row["end_seconds"]), fields),
             interval_built_end_frame(
-                row, where=f"prepared cache LBC interval {index}")))
+                row, where=f"prepared cache LBC interval {index}")),
+            index, lambda key: key in reader.arrays, reader.read_array))
     return LateralBoundaries(
         tuple(intervals), int(lbc["spec_bdy_width"]),
         int(lbc["spec_zone"]), int(lbc["relax_zone"]))
@@ -3170,7 +3251,8 @@ def extend_prepared_cache(path, *, predecessor, suffix, identity,
     """
     from gpuwm import __version__
     from gpuwm.ingest.lateral_bc import (
-        BoundaryInterval, LateralBoundaries, record_built_end_frame)
+        BoundaryInterval, LateralBoundaries, attach_ring_motion,
+        interval_ring_motion, record_built_end_frame)
     from gpuwm.state_serialization_contract import (
         REBUILT_END_FRAME_PREFIX_SCHEMAS)
 
@@ -3381,6 +3463,9 @@ def extend_prepared_cache(path, *, predecessor, suffix, identity,
     shifted = record_built_end_frame(BoundaryInterval(
         old_end, old_end + 3600.0, dict(suffix_interval.fields)),
         suffix_interval.end_frame_sha256)
+    motion = interval_ring_motion(suffix_interval)
+    if motion is not None:
+        attach_ring_motion(shifted, motion)
     combined = LateralBoundaries(
         prior_boundaries.intervals + (shifted,),
         prior_boundaries.spec_bdy_width, prior_boundaries.spec_zone,
@@ -3411,6 +3496,8 @@ def extend_prepared_cache(path, *, predecessor, suffix, identity,
     }
     if shifted.end_frame_sha256 is not None:
         suffix_row[END_FRAME_KEY] = shifted.end_frame_sha256
+    if motion is not None:
+        suffix_row[RING_MOTION_PIECES_KEY] = int(motion.pieces)
     combined_lbc["intervals"].append(suffix_row)
     cache_metadata = _json_copy(prior_meta)
     cache_metadata.update({
@@ -3752,12 +3839,13 @@ def restore_prepared_cache(path, *, expected_identity, cfg, static,
                     prefix = f"lbc/{index}/{name}/{side_name}"
                     sides[side_name] = _reader_boundary_side(reader, prefix)
                 field_map[name] = FieldBoundary(**sides)
-            intervals.append(record_built_end_frame(BoundaryInterval(
-                float(interval_meta["start_seconds"]),
-                float(interval_meta["end_seconds"]), field_map),
+            intervals.append(read_ring_motion(interval_meta, record_built_end_frame(
+                BoundaryInterval(float(interval_meta["start_seconds"]),
+                                 float(interval_meta["end_seconds"]), field_map),
                 interval_built_end_frame(
                     interval_meta,
-                    where=f"prepared cache LBC interval {index}")))
+                    where=f"prepared cache LBC interval {index}")),
+                index, reader.arrays.__contains__, reader.read_array))
         boundaries = LateralBoundaries(
             tuple(intervals), int(lbc_meta["spec_bdy_width"]),
             int(lbc_meta["spec_zone"]), int(lbc_meta["relax_zone"]))

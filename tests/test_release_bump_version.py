@@ -109,9 +109,16 @@ def test_a_release_of_the_engine_alone_keeps_the_published_programs_and_kernels(
     (root / "gpuwm-native/gpuwm_native/VERSION").write_text("99.1.1\n", encoding="utf-8")
     assert module.disagreements(root) == [
         f"gpuwm-native/gpuwm_native/VERSION says 99.1.1, {module.CARRIED_RECORD} says 99.1.0"]
-    module.bump(root, "99.1.2")  # the next release builds them again
+    (root / "gpuwm-native/gpuwm_native/VERSION").write_text("99.1.0\n", encoding="utf-8")
+    module.bump(root, "99.1.2", keep_companions=("gpuwm-native",))  # new kernel images, the published programs
+    assert module.carried_companions(root) == {"gpuwm-native": "99.1.0"} and module.disagreements(root) == []
+    text = (root / "pyproject.toml").read_text(encoding="utf-8")
+    assert '"gpuwm-native==99.1.0"' in text and '"gpuwm-kernels==99.1.2"' in text and '"gpuwm-kernels-startup==99.1.2"' in text
+    with pytest.raises(SystemExit, match="no companion is called gpuwm-kernel$"):
+        module.bump(root, "99.1.3", keep_companions=("gpuwm-kernel",))
+    module.bump(root, "99.1.3")  # the next release builds them again
     assert module.carried_companions(root) == {} and module.disagreements(root) == []
-    assert {version for _, version in module.declared(root)} == {"99.1.2"}
+    assert {version for _, version in module.declared(root)} == {"99.1.3"}
 
 
 def test_changed_data_gets_the_new_version_and_unchanged_data_keeps_its_own(tmp_path):

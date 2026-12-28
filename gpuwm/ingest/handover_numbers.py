@@ -68,6 +68,7 @@ code before this module existed.  Every gate reads the run's configuration
 """
 from __future__ import annotations
 
+from dataclasses import dataclass
 from typing import Mapping, MutableMapping
 
 import numpy as np
@@ -320,8 +321,92 @@ def take(array, idx, shape):
     return axp.broadcast_to(axp.asarray(array), shape)[idx]
 
 
+@dataclass(frozen=True)
+class CellAir:
+    """The fields a cell's density and temperature are read from, formed only in the cells a closure writes.
+
+    The temperature is a field, or comes from the potential temperature ``theta + offset`` and the pressure (``pressure``
+    plus ``base`` where that is given).  The density is a field, the inverse of ``inverse``, or the equation of state's
+    with ``vapour``.
+    """
+    density: object = None
+    inverse: object = None
+    temperature: object = None
+    theta: object = None
+    pressure: object = None
+    base: object = None
+    vapour: object = None
+    offset: float = 0.0
+
+    def fields(self):
+        return (self.density, self.inverse, self.temperature, self.theta, self.pressure, self.base, self.vapour)
+
+    def _pressure(self, idx, shape):
+        pressure = take(self.pressure, idx, shape).astype("float64")
+        return pressure if self.base is None else pressure + take(self.base, idx, shape).astype("float64")
+
+    def temperature_at(self, idx, shape):
+        if self.temperature is not None:
+            return take(self.temperature, idx, shape)
+        if self.theta is None:
+            return idx[0]              # of no interest to what is closed
+        return temperature_from_theta(take(self.theta, idx, shape).astype("float64") + self.offset,
+                                      self._pressure(idx, shape))
+
+    def density_at(self, idx, shape):
+        if self.density is not None:
+            return take(self.density, idx, shape)
+        if self.inverse is not None:
+            return 1.0 / take(self.inverse, idx, shape).astype("float64")
+        return density_from_state(self._pressure(idx, shape), self.temperature_at(idx, shape),
+                                  take(self.vapour, idx, shape))
+
+
+def _host_block(value) -> bool:
+    """Whether the library can read and write a field where it lies."""
+    return (isinstance(value, np.ndarray) and value.dtype == np.float32 and value.flags.c_contiguous
+            and value.flags.aligned and value.flags.writeable and value.size > 0)
+
+
+#: The relations of tools/grib1_bridge/src/handover_numbers.rs.
+_THOMPSON_RELATION = {"rain": 0, "ice": 1, "cloud": 2}
+_MORRISON_RELATION = {"rain": 3, "ice": 4, "snow": 5, "graupel": 5, "cloud": 6}
+_GRAUPEL_RELATION = 7
+#: The smallest normal FP32: a number is never rounded to the zero a closure removes.
+_LEAST_NUMBER = 1.1754944e-38
+
+
+def _seed_on_host(mp, morrison, kind, mass, number, air, *, rimed, nwfa, xland):
+    """Seed one host field in the preparation library: ``(cells seeded, trace cells left, refused)``."""
+    from gpuwm.ingest import host_arrays
+    if morrison:
+        relation, floor = _MORRISON_RELATION[kind], _LEAST_NUMBER
+        if kind == "cloud":
+            rule = (0.0, 0.0, 0.0, 0.0, 1.0, MORRISON_NDCNST_PER_CM3 * 1.0e6)
+        else:
+            density = {"rain": MORRISON_RHOW, "ice": MORRISON_RHOI, "snow": MORRISON_RHOSN,
+                       "graupel": MORRISON_RHOG[int(rimed)]}[kind]
+            low, high = MORRISON_LAMBDA_BOUNDS[kind]
+            rule = (low, high, np.pi * density, low ** 3, np.pi * density)
+            if kind == "ice":
+                rule += (COOPER_COEFF_PER_M3, COOPER_SLOPE, COOPER_CAP_PER_M3)
+            elif kind != "rain":
+                n0 = MORRISON_SNOW_N0 if kind == "snow" else MORRISON_GRAUPEL_N0[int(rimed)]
+                rule += (n0, np.pi * density * n0)
+    elif kind == "graupel":
+        density, at_1e8 = GRAUPEL_RELATIONS[mp]
+        relation, floor = _GRAUPEL_RELATION, _LEAST_NUMBER
+        rule = (at_1e8, 2.0 / 7.0, *GRAUPEL_INTERCEPT_BOUNDS, 6.0 * (np.pi * density / 6.0))
+    else:
+        relation, floor, rule = _THOMPSON_RELATION[kind], 0.0, ()
+    cloud = kind == "cloud" and not morrison
+    return host_arrays.handover_numbers(relation, mass, number, air.fields(), air.offset, rule, floor,
+                                        aerosol=nwfa if cloud else None, land=xland if cloud else None)
+
+
 def close_numbers(mp_physics: int, masses: Mapping[str, object],
-                  numbers: MutableMapping[str, object], *, rho, temperature,
+                  numbers: MutableMapping[str, object], *, rho=None, temperature=None,
+                  air: CellAir | None = None,
                   rimed: int = 1, nwfa=None, xland=None,
                   bound_thompson: bool = False) -> dict | None:
     """Fill ``numbers`` in place where the paired mass has no number.
@@ -333,7 +418,8 @@ def close_numbers(mp_physics: int, masses: Mapping[str, object],
     ``numbers`` may also hold the scheme's graupel volume (TEMPO's ``volg``,
     graupel-hail's ``qvolg``), closed with its number.  ``masses`` and
     ``numbers`` map state names to same-shaped uncoupled arrays (per kg);
-    ``rho`` (kg m^-3) and ``temperature`` (K) match them.
+    ``rho`` (kg m^-3) and ``temperature`` (K) match them, or ``air`` (a
+    :class:`CellAir`) names the fields both come from.
     Only cells with mass above the activity floor and a number at or below
     zero are written.  Returns a receipt, or None when the scheme closes
     nothing here (no pairs, or a strict process).  The caller gates on the
@@ -344,10 +430,23 @@ def close_numbers(mp_physics: int, masses: Mapping[str, object],
     pairs = _closure_pairs(mp)
     if not pairs or correct_mode.STRICT:
         return None
+    if air is None and not callable(rho) and not callable(temperature):
+        air = CellAir(density=rho, temperature=temperature)
+    # Host fields are closed whole by the preparation library; the statements
+    # below serve fields on the card, and a host field the library cannot take
+    # where it lies (a strided strip, or double precision).
+    held = [value for value in (*masses.values(), *numbers.values(), nwfa, xland,
+                                *(() if air is None else air.fields())) if value is not None]
+    native = air is not None and all(isinstance(value, (np.ndarray, float)) for value in held)
     # rho and temperature may be callables taking the seeded cells' index
     # tuple and returning their values there, so only the seeded cells'
     # density and temperature are ever formed.
+    if air is not None:
+        rho, temperature = air.density_at, air.temperature_at
+
     def at(value, idx, shape):
+        if air is not None:
+            return value(idx, shape)
         if callable(value):
             return value(idx)
         return take(value, idx, shape)
@@ -361,6 +460,16 @@ def close_numbers(mp_physics: int, masses: Mapping[str, object],
             continue
         q = masses[mass_name]
         n = numbers[number_name]
+        kind = _SPECIES_KIND[mass_name]
+        if native and _host_block(n) and _host_block(q) and q.shape == n.shape:
+            count, trace, refused = _seed_on_host(mp, morrison, kind, q, n, air, rimed=rimed, nwfa=nwfa, xland=xland)
+            if refused:
+                raise FloatingPointError(_broken_moment(number_name, count))
+            receipt["species"][number_name] = count - trace
+            receipt[f"{kind}_number_seed"] = {"seeded_cells": count - trace,
+                                              **({"trace_cells_left": trace} if trace else {})}
+            receipt["cells_total"] += count - trace
+            continue
         xp = _xp(n)
         # Any mass above zero, as real.exe's Thompson seed reads it: a
         # number left at zero beside a positive mass is the defect itself.
@@ -385,7 +494,6 @@ def close_numbers(mp_physics: int, masses: Mapping[str, object],
         qs = xp.asarray(q)[idx]
         rs = xp.asarray(at(rho, idx, seed.shape))
         ts = xp.asarray(at(temperature, idx, seed.shape))
-        kind = _SPECIES_KIND[mass_name]
         if morrison:
             value = morrison_number_per_kg(kind, qs, rs, ts, rimed=rimed)
         elif kind == "graupel":
@@ -406,10 +514,7 @@ def close_numbers(mp_physics: int, masses: Mapping[str, object],
             # moment above the floor still refuses the child.
             from gpuwm.core.thompson_entry import R1
             if bool((bad & (qs > R1)).any()):
-                raise FloatingPointError(
-                    f"the {number_name} closure produced a non-finite or non-positive "
-                    f"number in {count} seeded cell(s); refusing rather than handing "
-                    "the child a broken moment")
+                raise FloatingPointError(_broken_moment(number_name, count))
             keep = ~bad
             trace = int(bad.sum())
             receipt["species"][number_name] = count - trace
@@ -425,21 +530,32 @@ def close_numbers(mp_physics: int, masses: Mapping[str, object],
         # Graupel volume, wherever its mass has none.
         q, volume = masses["qg"], numbers[volume_name]
         xp = _xp(volume)
-        idx = xp.nonzero((xp.asarray(q) > 0) & (xp.asarray(volume) <= 0))
-        receipt["graupel_volume_seed"] = {"seeded_cells": int(idx[0].size)}
-        if idx[0].size:
-            _, value = graupel_moments(mp, xp.asarray(q)[idx], 1.0)
-            volume[idx] = value.astype(volume.dtype)
+        if _host_block(q) and _host_block(volume) and q.shape == volume.shape:
+            from gpuwm.ingest import host_arrays
+            receipt["graupel_volume_seed"] = {"seeded_cells": host_arrays.handover_volume(
+                q, volume, GRAUPEL_RELATIONS[mp][0], _LEAST_NUMBER)}
+        else:
+            idx = xp.nonzero((xp.asarray(q) > 0) & (xp.asarray(volume) <= 0))
+            receipt["graupel_volume_seed"] = {"seeded_cells": int(idx[0].size)}
+            if idx[0].size:
+                _, value = graupel_moments(mp, xp.asarray(q)[idx], 1.0)
+                volume[idx] = value.astype(volume.dtype)
     if mp in (8, 28, 29, 38, 900) and bound_thompson:
         # TEMPO's rain and ice checks are the same bounds (tempo_column.cuh
         # rain_check_and_update, ice_check_and_update), and graupel-hail and
         # RCON (module_mp_rcon.F:1895-1948) run the very block.
         _bound_thompson_numbers(masses, numbers, rho=rho, at=at,
-                                receipt=receipt)
+                                receipt=receipt, air=air if native else None)
     return receipt
 
 
-def _bound_thompson_numbers(masses, numbers, *, rho, at, receipt) -> None:
+def _broken_moment(number_name, count) -> str:
+    return (f"the {number_name} closure produced a non-finite or non-positive "
+            f"number in {count} seeded cell(s); refusing rather than handing "
+            "the child a broken moment")
+
+
+def _bound_thompson_numbers(masses, numbers, *, rho, at, receipt, air=None) -> None:
     """Thompson's own entry clamps on numbers a child was handed.
 
     THE BREAKAGE THIS PREVENTS (CP-CHILD-PHYSICS-2026-10-24): a Thompson
@@ -461,6 +577,12 @@ def _bound_thompson_numbers(masses, numbers, *, rho, at, receipt) -> None:
         if mass_name not in masses or number_name not in numbers:
             continue
         n = numbers[number_name]
+        if air is not None and _host_block(n) and _host_block(masses[mass_name]) and n.shape == masses[mass_name].shape:
+            from gpuwm.ingest import host_arrays
+            live, moved = host_arrays.handover_clamp(int(species == "ice"), masses[mass_name], n, air.fields(), air.offset)
+            if live:
+                receipt[f"{species}_number_bounded"] = {"cells": moved}
+            continue
         xp = _xp(n)
         q = xp.asarray(masses[mass_name])
         live = (q > R1) & (xp.asarray(n) > 0)
@@ -520,6 +642,10 @@ def drop_lost_numbers(mp_physics: int, state) -> dict:
             continue
         xp = _xp(number)
         least = _thompson_least_number(species)
+        if xp is np:
+            from gpuwm.ingest import host_arrays
+            counts[number_name] = host_arrays.drop_lost_numbers(mass, number, least, seeded=number_name in seeded)
+            continue
         found = 0
         # A level at a time: the whole field's masks are several copies of a large domain.
         for level in range(number.shape[0]):

@@ -10,6 +10,14 @@ The third health failure terminates the forecast with the original health
 error and an exhausted recovery receipt. Memory, capacity, configuration,
 untyped nonfinite and user interruption failures are never retried here.
 
+The error a stopped run ends with names the domain, the field and the cell of
+the first bad value found where the run stopped. A scheme that refuses its
+input is answered as a health failure when the state itself is broken, and
+raised as it is when the state is sound. A record read after the stop does
+not replace the step gate's reason and its advice on the step. A domain split
+over several machines is not scanned again at the stop, so its error names no
+cell.
+
 For every adaptive domain, each retry caps future steps at half the smallest
 of the previous cap, failed step and checkpoint step. The value is rounded
 down to the 0.01 s adaptive clock lattice. Both CFL targets are halved. The

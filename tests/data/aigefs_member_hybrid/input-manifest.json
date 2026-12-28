@@ -1,5 +1,5 @@
 {
-  "composition_sha256": "00e66475aad21fbe9da4b2782991a1a7ed8d080735e04829d72f248b82e1b97a",
+  "composition_sha256": "316ef6eba992b5566e652b493a93efdae67039971b293a899bc662383cb80f00",
   "decoders": {
     "gpuwm_mapped_engine": {
       "bytes": 7674304,
@@ -34,7 +34,7 @@
     "physical_analysis_surface_provenance": {
       "bytes": 2370,
       "path": "../../tip/gpuwm/authorities/rw-wps-aigefs-member-hybrid-grib2.provenance.json",
-      "sha256": "7a7feb7c2dcb802bc5f2b7aa787e5490d0f98b991c7f212803fa17e6b6520779"
+      "sha256": "e98af37cad8149af4292b27ba80842b9702bbb9cdafbc55d2c69835e6bd8c9b0"
     }
   },
   "schema": "gpuwm-mapped-composition-inputs-v1",

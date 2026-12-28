@@ -695,7 +695,15 @@ def projected_child_bytes(cfg, *, history_frames: int, checkpoints_written: int,
     frames = int(history_frames)
     frame_bytes = history_frame_bytes(cfg, history_selection)
     stored = history_stored_fraction()
-    history = math.ceil(frame_bytes * frames * stored)
+    raw = frame_bytes * frames
+    if history_selection is not None and history_selection.subhourly:
+        # Whole files at full_history_interval_s, the light set between them.
+        interval = float(history_selection.full_history_interval_s)
+        every = math.lcm(round(interval * 1000), max(1, round(float(cfg.output_interval_s) * 1000)))
+        whole = min(frames, _frames(float(cfg.run_seconds), every / 1000))
+        raw = frame_bytes * whole + (frames - whole) * history_frame_bytes(
+            cfg, history_selection.for_lead(interval / 2.0))
+    history = math.ceil(raw * stored)
     checkpoints = cells * CHECKPOINT_BYTES_PER_CELL * held
     drawn, count = _picture_projection(
         cfg.nx, cfg.ny, float(cfg.run_seconds), float(cfg.output_interval_s),

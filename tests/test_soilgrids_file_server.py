@@ -22,6 +22,7 @@ import gzip
 import io
 import json
 import struct
+import time
 import urllib.error
 import urllib.parse
 import zlib
@@ -289,3 +290,121 @@ def test_a_grid_coarser_than_600_m_never_reaches_the_soil_fetch(monkeypatch):
         {}, one_km, config=production.grid_highres_config(config, one_km),
         case_date=date(2026, 11, 29), landuse_attrs={},
         urlopen=None) is terrain_only
+
+
+def test_the_soil_download_says_that_it_starts_and_how_far_it_is(
+        tmp_path, capsys, monkeypatch):
+    """THE BREAKAGE (28 Dec 2026): "0 to download (about 0 MB)", 162 s of
+    silence, "downloaded 35 MB"."""
+    _bridge_or_fail()
+    fixture = _fixture()
+    monkeypatch.setattr(hf, "PROGRESS_EVERY_S", 0.02)
+
+    class Slow(_Host):
+        def __call__(self, url, offset, length=None):
+            time.sleep(0.05)
+            return super().__call__(url, offset, length)
+
+    host = Slow(fixture)
+    windows = hf.fetch_soilgrids(fixture["bbox"], tmp_path, urlopen=host)
+    lines = [line for line in capsys.readouterr().err.splitlines()
+             if line.startswith("[static.highres] soil: ")]
+    assert "getting 15 soil layers" in lines[0]
+    assert "files.isric.org" in lines[0] and "size unknown" in lines[0]
+    assert len(lines) > 1 and all(" of 15 layers ready, " in line
+                                  for line in lines[1:])
+    assert len(windows) == 15
+
+    # Every layer is here now, so nothing is fetched and nothing is said.
+    hf.fetch_soilgrids(fixture["bbox"], tmp_path, urlopen=host)
+    assert "soil:" not in capsys.readouterr().err
+
+
+def test_the_soil_progress_counts_the_bytes_that_arrived(tmp_path):
+    _bridge_or_fail()
+    fixture = _fixture()
+    windows = hf.SoilgridsWindows()
+    progress = hf._SoilProgress([("clay", "0-5cm")],
+                                hf.SOILGRIDS_SOURCES[0], windows)
+    opened = progress.opener(_Host(fixture))
+    with opened(hf.SOILGRIDS_FILES_VRT_URL.format(
+            component="clay", depth="0-5cm"), 0) as response:
+        assert response.status == 200
+        assert len(response.read(1000)) == 1000
+        assert progress.received == 1000
+
+
+def _inside(fixture):
+    """A footprint whose window is 3 km smaller on every side than the recorded one."""
+    big = fixture["bbox"]
+    lat, lon = 0.5 * (big.lat_min + big.lat_max), 0.5 * (big.lon_min + big.lon_max)
+    small = hf.FootprintBBox(lat - 0.002, lat + 0.002, lon - 0.002, lon + 0.002)
+    x0, x1, y0, y1 = hf._soilgrids_window_m(small)
+    a, b, c, d = fixture["window_m"]
+    assert a <= x0 and x1 <= b and c <= y0 and y1 <= d and (x1 - x0) * (y1 - y0) < (b - a) * (d - c)
+    return small, (x0, x1, y0, y1)
+
+
+def _tifs(cache):
+    return {path.name: path.read_bytes() for path in (cache / "soilgrids_v2").glob("*.tif")}
+
+
+def test_a_window_inside_a_cached_one_is_cut_from_it_and_not_downloaded(tmp_path):
+    """Every move of a following child asked for a window a few kilometres further on, and each was
+    downloaded whole: 63 s of the 67 s a move took (28 Dec 2026)."""
+    _bridge_or_fail()
+    fixture = _fixture()
+    small, window_m = _inside(fixture)
+    host = _Host(fixture)
+    alone = hf.fetch_soilgrids(small, tmp_path / "alone", urlopen=host)
+    assert host.calls
+    hf.fetch_soilgrids(fixture["bbox"], tmp_path / "both", urlopen=_Host(fixture))
+    before = _tifs(tmp_path / "both")
+
+    def silent(url, offset, length=None):
+        pytest.fail(f"a cached window covers this one, and {url} was asked")
+
+    cut = hf.fetch_soilgrids(small, tmp_path / "both", urlopen=silent)
+    # The same file, byte for byte, under the same name and with the same origin.
+    made = {name: data for name, data in _tifs(tmp_path / "both").items() if name not in before}
+    assert len(made) == 15 and made == _tifs(tmp_path / "alone")
+    assert {key: item.url for key, item in cut.items()} == {key: item.url for key, item in alone.items()}
+    assert cut.sources == alone.sources and cut.bytes_moved == 0
+    x0, x1, y0, y1 = window_m
+    a, _, _, d = fixture["window_m"]
+    np.testing.assert_array_equal(
+        _read_window(cut[("clay", "0-5cm")].path),
+        fixture["wcs"][int((d - y1) / 250):int((d - y0) / 250), int((x0 - a) / 250):int((x1 - a) / 250)])
+
+
+def test_an_announced_area_is_downloaded_once_and_serves_every_place_in_it(tmp_path):
+    _bridge_or_fail()
+    fixture = _fixture()
+    small, _ = _inside(fixture)
+    host = _Host(fixture)
+    with hf.soil_areas([fixture["bbox"]]):
+        first = hf.fetch_soilgrids(small, tmp_path, urlopen=host)
+        asked = len(host.calls)
+        assert asked and first.bytes_moved > 0
+        assert hf.fetch_soilgrids(small, tmp_path, urlopen=host).keys() == first.keys()
+    assert len(host.calls) == asked and len(_tifs(tmp_path)) == 30
+    assert hf._SOIL_AREAS == ()
+
+
+def test_an_area_that_cannot_be_had_leaves_each_place_to_fetch_its_own(tmp_path, monkeypatch, capsys):
+    _bridge_or_fail()
+    fixture = _fixture()
+    small, window_m = _inside(fixture)
+    real = hf._soilgrids_layers
+
+    def refuse(rows, window, *args, **kwargs):
+        if window != window_m:
+            raise hf.HighresFetchRefusal("the file server closed the line")
+        return real(rows, window, *args, **kwargs)
+
+    monkeypatch.setattr(hf, "_soilgrids_layers", refuse)
+    with hf.soil_areas([fixture["bbox"]]):
+        got = hf.fetch_soilgrids(small, tmp_path, urlopen=_Host(fixture))
+    assert len(got) == 15
+    said = capsys.readouterr().err
+    assert "the file server closed the line" in said and "each position fetches its own" in said

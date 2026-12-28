@@ -83,7 +83,10 @@ extern "C" __global__ void member_gust_level(
     double vm = 0.5 * ((double)v[j * nx + i] + (double)v[(j + 1) * nx + i]);
     double thv = (double)(float)moist((double)t[cell] + 300.0, (double)qv[cell]);
     double pbl = 0.0, wthv = 0.0;
-    if (fluxes) {
+    if (fluxes == 2) {  // severe first frame supplies the area means directly in two work planes
+        thv_g = t2[cell];
+        wthv = hfx[cell];
+    } else if (fluxes) {
         double rho = ps / (@RD@ * (t_sh * (1.0 + r2 / EPS) / (1.0 + r2))), wth = (double)hfx[cell] / (rho * @CP@);
         double wq = flux_is_qfx ? (double)flux[cell] / rho : (double)flux[cell] / (rho * @LV@), c61 = 1.0 / EPS - 1.0;
         wthv = wth * (1.0 + c61 * (r2 / (1.0 + r2))) + c61 * th_sh * wq;
@@ -111,10 +114,11 @@ extern "C" __global__ void member_gust_level(
     }
     if (!(status[cell] && z > pbl)) {
         double e, dz = z - Z_PREV, inv = 1.0 / thv;
-        if (use_tke == 1) e = tke[cell];
+        if (use_tke == 1 && fluxes != 2) e = tke[cell];
         else {
             double lift = wthv > 0.0 && z > 0.0 ? cbrt(@K@ * z * G * wthv / thv_g) : 0.0;
             e = @ES@ * us * us + lift * lift;
+            if (use_tke == 1 && tke[cell] > e) e = tke[cell];
         }
         if (k == 0) E_PREV = e;                                          // the same down to the ground
         E_INT += 0.5 * (E_PREV + e) * dz;
@@ -245,13 +249,14 @@ def _written(volume):
     return False
 
 
-def diagnose(inputs, *, workspace, array_module, shift=(0.0, 0.0)):
+def diagnose(inputs, *, workspace, array_module, shift=(0.0, 0.0), ground=None, scheme=None):
     """Fill ``workspace['gust:out']`` with the member's 10 m gust (m/s, float32; NaN where it cannot be said).
 
     ``inputs``: U (nz, ny, nx + 1), V (nz, ny + 1, nx), PH and PHB (nz + 1, ny, nx; PHB may be one value per level),
     T (perturbation potential temperature) and QVAPOR (nz, ny, nx), the :data:`SURFACE` rows and what the member has
     of :data:`OPTIONAL` (ny, nx; QKE and TKE_PBL by level); host or device arrays. ``shift``: a moving domain's
-    (umove, vmove), added to U and V as the history writer adds them. Returns the output plane.
+    (umove, vmove), added to U and V as the history writer adds them. Only the severe start frame
+    supplies area ``ground`` and the ``scheme`` turbulence selected before banding. Returns the output plane.
     """
     xp = array_module
     out = workspace["gust:out"]
@@ -276,7 +281,7 @@ def diagnose(inputs, *, workspace, array_module, shift=(0.0, 0.0)):
         return target
 
     surface = [load(workspace[f"gust:{name.lower()}"], inputs[name]) for name in SURFACE]
-    tke, factor = turbulence(inputs)
+    tke, factor = turbulence(inputs) if scheme is None else scheme
     use_tke = tke is not None
     # TKE_PBL (factor 1) is on the full levels in the member's file: an engine frame that still has one value a layer
     # gets there the zero top face the writer adds (io.wrfout), and each layer the mean of its two faces.
@@ -288,6 +293,11 @@ def diagnose(inputs, *, workspace, array_module, shift=(0.0, 0.0)):
     if fluxes:
         load(hfx, inputs["HFX"])
         load(flux, inputs["QFX"] if is_qfx else inputs["LH"])
+    if ground is not None and fluxes:
+        # Only severe_diagnostics.fill_start supplies (u*, theta_v, wtheta_v). Reuse three surface planes.
+        for name, value in zip(("ust", "t2", "hfx"), ground):
+            load(workspace["gust:" + name], value)
+        fluxes = 2
     status, remaining, energy = workspace["gust:status"], workspace["gust:remaining"], workspace["gust:tke"]
     kernel = _kernel(xp)
     cells = ny * nx

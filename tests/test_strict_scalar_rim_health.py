@@ -6,6 +6,8 @@ import numpy as np
 import pytest
 
 from gpuwm.core import health
+from gpuwm.core.nest_relocation import (
+    Placement, note_carried_rim, plan_relocation, transplant_overlap)
 from gpuwm.core.state import DomainState
 from gpuwm.wrf_exact import ENABLED
 from test_health import _GPUState, _inventory_config
@@ -140,3 +142,139 @@ def test_strict_aerosol_numbers_keep_wrfs_interior_residual(monkeypatch,
         values[43, 94, 47] = bad
         for scan in (health._validate_fields_numpy, health.validate_fields_cpu):
             assert not scan(fields).ok
+
+
+NZ, NY, NX, RATIO = 2, 13, 16, 3
+MOVES = [(1, 1), (-2, 1), (0, -1), (2, 0), (5, -4), (-9, 9)]
+
+
+def _move(di, dj):
+    at = Placement(grid_id=2, i_parent_start=20, j_parent_start=20)
+    return plan_relocation(
+        placement_from=at, placement_to=replace(
+            at, i_parent_start=20 + di, j_parent_start=20 + dj, generation=1),
+        parent_grid_ratio=RATIO, child_nx=NX, child_ny=NY)
+
+
+def _nest(ticks=0):
+    return SimpleNamespace(clock=SimpleNamespace(ticks=ticks), state=SimpleNamespace())
+
+
+def _on_rim(j, i, width):
+    return (0 <= j < NY and 0 <= i < NX
+            and min(j, NY - 1 - j, i, NX - 1 - i) < width)
+
+
+@pytest.mark.parametrize("width", [1, 2])
+@pytest.mark.parametrize("move", MOVES)
+def test_after_a_move_only_the_carried_rim_keeps_its_allowance(monkeypatch, move, width):
+    """Every cell in turn: the rim, the cells that were the rim, no other."""
+    monkeypatch.setattr(health, "WRF_EXACT", True)
+    node, plan = _nest(), _move(*move)
+    note_carried_rim(node, plan)
+    values = np.zeros((NZ, NY, NX), np.float32)
+    fields = health._with_carried_rim(health.collect_state_fields(SimpleNamespace(
+        nr=values, _health_spec_zone=width)), health.carried_rim(node))
+    for j in range(NY):
+        for i in range(NX):
+            values.fill(0)
+            values[1, j, i] = -1.0e-7
+            allowed = (_on_rim(j, i, width)
+                       or _on_rim(j + plan.shift_j, i + plan.shift_i, width))
+            for scan in (health._validate_fields_numpy, health.validate_fields_cpu):
+                report = scan(fields)
+                assert report.ok == allowed, (j, i)
+                if not allowed:
+                    assert report.first_bad_index == (1, j, i)
+    for bad in (np.nan, np.inf, 2.0e15):
+        values.fill(0)
+        values[1, :, :] = bad
+        assert not health.validate_fields_cpu(fields).ok
+
+
+def test_the_allowance_ends_with_the_nests_next_step_and_adds_up_before_it():
+    node = _nest(ticks=8)
+    assert health.carried_rim(node) is None
+    note_carried_rim(node, _move(1, 0))
+    assert health.carried_rim(node) == (3, 0)
+    note_carried_rim(node, _move(1, -2))
+    assert health.carried_rim(node) == (6, -6)
+    node.clock.ticks += 1
+    assert health.carried_rim(node) is None
+    note_carried_rim(node, _move(0, 1))
+    assert health.carried_rim(node) == (0, 3)
+
+
+def _wrf_shift(field, plan):
+    """shift_domain_em on one plane: the moved field and where WRF interpolates.
+
+    dyn_em/shift_domain_em.F:65-85 and frame/loop_based_[xy]_shift_code.h:
+    the mask is 0 on the whole old domain and moves with the field.
+    """
+    pad = 3 * RATIO * 9
+    big = np.full((NY + 2*pad, NX + 2*pad), np.nan, np.float32)
+    mask = np.ones(big.shape, np.int32)
+    big[pad:pad+NY, pad:pad+NX] = field
+    mask[pad:pad+NY, pad:pad+NX] = 0
+    shift = (-plan.shift_j, -plan.shift_i)
+    return (np.roll(big, shift, (0, 1))[pad:pad+NY, pad:pad+NX],
+            np.roll(mask, shift, (0, 1))[pad:pad+NY, pad:pad+NX])
+
+
+@pytest.mark.parametrize("move", MOVES)
+def test_a_move_carries_the_old_rim_as_wrfs_shift_does(monkeypatch, move):
+    """The rounding of the edge tables goes inward with its bits, and passes."""
+    monkeypatch.setattr(health, "WRF_EXACT", True)
+    old = np.random.default_rng(3).uniform(1.0, 9.0, (NY, NX)).astype(np.float32)
+    old[[0, -1], :] = np.float32(-1.0e-8)
+    old[:, [0, -1]] = np.float32(-3.0e-7)
+    plan = _move(*move)
+    parent = np.full((1, NY, NX), 5.0, np.float32)
+    moved = SimpleNamespace(nr=parent.copy(), _health_spec_zone=1)
+    transplant_overlap(source_state=SimpleNamespace(nr=old[None].copy()),
+                       target_state=moved, plan=plan, attrs=("nr",))
+    shifted, interpolated = _wrf_shift(old, plan)
+    expected = np.where(interpolated == 1, parent[0], shifted)
+    assert moved.nr[0].tobytes() == expected.astype(np.float32).tobytes()
+    node = _nest()
+    note_carried_rim(node, plan)
+    fields = health.collect_state_fields(moved)
+    assert health.validate_fields_cpu(
+        health._with_carried_rim(fields, health.carried_rim(node))).ok
+    inside = moved.nr[0, 1:-1, 1:-1]
+    assert health.validate_fields_cpu(fields).ok == (not bool((inside < 0).any()))
+
+
+@pytest.mark.gpu
+@pytest.mark.parametrize("move", [(1, 1), (-2, 1), (5, -4)])
+def test_cuda_scan_follows_the_carried_rim(monkeypatch, move):
+    import cupy as cp
+    monkeypatch.setattr(health, "WRF_EXACT", True)
+    node, plan = _nest(), _move(*move)
+    note_carried_rim(node, plan)
+    values = cp.zeros((NZ, NY, NX), cp.float32)
+    state = _GPUState(cp, "nr", 0.0)
+    state._health_spec_zone = 1
+    state.nr = values
+    node.state, node.cfg = state, SimpleNamespace(grid_id=2)
+    gate = health.health_validator_for_domain(SimpleNamespace(), node)
+    for j in range(NY):
+        for i in range(NX):
+            values.fill(0)
+            values[1, j, i] = -1.0e-7
+            report = gate.validate()
+            assert report.ok == (_on_rim(j, i, 1) or _on_rim(
+                j + plan.shift_j, i + plan.shift_i, 1)), (j, i)
+            if not report.ok:
+                assert report.first_bad_field == "nr"
+                assert report.first_bad_index == (1, j, i)
+                assert report.first_bad_value == np.float32(-1.0e-7)
+    for bad in (cp.nan, cp.inf, 2.0e15):
+        values.fill(0)
+        values[1, 0, 4] = bad
+        assert not gate.validate().ok
+    # The nest has stepped: the interior floor is whole again.
+    values.fill(0)
+    values[1, 4, 4] = -1.0e-7
+    node.clock.ticks += 1
+    assert not gate.validate().ok

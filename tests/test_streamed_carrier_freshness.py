@@ -234,6 +234,25 @@ def legacy_dict_without_records_marks_the_refresh():
     assert buffer_driver.carriers_need_producer_refresh is False
 
 
+def a_domain_that_must_renew_its_radiation_asks_every_tile():
+    """A WRF restart on the adaptive clock whose radiation is older than its
+    last due call renewed it whole on the card and kept it in tiles: the
+    domain's scalars left the driver's request out."""
+    domain_state, domain_driver = _driver(glw_at=3000.0, swdown_at=3000.0)
+    domain_state.elapsed_seconds = 3600.0
+    assert "carriers_need_producer_refresh" not in physinv.carrier_scalars(domain_state)
+    domain_driver.carriers_need_producer_refresh = True
+    clock = physinv.carrier_scalars(domain_state)
+    for _tile in range(2):
+        buffer_state, buffer_driver = _driver(glw_at=0.0, swdown_at=0.0)
+        physinv.set_carrier_scalars(buffer_state, clock)
+        assert buffer_driver.carriers_need_producer_refresh is True
+        assert buffer_driver.carriers.record("glw").last_update_model_time == 3000.0
+        # The step renews the fluxes and clears the request (physics.py).
+        buffer_driver.carriers_need_producer_refresh = False
+        assert "carriers_need_producer_refresh" not in physinv.carrier_scalars(buffer_state)
+
+
 def checkpoint_header_roundtrips_the_records():
     """restart_scalars forwards the contract; a legacy header sets the marker.
 
@@ -345,6 +364,7 @@ TESTS = (
     buffer_only_records_survive_a_partial_dict,
     policy_mismatch_refuses,
     legacy_dict_without_records_marks_the_refresh,
+    a_domain_that_must_renew_its_radiation_asks_every_tile,
     checkpoint_header_roundtrips_the_records,
     graph_delta_carries_the_records_as_an_absolute,
     sweep_epilogue_publishes_the_records,

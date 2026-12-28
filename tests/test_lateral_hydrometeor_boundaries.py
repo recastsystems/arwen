@@ -925,19 +925,21 @@ def test_a_broken_cloud_deck_comes_in():
 @pytest.mark.parametrize("n", [1, 5, 12, 13, 14, 26, 61])
 @pytest.mark.parametrize("radius", [1, 6, 13])
 def test_the_edge_median_is_the_clipped_windows_own(n, radius):
-    """The threaded search gives, at every column, the median of the columns
+    """A steady table is served at no more than the median of the columns
     its clipped window holds, on both edge layouts, for an edge shorter or
-    longer than the window and more rows than one thread's block."""
-    from gpuwm.ingest.lateral_bc import _median_along_edge
+    longer than the window."""
+    from gpuwm.ingest.host_arrays import hold_ring
     rng = np.random.default_rng(n * 100 + radius)
     table = rng.random((40, n, 5)) * (rng.random((40, n, 5)) < 0.6)
     table[3] = 0.0
-    want = np.stack([np.median(table[:, max(0, j - radius):j + radius + 1], axis=1)
-                     for j in range(n)], axis=1)
-    np.testing.assert_array_equal(_median_along_edge(table, "west", radius, np), want)
-    np.testing.assert_array_equal(
-        _median_along_edge(np.swapaxes(table, 1, 2), "south", radius, np),
-        np.swapaxes(want, 1, 2))
+    want = np.minimum(table, np.stack([np.median(table[:, max(0, j - radius):j + radius + 1], axis=1)
+                                       for j in range(n)], axis=1))
+    for workers in (1, 3):
+        np.testing.assert_array_equal(
+            hold_ring(table, np.zeros_like(table), "west", radius, 1.0, workers=workers)[0], want)
+        turned = np.swapaxes(table, 1, 2)
+        np.testing.assert_array_equal(
+            hold_ring(turned, np.zeros_like(turned), "south", radius, 1.0, workers=workers)[0], np.swapaxes(want, 1, 2))
 
 
 def test_the_ring_cell_scale_is_physical():

@@ -28,9 +28,13 @@ def test_a_queued_upload_keeps_its_own_words():
     }''', "hold")
     rate = cp.cuda.Device().attributes["ClockRate"] * 1000
     stream = cp.cuda.Stream(non_blocking=True)
-    w = SimpleNamespace(staged=cp.cuda.Event(disable_timing=True))
+    w = SimpleNamespace(_last_uploaded={}, staged=cp.cuda.Event(disable_timing=True))
     first, second = cp.zeros(8, dtype=cp.uint64), cp.zeros(8, dtype=cp.uint64)
     words = ruc_fused._pinned((8,), np.uint64)
+    # Compile and load the mapped-copy kernel before measuring a pending event.
+    words.fill(0)
+    ruc_fused._upload(w, first, words, stream)
+    w.staged.synchronize()
     with stream:
         hold((1,), (1,), (np.int64(rate // 4),))
         words[...] = np.arange(8, dtype=np.uint64) + 100

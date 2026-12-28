@@ -1635,6 +1635,17 @@ def field_description(field, valid_time, totals_since=None, maximum_since=None):
     return f"{when} h {words}", f"from {begin} to {valid_time}"
 
 
+def _hours_between(start, valid):
+    """The hours from one frame time stamp to another ("2026-12-12_00:00:00"), or None where one is not a time."""
+    from datetime import datetime
+    try:
+        first, last = (datetime.strptime(str(t).replace("T", "_").replace(" ", "_")[:19], "%Y-%m-%d_%H:%M:%S")
+                       for t in (start, valid))
+    except ValueError:
+        return None
+    return None if last < first else (last - first).total_seconds() / 3600.0
+
+
 def write_product_frame(path, products, *, valid_time, latitude, longitude,
                         global_attrs=None):
     """Write aggregate fields through the Rust classic NetCDF emitter.
@@ -1679,6 +1690,9 @@ def write_product_frame(path, products, *, valid_time, latitude, longitude,
         maxima_since = json.loads(maxima_since) if isinstance(maxima_since, str) else {}
         if totals_since is not None:
             writer.setncattr("forecast_start", str(totals_since))
+            hour = _hours_between(totals_since, valid_time)
+            if hour is not None:
+                writer.setncattr("forecast_hour", np.float32(hour))
         spacing = _spacing_near_centre(coordinates["XLAT"], coordinates["XLONG"])
         if spacing is not None:
             writer.setncattr("grid_spacing_m", spacing)
@@ -1793,7 +1807,7 @@ def write_product_frame(path, products, *, valid_time, latitude, longitude,
                 variable.ensemble_product = ("spaghetti_source" if field in getattr(products, "lines_only", ())
                                              else "postage_stamp_source")
                 describe(variable, field, "the members one by one")
-                labels, families = _member_stamp_metadata(products)
+                labels, families = _member_stamp_metadata(products, valid_time)
                 if labels is not None:
                     variable.member_labels = json.dumps(labels)
                 if families is not None:
@@ -1848,7 +1862,7 @@ def _corner_words(latitude, longitude):
             f"{far}-{left} (y+1,x); 255 missing")
 
 
-def _member_stamp_metadata(products):
+def _member_stamp_metadata(products, valid_time=None):
     """Per-member postage-stamp labels and family lines, or (None, None) when the products name no members.
 
     A stamp's label stands in its title where "Member N" stood and its family leads the subtitle line. Both are built
@@ -1894,11 +1908,12 @@ def _member_stamp_metadata(products):
     starts = [(name or source, source_member, cycle)
               for name, (source, source_member, cycle) in zip(named, (_stamp_start(row) for row in rows))]
     differ = [len({start[i] for start in starts}) > 1 for i in range(3)]
-    # The family line shares a 480 px stamp's row with the valid time, and a line too long for it falls back to the
-    # bare valid time on every stamp of the frame (a source with a dated cycle, "GFS 7 Dec 18Z | 2026-12-08_01:00:00",
-    # did on a 300 km grid). So the line names only what tells members apart, and the cycle's day only when nothing
-    # else is on the line.
-    whole_date = len({start[2][:10] for start in starts}) > 1 and not (differ[0] or differ[1])
+    # The family line shares a 480 px stamp's row with the valid time, so it names only what tells members apart; the
+    # drawer shortens the valid time beside it first ("GFS 7 Dec 18Z | 8 Dec 01Z").
+    # THE BREAKAGE THIS PREVENTS (23 Dec 2026): the day was written only where the starts fell on two days, so a member
+    # started at 22 Dec 00Z read "Init 00Z | Valid Wed 23 Dec 01Z", a 25 h forecast that looks one hour old.
+    days = {start[2][:10] for start in starts if start[2]}
+    whole_date = len(days) > 1 or (valid_time is not None and bool(days - {str(valid_time)[:10]}))
     families = []
     for family, source_member, cycle in starts:
         parts = [family if differ[0] else ""]
@@ -1956,8 +1971,8 @@ def _stamp_start(row):
 
 
 def _stamp_cycle(cycle, *, whole_date):
-    """A start cycle as "18Z", or "7 Dec 18Z" when the members' cycles fall on more than one day: day, month, hour,
-    the order the valid time beside it is written in ("Valid Tue 8 Dec 01Z")."""
+    """A start cycle as "18Z", or "7 Dec 18Z" when a member's cycle falls on another day than the valid time or than
+    another member's: day, month, hour, the order the valid time beside it is written in ("Valid Tue 8 Dec 01Z")."""
     hour = f"{cycle[11:13]}Z"
     if not whole_date:
         return hour

@@ -2,7 +2,7 @@
 its own sfc_diff and NSST references), against its ref_sfc_sice output.  usage: harness_check.py IN.nc OUT.nc"""
 import sys
 import numpy as np
-import netCDF4 as nc
+from gpuwm.io import ncdata as nc
 import cupy as cp
 from gpuwm.core import gfs_sice_ocean as G
 

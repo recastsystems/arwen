@@ -27,6 +27,8 @@ import zipfile
 
 import numpy as np
 
+from gpuwm.io import npfiles
+
 ALGORITHM = "zhang2022-wetland-static-v1"
 GLWD_ZIP_URL = "https://ndownloader.figshare.com/files/54001814"
 GLWD_MEMBER = "GLWD_v2_0_combined_classes/GLWD_v2_0_area_pct.tif"
@@ -92,7 +94,7 @@ def build(lat, lon, dx_m: float):
                          + np.float64(dx_m).tobytes() + ALGORITHM.encode()).hexdigest()[:24]
     cached = cache_root() / "wetland-static" / f"{key}.npz"
     if cached.is_file():
-        with np.load(cached) as z:
+        with npfiles.load(cached) as z:
             return z["fsatmx"], z["wcap"], json.loads(str(z["receipt"]))
     pad = 0.6 * dx_m / 111195.0
     coslat = max(0.01, math.cos(math.radians(float(np.abs(lat64).max()))))
@@ -136,7 +138,7 @@ def build(lat, lon, dx_m: float):
     fsatmx, wcap = fsatmx.reshape(lat64.shape), wcap.reshape(lat64.shape)
     cached.parent.mkdir(parents=True, exist_ok=True)
     part = cached.with_suffix(".part.npz")
-    np.savez(part, fsatmx=fsatmx, wcap=wcap, receipt=json.dumps(receipt))
+    npfiles.savez(part, fsatmx=fsatmx, wcap=wcap, receipt=json.dumps(receipt))
     os.replace(part, cached)
     return fsatmx, wcap, receipt
 

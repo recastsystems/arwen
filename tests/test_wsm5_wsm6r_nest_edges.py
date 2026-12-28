@@ -37,8 +37,11 @@ def _run(mp: int, *, nested: bool = False, transition=None, **extra):
 
 
 def _new_edges():
+    # The partners WSM5 and WSM6R joined with in 3.0.10: the selectors
+    # before them (38 and 900 were appended after).
+    partners = PORTED_MP_PHYSICS[:PORTED_MP_PHYSICS.index(NEW[-1]) + 1]
     for new in NEW:
-        for other in PORTED_MP_PHYSICS:
+        for other in partners:
             if other != new:
                 yield (new, other)
                 yield (other, new)
@@ -46,12 +49,16 @@ def _new_edges():
 
 def test_wsm5_and_wsm6r_are_appended_not_inserted():
     # Appending keeps every stable host field code where it was.
-    assert PORTED_MP_PHYSICS[-2:] == NEW
+    assert PORTED_MP_PHYSICS[12:14] == NEW
     assert PORTED_MP_PHYSICS[:12] == (1, 6, 8, 10, 18, 50, 9, 16, 28, 2, 24, 13)
     earlier = {name for mp in PORTED_MP_PHYSICS[:12]
                for name in mt._TARGET_FIELDS[mp]}
-    assert set(mt._ALL_EDGE_FIELDS) == earlier
-    assert len(mt._EDGE_FIELD_CODES) == len(earlier)
+    through = {name for mp in PORTED_MP_PHYSICS[:14]
+               for name in mt._TARGET_FIELDS[mp]}
+    assert through == earlier
+    # TEMPO's graupel volume is the one code appended after them.
+    assert set(mt._ALL_EDGE_FIELDS) == earlier | {"volg"}
+    assert len(mt._EDGE_FIELD_CODES) == len(earlier) + 1
     assert mt._MASS_FIELDS[4] == ("qv", "qc", "qr", "qi", "qs")
     assert mt._MASS_FIELDS[106] == ("qv", "qc", "qr", "qi", "qs", "qg")
     assert mt._MOMENT_FIELDS[4] == () and mt._MOMENT_FIELDS[106] == ()
@@ -108,7 +115,7 @@ def test_published_matrix_carries_every_new_edge():
     rows = registry["transitions"]["microphysics-one-way-v1"]["cross_options"]
     published = {(r["parent_option_id"], r["child_option_id"]) for r in rows}
     n = len(PORTED_MP_PHYSICS)
-    assert len(rows) == n * (n - 1) == 182
+    assert len(rows) == n * (n - 1) == 240
     for pair in (("wsm5-mp4", "wsm6r-mp106"), ("wsm6r-mp106", "wsm5-mp4"),
                  ("thompson-mp8", "wsm6r-mp106"), ("wsm6-mp6", "wsm5-mp4"),
                  ("wsm5-mp4", "nssl2-mp18")):

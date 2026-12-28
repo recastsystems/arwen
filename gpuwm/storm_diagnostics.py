@@ -54,7 +54,8 @@ def main(args):
     binary = find_netcdf_bin()
     if binary is None:
         raise ValueError(netcdf_remedy())
-    capabilities = subprocess.run([str(binary), '--abi'], check=True, capture_output=True, text=True).stdout
+    from gpuwm.prep_output import run_tool
+    capabilities = run_tool([str(binary), '--abi'], text=True).stdout
     if 'storm_diagnostics_v1' not in capabilities:
         raise ValueError('storm-diagnostics needs this release\'s rw_netcdf; ' + netcdf_remedy())
     if args.jobs < 1:

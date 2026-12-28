@@ -25,8 +25,10 @@ from collections.abc import Mapping
 import threading
 import numpy as np
 
+from gpuwm.core.device_cache import cuda_cache
 from gpuwm.core.kernels import get_kernel
 from gpuwm.core.mynn_pbl_gpu import (
+    _MynnOutputs,
     _flag_launch,
     _flag_mask,
     _nonfinite,
@@ -187,6 +189,184 @@ def release_mynn_scalar_work_cache() -> None:
     _MYNN_SCALAR_WORK.clear()
 
 
+
+
+@cuda_cache(maxsize=None)
+def _copy_columns_kernel():
+    # The table travels with the launch. A device table uploaded by the
+    # host for every piece can serialize streams and cannot be captured.
+    return cp.RawKernel(r"""
+struct Transfer {
+    unsigned *dst;
+    const unsigned *src;
+    long long dst_pitch, src_pitch;
+    unsigned count, width;
+};
+struct Table { Transfer rows[48]; };
+extern "C" __global__ void mynn_copy_columns(Table table) {
+    const Transfer row = table.rows[blockIdx.y];
+    unsigned c = blockIdx.x * blockDim.x + threadIdx.x;
+    unsigned k = blockIdx.z;
+    if (c >= row.width || k * row.width >= row.count) return;
+    row.dst[row.dst_pitch * k + c] = row.src[row.src_pitch * k + c];
+}
+""", "mynn_copy_columns", options=("-std=c++17",))
+
+
+def _copy_columns(pairs):
+    # Field counts and shapes are checked here because more microphysics
+    # species or an unfamiliar layout must keep the generic copy route.
+    from gpuwm.core.mynn471_gpu import copy_many
+    if len(pairs) > 48:
+        return copy_many(pairs)
+    table = np.zeros(48, dtype="u8,u8,i8,i8,u4,u4")
+    width = height = 0
+    for i, (dst, src) in enumerate(pairs):
+        if (dst.shape != src.shape or dst.ndim not in (1, 2)
+                or dst.dtype != src.dtype or dst.dtype.itemsize != 4
+                or dst.strides[-1] != 4 or src.strides[-1] != 4
+                or not 0 < dst.size <= 0x7fffffff):
+            return copy_many(pairs)
+        table[i] = (dst.data.ptr, src.data.ptr, dst.strides[0] // 4,
+                    src.strides[0] // 4, dst.size, dst.shape[-1])
+        width = max(width, dst.shape[-1])
+        height = max(height, dst.size // dst.shape[-1])
+    # Bound grid z and the unsigned index product, including short rows.
+    if height > 65535 or width * height > 0x7fffffff:
+        return copy_many(pairs)
+    _copy_columns_kernel()(((width + 255) // 256, len(pairs), height), (256,),
+                           (table.view("V1920"),))
+
+
+@cuda_cache(maxsize=None)
+def _stage_kernels():
+    # The atmosphere is rebuilt each step and its planes can move between
+    # pool allocations. Only this address list needs refreshing before
+    # replay. Its small by-value upload stays ordered on the caller stream.
+    # Bind the stage layout by name. The four conversions use the same
+    # unflushed, rounded operations as mynn_wrapper_to_specific, including
+    # when CuPy compiles this gather with FTZ on.
+    layout = "".join(f"#define PLANE_{k} {i}\n" for i, k in enumerate(MYNN_PBL_STAGE_LAYERS))
+    source = layout + r"""
+struct SourceList { const unsigned *p[32]; };
+extern "C" __global__ void mynn_bind_sources(
+        const unsigned **dst, SourceList fields) {
+    dst[threadIdx.x] = fields.p[threadIdx.x];
+}
+// Same FP32 predicates and compilation options as mynn_verdict.
+// Avoid atomics for valid input, including zero hydrometeors.
+__device__ __forceinline__ void observe(unsigned *checks, int plane, float v) {
+    bool positive = plane == PLANE_dz || plane == PLANE_p ||
+                    plane == PLANE_exner || plane == PLANE_rho || plane == PLANE_tk;
+    unsigned bits = (!isfinite(v) ? 1u : 0u) | (positive && v <= 0.0f ? 2u : 0u);
+    if (bits) atomicOr(checks + plane, bits);
+}
+extern "C" __global__ void mynn_stage_columns(
+        unsigned *stage, const unsigned *const *fields,
+        int lo, int n, int ncol, int nz, int specific, unsigned *checks) {
+    const unsigned *field = fields[blockIdx.z];
+    const int i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (!field || i >= n) return;
+    const int k = blockIdx.y;
+    if (specific && blockIdx.z == PLANE_qv) {
+        const size_t src = (size_t)k * ncol + lo + i;
+        const size_t dst = (size_t)k * n + i;
+        const size_t plane = (size_t)nz * n;
+        const int in[] = {PLANE_qv, PLANE_qc, PLANE_qi, PLANE_qs};
+        const int out[] = {PLANE_sqv, PLANE_sqc, PLANE_sqi, PLANE_sqs};
+        float denom;
+        asm("add.rn.f32 %0, %1, %2;" : "=f"(denom) : "f"(1.0f), "f"(__uint_as_float(field[src])));
+#pragma unroll
+        for (int j = 0; j < 4; ++j) {
+            float x = __uint_as_float(fields[in[j]][src]), y;
+            asm("div.rn.f32 %0, %1, %2;" : "=f"(y) : "f"(x), "f"(denom));
+            stage[out[j] * plane + dst] = __float_as_uint(y);
+            if (checks && j < 3) observe(checks, out[j], y);
+        }
+        return;
+    }
+    if (specific && (blockIdx.z == PLANE_qc || blockIdx.z == PLANE_qi || blockIdx.z == PLANE_qs)) return;
+    unsigned value = field[(size_t)k * ncol + lo + i];
+    stage[((size_t)blockIdx.z * nz + k) * n + i] = value;
+    if (checks && blockIdx.z <= PLANE_tk)
+        observe(checks, blockIdx.z, __uint_as_float(value));
+}
+extern "C" __global__ void mynn_store_specific(
+        const float *sqv, const float *qv, const float *qc, const float *qi,
+        const float *cloud, const float *ice, float *dv, float *dc, float *di,
+        float *cb, float *ib, int lo, int n, int ncol) {
+    const int i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i >= n) return;
+    const size_t src = (size_t)blockIdx.y * n + i;
+    const size_t dst = (size_t)blockIdx.y * ncol + lo + i;
+    const float *in[] = {qv, qc, qi, cloud, ice};
+    float *out[] = {dv, dc, di, cb, ib};
+    float denom;
+    asm("sub.rn.f32 %0, %1, %2;" : "=f"(denom) : "f"(1.0f), "f"(sqv[src]));
+#pragma unroll
+    for (int j = 0; j < 5; ++j) {
+        float y;
+        asm("div.rn.f32 %0, %1, %2;" : "=f"(y) : "f"(in[j][src]), "f"(denom));
+        out[j][dst] = y;
+    }
+}
+"""
+    module = cp.RawModule(code=source, options=("-std=c++17",))
+    from gpuwm.certify.kernel_manifest import record_module
+    record_module("gpuwm.core.mynn_pbl_runtime:stage_columns", source=source, options=("-std=c++17",),
+                  module=module)
+    return (module.get_function("mynn_bind_sources"), module.get_function("mynn_stage_columns"),
+            module.get_function("mynn_store_specific"))
+
+
+def _bind_sources(work, source, *, warm_461=False):
+    if (len(MYNN_PBL_STAGE_LAYERS) > 32
+            or not all(a.dtype == DTYPE and a.flags.c_contiguous for a in source.values())):
+        return None
+    if warm_461:
+        # No carried cloud on this route. The gather writes at most
+        # through QSQ, and even a short last piece uses a prefix of the
+        # same allocation. Keep the address list at a fixed aligned
+        # offset beyond every live plane for the duration of the walk.
+        buf = work._buffers[SLOT_STAGE_LAYER]
+        used = (MYNN_PBL_STAGE_LAYERS.index("qsq") + 1) * work.chunk * work.nz
+    else:
+        buf = work._buffers[SLOT_STAGE_DX]
+        used = work.chunk
+    end = buf.size & ~1
+    if end < used + 64 or buf.data.ptr % 8:
+        return None
+    table = buf[end - 64:end].view(cp.uint64)
+    pointers = np.zeros(32, dtype=np.uint64)
+    for i, name in enumerate(MYNN_PBL_STAGE_LAYERS):
+        # A warm WRF 4.6.1 step overwrites the old cloud, variance
+        # diagnostics and length. Only qke and qsq carry into its solves.
+        if warm_461 and name in _STATE_FIELD and name not in ("qke", "qsq"):
+            continue
+        if name in source:
+            pointers[i] = source[name].data.ptr
+    bind, _, _ = _stage_kernels()
+    bind((1,), (32,), (table, pointers.view("V256")))
+    return table
+
+
+def _replayable(state, source, options, dx, *, initflag, stochastic,
+                wrf471, mixscalars_on, scalar_diffusion_on, fused, w30):
+    if (state is None or initflag or stochastic or wrf471 or mixscalars_on
+            or scalar_diffusion_on or fused is not None or w30
+            or options.get("bl_mynn_tkeadvect", False)
+            or not np.isscalar(dx) or source["dz"].size < 65536
+            or not all(isinstance(v, (int, float, str, bool, np.generic, type(None)))
+                       for v in options.values())):
+        return False
+    from gpuwm.core import arwen_plus, joined_planes, physics_graph, regional_speed
+    return (arwen_plus._word("ARWEN_PLUS") is not False
+            and arwen_plus._word("ARWEN_PLUS_MYNN") is not False
+            and joined_planes.allowed()
+            and regional_speed.fast_libm_enabled() and physics_graph.graphs_allowed()
+            and not cp.cuda.get_current_stream().is_capturing())
+
+
 def mynn_pbl_step(
     atmosphere: Mapping[str, cp.ndarray],
     fields: Mapping[str, cp.ndarray],
@@ -202,6 +382,7 @@ def mynn_pbl_step(
     scalar_pblmix: int = 0,
     spp_pbl: int = 0,
     pattern_spp_pbl=None,
+    check_tendencies=None,
     **options,
 ) -> dict[str, cp.ndarray]:
     """Run one MYNN PBL call and write its state back into ``fields``.
@@ -365,160 +546,285 @@ def mynn_pbl_step(
         from gpuwm.core import arwen_plus_mynn
         if arwen_plus_mynn.applies(options, source, initflag=initflag, stochastic=bool(stochastic)):
             fused = arwen_plus_mynn.columns
-    for lo in range(0, ncol, piece):
-        hi = min(lo + piece, ncol)
-        n = hi - lo
-        if fused is not None:
-            fused(lo, hi, work=work, source=source, flat_columns=flat_columns, out_state=out_state,
-                  flat_tendencies=flat_tendencies, fields=fields, dx=dx, delt=delt, options=options,
-                  scalars=((qn_source, qn_out, MYNN_MIXSCALARS_QN, scalar_work)
-                           if scalar_diffusion_on else None))
-            continue
-        stage = work.group(SLOT_STAGE_LAYER, MYNN_PBL_STAGE_LAYERS, (n, nz))
-        # The generated routes' pack reads any strided input, so only the
-        # mixing ratios the specific-content conversion and post_run use are
-        # staged; every other input is packed straight from its state
-        # field (the same words the staging copy would have carried).
-        direct = wrf471 and not scalar_diffusion_on
-        # One batched launch for the staging copies (the same words as the
-        # per-field assignments; perf/308-hrrr-suite-memory: 27 copy launches
-        # a chunk on the split solver).
-        from gpuwm.core.mynn471_gpu import copy_many
-        copy_many([(stage[name].T, source[name][:, lo:hi])
-                   for name in (("qv", "qc", "qi", "qs") if direct else source)])
+    from gpuwm.core.mynn471_gpu import copy_many
+    replay = _replayable(state, source, options, dx, initflag=initflag, stochastic=stochastic,
+                         wrf471=wrf471, mixscalars_on=mixscalars_on,
+                         scalar_diffusion_on=scalar_diffusion_on, fused=fused, w30=w30)
+    copy_fields = _copy_columns if replay else copy_many
 
-        def staged(name):
-            return source[name][:, lo:hi].T if direct and name not in ("qv", "qc", "qi", "qs") else stage[name]
+    source_table = None
+    # The absent MP28 species is a read-only zero input on every piece.
+    # Reuse one dense prefix even when the last piece is shorter.
+    zero_qnbca = (cp.zeros(piece * nz, dtype=DTYPE)
+                  if mixscalars_on and fused is None else None)
 
-        # --- module_bl_mynn_wrapper.F:453-475 mixing ratio -> specific -----
-        count = n * nz
-        blocks = (count + _TPB - 1) // _TPB
-        get_kernel("mynn_pbl", "mynn_wrapper_to_specific")(
-            (blocks,), (_TPB,),
-            (stage["qv"], stage["qc"], stage["qi"], stage["qs"],
-             stage["sqv"], stage["sqc"], stage["sqi"], stage["sqs"],
-             np.int32(count)),
-        )
-
-        spacing = work.one(SLOT_STAGE_DX, (n,))
-        spacing[...] = DTYPE(dx) if np.ndim(dx) == 0 else dx.reshape(-1)[lo:hi]
-        zeros_column = work.one(SLOT_ZERO_COLUMN, (n,))
-        values = {name: stage[name] for name in ("sqv", "sqc", "sqi", "sqs")}
-        values.update({name: staged(name) for name in
-                       ("dz", "u", "v", "w", "th", "p", "exner", "rho", "tk")})
-        if options.get("bl_mynn_version", "wrf_461") == "gsd_41":
-            values.update({name: stage[name] for name in ("qv", "qc", "qi")})
-        if w30:
-            # GPUWM_MYNN_W30=1: the columns are dry mixing ratios over dry-air
-            # density, in and out; no conversion either way.
-            values.update({"s" + name: stage[name] for name in ("qv", "qc", "qi", "qs")})
-            stage["rho"][...] = stage["rho"] / (DTYPE(1.0) + stage["qv"])
-        for solver_name in _STATE_FIELD:
-            values[solver_name] = staged(solver_name)
-        if options.get("bl_mynn_tkeadvect", False):
-            values["qke_adv"] = staged("qke")
-        values["dx"] = spacing
-        # gpuwm has no ocean-current coupling; WRF's uncoupled path passes
-        # the zero-initialised UOCE/VOCE arrays (Registry default 0.0).
-        values["uoce"] = zeros_column
-        values["voce"] = zeros_column
-        for name in flat_columns:
-            values[name] = flat_columns[name][lo:hi]
-        values["kpbl"] = flat_kpbl[lo:hi]
-        if wrf471:
-            # WRF 4.7.1's active top-down radiative input is held between
-            # radiation calls; the compile-time topdown switch is zero.
-            if "rthraten" in fields:
-                values["rthraten1"] = cp.asfortranarray(fields["rthraten"].reshape(nz,ncol)[:,lo:hi].T)
-        if stochastic:
-            values["rstoch"] = cp.asfortranarray(stochastic_flat[:, lo:hi].T)
-        if mixscalars_on:
-            for solver_name, _, _ in MYNN_MIXSCALARS_QN:
-                if solver_name in qn_source:
-                    values[solver_name] = cp.asfortranarray(qn_source[solver_name][:, lo:hi].T)
-            # WOOF's mp=28 carries no qnbca; the zero column solves to
-            # exactly zero (see MYNN_MIXSCALARS_QN).
-            values["qnbca"] = cp.zeros((n, nz), dtype=DTYPE, order="F")
-
-        out = mynn_bl_driver_cuda(
-            values, initflag=initflag, delt=DTYPE(delt), scratch=work,
-            flag_qs=mynn_flag_qs(mp_physics), spp_pbl=spp_pbl, **options,
-        )
-
-        # --- module_bl_mynn_wrapper.F:587-607 specific -> mixing ratio -----
-        # gsd_41 already returns mixing-ratio tendencies from the updated
-        # vapour and keeps its in-cloud QC_BL as written.
-        if wrf480:
-            from gpuwm.core.mynn480_gpu import post_run
-            post_run(stage, out, delt, column_mass=options.get("mynn_column_mass", False))
-        elif wrf471:
-            from gpuwm.core.mynn471_gpu import post_run
-            post_run(stage, out, delt, icloud=options.get("icloud_bl",1),
-                     column_mass=options.get("mynn_column_mass", False))
-        elif not w30:
-            mynn_pbl_kernel("mynn_wrapper_from_specific",
-                        options.get("bl_mynn_version", "wrf_461"))(
-            (blocks,), (_TPB,),
-            (stage["sqv"], out["rqvblten"], out["rqcblten"],
-             out["rqiblten"], out["qc_bl"], out["qi_bl"], np.int32(count)),
-        )
-
-        # Every route's write-backs go out as one batched copy
-        # (gpuwm.core.mynn471_gpu.copy_many), the same words as the plain
-        # assignments: about 40 copy launches a chunk became one.
-        copies = []
-
-        def put(target, value):
-            if copies is None:
-                target[...] = value
+    def walk():
+        # The input piece is staged before any carried output is replaced.
+        # Destinations must be ordinary, disjoint, full-width fields.
+        state_dest = {}
+        if source_table is not None and warm_461:
+            names = ("qke", "tsq", "qsq", "cov", "exch_m", "exch_h")
+            state_dest = {name: out_state[name] for name in names}
+            state_dest.update(du=flat_tendencies["du"], dv=flat_tendencies["dv"],
+                              dth=flat_tendencies["dtheta"])
+            buffers = (*out_state.values(), *flat_tendencies.values(), *flat_columns.values())
+            intervals = sorted((a.data.ptr, a.data.ptr + a.nbytes) for a in buffers)
+            if (not all(a.flags.c_contiguous for a in buffers)
+                    or not all(a.dtype == DTYPE for a in state_dest.values())
+                    or any(p[1] > q[0] for p, q in zip(intervals, intervals[1:]))):
+                state_dest = {}
+        for lo in range(0, ncol, piece):
+            hi = min(lo + piece, ncol)
+            n = hi - lo
+            if fused is not None:
+                fused(lo, hi, work=work, source=source, flat_columns=flat_columns, out_state=out_state,
+                      flat_tendencies=flat_tendencies, fields=fields, dx=dx, delt=delt, options=options,
+                      scalars=((qn_source, qn_out, MYNN_MIXSCALARS_QN, scalar_work)
+                               if scalar_diffusion_on else None))
+                continue
+            stage = work.group(SLOT_STAGE_LAYER, MYNN_PBL_STAGE_LAYERS, (n, nz))
+            # The generated routes' pack reads any strided input, so only the
+            # mixing ratios the specific-content conversion and post_run use are
+            # staged; every other input is packed straight from its state
+            # field (the same words the staging copy would have carried).
+            direct = wrf471 and not scalar_diffusion_on
+            # One batched launch for the staging copies (the same words as the
+            # per-field assignments; perf/308-hrrr-suite-memory: 27 copy launches
+            # a chunk on the split solver).
+            staged_checks = None
+            if source_table is None:
+                copy_fields([(stage[name].T, source[name][:, lo:hi])
+                             for name in (("qv", "qc", "qi", "qs") if direct else source)])
             else:
-                copies.append((target, value))
-        for name, target in out_state.items():
-            if wrf471 and not wrf480 and options.get("icloud_bl",1)==0 and name in ("qc_bl","qi_bl","cldfra_bl"):
-                continue
-            put(target[:, lo:hi], out[name].T)
-        if wrf471:
-            from gpuwm.core.mynn471_gpu import BUDGET, PLUMES
-            for name in (*BUDGET,*PLUMES):
-                if name in out and name in fields:
-                    put(fields[name][:nz].reshape(nz,ncol)[:,lo:hi], out[name].T)
-        if wrf480:
-            # WRF 4.8.0 driver :633-642: written only when EDMF is on.
-            from gpuwm.core.mynn480_gpu import EDMF_2D_NEW
-            for name in EDMF_2D_NEW:
-                if name in fields and options.get("bl_mynn_edmf", 1) > 0:
-                    put(fields[name].reshape(ncol)[lo:hi], out[name])
-        if options.get("bl_mynn_tkeadvect", False):
-            put(fields["qke_adv"].reshape(nz, ncol)[:, lo:hi], out["qke_adv"].T)
-        for name in ("pblh", "rmol", "kpbl"):
-            put(fields[name].reshape(ncol)[lo:hi], out[name])
-        for name in (*MYNN_PBL_DIAGNOSTICS_2D, *MYNN_PBL_DIAGNOSTICS_INT_2D):
-            if wrf471 and (options.get("bl_mynn_edmf",1)==0 or name=="ktop_plume"):
-                continue
-            put(fields[name].reshape(ncol)[lo:hi], out[name])
-        for solver_name, tendency_name in _TENDENCY_OUT:
-            put(flat_tendencies[tendency_name][:, lo:hi], out[solver_name].T)
-        if copies:
-            from gpuwm.core.mynn471_gpu import copy_many
-            copy_many(copies)
-        if mixscalars_on:
-            for solver_name, _, out_name in MYNN_MIXSCALARS_QN:
-                qn_out[out_name].reshape(nz, ncol)[:, lo:hi] = (
-                    out[f"r{solver_name}blten"].T)
-        if scalar_diffusion_on:
-            # module_pbl_driver.F calls diff4d after MYNN. Its local solve
-            # replaces, rather than adds to, any MYNN scalar plume rate.
-            # Precipitating number scalars are excluded by WRF's diff4d.
-            for solver_name, _, out_name in MYNN_MIXSCALARS_QN:
-                solved, rate = scalar_pblmix_columns_cuda(
-                    cp.asfortranarray(qn_source[solver_name][:, lo:hi].T),
-                    stage["dz"], stage["rho"], out["exch_h"],
-                    DTYPE(delt), scratch=scalar_work[:n * (5 * nz + 1)].reshape(
-                        (n, 5 * nz + 1), order="F"))
-                qn_out[out_name].reshape(nz, ncol)[:, lo:hi] = rate.T
-                # The stream orders the copy before allocator reuse. Drop
-                # both outputs before the next species builds its buffers.
-                del solved, rate
+                _, gather, _ = _stage_kernels()
+                checks = np.uint64(0)
+                if warm_461 and n * nz >= len(MYNN_PBL_STAGE_LAYERS):
+                    # Warm conversion bypasses the old mixing-ratio planes.
+                    # Keep one predicate word per immutable staged input
+                    # here until both sites have recorded their status.
+                    checks = stage["qv"].ravel(order="F")[:len(MYNN_PBL_STAGE_LAYERS)]
+                    checks.fill(0)
+                    staged_checks = {
+                        (stage[name].data.ptr, n * nz): checks.data.ptr + 4 * i
+                        for i, name in enumerate(MYNN_PBL_STAGE_LAYERS)
+                        if name in ("dz", "u", "v", "w", "th", "p", "exner", "rho",
+                                    "tk", "sqv", "sqc", "sqi")
+                    }
+                gather(((n + 255) // 256, nz, len(MYNN_PBL_STAGE_LAYERS)), (256,),
+                       (stage[MYNN_PBL_STAGE_LAYERS[0]], source_table,
+                        np.int32(lo), np.int32(n), np.int32(ncol), np.int32(nz), np.int32(warm_461), checks))
+
+            def staged(name):
+                return source[name][:, lo:hi].T if direct and name not in ("qv", "qc", "qi", "qs") else stage[name]
+
+            # --- module_bl_mynn_wrapper.F:453-475 mixing ratio -> specific -----
+            count = n * nz
+            blocks = (count + _TPB - 1) // _TPB
+            if source_table is None or not warm_461:
+                get_kernel("mynn_pbl", "mynn_wrapper_to_specific")(
+                    (blocks,), (_TPB,),
+                    (stage["qv"], stage["qc"], stage["qi"], stage["qs"],
+                     stage["sqv"], stage["sqc"], stage["sqi"], stage["sqs"],
+                     np.int32(count)),
+                )
+
+            spacing = work.one(SLOT_STAGE_DX, (n,))
+            spacing[...] = DTYPE(dx) if np.ndim(dx) == 0 else dx.reshape(-1)[lo:hi]
+            zeros_column = work.one(SLOT_ZERO_COLUMN, (n,))
+            values = {name: stage[name] for name in ("sqv", "sqc", "sqi", "sqs")}
+            values.update({name: staged(name) for name in
+                           ("dz", "u", "v", "w", "th", "p", "exner", "rho", "tk")})
+            if options.get("bl_mynn_version", "wrf_461") == "gsd_41":
+                values.update({name: stage[name] for name in ("qv", "qc", "qi")})
+            if w30:
+                # GPUWM_MYNN_W30=1: the columns are dry mixing ratios over dry-air
+                # density, in and out; no conversion either way.
+                values.update({"s" + name: stage[name] for name in ("qv", "qc", "qi", "qs")})
+                stage["rho"][...] = stage["rho"] / (DTYPE(1.0) + stage["qv"])
+            for solver_name in _STATE_FIELD:
+                values[solver_name] = staged(solver_name)
+            if options.get("bl_mynn_tkeadvect", False):
+                values["qke_adv"] = staged("qke")
+            values["dx"] = spacing
+            # gpuwm has no ocean-current coupling; WRF's uncoupled path passes
+            # the zero-initialised UOCE/VOCE arrays (Registry default 0.0).
+            values["uoce"] = zeros_column
+            values["voce"] = zeros_column
+            for name in flat_columns:
+                values[name] = flat_columns[name][lo:hi]
+            values["kpbl"] = flat_kpbl[lo:hi]
+            if wrf471:
+                # WRF 4.7.1's active top-down radiative input is held between
+                # radiation calls; the compile-time topdown switch is zero.
+                if "rthraten" in fields:
+                    values["rthraten1"] = cp.asfortranarray(fields["rthraten"].reshape(nz,ncol)[:,lo:hi].T)
+            if stochastic:
+                values["rstoch"] = cp.asfortranarray(stochastic_flat[:, lo:hi].T)
+            if mixscalars_on:
+                for solver_name, _, _ in MYNN_MIXSCALARS_QN:
+                    if solver_name in qn_source:
+                        values[solver_name] = cp.asfortranarray(qn_source[solver_name][:, lo:hi].T)
+                # WOOF's mp=28 carries no qnbca; the zero column solves to
+                # exactly zero (see MYNN_MIXSCALARS_QN).
+                values["qnbca"] = zero_qnbca[:n * nz].reshape((n, nz), order="F")
+
+            if state_dest:
+                outputs = {k: v[:, lo:hi].T for k, v in state_dest.items()}
+            out = mynn_bl_driver_cuda(
+                values, initflag=initflag, delt=DTYPE(delt), scratch=work,
+                flag_qs=mynn_flag_qs(mp_physics), spp_pbl=spp_pbl, **options,
+                **({"_publish": _MynnOutputs(ncol, outputs)} if state_dest else {}),
+                **({"_staged_checks": staged_checks} if staged_checks else {}),
+            )
+
+            # --- module_bl_mynn_wrapper.F:587-607 specific -> mixing ratio -----
+            # gsd_41 already returns mixing-ratio tendencies from the updated
+            # vapour and keeps its in-cloud QC_BL as written.
+            # On replay, send the five converted products to their final
+            # locations without first writing them back to the work block.
+            direct_post = (source_table is not None and warm_461
+                           and all(a.dtype == DTYPE and a.flags.c_contiguous
+                                   for a in flat_tendencies.values()))
+            if direct_post:
+                _, _, publish = _stage_kernels()
+                publish(((n + 255) // 256, nz), (256,),
+                        (stage["sqv"], out["rqvblten"], out["rqcblten"], out["rqiblten"],
+                         out["qc_bl"], out["qi_bl"], flat_tendencies["dqv"],
+                         flat_tendencies["dqc"], flat_tendencies["dqi"],
+                         out_state["qc_bl"], out_state["qi_bl"],
+                         np.int32(lo), np.int32(n), np.int32(ncol)))
+            elif wrf480:
+                from gpuwm.core.mynn480_gpu import post_run
+                post_run(stage, out, delt, column_mass=options.get("mynn_column_mass", False))
+            elif wrf471:
+                from gpuwm.core.mynn471_gpu import post_run
+                post_run(stage, out, delt, icloud=options.get("icloud_bl",1),
+                         column_mass=options.get("mynn_column_mass", False))
+            elif not w30:
+                mynn_pbl_kernel("mynn_wrapper_from_specific",
+                            options.get("bl_mynn_version", "wrf_461"))(
+                (blocks,), (_TPB,),
+                (stage["sqv"], out["rqvblten"], out["rqcblten"],
+                 out["rqiblten"], out["qc_bl"], out["qi_bl"], np.int32(count)),
+            )
+
+            # Every route's write-backs go out as one batched copy
+            # (by-value table on replay), the same words as the plain
+            # assignments: about 40 copy launches a chunk became one.
+            copies = []
+
+            def put(target, value):
+                if copies is None:
+                    target[...] = value
+                else:
+                    copies.append((target, value))
+            for name, target in out_state.items():
+                if name in state_dest:
+                    continue
+                if direct_post and name in ("qc_bl", "qi_bl"):
+                    continue
+                if wrf471 and not wrf480 and options.get("icloud_bl",1)==0 and name in ("qc_bl","qi_bl","cldfra_bl"):
+                    continue
+                put(target[:, lo:hi], out[name].T)
+            if wrf471:
+                from gpuwm.core.mynn471_gpu import BUDGET, PLUMES
+                for name in (*BUDGET,*PLUMES):
+                    if name in out and name in fields:
+                        put(fields[name][:nz].reshape(nz,ncol)[:,lo:hi], out[name].T)
+            if wrf480:
+                # WRF 4.8.0 driver :633-642: written only when EDMF is on.
+                from gpuwm.core.mynn480_gpu import EDMF_2D_NEW
+                for name in EDMF_2D_NEW:
+                    if name in fields and options.get("bl_mynn_edmf", 1) > 0:
+                        put(fields[name].reshape(ncol)[lo:hi], out[name])
+            if options.get("bl_mynn_tkeadvect", False):
+                put(fields["qke_adv"].reshape(nz, ncol)[:, lo:hi], out["qke_adv"].T)
+            for name in ("pblh", "rmol", "kpbl"):
+                put(fields[name].reshape(ncol)[lo:hi], out[name])
+            for name in (*MYNN_PBL_DIAGNOSTICS_2D, *MYNN_PBL_DIAGNOSTICS_INT_2D):
+                if wrf471 and (options.get("bl_mynn_edmf",1)==0 or name=="ktop_plume"):
+                    continue
+                put(fields[name].reshape(ncol)[lo:hi], out[name])
+            for solver_name, tendency_name in _TENDENCY_OUT:
+                if state_dest and tendency_name in ("du", "dv", "dtheta"):
+                    continue
+                if direct_post and tendency_name in ("dqv", "dqc", "dqi"):
+                    continue
+                put(flat_tendencies[tendency_name][:, lo:hi], out[solver_name].T)
+            if copies:
+                copy_fields(copies)
+            if mixscalars_on:
+                for solver_name, _, out_name in MYNN_MIXSCALARS_QN:
+                    qn_out[out_name].reshape(nz, ncol)[:, lo:hi] = (
+                        out[f"r{solver_name}blten"].T)
+            if scalar_diffusion_on:
+                # module_pbl_driver.F calls diff4d after MYNN. Its local solve
+                # replaces, rather than adds to, any MYNN scalar plume rate.
+                # Precipitating number scalars are excluded by WRF's diff4d.
+                for solver_name, _, out_name in MYNN_MIXSCALARS_QN:
+                    solved, rate = scalar_pblmix_columns_cuda(
+                        cp.asfortranarray(qn_source[solver_name][:, lo:hi].T),
+                        stage["dz"], stage["rho"], out["exch_h"],
+                        DTYPE(delt), scratch=scalar_work[:n * (5 * nz + 1)].reshape(
+                            (n, 5 * nz + 1), order="F"))
+                    qn_out[out_name].reshape(nz, ncol)[:, lo:hi] = rate.T
+                    # The stream orders the copy before allocator reuse. Drop
+                    # both outputs before the next species builds its buffers.
+                    del solved, rate
+
+    local_checks = None
+    if replay:
+        from gpuwm.core.physics_graph import StepGraph
+        # Reuse the state's MYNN graph cache. Checkpoints classify this
+        # cache as rebuilt infrastructure. Generated columns use tuple
+        # keys, so the split driver has a separate entry.
+        graphs = getattr(state, "_mynn471_graphs", None)
+        if graphs is None:
+            graphs = state._mynn471_graphs = {}
+        warm_461 = options.get("bl_mynn_version", "wrf_461") == "wrf_461"
+        source_table = _bind_sources(work, source, warm_461=warm_461)
+        if warm_461 and source_table is not None:
+            # Align successive work levels to a warp. Keep the same
+            # piece count and capacity, and avoid a small final launch.
+            aligned = (piece + 31) // 32 * 32
+            tail = ncol - ((ncol - 1) // piece) * aligned
+            if aligned <= chunk and tail >= piece // 2:
+                piece = aligned
+        graph = graphs.get("split")
+        if graph is None:
+            graph = graphs["split"] = StepGraph("MYNN boundary layer")
+
+        # Capture the whole walk, leaving the lease and full-width outputs
+        # with their normal owners. The StepGraph includes the ledger in
+        # its key and re-registers all health sites after every replay.
+        # Every pointer in a launch, including the state-backed scratch
+        # lease, must still describe the same view on replay. In particular
+        # another physics call can grow and rebind the transient block.
+        def addresses(group):
+            return tuple((name, a.data.ptr, a.shape, a.strides, a.dtype)
+                         for name, a in group.items())
+
+        diagnostics = {k: fields[k] for k in (
+            "kpbl", *MYNN_PBL_DIAGNOSTICS_2D, *MYNN_PBL_DIAGNOSTICS_INT_2D)}
+        key = (nz, ncol, chunk, piece, int(mp_physics), DTYPE(dx).tobytes(),
+               DTYPE(delt).tobytes(), tuple(sorted(options.items())),
+               addresses(source) if source_table is None else source_table.data.ptr,
+               addresses(out_state), addresses(flat_columns),
+               addresses(flat_tendencies), addresses(diagnostics), addresses(work._buffers))
+        from gpuwm.core import health_ledger
+        if health_ledger.active() is not None:
+            graph.run(key, walk)
+        else:
+            # Standalone downscale has no outer ledger. Check all pieces
+            # together and drain before any tendency can reach dynamics.
+            local_checks = graphs.get("split_ledger")
+            if local_checks is None:
+                # One slot each for plume input, solve input and output.
+                local_checks = graphs["split_ledger"] = health_ledger.HealthLedger(capacity=4)
+            with health_ledger.deferring(local_checks):
+                graph.run(key, walk)
+    else:
+        walk()
 
     # Every view of the borrowed workspace is dead here: the chunk loop has
     # copied each output into its state field or tendency slot.
@@ -527,6 +833,16 @@ def mynn_pbl_step(
     if w30:
         mynn_w30.check_step(result, fields, options.get("bl_mynn_version", "wrf_461"))
     result.update(qn_out)
+    if local_checks is not None:
+        # Standalone calls have no enclosing step ledger. Include the
+        # full-width output scan in the same read as all input checks.
+        # A tiled sweep supplying its own ledger never drains here.
+        if check_tendencies is not None:
+            with health_ledger.deferring(local_checks):
+                check_tendencies(result)
+        local_checks.drain()
+    elif check_tendencies is not None:
+        check_tendencies(result)
     return result
 
 

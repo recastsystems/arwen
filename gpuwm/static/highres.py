@@ -25,18 +25,16 @@ from __future__ import annotations
 # One remedy string for the whole geography stack; see geog_stack.
 from .geog_stack import geog_unavailable_detail
 
-from collections import deque
 from contextlib import contextmanager
 from dataclasses import asdict, dataclass
-import hashlib
 from pathlib import Path
 from typing import Mapping
 
 import numpy as np
 
+from gpuwm.ingest import field_formula, host_arrays
 from .build import (
     HALO,
-    dominant_category,
     landmask_from_landusef,
     lu_index_from_landusef,
 )
@@ -120,8 +118,7 @@ def _fieldset_new(bridge, fields: Mapping[str, np.ndarray]) -> int:
     entries = []
     chunks = []
     for name in sorted(fields):
-        array = np.ascontiguousarray(np.asarray(fields[name],
-                                                dtype=np.float64))
+        array = host_arrays.contiguous(fields[name])
         planes = 1 if array.ndim == 2 else int(array.shape[0])
         entries.append({"name": name, "planes": planes,
                         "ny": int(array.shape[-2]),
@@ -414,11 +411,9 @@ SOILGRIDS_DEPTH_WEIGHTS = {
 def sha256_file(path: str | Path) -> str:
     """Return a streaming SHA-256 digest for ``path``."""
 
-    digest = hashlib.sha256()
-    with Path(path).open("rb") as stream:
-        for block in iter(lambda: stream.read(8 * 1024 * 1024), b""):
-            digest.update(block)
-    return digest.hexdigest()
+    from gpuwm.io import npfiles
+
+    return npfiles.sha256_file(path)
 
 
 @dataclass(frozen=True)
@@ -998,21 +993,7 @@ def _coverage_weight(covered: np.ndarray,
     domain edge.  A plane with no uncovered cell comes back all ones, so
     a fully covered domain is untouched by any of this.
     """
-    covered = np.asarray(covered, dtype=bool)
-    weight = np.where(covered, 1.0, 0.0)
-    if covered.all() or not covered.any():
-        return weight
-    reach = ~covered
-    for ring in range(1, int(width) + 1):
-        rows = reach.copy()
-        rows[1:, :] |= reach[:-1, :]
-        rows[:-1, :] |= reach[1:, :]
-        grown = rows.copy()
-        grown[:, 1:] |= rows[:, :-1]
-        grown[:, :-1] |= rows[:, 1:]
-        weight[grown & ~reach] = ring / (int(width) + 1.0)
-        reach = grown
-    return weight
+    return host_arrays.coverage_weight(covered, width)
 
 
 def _mass_latlon(grid) -> tuple[np.ndarray, np.ndarray] | None:
@@ -1026,13 +1007,11 @@ def _mass_latlon(grid) -> tuple[np.ndarray, np.ndarray] | None:
 
 def _cell_bounds(mask: np.ndarray, latlon) -> dict[str, float] | None:
     """Latitude/longitude bounds of the cell centres in ``mask``."""
-    if latlon is None or not np.any(mask):
+    if latlon is None or not host_arrays.flagged(mask):
         return None
-    lat, lon = latlon
-    return {"lat_min": round(float(lat[mask].min()), 4),
-            "lat_max": round(float(lat[mask].max()), 4),
-            "lon_min": round(float(lon[mask].min()), 4),
-            "lon_max": round(float(lon[mask].max()), 4)}
+    (south, north), (west, east) = (host_arrays.flagged_range(value, mask)[3:5] for value in latlon)
+    return {"lat_min": round(south, 4), "lat_max": round(north, 4),
+            "lon_min": round(west, 4), "lon_max": round(east, 4)}
 
 
 def _coverage_record(source_id: str | None, weight: np.ndarray,
@@ -1049,33 +1028,34 @@ def _coverage_record(source_id: str | None, weight: np.ndarray,
     partition the domain, so their counts sum to ``cell_count``.
     """
     if outside is None:
-        outside = weight == 0.0
-    outside = np.asarray(outside, dtype=bool)
-    blended = (weight > 0.0) & (weight < 1.0) & ~outside
-    from_source = ~outside & ~blended
+        outside = host_arrays.compare(weight, "within", 0.0, 0.0)
+    count = host_arrays.flagged
+    blended = host_arrays.without(host_arrays.every(
+        host_arrays.compare(weight, "above", 0.0), host_arrays.compare(weight, "below", 1.0)), outside)
+    from_source = host_arrays.neither(host_arrays.either(outside, blended))
     groups = {}
     if water is not None:
-        water = np.asarray(water, dtype=bool) & ~outside
-        from_source &= ~water
-        blended &= ~water
+        water = host_arrays.without(water, outside)
+        from_source = host_arrays.without(from_source, water)
+        blended = host_arrays.without(blended, water)
     name = source_id or "no source"
     groups["source"] = {"takes": name,
-                        "cells": int(np.count_nonzero(from_source))}
+                        "cells": count(from_source)}
     groups["blended"] = {
         "takes": f"{name} blended with the 30-arc-second baseline",
-        "cells": int(np.count_nonzero(blended))}
+        "cells": count(blended)}
     groups["baseline"] = {"takes": "30-arc-second baseline",
-                          "cells": int(np.count_nonzero(outside))}
+                          "cells": count(outside)}
     if water is not None:
         groups["water"] = {
             "takes": "water category from the land/water mask",
-            "cells": int(np.count_nonzero(water))}
+            "cells": count(water)}
     return {
         "source": source_id,
         "cell_count": int(weight.size),
-        "cells_from_source": int(np.count_nonzero(from_source)),
-        "cells_outside_coverage": int(np.count_nonzero(outside)),
-        "cells_blended": int(np.count_nonzero(blended)),
+        "cells_from_source": count(from_source),
+        "cells_outside_coverage": count(outside),
+        "cells_blended": count(blended),
         "outside_bounds": _cell_bounds(outside, latlon),
         "outside_takes": "30-arc-second baseline",
         "cell_groups": groups,
@@ -1092,7 +1072,7 @@ def _baseline_where_uncovered(label: str, name: str, baseline,
     does not reach AND the baseline does not supply.  It names the field,
     the source, the count and where the cells are.
     """
-    count = int(np.count_nonzero(needed))
+    count = host_arrays.flagged(needed)
     where = _cell_bounds(needed, latlon)
     located = f" at {where}" if where is not None else ""
     field = None if baseline is None else baseline.get(name)
@@ -1102,17 +1082,16 @@ def _baseline_where_uncovered(label: str, name: str, baseline,
             f"not cover {count} cell(s) of this domain{located}, and no "
             f"30-arc-second baseline {name} was supplied to stand in for "
             "them, so neither source covers those cells")
-    field = np.asarray(field, dtype=np.float64)
+    field = host_arrays.contiguous(field)
     if field.shape != tuple(shape):
         raise ValueError(
             f"baseline {name} shape {field.shape} differs from the "
             f"high-resolution {label} grid {tuple(shape)}")
-    holed = needed & ~np.all(np.isfinite(field.reshape(-1, *needed.shape)),
-                             axis=0)
-    if holed.any():
+    holed = host_arrays.every(needed, host_arrays.column_band(field.reshape(-1, *needed.shape), 0.0, 0.0)[0])
+    if host_arrays.flagged(holed):
         raise ValueError(
             f"high-resolution {label} from {source_id or 'no source'} does "
-            f"not cover {int(np.count_nonzero(holed))} cell(s) of this "
+            f"not cover {host_arrays.flagged(holed)} cell(s) of this "
             f"domain at {_cell_bounds(holed, latlon)}, and the "
             f"30-arc-second baseline {name} is not finite there either, "
             "so neither source covers those cells")
@@ -1139,22 +1118,22 @@ def _terrain_on_coverage(terrain_extended: np.ndarray | None, grid, *,
     if terrain_extended is None:
         covered_ext = np.zeros(shape_ext, dtype=bool)
     else:
-        covered_ext = np.isfinite(terrain_extended)
-    if covered_ext.all():
+        covered_ext = host_arrays.compare(terrain_extended, "finite")
+    if host_arrays.flagged(covered_ext) == covered_ext.size:
         smoothed = smooth_terrain(terrain_extended, terrain_smoothing)
         hgt = smoothed[crop]
         return hgt, _coverage_record(source_id, np.ones((ny, nx)), latlon)
     weight = _coverage_weight(covered_ext)[crop]
     base = _baseline_where_uncovered(
-        "terrain", "HGT_M", baseline, weight < 1.0, (ny, nx), source_id,
+        "terrain", "HGT_M", baseline, host_arrays.compare(weight, "below", 1.0), (ny, nx), source_id,
         latlon)
     if covered_ext.any():
-        padded = np.pad(base, halo, mode="edge")
-        filled = np.where(covered_ext, terrain_extended, padded)
-        high = smooth_terrain(filled, terrain_smoothing)[crop]
-        hgt = weight * high + (1.0 - weight) * base
+        rows, columns = (np.clip(np.arange(-halo, cells + halo), 0, cells - 1) for cells in (ny, nx))
+        padded = host_arrays.take_columns(host_arrays.take_levels(base, rows), columns)
+        filled = host_arrays.choose(covered_ext, terrain_extended, padded)
+        hgt = host_arrays.mix(weight, smooth_terrain(filled, terrain_smoothing)[crop], base)
     else:
-        hgt = np.array(base, copy=True)
+        hgt = host_arrays.duplicate(base)
     return hgt, _coverage_record(source_id, weight, latlon)
 
 
@@ -1260,16 +1239,15 @@ def _source_water_audit(luf, covered, *, iswater: int,
     covers.
     """
     covered = np.asarray(covered, dtype=bool)
-    ocean = np.asarray(luf[iswater - 1]) > 0.0
-    lake = np.asarray(luf[islake - 1]) > 0.0
+    ocean, lake = np.asarray(luf[iswater - 1]), np.asarray(luf[islake - 1])
     return {
         "method": (
             "the land-cover source separates the sea (WRF ocean category "
             f"{iswater}) from inland water (WRF lake category {islake}) "
             "itself, so its own classification stands and no "
             "30-arc-second split is made"),
-        "ocean_cells_from_source": int(np.count_nonzero(ocean & covered)),
-        "lake_cells": int(np.count_nonzero(lake & covered)),
+        "ocean_cells_from_source": field_formula.count("(share > 0.0) & covered", share=ocean, covered=covered),
+        "lake_cells": field_formula.count("(share > 0.0) & covered", share=lake, covered=covered),
         "open_water_fraction_moved_to_ocean": 0.0,
     }
 
@@ -1373,11 +1351,11 @@ def build_highres_overrides(
         luf_extended = resample_mapped_categories(
             landcover, extended, landcover_mapping,
             category_count=category_count)
-        covered_ext = np.all(np.isfinite(luf_extended), axis=0)
-        luf = np.array(luf_extended[(slice(None),) + crop], copy=True)
+        covered_ext = host_arrays.neither(host_arrays.column_band(luf_extended, 0.0, 1.0)[0])
+        luf = host_arrays.owned(luf_extended[(slice(None),) + crop], luf_extended.dtype)
     covered = covered_ext[crop]
     if not covered.all():
-        luf[:, ~covered] = 0.0
+        luf = host_arrays.choose(covered, luf, 0.0)
     if landcover_water == WATER_FROM_SOURCE:
         water_split = _source_water_audit(
             luf, covered, iswater=MODIS21_ISWATER, islake=MODIS21_ISLAKE)
@@ -1386,12 +1364,13 @@ def build_highres_overrides(
             luf, baseline_ocean, iswater=MODIS21_ISWATER,
             islake=MODIS21_ISLAKE)
     luf_weight = _coverage_weight(covered_ext)[crop]
-    outside_landcover = luf_weight == 0.0
-    if (luf_weight < 1.0).any():
+    outside_landcover = host_arrays.compare(luf_weight, "within", 0.0, 0.0)
+    partial = host_arrays.compare(luf_weight, "below", 1.0)
+    if host_arrays.flagged(partial):
         base_luf = _baseline_where_uncovered(
-            "land use", "LANDUSEF", baseline, luf_weight < 1.0, luf.shape,
+            "land use", "LANDUSEF", baseline, partial, luf.shape,
             landcover_id, latlon)
-        luf = luf_weight * luf + (1.0 - luf_weight) * base_luf
+        luf = host_arrays.mix(luf_weight, luf, base_luf)
     landmask = landmask_from_landusef(
         luf, iswater=MODIS21_ISWATER, islake=MODIS21_ISLAKE)
     lu_index = lu_index_from_landusef(
@@ -1400,11 +1379,9 @@ def build_highres_overrides(
         # Past the edge the cells ARE the baseline: its own mask and
         # index, not a recomputation of them, so the sea the baseline
         # calls ocean stays exactly that.
-        for name, plane in (("LANDMASK", landmask), ("LU_INDEX", lu_index)):
-            base = _baseline_where_uncovered(
-                "land use", name, baseline, outside_landcover, plane.shape,
-                landcover_id, latlon)
-            plane[outside_landcover] = base[outside_landcover]
+        landmask, lu_index = (host_arrays.choose(outside_landcover, _baseline_where_uncovered(
+            "land use", name, baseline, outside_landcover, plane.shape,
+            landcover_id, latlon), plane) for name, plane in (("LANDMASK", landmask), ("LU_INDEX", lu_index)))
     coverage = {
         "terrain": {"field": "terrain", **terrain_coverage},
         "land_use": {"field": "land use",
@@ -1423,50 +1400,39 @@ def build_highres_overrides(
                                 if soil_source == "soilgrids" else ()):
         fractions_extended, layer_audit = soilgrids_category_fractions(
             soil_sources, weights, extended, category_count=16)
-        fractions = fractions_extended[(slice(None),) + crop]
-        water = landmask == 0.0
-        fractions[:, water] = 0.0
-        fractions[13, water] = 1.0  # WRF soil category 14 = water
-        land = ~water
-        missing_land = land & (
-            ~np.all(np.isfinite(fractions), axis=0)
-            | (np.nansum(fractions, axis=0) <= 0.0))
+        fractions = host_arrays.owned(fractions_extended[(slice(None),) + crop])
+        water = host_arrays.compare(landmask, "within", 0.0, 0.0)
+        # Water cells are all of WRF soil category 14 = water.
+        missing_land = host_arrays.soil_columns_missing(fractions, host_arrays.neither(water), 13)
+        fallback = None
         fallback_name = (
             "SOILCTOP" if layer_name == "top_0_30cm" else "SOILCBOT")
-        if np.any(missing_land):
+        if host_arrays.flagged(missing_land):
             fallback = _baseline_where_uncovered(
                 f"soil {layer_name}", fallback_name, soil_fallback,
                 missing_land, fractions.shape, soil_id, latlon)
-            fractions[:, missing_land] = fallback[:, missing_land]
         # A land cell whose soil is still water (the soil source does not
         # cover it and the baseline calls it water, as with land the
         # 100 m land cover finds on a coast the 30-arc-second maps call
         # sea) takes the soil of its nearest land cell.  Left as water
         # soil on land, initialization (as real.exe) gives it silty clay
         # loam (8) whatever soil surrounds it.
-        water_soil = land & (np.argmax(np.nan_to_num(fractions), axis=0)
-                             == 13)
-        soil_donors = land & ~water_soil
-        if water_soil.any() and soil_donors.any():
-            donor_y, donor_x = _nearest_donors(soil_donors)
-            fractions[:, water_soil] = fractions[
-                :, donor_y[water_soil], donor_x[water_soil]]
-        fractions[:, land] /= fractions[:, land].sum(axis=0)
+        dominant, water_soil_filled = host_arrays.soil_columns_finish(
+            fractions, host_arrays.neither(water), 13, missing_land, fallback)
         if layer_name == "top_0_30cm":
             soil_fields["SOILCTOP"] = fractions
-            soil_fields["SCT_DOM"] = dominant_category(fractions)
+            soil_fields["SCT_DOM"] = dominant
         else:
             soil_fields["SOILCBOT"] = fractions
-            soil_fields["SCB_DOM"] = dominant_category(fractions)
+            soil_fields["SCB_DOM"] = dominant
         soil_audit[layer_name] = {
             **layer_audit,
-            "fallback_land_cells": int(missing_land.sum()),
-            "water_soil_land_cells_from_nearest_land": int(
-                water_soil.sum()) if soil_donors.any() else 0,
+            "fallback_land_cells": host_arrays.flagged(missing_land),
+            "water_soil_land_cells_from_nearest_land": water_soil_filled,
         }
         coverage[f"soil_{layer_name}"] = {
             "field": _SOIL_LAYER_LABELS[layer_name],
-            **_coverage_record(soil_id, np.where(missing_land, 0.0, 1.0),
+            **_coverage_record(soil_id, host_arrays.choose(missing_land, 0.0, 1.0),
                                latlon, outside=missing_land, water=water)}
 
     fields = {
@@ -1485,11 +1451,11 @@ def build_highres_overrides(
         ),
         "halo_cells": halo,
         "terrain": {
-            "min_m": float(hgt.min()),
-            "max_m": float(hgt.max()),
-            "mean_m": float(hgt.mean()),
+            "min_m": field_formula.smallest("hgt", hgt=hgt),
+            "max_m": field_formula.greatest("hgt", hgt=hgt),
+            "mean_m": field_formula.mean(hgt),
         },
-        "land_fraction": float(landmask.mean()),
+        "land_fraction": field_formula.mean(landmask),
         "water_split": water_split,
         "soil": soil_audit,
         "coverage": _coverage_audit(coverage),
@@ -1642,8 +1608,8 @@ def build_terrain_override(grid: ProjectedGrid, *,
             "one WPS smooth-desmooth terrain pass (terrain only -- land "
             "use and soil are untouched)"),
         "halo_cells": halo,
-        "terrain": {"min_m": float(hgt.min()), "max_m": float(hgt.max()),
-                    "mean_m": float(hgt.mean())},
+        "terrain": {"min_m": field_formula.smallest("hgt", hgt=hgt), "max_m": field_formula.greatest("hgt", hgt=hgt),
+                    "mean_m": field_formula.mean(hgt)},
         "coverage": _coverage_audit(
             {"terrain": {"field": "terrain", **terrain_coverage}}),
         "sources": [] if terrain is None else [terrain.receipt()],
@@ -1723,24 +1689,10 @@ def _nearest_donors(valid: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
     """Deterministic Manhattan-nearest donor indices for every 2-D cell."""
 
     valid = np.asarray(valid, dtype=bool)
-    if valid.ndim != 2 or not valid.any():
+    found = None if valid.ndim != 2 or valid.size == 0 else host_arrays.nearest_donors(valid)
+    if found is None:
         raise ValueError("nearest-donor mask must be 2-D with a valid cell")
-    ny, nx = valid.shape
-    donor_y = np.full((ny, nx), -1, dtype=np.int32)
-    donor_x = np.full((ny, nx), -1, dtype=np.int32)
-    queue: deque[tuple[int, int]] = deque()
-    for y, x in np.argwhere(valid):
-        donor_y[y, x], donor_x[y, x] = y, x
-        queue.append((int(y), int(x)))
-    while queue:
-        y, x = queue.popleft()
-        for yy, xx in ((y - 1, x), (y, x - 1),
-                       (y, x + 1), (y + 1, x)):
-            if (0 <= yy < ny and 0 <= xx < nx and donor_y[yy, xx] < 0):
-                donor_y[yy, xx] = donor_y[y, x]
-                donor_x[yy, xx] = donor_x[y, x]
-                queue.append((yy, xx))
-    return donor_y, donor_x
+    return found
 
 
 #: The physical envelope a deep-soil temperature must sit in to be a

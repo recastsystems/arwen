@@ -1111,7 +1111,11 @@ def _fast_pd_stage(state, cfg, name, q, q0_eff, ru, rv, ww, mu0, mu, dt_eff, buf
         return False
     fxl, fxc, fyl, fyc, fzl, fzc = bufs
     sc = state.scratch((nz, ny, nx), "pd_scale")
-    divlow = state.scratch((nz, ny, nx), "pd_divlow")
+    # The source fold has finished reading moist_rq_t (including any
+    # nested lateral forcing). It is dead until the next species.
+    joint = fxl is None
+    divlow = (state.scratch((nz, ny, nx), "moist_rq_t") if joint
+              else state.scratch((nz, ny, nx), "pd_divlow"))
     mut, mu_old = _mut2d(mu, ny, nx), _mut2d(mu0, ny, nx)
     c1h = cp.asarray(state.c1h, dtype=DTYPE)
     c2h = cp.asarray(state.c2h, dtype=DTYPE)
@@ -1119,23 +1123,31 @@ def _fast_pd_stage(state, cfg, name, q, q0_eff, ru, rv, ww, mu0, mu, dt_eff, buf
     vorder = 5 if weno else vertical_orders(cfg)[0]
     flags = (np.int32(nz), np.int32(ny), np.int32(nx), np.int32(state.has_msf),
              np.int32(boundary_x), np.int32(boundary_y))
-    fluxes = (q, q0_eff, ru, rv, ww, mut, c1h, c2h, rdnw,
-              cp.asarray(state.fnm, dtype=DTYPE), cp.asarray(state.fnp, dtype=DTYPE),
-              state.msft, DTYPE(cfg.dx), DTYPE(cfg.dy), DTYPE(dt_eff),
-              fxl, fxc, fyl, fyc, fzl, fzc) + flags + (np.int32(vorder),)
     block = (32, 8, 1)
-    dycore_fast.get_kernel("pd_advection_fast", "pd_fluxes_fast", weno=weno)(
-        ((nx + 1 + 31) // 32, (ny + 1 + 7) // 8, nz + 1), block, fluxes)
-    if vorder == 5 and not weno and not getattr(state, "stock_pd_vertical", False):
-        get_kernel("pd_vertical_sl", "pd_vertical_sl")(
-            ((nx + 1 + _TPB - 1) // _TPB, ny + 1, nz + 1), (_TPB, 1, 1), fluxes)
     grid = ((nx + 31) // 32, (ny + 7) // 8, nz)
     dx_inv, dy_inv = DTYPE(1.0 / cfg.dx), DTYPE(1.0 / cfg.dy)
-    dycore_fast.get_kernel("pd_advection_fast", "pd_scale_phlow_2d", weno=weno)(
-        grid, block,
-        (q0_eff, mu_old, fxl, fxc, fyl, fyc, fzl, fzc, c1h, c2h, rdnw, state.msft,
-         dx_inv, dy_inv, DTYPE(dt_eff), sc, divlow) + flags)
-    dycore_fast.get_kernel("pd_advection_fast", "pd_apply_divlow_2d", weno=weno)(
+    if joint:
+        from gpuwm.core import pd_budget
+        apply = pd_budget.launch(
+            q, q0_eff, ru, rv, ww, mut, mu_old, c1h, c2h, rdnw,
+            state.fnm, state.fnp, state.msft, DTYPE(cfg.dx), DTYPE(cfg.dy),
+            DTYPE(dt_eff), dx_inv, dy_inv, fxc, fyc, fzc, sc, divlow)
+    else:
+        fluxes = (q, q0_eff, ru, rv, ww, mut, c1h, c2h, rdnw,
+                  cp.asarray(state.fnm, dtype=DTYPE), cp.asarray(state.fnp, dtype=DTYPE),
+                  state.msft, DTYPE(cfg.dx), DTYPE(cfg.dy), DTYPE(dt_eff),
+                  fxl, fxc, fyl, fyc, fzl, fzc) + flags + (np.int32(vorder),)
+        dycore_fast.get_kernel("pd_advection_fast", "pd_fluxes_fast", weno=weno)(
+            ((nx + 1 + 31) // 32, (ny + 1 + 7) // 8, nz + 1), block, fluxes)
+        if vorder == 5 and not weno and not getattr(state, "stock_pd_vertical", False):
+            get_kernel("pd_vertical_sl", "pd_vertical_sl")(
+                ((nx + 1 + _TPB - 1) // _TPB, ny + 1, nz + 1), (_TPB, 1, 1), fluxes)
+        dycore_fast.get_kernel("pd_advection_fast", "pd_scale_phlow_2d", weno=weno)(
+            grid, block,
+            (q0_eff, mu_old, fxl, fxc, fyl, fyc, fzl, fzc, c1h, c2h, rdnw, state.msft,
+             dx_inv, dy_inv, DTYPE(dt_eff), sc, divlow) + flags)
+        apply = dycore_fast.get_kernel("pd_advection_fast", "pd_apply_divlow_2d", weno=weno)
+    apply(
         grid, block,
         (q0_eff, mu_old, mut, sc, divlow, fxc, fyc, fzc, c1h, c2h, rdnw, state.msft,
          dx_inv, dy_inv, DTYPE(dt_eff), q) + flags
@@ -1205,12 +1217,45 @@ def advance_scalars_stage(state: DomainState, cfg: RunConfig,
     mu0 = state.mub2d + state.mup0                     # time-t column mass
     mu = state.mub2d + state.mup                       # post-acoustic mass
     # ARWEN_PLUS (gpuwm/core/scalar_pack.py): every scalar of the stage, several to a launch.
-    from gpuwm.core import scalar_pack
-    if scalar_pack.holds(state, cfg):
+    from gpuwm.core import arwen_plus, dycore_fast, scalar_pack
+    # The two-moment hail package transports sixteen fields. For the
+    # mapped v3 PD configuration use a smaller workspace and keep the
+    # source-fold, pressure and boundary semantics of the original path.
+    # Decide for the whole step so each stage reads the same held LBCs.
+    compact = (not WRF_EXACT and getattr(cfg, "mp_physics", 0) == 18
+               and arwen_plus.moist_part(scalar_pack.PART, cfg)
+               and cfg.moist_adv_opt == 1 and cfg.spec_zone >= 1 and state.has_msf
+               and vertical_orders(cfg)[0] == 3 and min(nx, ny) >= FIFTH_ORDER_STENCIL_AXIS
+               and (nz + 1) * (ny + 1) * (nx + 1) < 2**30
+               and getattr(cfg, "dt", 0.0) >= 0 and not getattr(cfg, "zadvect_implicit", 0)
+               and getattr(state, "etanew_restart_state", None) is None
+               and dycore_fast.advection_enabled())
+    packed = scalar_pack.holds(state, cfg)
+    # The packed h5 stencil also carries the ordinary fp32 limiter
+    # ordering. It needs no materialized lateral volume per species.
+    # Keep the compact face route for mixed or larger NSSL inventories.
+    # The dry Thompson child is admitted by scalar_pack.holds via on(),
+    # outside moist_part(). Its V5 sweep retains the two-division Courant
+    # test and uses the ordinary per-species solve after the limiter.
+    ordered_v5 = (packed and arwen_plus.settled_aerosol_child(cfg)
+                  and getattr(cfg, "zadvect_implicit", 0) == 1
+                  and vertical_orders(cfg) == (5, 5) and cfg.h_mom_adv_order == 5
+                  and not cfg.use_theta_m and cfg.specified and not cfg.nested
+                  and cfg.spec_zone == 1 and cfg.diff_opt == 2 and cfg.km_opt == 4
+                  and cfg.bl_pbl_physics == 5 and cfg.bl_mynn_version == "gsd_41"
+                  and cfg.sf_surface_physics == 3 and cfg.ra_rrtmg_variant == "rrtmg_legacy")
+    ordered = (packed and (ordered_v5 or (arwen_plus.moist_part(scalar_pack.PART, cfg)
+                                         and vertical_orders(cfg)[0] == 3
+                                         and not getattr(cfg, "zadvect_implicit", 0)))
+               and state.has_msf and cfg.spec_zone >= 1
+               and (nz + 1) * (ny + 1) * (nx + 1) < 2**30
+               and all(opt == 1 for _, _, opt in scalar_pack._species(state, cfg))
+               and dycore_fast.advection_enabled())
+    if packed and (not compact or ordered):
         forced = scalar_pack.advance(
             state, cfg, ru, rv, ww, mu0, mu, dt_eff, final=final, first=apply_relax,
             physics_tendencies=physics_tendencies, fixed_tendencies=fixed_tendencies,
-            export=export_advective_forcing, implicit=implicit)
+            export=export_advective_forcing, implicit=implicit, ordered=ordered)
         if cfg.specified:
             _apply_specified_scalar_flow_boundaries(state, cfg, ru, rv, forced)
         return
@@ -1327,12 +1372,32 @@ def advance_scalars_stage(state: DomainState, cfg: RunConfig,
                 # root tracers, even when wrfbdy contains tracer arrays.
                 and name not in TRACER_NAMES
                 and name not in HELD_BOUNDARY_FIELDS)))
+    # On a moist-theta root the scalar boundary tables can cover every
+    # hydrometeor. Batch just those rows; the externally held vapour rate,
+    # in particular its exported advective forcing, stays on its own path.
+    batched = ()
+    if compact and not final and implicit is None and len(recomputed_lbc) > 1:
+        base = getattr(state, "_scheme_base_fields", SPECIES)
+        batched = tuple(name for name in (*base, *extra_options)
+                        if name in recomputed_lbc and name not in held_lbc
+                        and getattr(state, name, None) is not None)
+        if batched:
+            from gpuwm.core import forced_scalars
+            forced_scalars.advance(state, cfg, batched, ru, rv, ww, mu0, mu, dt_eff,
+                                   physics_tendencies, fixed_tendencies, apply_scalar_lbc)
     if folded:
-        bufs = (state.scratch((nz, ny, nx + 1), "pd_fxl"),
+        # Skip the three low-order face volumes only when *every* species
+        # uses the joint budget. A mixed stage or any fallback still has a
+        # full set of face arrays. V5 has a separate semi-Lagrangian pass.
+        joint = (compact and implicit is None and cfg.cu_physics != 16
+                 and scalar_horizontal_order(cfg) == 5
+                 and all(opt == 1 and name not in TR17_NAMES and name not in DYN_LIGHTNING_SCALARS
+                         for name, opt in extra_options.items()))
+        bufs = (None if joint else state.scratch((nz, ny, nx + 1), "pd_fxl"),
                 state.scratch((nz, ny, nx + 1), "pd_fxc"),
-                state.scratch((nz, ny + 1, nx), "pd_fyl"),
+                None if joint else state.scratch((nz, ny + 1, nx), "pd_fyl"),
                 state.scratch((nz, ny + 1, nx), "pd_fyc"),
-                state.scratch((nz + 1, ny, nx), "pd_fzl"),
+                None if joint else state.scratch((nz + 1, ny, nx), "pd_fzl"),
                 state.scratch((nz + 1, ny, nx), "pd_fzc"))
     # GPUWM_OPEN_PD_FCT=1 (experimental, opt-in): the flux-corrected step of
     # gpuwm/core/open_pd_fct.py in place of WRF's limiter and edge terms.
@@ -1340,6 +1405,8 @@ def advance_scalars_stage(state: DomainState, cfg: RunConfig,
                 and implicit is None and _open_pd_edges(cfg) and open_pd_fct.enabled())
     for name in (("qv",) if getattr(state, "etanew_restart_state", None) is not None
                  else (name for name in (("qv",) if backward else getattr(state, "_scheme_base_fields", SPECIES)) if getattr(state, name, None) is not None)):
+        if name in batched:
+            continue
         q = getattr(state, name)
         q0 = getattr(state, name + "0")
         if WRF_EXACT:
@@ -1495,6 +1562,8 @@ def advance_scalars_stage(state: DomainState, cfg: RunConfig,
     # () for a state with neither qi nor mp=95's qt.
     if extra_moist_species(state) and not backward:
         for name in extra_moist_species(state):
+            if name in batched:
+                continue
             option = extra_options[name]
             mono = final and option == 2
             weno = final and option in WENO_SCALAR_OPTIONS

@@ -218,7 +218,7 @@ def main(argv=None) -> int:
                 subprocess.run([args.python, "-m", "venv", str(work / "venv")], check=True, env=base | {"PATH": os.pathsep.join(SYSTEM_PATH)})
                 got = subprocess.run([str(work / "venv/bin/python"), "-c",
                                       "import sys; print('.'.join(map(str, sys.version_info[:3])))"],
-                                     capture_output=True, text=True, check=True).stdout.strip()
+                                     stdout=subprocess.PIPE, text=True, check=True).stdout.strip()
                 if not (got == wanted or got.startswith(wanted + ".")):
                     raise Unreproducible(f"the job wants Python {wanted}; --python is {got}")
                 say(f"    new venv of Python {got} at {work / 'venv'}")

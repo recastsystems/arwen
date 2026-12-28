@@ -531,11 +531,9 @@ esac
 # while the other major's build answered, and uninstalling either broke
 # the other.  So when any CuPy other than the chosen one is present,
 # every CuPy is removed and the chosen one is installed clean below.
-# --prefer-binary on a free-threaded .venv: netCDF4's cftime publishes no
-# cp314t wheel for its newest release (1.6.6; 1.6.5 has one, read off the
-# index 2026-10-08), and without the flag pip builds the newest from
-# source, which needs a C compiler and Cython.  A locked .venv installs
-# exactly as before.
+# --prefer-binary on a free-threaded .venv: a dependency's newest release may
+# have no cp314t wheel yet, and without the flag pip builds it from source,
+# which needs a C compiler.  A locked .venv installs exactly as before.
 install_python_packages() {
     if [ "$VENV_FT" = 1 ]; then PREFER_BINARY=--prefer-binary; else PREFER_BINARY=; fi
     "$VENV_PY" -m pip install --upgrade pip || return 1

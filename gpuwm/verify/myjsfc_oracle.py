@@ -29,6 +29,8 @@ from pathlib import Path
 
 import numpy as np
 
+from gpuwm.io import npfiles
+
 F = np.float32
 FIXTURE = (Path(__file__).resolve().parents[2] / "tests" / "data" / "oracles"
            / "myjsfc" / "myjsfc-wrf461.npz")
@@ -41,7 +43,7 @@ _STATE_KEYS = {"ust": "ustar", "znt": "znt", "thz0": "thz0", "qz0": "qz0",
 
 
 def load(path: Path | str = FIXTURE) -> dict:
-    with np.load(path) as data:
+    with npfiles.load(path) as data:
         return {key: data[key] for key in data.files}
 
 

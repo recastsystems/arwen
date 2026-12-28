@@ -23,6 +23,7 @@ import numpy as np
 from gpuwm.core.fp32_ulp import fp32_ulp_distance
 from gpuwm.verify.default_kernel_source import default_source
 from gpuwm.verify.wrf471_fixtures import require_fixture_dir
+from gpuwm.io import npfiles
 
 
 # Test data in a source checkout, not package data (gpuwm.verify.wrf471_fixtures).
@@ -189,12 +190,12 @@ def load_advect_cases(directory: Path | None = None) -> tuple[AdvectOracleCase, 
     rows = manifest["cases"] if isinstance(manifest, dict) else manifest
     cases = []
     for row in rows:
-        with np.load(directory / row["file"], allow_pickle=False) as data:
+        with npfiles.load(directory / row["file"], allow_pickle=False) as data:
             inputs = {key: np.ascontiguousarray(data[key]) for key in data.files}
         reference = {}
         ref_path = directory / row.get("reference", f"{row['name']}-wrf.npz")
         if ref_path.exists():
-            with np.load(ref_path, allow_pickle=False) as data:
+            with npfiles.load(ref_path, allow_pickle=False) as data:
                 reference = {key: np.ascontiguousarray(data[key]) for key in data.files}
         cases.append(AdvectOracleCase(row["name"], row["metadata"], inputs, reference))
     return tuple(cases)
@@ -398,7 +399,7 @@ def write_fortran_input(case: AdvectOracleCase, routine: str, path: Path) -> np.
 
 def read_fortran_output(case: AdvectOracleCase, path: Path, *, diagnostic=False) -> dict[str, np.ndarray]:
     nzm, nym, nxm = _memory_shape(case)
-    words = np.fromfile(path, dtype="<f4")
+    words = npfiles.fromfile(path, dtype="<f4")
     if words.size != 3 * nzm * nym * nxm:
         raise ValueError(f"{path}: expected {3 * nzm * nym * nxm} words, got {words.size}")
     names = ("tendency", "h_tendency", "z_tendency")

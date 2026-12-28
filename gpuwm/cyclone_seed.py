@@ -15,6 +15,7 @@ from typing import Mapping
 import numpy as np
 
 from gpuwm.core import portable_math as pm
+from gpuwm.io import npfiles
 
 EARTH_RADIUS_M = 6371229.0
 
@@ -220,7 +221,7 @@ def load_seed_fields(path: Path, *, source: str, cycle: str,
     expected_source = source_adapter(source).source_id
     expected_cycle = resolve_cycle(cycle, source=expected_source).strftime("%Y%m%d%H")
     expected_member = selected_member(expected_source, member) or ""
-    with np.load(Path(path), allow_pickle=False) as archive:
+    with npfiles.load(Path(path), allow_pickle=False) as archive:
         fields = {key: archive[key] for key in archive.files}
     for key, expected in (("source", expected_source), ("cycle", expected_cycle),
                           ("member", expected_member)):

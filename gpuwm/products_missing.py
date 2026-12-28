@@ -25,6 +25,8 @@ RECORD = "products-missing.json"
 #: The frames the record's `gpuwm render` line draws (``--inputs-from``), when they are many.
 FRAMES = "products-missing-frames.json"
 SCHEMA = "gpuwm.products-missing/v1"
+#: The name of a stopped simulated radar's row.
+RADAR = "simulated radar"
 #: What a program that cannot start is called, so a door can tell it from one that is not installed.
 DOES_NOT_LOAD = "does not load on this machine"
 #: The exit status of a finished forecast that asked for maps and drew none (sysexits EX_UNAVAILABLE).
@@ -81,6 +83,27 @@ def columns_row(summary, run_dir) -> dict | None:
                        hours=[row.get("hour") for row in summary.get("failed") or () if row.get("hour")])
 
 
+def radar_row(run_dir, config) -> dict | None:
+    """The row of a run whose simulated radar stopped before its end, from the reason the radar left in the run folder.
+
+    THE BREAKAGE THIS PREVENTS (28 Dec 2026): the radar ran out of card memory after two scans, the forecast went on as
+    it should, and `gpuwm go` closed without a word about the eleven scans that were never made.
+    """
+
+    # A route that prepares inside the run folder (HRRR, RRFS) keeps its forecast in chain/run.
+    folders = (Path(run_dir), Path(run_dir) / "chain" / "run")
+    run_dir = next((folder for folder in folders if (folder / "radar-failure.json").is_file()), folders[0])
+    try:
+        record = json.loads((run_dir / "radar-failure.json").read_text(encoding="utf-8"))
+        why = (str(record["message"]).splitlines() or [""])[0].removeprefix("simulated radar: ")
+    except (OSError, ValueError, KeyError, TypeError):
+        return None
+    from gpuwm.go_cli import printable
+    return missing_row(RADAR, f"it stopped after {int(record.get('completedFrames') or 0)} scanned history file(s): {why}",
+                       printable(["gpuwm", "simulated-radar", str(run_dir), "--config", str(config),
+                                  "--outdir", str(run_dir)]))
+
+
 def sentence(rows) -> str:
     """The run's one closing sentence about ``rows``, with each command on a line of its own."""
 
@@ -132,15 +155,20 @@ def read(run_dir) -> list[dict]:
         return []
 
 
-def drawn(folder, *, soundings: bool) -> None:
+def drawn(folder, *, soundings: bool = False, radar: bool = False) -> None:
     """A later command drew what the record above ``folder`` names: its row goes, and the record with its last row."""
+
+    def kind(row):
+        return row.get("products") if row.get("products") in ("soundings", RADAR) else "maps"
+
+    made = "soundings" if soundings else RADAR if radar else "maps"
 
     folder = Path(folder).resolve()
     for run in (folder, *list(folder.parents)[:3]):
         rows = read(run)
         if not rows:
             continue
-        write(run, [row for row in rows if (row.get("products") == "soundings") != soundings])
+        write(run, [row for row in rows if kind(row) != made])
         return
 
 
@@ -160,5 +188,6 @@ def launch_check(*, render_products) -> list[str]:
         f"this run will draw no maps: {why}. The forecast runs and its files are kept"]
 
 
-__all__ = ["DOES_NOT_LOAD", "FRAMES", "MAPS_NOT_DRAWN_EXIT", "RECORD", "SCHEMA", "columns_row", "drawn", "exit_code",
-           "exit_sentence", "launch_check", "loader_words", "missing_row", "read", "sentence", "telling_line", "write"]
+__all__ = ["DOES_NOT_LOAD", "FRAMES", "MAPS_NOT_DRAWN_EXIT", "RADAR", "RECORD", "SCHEMA", "columns_row", "drawn",
+           "exit_code", "exit_sentence", "launch_check", "loader_words", "missing_row", "radar_row", "read", "sentence",
+           "telling_line", "write"]

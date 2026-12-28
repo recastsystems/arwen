@@ -138,14 +138,16 @@ def go_scope(function):
         if renderer is None:
             raise GoRefusal("--cyclone-products requires rw_wrfbatch; otherwise the requested diagnostic maps cannot be rendered")
         import subprocess
+        from gpuwm.prep_output import why_it_stopped
         try:
             probe = subprocess.run([str(renderer), '--tc-accumulator-abi'], capture_output=True,
                                    text=True, timeout=15, env=rustwx.renderer_env())
             compatible = probe.returncode == 0 and probe.stdout.strip() == 'gpuwm.tc-accumulator.v1'
-        except (OSError, subprocess.TimeoutExpired):
-            compatible = False
+            why = why_it_stopped(probe, renderer)
+        except (OSError, subprocess.TimeoutExpired) as error:
+            compatible, why = False, f" {error}."
         if not compatible:
-            raise GoRefusal("--cyclone-products rw_wrfbatch lacks the every-step accumulator contract; this binary could not render the requested swaths. Rebuild rw_wrfbatch from this source tree")
+            raise GoRefusal("--cyclone-products rw_wrfbatch lacks the every-step accumulator contract; this binary could not render the requested swaths. Rebuild rw_wrfbatch from this source tree." + why)
         from gpuwm.ensemble.runtime_context import MemberOutputCapture, current_capture, member_output_scope
         if current_capture() is not None:
             raise GoRefusal("--cyclone-products cannot replace an active ensemble capture: doing so would lose the ensemble's diagnostics")

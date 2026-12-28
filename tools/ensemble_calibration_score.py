@@ -42,7 +42,7 @@ def score(*, binary: Path, matched: Path, thresholds: str,
     if labels != identities:
         raise ValueError("TSV member order differs from the source identities")
     result = subprocess.run([str(binary.resolve()), str(matched.resolve()),
-                             thresholds], check=True, capture_output=True,
+                             thresholds], check=True, stdout=subprocess.PIPE,
                             text=True)
     scores = json.loads(result.stdout)
     if scores.get("schema") != "gpuwm-ensemble-calibration.scores.v1":

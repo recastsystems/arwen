@@ -26,7 +26,8 @@ def score_tracks(output, members, tracks, best, binary=None):
     command=[str(binary),'cyclone-score','--request',str(request)]
     with binary.open('rb') as stream:digest=hashlib.file_digest(stream,'sha256').hexdigest()
     write(output/'track-score-command.json',dict(command=command,binary_sha256=digest))
-    result=subprocess.run(command,text=True,capture_output=True,check=True,timeout=120)
+    from gpuwm.prep_output import run_tool
+    result=run_tool(command,text=True,timeout=120)
     (output/'track-score-stderr.log').write_text(result.stderr)
     scores=json.loads(result.stdout);write(output/'track-scores.json',scores)
     return scores

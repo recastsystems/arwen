@@ -21,6 +21,7 @@ from pathlib import Path
 import numpy as np
 
 from gpuwm.core.fp32_ulp import fp32_ulp_distance
+from gpuwm.io import npfiles
 
 FIXTURE = (Path(__file__).resolve().parents[2] / "tests" / "data" / "oracles"
            / "gsl_drag" / "gsl_drag_wrf461.npz")
@@ -38,7 +39,7 @@ def load(path=FIXTURE) -> dict[str, dict[str, np.ndarray]]:
             case = manifest.parent
             cases[f"{case.parent.name}/{case.name}"] = load_case(case)
         return cases
-    with np.load(path) as packed:
+    with npfiles.load(path) as packed:
         for key in packed.files:
             grid, case, name = key.split("/")
             cases.setdefault(f"{grid}/{case}", {})[name] = packed[key]

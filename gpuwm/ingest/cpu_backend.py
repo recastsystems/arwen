@@ -41,6 +41,8 @@ from typing import Final
 
 import numpy as np
 
+from gpuwm.ingest import host_arrays
+
 
 CPU_BACKEND_ABI: Final[int] = 1
 CPU_BRIDGE_ENV: Final[str] = "GPUWM_CPU_PREPROCESS_BRIDGE"
@@ -417,7 +419,7 @@ class _CpuIndexedDonorPlan:
             raise ValueError(
                 "donor indices and fractions must be non-empty and "
                 "equal-shaped")
-        if not np.isfinite(fraction_y).all() or not np.isfinite(fraction_x).all():
+        if not host_arrays.all_finite(fraction_y) or not host_arrays.all_finite(fraction_x):
             raise ValueError("target fractions must be finite")
         self.backend = backend
         self.source_shape = source_shape
@@ -1716,8 +1718,8 @@ class CpuPreprocessBackend:
         """
 
         self.require_water_blends()
-        values = np.array(values, dtype=np.float64, copy=True, order="C")
-        source = np.array(source, dtype=np.int8, copy=True, order="C")
+        values = host_arrays.owned(np.asarray(values))
+        source = host_arrays.duplicate(np.ascontiguousarray(source, dtype=np.int8))
         water = np.ascontiguousarray(water, dtype=np.bool_)
         labels = np.ascontiguousarray(labels, dtype=np.int32)
         if values.ndim != 2 or not (
@@ -2081,8 +2083,7 @@ class CpuPreprocessBackend:
         if not 0 <= int(force_sfc_in_vinterp) <= target.shape[0]:
             raise ValueError(
                 "force_sfc_in_vinterp must be within target levels")
-        descending = bool(np.all(source[:-1] > source[1:]))
-        ascending = bool(np.all(source[:-1] < source[1:]))
+        descending, ascending = host_arrays.level_order(source)
         if not descending and not ascending:
             raise ValueError(
                 "source pressure must be strictly monotonic in every column")

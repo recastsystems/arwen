@@ -238,7 +238,7 @@ def run(outdir: Path | None = None) -> dict:
     if outdir is not None:
         x = (np.arange(cfg.nx) + 0.5) * cfg.dx - 0.5 * cfg.nx * cfg.dx
         z = state.height_half()
-        _plot(cp.asnumpy(state.thp).astype(np.float64)[:, 0, :],
+        _plot(cp.asnumpy(state.theta_perturbation()).astype(np.float64)[:, 0, :],
               cp.asnumpy(state.qc).astype(np.float64)[:, 0, :],
               cp.asnumpy(state.qr).astype(np.float64)[:, 0, :],
               x, z, outdir / "moist_bubble.png")

@@ -101,7 +101,14 @@ def test_a_stopped_run_ends_its_analysis_render(tmp_path, monkeypatch,
         observer.stop_live_products(halt=True)
         assert process.poll() is not None, "the stop left the analysis render running"
         assert early._ended.ended and early._abandoned
-        assert not observer.live_products.running
+        # The stop waits HALT_WAIT_SECONDS (3 s) for the every-frame worker and no longer, so that a stopped run is
+        # not held; at load 350 the worker was still asking the renderer for its catalogue then.  It can publish
+        # nothing any more and has to return by itself, before the 30 s of this stand-in render.  No later frame, no worker.
+        live = observer.live_products
+        assert live._abandoned
+        assert (live._thread is not None) == later_frame_waiting
+        assert live._thread is None or live._ended.wait(20), "the every-frame worker never returned"
+        assert not live.running
     finally:
         _tidy(observer, process)
 

@@ -34,6 +34,8 @@ from __future__ import annotations
 from gpuwm.core.ad_seams import seam as _ad_seam
 from gpuwm.core.ad_seams import call as _ad_seam_call
 
+from contextlib import contextmanager
+from contextvars import ContextVar
 from dataclasses import dataclass, field
 from datetime import date, datetime, timedelta
 from functools import lru_cache
@@ -3782,7 +3784,8 @@ def _fused_column_chunk(engine: "RRTMGPRadiation") -> int:
     return int(engine.column_chunk)
 
 
-def _mcica_cloud_masks_bits(play, cldfra, ngpt, permuteseed, *, validate=False):
+def _mcica_cloud_masks_bits(play, cldfra, ngpt, permuteseed, *, validate=False,
+                            workspace=None):
     """McICA cloud masks as one bit per g-point (GPUWM_RRTMG_FAST, 3.0.12).
 
     ``rrtmgp_mcica_maxran_bits`` (kernels/fast/rrtmgp_mcica.cu.diff) draws the same random
@@ -3802,7 +3805,10 @@ def _mcica_cloud_masks_bits(play, cldfra, ngpt, permuteseed, *, validate=False):
             "kissvec seeding requires pmid from the bottom four layers")
     ncol, nlay = play.shape
     nwords = (int(ngpt) + 31) >> 5
-    mask_bits = cp.empty((ncol, nlay, nwords), dtype=cp.uint32)
+    shape = (ncol, nlay, nwords)
+    mask_bits = None if workspace is None else workspace.take(shape, cp.uint32)
+    if mask_bits is None:
+        mask_bits = cp.empty(shape, dtype=cp.uint32)
     _, j1, j2, j3, j4 = _mcica_jump_tables(int(nlay), int(ngpt))
     threads = int(ngpt)
     kern = physics_fast.get_kernel("rrtmgp_mcica", "rrtmgp_mcica_maxran_bits", (("RRTMGP_FAST_MATH", 1),))
@@ -3876,6 +3882,28 @@ def _get_fused_tables(tables: GasTables, is_lw: bool) -> dict:
     return cached
 
 
+def _fused_cloud_inputs(tables, clwp, ciwp, reliq, dgice):
+    """Keep the path fields and table arrays alive through RTE launch.
+
+    The solver interpolates these in its band preload. No global
+    (column, layer, band) optical arrays are materialized.
+    """
+    import cupy as cp
+
+    clwp = cp.ascontiguousarray(clwp, dtype=DTYPE)
+    if clwp.ndim != 2:
+        raise ValueError("clwp must have shape (ncol,nlay)")
+    ciwp = _device_profile(ciwp, clwp.shape, "ciwp")
+    reliq = _device_profile(reliq, clwp.shape, "reliq")
+    dgice = _device_profile(dgice, clwp.shape, "dgice")
+    d = tables.to_device()
+    return (clwp, ciwp, reliq, dgice, d.extliq, d.ssaliq, d.asyliq,
+            d.extice, d.ssaice, d.asyice, np.int32(tables.nsize_liq),
+            np.int32(tables.nsize_ice), np.int32(tables.nrghice),
+            DTYPE(tables.radliq_lwr), DTYPE(tables.liq_step_size),
+            DTYPE(tables.diamice_lwr), DTYPE(tables.ice_step_size))
+
+
 def _fused_lw_gas_rte(tables: GasTables, play, plev, tlay, tlev, tsfc, vmr,
                       metadata, emiss, cld, mask_bits, *, validate: bool = False):
     import cupy as cp
@@ -3937,9 +3965,7 @@ def _fused_lw_gas_rte(tables: GasTables, play, plev, tlay, tlev, tsfc, vmr,
             dev.minor_gpt_start_upper, ft["mp_up"],
             dev.totplnk,
             cp.ascontiguousarray(emiss, dtype=DTYPE),
-            cp.ascontiguousarray(cld.tau, dtype=DTYPE),
-            cp.ascontiguousarray(cld.ssa, dtype=DTYPE),
-            mask_bits,
+            *cld, mask_bits,
             flux_up, flux_dn, clr_up, clr_dn,
             np.int32(ncol), np.int32(nlay), np.int32(tables.ngas),
             np.int32(tables.nflav), np.int32(ngpt),
@@ -4013,10 +4039,7 @@ def _fused_sw_gas_rte(tables: GasTables, play, plev, tlay, vmr, metadata,
             cp.ascontiguousarray(alb_dir, dtype=DTYPE),
             cp.ascontiguousarray(alb_dif, dtype=DTYPE),
             cp.ascontiguousarray(inc_flux, dtype=DTYPE),
-            cp.ascontiguousarray(cld.tau, dtype=DTYPE),
-            cp.ascontiguousarray(cld.ssa, dtype=DTYPE),
-            cp.ascontiguousarray(cld.g, dtype=DTYPE),
-            mask_bits,
+            *cld, mask_bits,
             flux_up, flux_dn, flux_dir, clr_up, clr_dn,
             np.int32(ncol), np.int32(nlay), np.int32(tables.ngas),
             np.int32(tables.nflav), np.int32(ngpt),
@@ -4031,6 +4054,65 @@ def _fused_sw_gas_rte(tables: GasTables, play, plev, tlay, vmr, metadata,
         FluxResult(flux_up=flux_up, flux_dn=flux_dn, flux_dir=flux_dir),
         FluxResult(flux_up=clr_up, flux_dn=clr_dn),
     )
+
+_RESIDENT_STEP = ContextVar("rrtmgp_resident_step", default=None)
+
+
+@contextmanager
+def resident_step(state):
+    """Limit the slab loan to the offline step, never an adapter or checkpoint.
+
+    PhysicsDriver copies all three output volumes before MYNN and NSSL.
+    A direct caller can retain its result and must get ordinary storage.
+    """
+    token = _RESIDENT_STEP.set(state)
+    try:
+        yield
+    finally:
+        _RESIDENT_STEP.reset(token)
+
+
+@dataclass
+class _ColumnBatch:
+    """The NSSL gather stack is idle until MYNN, then mixing and finally MP.
+
+    Only these explicitly bounded, call-local outputs may borrow a view.
+    In particular, the persistent coefficient and McICA tables always use
+    the normal allocator. The driver copies out the three returned volumes
+    before the first subsequent user of the stack.
+    """
+    slab: object | None
+    first: bool = True
+    daylit: bool = False
+    cursor: int = 0
+
+    def take(self, shape, dtype):
+        # Planes 0..2 hold the results, 3..7 the VMR cube. Keep the
+        # remaining packed inputs and both McICA masks on separate,
+        # aligned subranges until every consumer in this block is done.
+        if self.slab is None:
+            return None
+        count = 1
+        for n in shape:
+            count *= int(n)
+        pool = self.slab[8:15]
+        start = self.cursor
+        if start + count > pool.size:
+            return None
+        self.cursor = ((start + count + 127) // 128) * 128
+        return pool.reshape(-1)[start:start + count].view(dtype).reshape(shape)
+
+    def vmr(self, profile, tables):
+        if self.slab is None:
+            return None
+        shape = (*profile.play.shape, tables.ngas + 1)
+        count = int(np.prod(shape))
+        # Both spectra run serially, including their flux extraction.
+        buffer = self.slab[3:8]
+        if count <= buffer.size:
+            return buffer.reshape(-1)[:count].reshape(shape)
+        return None
+
 
 @dataclass
 class RRTMGPRadiation:
@@ -4203,11 +4285,17 @@ class RRTMGPRadiation:
 
     @staticmethod
     @_ad_seam("rrtmgp.RRTMGPRadiation._columns")
-    def _columns(array):
+    def _columns(array, *, workspace=None):
         """Pack ``(nz,ny,nx)`` into bottom-to-top ``(ncol,nlay)``."""
         import cupy as cp
-        return cp.ascontiguousarray(array.transpose(1, 2, 0).reshape(
-            array.shape[1] * array.shape[2], array.shape[0]))
+        transposed = array.transpose(1, 2, 0).reshape(
+            array.shape[1] * array.shape[2], array.shape[0])
+        if workspace is not None and array.dtype == np.float32:
+            out = workspace.take(transposed.shape, np.float32)
+            if out is not None:
+                out[...] = transposed
+                return out
+        return cp.ascontiguousarray(transposed)
 
     def _microphysics_columns(self, cfg, ny, nx):
         """``(ny*nx,)`` bool, True where the microphysics runs.
@@ -4452,8 +4540,178 @@ class RRTMGPRadiation:
         return ((self.lw_tables if self.longwave else None),
                 (self.sw_tables if self.shortwave else None))
 
+    def _solar_frame(self, state, cfg):
+        valid_time = (self.start_time
+                      + timedelta(seconds=float(state.elapsed_seconds)))
+        # WRF evaluates the HOUR ANGLE at the CENTER of the radiation
+        # interval: calc_coszen receives xtime + radt*0.5 inside the
+        # Solar_step block (module_radiation_driver.F:1206-1208, 'jararias
+        # 2013/08/10') while declination/EOT stay at the call-time julian
+        # (:3514-3541); that coszen is what RRTMG SW consumes (driver:2636).
+        from gpuwm.core.physics import _physics_period_seconds
+        radt_minutes = cfg.radt if cfg.radt > 0.0 else cfg.radt_minutes
+        radt_seconds = _physics_period_seconds(radt_minutes, cfg)
+        from gpuwm.core.solar import solar_period_seconds
+        radt_seconds = solar_period_seconds(cfg, radt_seconds)
+        mu_raw = self._cosine_zenith(
+            valid_time, hour_offset_seconds=0.5 * radt_seconds,
+            generation=getattr(cfg, "solar_generation", "wrf_480"))
+        daylight = mu_raw > DTYPE(0.0)
+        return valid_time, radt_seconds, mu_raw, daylight
+
+    def _preflight(self, atmosphere, state, cfg, width):
+        """Make both host decisions for all resident slices in a single transfer.
+
+        These are call-local. A tile can overwrite the geography at the same
+        address. The ordinary, captured and validation paths keep their own
+        handling of the model top and of the solar frame.
+        """
+        import cupy as cp
+        from gpuwm.core import regional_speed, rrtmg_fast
+        from gpuwm.core.rrtm_lw import _stream_is_capturing
+
+        if (not self.shortwave or self.validation_mode != "fused"
+                or getattr(state, "p_top", None) is None or WRF_EXACT
+                or _stream_is_capturing(cp) or not regional_speed.fast_defaults_active()
+                or regional_speed._adjoint_attached() or not rrtmg_fast.enabled(rrtmgp=True)):
+            return None
+
+        valid, period, mu, day = self._solar_frame(state, cfg)
+        # Only the final interface enters the equality test. Match both
+        # clamps on the packed column, including a height-coordinate lid.
+        top = cp.maximum(atmosphere["p_interface"][-1], DTYPE(RRTMGP_TOA_PRESSURE_PA))
+        top = cp.maximum(top, _top_ladder_device()[-1]).reshape(-1)
+        slices = [slice(i, i + width) for i in range(0, top.size, width)]
+        flags = cp.stack([
+            cp.stack((cp.all(top[sl] == top[sl.start]),
+                      cp.count_nonzero(day.reshape(-1)[sl])))
+            for sl in slices])
+        host = cp.asnumpy(flags)
+        if len(slices) == 1:
+            return [(valid, period, mu, day, bool(host[0, 0]), int(host[0, 1]))]
+        return [(valid, period, mu.reshape(1, -1)[:, sl], day.reshape(1, -1)[:, sl],
+                 bool(uniform), int(count))
+                for sl, (uniform, count) in zip(slices, host)]
+
+    def _blocked_call(self, *, atmosphere, fields, state, cfg, width, slab=None):
+        """Pack, validate, solve and unpack consecutive columns, including the tail.
+
+        No grid-sized copy of a column input or level flux survives a block.
+        The source atmosphere is already shared with the surface and PBL steps.
+        McICA seeds each column from its own bottom four pressures. Keep the
+        public column_chunk, table caches and the adapter clock on the owner.
+        """
+        from copy import copy
+        from functools import partial
+        import cupy as cp
+        from gpuwm.core.physics import RadiationResult
+
+        _, ny, nx = atmosphere["pressure"].shape
+        ncol = ny * nx
+        local = copy(self)
+        batch = _ColumnBatch(slab)
+        local._column_batch = batch
+        frames = self._preflight(atmosphere, state, cfg, width)
+        local._columns = partial(self._columns, workspace=batch)
+        outputs = ("rthratenlw", "rthratensw", "cldfra")
+        # The last slab plane holds one horizontal product per level.
+        # Its lifetime, like the heating, ends before MYNN is invoked.
+        surfaces = iter(()) if slab is None else iter(slab[15])
+
+        def allocate(name, value):
+            if value is None:
+                return None
+            if isinstance(value, dict):
+                return {k: allocate(k, v) for k, v in value.items()}
+            view = None
+            if slab is not None and name in outputs:
+                view = slab[outputs.index(name)]
+            elif value.ndim == 2:
+                view = next(surfaces, None)
+            return _workspace_output(view, (*value.shape[:-2], ny, nx),
+                                     name, dtype=value.dtype)
+
+        result = None
+        for start in range(0, ncol, width):
+            stop = min(start + width, ncol)
+            batch.first = start == 0
+            local._slice_frame = None if frames is None else frames[start // width]
+            batch.cursor = 0
+
+            def columns(value):
+                if getattr(value, "shape", ())[-2:] != (ny, nx):
+                    return value
+                return value.reshape(*value.shape[:-2], 1, ncol)[..., start:stop]
+
+            local.latitude_deg = columns(self.latitude_deg)
+            local.longitude_deg = columns(self.longitude_deg)
+            air = {k: columns(atmosphere[k]) for k in (
+                "pressure", "p_interface", "temperature", "exner", "qv", "qc", "qi")}
+            surface = {k: columns(fields[k]) for k in (
+                "tsk", "xland", "emiss", "albedo", "qc_bl", "qi_bl", "cldfra_bl",
+                "swddir", "radiation_cldfra3") if k in fields}
+            part = SimpleNamespace(
+                p_top=state.p_top, elapsed_seconds=state.elapsed_seconds,
+                domain_start_offset=getattr(state, "domain_start_offset", None),
+                _dfi_physics_epoch=getattr(state, "_dfi_physics_epoch", None),
+                **{k: columns(getattr(state, k, None)) for k in (
+                    "qc", "qr", "qi", "qs", "effc", "effi", "effs")})
+            piece = local(atmosphere=air, fields=surface, state=part, cfg=cfg)
+            if result is None:
+                result = RadiationResult(**{
+                    k: allocate(k, v) for k, v in vars(piece).items()})
+
+            for k, v in vars(piece).items():
+                if isinstance(v, dict):
+                    for name, row in v.items():
+                        columns(getattr(result, k)[name])[...] = row
+                elif v is not None:
+                    columns(getattr(result, k))[...] = v
+            del piece
+        self.update_count += 1
+        return result
+
     @_ad_seam('rrtmgp.RRTMGPRadiation.__call__')
     def __call__(self, *, atmosphere, fields, state, cfg):
+        batch = getattr(self, "_column_batch", None)
+        if batch is None and _RESIDENT_STEP.get() is state:
+            from gpuwm.core import regional_speed, rrtmg_fast
+            from gpuwm.core.rrtm_lw import _stream_is_capturing
+            import cupy as cp
+
+            nz, ny, nx = atmosphere["pressure"].shape
+            slab = state._scratch.get("nssl2_driver_state")
+            if (ny * nx > FUSED_FAST_COLUMN_CHUNK
+                    and self.column_chunk == FUSED_FAST_COLUMN_CHUNK
+                    and self.latitude_deg.shape == (ny, nx)
+                    and self.longwave and self.shortwave and not self.staged_solvers
+                    and self.validation_mode == "fused"
+                    and getattr(self, "chunk_workspace", None) is None
+                    and getattr(state, "p_top", None) is not None
+                    and getattr(state, "_scratch_arena", None) is None
+                    and isinstance(slab, cp.ndarray) and slab.dtype == np.float32
+                    and slab.shape == (16, nz, ny, nx) and slab.flags.c_contiguous
+                    and not getattr(state, "_registered_mass_slots", ())
+                    and getattr(state, "qi2", None) is None
+                    and not cfg.cu_physics and not cfg.shcu_physics
+                    and not cfg.cu_rad_feedback and not cfg.aer_ra_feedback
+                    and not cfg.oz_phys_2015 and cfg.icloud == 1
+                    and atmosphere.get("cumulus_feedback") is None
+                    and regional_speed.fast_defaults_active()
+                    and not WRF_EXACT and not regional_speed._adjoint_attached()
+                    and rrtmg_fast.enabled(rrtmgp=True)
+                    and not _stream_is_capturing(cp)
+                    and not os.environ.get("GPUWM_RRTMGP_COLUMN_CHUNK", "").strip()):
+                # The first lookup-table uploads otherwise split unused
+                # PBL blocks and pin the remaining pieces in the pool.
+                pool = cp.get_default_memory_pool()
+                stream = cp.cuda.get_current_stream()
+                pool.free_all_blocks(stream=stream)
+                result = self._blocked_call(
+                    atmosphere=atmosphere, fields=fields, state=state, cfg=cfg,
+                    width=self.column_chunk, slab=slab)
+                pool.free_all_blocks(stream=stream)
+                return result
         pressure = atmosphere["pressure"]
         nz, ny, nx = pressure.shape
         from gpuwm.core.chem_radiation import prepare, solve_lw, solve_sw
@@ -4492,6 +4750,11 @@ class RRTMGPRadiation:
 
         import cupy as cp
 
+        preflight = getattr(self, "_slice_frame", None)
+        if batch is None:
+            frames = self._preflight(atmosphere, state, cfg, ny * nx)
+            if frames is not None:
+                preflight = frames[0]
         play = self._columns(pressure)
         plev = self._columns(atmosphere["p_interface"])
         tlay = self._columns(atmosphere["temperature"])
@@ -4851,7 +5114,9 @@ class RRTMGPRadiation:
         # (`_extend_above_model_profile`), only without the cached rows.
         from gpuwm.core.rrtm_lw import _stream_is_capturing
 
-        if _stream_is_capturing(cp):
+        if preflight is not None:
+            uniform_top = preflight[4]
+        elif _stream_is_capturing(cp):
             uniform_top = False
         else:
             uniform_top = bool(cp.all(plev[:, -1] == plev[0, -1]))
@@ -4953,9 +5218,11 @@ class RRTMGPRadiation:
         )
         lw_chunk_cols = (_fused_column_chunk(self) if _use_fused_lw
                          else self.column_chunk)
-        _FUSED_PATH_COUNTERS["radiation_calls"] += 1
+        if batch is None or batch.first:
+            _FUSED_PATH_COUNTERS["radiation_calls"] += 1
         if self.longwave:
-            _FUSED_PATH_COUNTERS["lw_calls"] += 1
+            if batch is None or batch.first:
+                _FUSED_PATH_COUNTERS["lw_calls"] += 1
             if _use_fused_lw:
                 if lw_chunk_cols > _FUSED_PATH_COUNTERS["lw_max_chunk_cap"]:
                     _FUSED_PATH_COUNTERS["lw_max_chunk_cap"] = int(lw_chunk_cols)
@@ -4982,8 +5249,9 @@ class RRTMGPRadiation:
                 vmr_lw = self._gas_vmr(
                     self.lw_tables, lw_profile.play, lw_profile.qv,
                     validate=full_validation,
+                    out=None if batch is None else batch.vmr(lw_profile, self.lw_tables),
                     ozone_mmr=(None if ozone_cols is None else ozone_cols[sl]))
-                cld_lw = cloud_optics(
+                cld_lw = _fused_cloud_inputs(
                     self.lw_cloud_tables, lw_paths.clwp, lw_paths.ciwp,
                     lw_paths.reliq, lw_paths.dgice)
                 emiss = _expand_band_to_gpoint(
@@ -4991,7 +5259,7 @@ class RRTMGPRadiation:
                 gas_lw = None
                 mask_lw = _mcica_cloud_masks_bits(
                     lw_profile.play, lw_cldfra, self.lw_tables.ngpt,
-                    MCICA_PERMUTESEED_LW, validate=full_validation)
+                    MCICA_PERMUTESEED_LW, validate=full_validation, workspace=batch)
                 flux, clear = _fused_lw_gas_rte(
                     self.lw_tables, lw_profile.play, lw_profile.plev,
                     lw_profile.tlay, lw_profile.tlev, tsfc[sl], vmr_lw,
@@ -5147,22 +5415,10 @@ class RRTMGPRadiation:
             # the name does not exist on the workspace-less branch.
             work = None
 
-        valid_time = (self.start_time
-                      + timedelta(seconds=float(state.elapsed_seconds)))
-        # WRF evaluates the HOUR ANGLE at the CENTER of the radiation
-        # interval: calc_coszen receives xtime + radt*0.5 inside the
-        # Solar_step block (module_radiation_driver.F:1206-1208, 'jararias
-        # 2013/08/10') while declination/EOT stay at the call-time julian
-        # (:3514-3541); that coszen is what RRTMG SW consumes (driver:2636).
-        from gpuwm.core.physics import _physics_period_seconds
-        radt_minutes = cfg.radt if cfg.radt > 0.0 else cfg.radt_minutes
-        radt_seconds = _physics_period_seconds(radt_minutes, cfg)
-        from gpuwm.core.solar import solar_period_seconds
-        radt_seconds = solar_period_seconds(cfg, radt_seconds)
-        mu_raw = self._cosine_zenith(
-            valid_time, hour_offset_seconds=0.5 * radt_seconds,
-            generation=getattr(cfg, "solar_generation", "wrf_480"))
-        daylight = mu_raw > DTYPE(0.0)
+        if preflight is None:
+            valid_time, radt_seconds, mu_raw, daylight = self._solar_frame(state, cfg)
+        else:
+            valid_time, radt_seconds, mu_raw, daylight, _, _ = preflight
         mu = cp.where(daylight, mu_raw, DTYPE(1.0)).reshape(-1)
         albedo_surface = cp.asarray(
             fields["albedo"], dtype=DTYPE).reshape(-1)
@@ -5203,7 +5459,8 @@ class RRTMGPRadiation:
         if self.shortwave and _stream_is_capturing(cp) and frame is not None:
             sw_ncol, sw_columns = frame
         elif self.shortwave and not _stream_is_capturing(cp):
-            sw_ncol = int(cp.count_nonzero(daylight))
+            sw_ncol = (int(cp.count_nonzero(daylight)) if preflight is None
+                       else preflight[5])
             if 0 < sw_ncol < ncol:
                 # Ascending column order, so chunks stay in model order.
                 sw_columns = cp.flatnonzero(daylight.reshape(-1))
@@ -5233,9 +5490,13 @@ class RRTMGPRadiation:
         sw_chunk_cols = (_fused_column_chunk(self) if _use_fused_sw
                          else self.column_chunk)
         if self.shortwave:
-            _FUSED_PATH_COUNTERS["sw_calls"] += 1
+            if batch is None or batch.first:
+                _FUSED_PATH_COUNTERS["sw_calls"] += 1
             if sw_ncol > 0:
-                _FUSED_PATH_COUNTERS["sw_daylit_calls"] += 1
+                if batch is None or not batch.daylit:
+                    _FUSED_PATH_COUNTERS["sw_daylit_calls"] += 1
+                    if batch is not None:
+                        batch.daylit = True
                 if _use_fused_sw:
                     if sw_chunk_cols > _FUSED_PATH_COUNTERS["sw_max_chunk_cap"]:
                         _FUSED_PATH_COUNTERS["sw_max_chunk_cap"] = int(sw_chunk_cols)
@@ -5268,8 +5529,9 @@ class RRTMGPRadiation:
                 vmr_sw = self._gas_vmr(
                     self.sw_tables, sw_profile.play, sw_profile.qv,
                     validate=full_validation,
+                    out=None if batch is None else batch.vmr(sw_profile, self.sw_tables),
                     ozone_mmr=(None if ozone_cols is None else ozone_cols[sl]))
-                cld_sw = cloud_optics(
+                cld_sw = _fused_cloud_inputs(
                     self.sw_cloud_tables, sw_paths.clwp, sw_paths.ciwp,
                     sw_paths.reliq, sw_paths.dgice)
                 albedo, inc, mu_chunk = _prepare_sw_inputs(
@@ -5278,7 +5540,7 @@ class RRTMGPRadiation:
                 gas_sw = None
                 mask_sw = _mcica_cloud_masks_bits(
                     sw_profile.play, sw_cldfra, self.sw_tables.ngpt,
-                    MCICA_PERMUTESEED_SW, validate=full_validation)
+                    MCICA_PERMUTESEED_SW, validate=full_validation, workspace=batch)
                 flux, clear = _fused_sw_gas_rte(
                     self.sw_tables, sw_profile.play, sw_profile.plev,
                     sw_profile.tlay, vmr_sw, chunk_metadata,

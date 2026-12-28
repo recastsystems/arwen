@@ -353,6 +353,8 @@ class RingPlan:
     plane_cells: dict[str, int]
     margin_mode: str
     needed: dict[tuple[int, str], list[Rect]] = _dc_field(default_factory=dict)
+    # Later reads up to this distance are ordered before the scatter.
+    prefetch_depth: int = 0
 
     @property
     def ntiles(self) -> int:
@@ -366,12 +368,19 @@ class RingPlan:
 
 
 def build_ring_plan(specs: Sequence, kinds: Iterable[str] = GEOMETRY_KINDS, *,
-                    margin_mode: str = "exact") -> RingPlan:
+                    margin_mode: str = "exact",
+                    prefetch_depth: int = 0) -> RingPlan:
     """Work out the ring for a plan: what to save, what to patch, what to order.
 
     ``specs`` is a :func:`tilestream.spec.plan_tiles` list; tiles are
     processed in exactly that order and the answer depends on the order, so
     the two must not be permuted independently.
+
+    A driver which issues the next ``prefetch_depth`` gathers before
+    each scatter can fence those reads directly via ``war_deps``. Their
+    inputs are still at time t, so no save or patch is needed for those
+    pairs. This requires the overlap schedule and its gather events.
+    Other callers use the self-contained ring (depth zero).
 
     ``margin_mode`` is ``"exact"`` for a forecast.  The other two are broken
     on purpose, and what they do to the ANSWER is not what one would guess:
@@ -414,6 +423,8 @@ def build_ring_plan(specs: Sequence, kinds: Iterable[str] = GEOMETRY_KINDS, *,
             raise RingError(f"unknown geometry kind {kind!r}")
 
     ntiles = len(specs)
+    if not 0 <= prefetch_depth < ntiles:
+        raise RingError("prefetch depth must be smaller than the tile count")
     reads: dict[tuple[int, str], list[tuple[Rect, Rect]]] = {}
     writes: dict[tuple[int, str], list[tuple[Rect, Rect]]] = {}
     for i, spec in enumerate(specs):
@@ -439,10 +450,11 @@ def build_ring_plan(specs: Sequence, kinds: Iterable[str] = GEOMETRY_KINDS, *,
                         if overlap is None:
                             continue
                         hit = True
-                        if j > k:
+                        if j > k + prefetch_depth:
                             later.append(overlap)
-                    if hit and j < k:
-                        # tile j read this rectangle BEFORE tile k wrote it;
+                    if hit and j <= k + prefetch_depth:
+                        # Gather j is submitted before scatter k, including
+                        # any prefetched neighbours on other buffers;
                         # nothing is saved for that direction, so the loop
                         # must order the read ahead of the write.
                         war[k].add(j)
@@ -457,6 +469,13 @@ def build_ring_plan(specs: Sequence, kinds: Iterable[str] = GEOMETRY_KINDS, *,
                     if margin_mode == "x_only":
                         margins = (0, 0, margins[2], margins[3])
                 for rect in _frame_bands(w_full, margins):
+                    # A diagonal read can choose a narrow vertical margin
+                    # before a later full-width band covers its entire corner.
+                    # The frame splits off that corner. Never save the rest
+                    # of a strip unless at least one patch will read it.
+                    if margin_mode == "exact" and not any(
+                            _intersect(rect, r) is not None for r in later):
+                        continue
                     bands.append(Band(
                         index=len(bands), tile=k, kind=kind, rect=rect,
                         tile_y0=w_tile.y0 + (rect.y0 - w_full.y0),
@@ -480,7 +499,7 @@ def build_ring_plan(specs: Sequence, kinds: Iterable[str] = GEOMETRY_KINDS, *,
         for kind in kinds:
             for r_full, r_tile in reads[(j, kind)]:
                 for band in by_kind[kind]:
-                    if band.tile >= j:
+                    if band.tile + prefetch_depth >= j:
                         continue
                     overlap = _intersect(r_full, band.rect)
                     if overlap is None:
@@ -499,14 +518,15 @@ def build_ring_plan(specs: Sequence, kinds: Iterable[str] = GEOMETRY_KINDS, *,
         specs=specs, kinds=kinds, bands=bands, saves=saves, patches=patches,
         war_deps=[tuple(sorted(s)) for s in war],
         patch_deps=[tuple(sorted(s)) for s in patch_deps],
-        plane_cells=plane_cells, margin_mode=margin_mode, needed=needed)
+        plane_cells=plane_cells, margin_mode=margin_mode, needed=needed,
+        prefetch_depth=prefetch_depth)
     if margin_mode == "exact":
         assert_ring_covers_reads(plan)
     return plan
 
 
 def assert_ring_covers_reads(plan: RingPlan) -> None:
-    """Raise unless every cell a LATER tile reads is in the saved bands.
+    """Raise unless all later reads without a scatter fence have saved bands.
 
     The independent re-check of :func:`_greedy_margins`: it walks the same
     intersections the plan was built from and tests each against the bands
@@ -734,6 +754,69 @@ class _Blk:
         self.nbytes = self.w_bytes * self.height * self.depth
 
 
+class _WordBands:
+    """Read or write device or mapped host bands in place on the caller's stream."""
+
+    @classmethod
+    def build(cls, groups, save):
+        import cupy as cp
+        import numpy as np
+
+        rt = cp.cuda.runtime
+        if not groups or not _gather._word_kernel_available(cp):
+            return None
+        by_shape = {}
+        for name, _, blocks in groups:
+            for b in blocks:
+                # devicePointer is the mapping on THIS device. A pinned
+                # allocation need not be mapped or have the same addresses.
+                if _gather.is_device_array(b.view):
+                    ptr = b.view.data.ptr
+                else:
+                    if _gather.pageable_fallback(b.view):
+                        return None  # No device mapping for an ordinary buffer.
+                    attrs = rt.pointerGetAttributes(b.view.ctypes.data)
+                    ptr = getattr(attrs, "devicePointer", None)
+                if not ptr or b.view.itemsize % 4 or ptr % 4:
+                    return None
+                band = (b.band_pitch // 4, b.band_ysize)
+                tile = (b.tile_pitch // 4, b.tile_ysize)
+                geom = (b.nbytes // 4, b.w_bytes // 4, b.height,
+                        *(tile + band if save else band + tile))
+                if max(geom) >= 2**32:
+                    return None
+                arena = ptr + b.band_y * b.band_pitch + b.band_x
+                offset = b.tile_y * b.tile_pitch + b.tile_x
+                by_shape.setdefault(geom, []).append((name, offset, arena))
+
+        batches = []
+        for geom, rows in by_shape.items():
+            for i in range(0, len(rows), 240):
+                part = rows[i:i+240]
+                pairs = np.zeros((240, 2), dtype=np.uint64)
+                pairs[:len(part), int(save)] = [p for _, _, p in part]
+                grid = ((geom[0] + 255) // 256, len(part))
+                batches.append((grid, tuple(map(np.uint32, geom)), pairs, part))
+        return cls(cp, save, batches)
+
+    def __init__(self, cp, save, batches):
+        self.device = cp.cuda.runtime.getDevice()
+        self.kernel = cp.RawKernel(_gather._COPY_WORDS, "tile_copy_words")
+        self.tile_column = int(not save)
+        self.batches = batches
+
+    def issue(self, pointers, stream):
+        import numpy as np
+
+        for grid, geom, pairs, part in self.batches:
+            pairs[:len(part), self.tile_column] = [
+                pointers[name] + offset for name, offset, _ in part]
+            # Launch copies the entire parameter, so a later buffer can
+            # immediately reuse the host table with different pointers.
+            self.kernel(grid, (256,), (np.void(pairs.tobytes()), *geom),
+                        stream=stream)
+
+
 class _BlockList:
     """The copies for one (tile, direction), grouped by field.
 
@@ -762,9 +845,10 @@ class _BlockList:
     its shape re-checked.
     """
 
-    __slots__ = ("groups", "direction", "nbytes", "_parms", "_addr")
+    __slots__ = ("groups", "direction", "nbytes", "_parms", "_addr", "_mapped",
+                 "_aliases", "_independent", "_ordered")
 
-    def __init__(self, direction: str, groups):
+    def __init__(self, direction: str, groups, *, mapped=False):
         import ctypes
 
         self.direction = direction
@@ -772,6 +856,9 @@ class _BlockList:
         self.nbytes = sum(b.nbytes for _n, _s, blocks in groups for b in blocks)
         self._parms = _gather._Memcpy3DParms()
         self._addr = ctypes.addressof(self._parms)
+        self._aliases = self._independent = self._ordered = None
+        self._mapped = (_WordBands.build(groups, direction == "save")
+                        if mapped else None)
 
     def __len__(self) -> int:
         return sum(len(blocks) for _n, _s, blocks in self.groups)
@@ -782,6 +869,35 @@ class _BlockList:
         if not self.groups:
             return 0
         rt = _gather._runtime()
+        if (self._mapped is not None and hasattr(stream, "ptr")
+                and rt.getDevice() == self._mapped.device):
+            pointers = {}
+            spans = []
+            for name, shape, _ in self.groups:
+                arr = tile_arrays.get(name)
+                if (arr is None or arr.shape != shape or arr.data.ptr % 4
+                        or arr.device.id != self._mapped.device):
+                    break  # let the reference path diagnose missing fields
+                pointers[name] = arr.data.ptr
+                if self.direction == "patch":
+                    spans.append((arr.data.ptr, arr.data.ptr + arr.nbytes, name))
+            else:
+                # Held zero tendencies can be different-shaped prefixes
+                # of a shared buffer. Never patch overlapping destinations
+                # in one grid, even when the values are identical. Restore
+                # the original order just for these fields.
+                aliases = _gather._overlapping_fields(spans)
+                if aliases:
+                    if aliases != self._aliases:
+                        self._independent = _BlockList(self.direction, [
+                            g for g in self.groups if g[0] not in aliases], mapped=True)
+                        self._ordered = _BlockList(self.direction, [
+                            g for g in self.groups if g[0] in aliases])
+                        self._aliases = aliases
+                    return (self._independent.execute(tile_arrays, stream)
+                            + self._ordered.execute(tile_arrays, stream))
+                self._mapped.issue(pointers, stream)
+                return self.nbytes
         parms = self._parms
         addr = self._addr
         from gpuwm.hip_runtime import memcpy3d_function
@@ -827,7 +943,10 @@ class _BlockList:
                 parms.extent.height = b.height
                 parms.extent.depth = b.depth
                 parms.kind = b.memkind
-                memcpy3d(addr, stream_ptr)
+                if _gather._has_pageable_fallback and _gather.pageable_fallback(b.view):
+                    _gather._blocking_3d(rt, addr, stream_ptr)
+                else:
+                    memcpy3d(addr, stream_ptr)
         return self.nbytes
 
 
@@ -836,8 +955,9 @@ class RingArena:
 
     One flat buffer per field (pinned host or device, matching the store),
     carved into per-band views.  Views are C-contiguous ``(depth, h, w)``
-    slices of that buffer, which is what lets the save and the patch be plain
-    ``cudaMemcpy3DAsync`` blocks with no repacking.
+    slices of that buffer. On CUDA a batch of device or mapped host
+    bands can be read or written directly by a kernel. Plain ``cudaMemcpy3DAsync``
+    remains available for every band. Neither path needs staging.
 
     The block lists are resolved once per TILE at construction -- not per
     (tile, buffer).  The arena side is a permanent view this module owns; the
@@ -849,7 +969,17 @@ class RingArena:
     def __init__(self, plan: RingPlan, home: Mapping[str, Any],
                  tiles: Sequence[Any], *, nz: int | None = None,
                  names=None, inventory_fn=None,
-                 allow_pageable: bool = False):
+                 allow_pageable: bool = False, defer_device=False,
+                 device_arena: bool = False):
+        from tilestream.physics_inventory import StepInventory
+
+        # Only the audited sweep inventory can suppress a read. Keep
+        # full bands for direct sweeps and for changes in cadence.
+        self._step_inventory = (inventory_fn if isinstance(inventory_fn, StepInventory)
+                                else None)
+        self._skip_inputs = frozenset()
+        self._selected = {}
+        self._alias_events = {}
         self.plan = plan
         self.nbuffers = len(tiles)
         take = inventory_fn or _gather.inventory
@@ -865,62 +995,131 @@ class RingArena:
                     f"plan was not built for ({sorted(plan.plane_cells)})")
             self.fields.append((name, kind, depth))
 
-        self._alloc(home, allow_pageable)
+        self._pending = frozenset()
+        if defer_device and self._step_inventory is not None:
+            # Only the device road retains the canonical arrays. The
+            # active gather mask is known at the first sweep, not here.
+            if not all(_gather.is_device_array(v) for v in home.values()):
+                raise RingError("deferred bands require an all-device store")
+            self.arena_on_device = True
+            self._pending = frozenset(home)
+            self.saves, self.patches = [], []
+            self.save_bytes = self.patch_bytes = 0
+            return
+        self._alloc(home, allow_pageable, device_arena=device_arena)
+        self._build_lists(tile_inv[0])
 
-        # One block list per tile, not per (tile, buffer): the tile-side
-        # pointer is resolved at issue time, so the SAME list serves every
-        # buffer -- and, more to the point, serves a buffer whose carriers
-        # the driver has reallocated.
-        ref = tile_inv[0]
+    def prepare(self, home, tile, names):
+        """Grow existing device storage only when a new old-time input is needed.
+
+        A restart, a direct sweep or an override can require the whole
+        inventory. Keep the full plan, every ordering edge and all existing
+        allocations live. Previously issued copies can still refer to them.
+        """
+        if not self._pending:
+            return
+        from tilestream.physics_inventory import REFL_KEY
+        # Provision reflectivity even on a held step, so a file step
+        # needs neither an allocation nor a different set of band views.
+        remaining = self._pending.intersection(self._step_inventory.inputs) - {REFL_KEY}
+        if remaining == self._pending and self.saves:
+            return
+        self._alloc(home, False, skip=remaining)
+        self._build_lists(self._step_inventory(tile, names))
+        self._pending = remaining
+
+    def _build_lists(self, ref):
+        # One block list per tile. Tile pointers are resolved at issue
+        # since a scheme can rebind its arrays when the buffer is reused.
+        self._selected.clear()
         self.saves = [self._save_blocks(itile, ref)
-                      for itile in range(plan.ntiles)]
+                      for itile in range(self.plan.ntiles)]
         self.patches = [self._patch_blocks(itile, ref)
-                        for itile in range(plan.ntiles)]
+                        for itile in range(self.plan.ntiles)]
         self.save_bytes = sum(bl.nbytes for bl in self.saves)
         self.patch_bytes = sum(bl.nbytes for bl in self.patches)
 
     # -- storage --------------------------------------------------------
 
-    def _alloc(self, home, allow_pageable: bool) -> None:
+    def _alloc(self, home, allow_pageable: bool, *, skip=(),
+               device_arena: bool = False) -> None:
         import cupy as cp
 
         plan = self.plan
         first = next(iter(home.values()))
-        self.arena_on_device = bool(_gather.is_device_array(first))
+        store_on_device = bool(_gather.is_device_array(first))
+        total_bytes = 0
         for name, kind, depth in self.fields:
+            if name in skip or name in self.buffers:
+                continue
             src = home[name]
-            if bool(_gather.is_device_array(src)) != self.arena_on_device:
+            if bool(_gather.is_device_array(src)) != store_on_device:
                 raise RingError(
                     f"store field {name!r} is on the "
-                    f"{'host' if self.arena_on_device else 'device'} while "
+                    f"{'host' if store_on_device else 'device'} while "
                     "the rest of the store is not; the ring arena mirrors "
                     "the store's memory class and cannot be mixed")
             cells = plan.plane_cells[kind] * depth
-            if cells == 0:
-                self.buffers[name] = None
-                self.views[name] = [None] * len(plan.bands)
-                continue
-            if _gather.is_device_array(src):
-                flat = cp.empty(cells, dtype=src.dtype)
-            else:
-                from tilestream import hoststore as _hoststore
+            if (not store_on_device and cells > 0 and not allow_pageable
+                    and not _gather.pageable_fallback(src) and not _gather.is_pinned(src)):
+                raise _gather.PageableHostMemoryError(
+                    f"store array {name!r} is pageable host memory; the "
+                    "ring arena mirrors the store's memory class and "
+                    "pageable transfers are neither fast nor async")
+            total_bytes += cells * int(src.dtype.itemsize)
 
-                if not _gather.is_pinned(src) and not allow_pageable:
-                    raise _gather.PageableHostMemoryError(
-                        f"store array {name!r} is pageable host memory; the "
-                        "ring arena mirrors the store's memory class and "
-                        "pageable transfers are neither fast nor async")
-                flat = _hoststore.alloc_pinned_array((cells,), src.dtype)
-            self.buffers[name] = flat
-            views: list[Any] = [None] * len(plan.bands)
-            for band in plan.bands:
-                if band.kind != kind:
+        def _populate(on_device: bool, *, reset: bool = False) -> None:
+            if reset:
+                self.buffers.clear()
+                self.views.clear()
+            self.arena_on_device = on_device
+            for name, kind, depth in self.fields:
+                if name in skip or name in self.buffers:
                     continue
-                start = band.plane_offset * depth
-                stop = start + band.cells * depth
-                views[band.index] = flat[start:stop].reshape(
-                    depth, band.height, band.width)
-            self.views[name] = views
+                src = home[name]
+                cells = plan.plane_cells[kind] * depth
+                if cells == 0:
+                    self.buffers[name] = None
+                    self.views[name] = [None] * len(plan.bands)
+                    continue
+                if on_device:
+                    flat = cp.empty(cells, dtype=src.dtype)
+                else:
+                    flat = _gather.transfer_empty((cells,), src.dtype)
+                self.buffers[name] = flat
+                views: list[Any] = [None] * len(plan.bands)
+                for band in plan.bands:
+                    if band.kind != kind:
+                        continue
+                    start = band.plane_offset * depth
+                    stop = start + band.cells * depth
+                    views[band.index] = flat[start:stop].reshape(
+                        depth, band.height, band.width)
+                self.views[name] = views
+
+        # Never clear or retarget live bands on a later prepare(). Device
+        # stores keep their original deferred, additive allocation policy.
+        if self.buffers or store_on_device:
+            _populate(self.arena_on_device if self.buffers else store_on_device)
+            return
+        if device_arena and 0 < total_bytes <= 1024**3:
+            try:
+                # A capped CuPy pool can have less room than the device.
+                # Keep the same margin for the solver under both limits.
+                reserve = total_bytes + (2 << 30)
+                if cp.cuda.runtime.memGetInfo()[0] >= reserve:
+                    pool = cp.get_default_memory_pool()
+                    limit = pool.get_limit()
+                    if not limit or limit - pool.used_bytes() >= reserve:
+                        _populate(True)
+                        return
+            except Exception as exc:
+                from gpuwm.io.checkpoint_staging import allocation_refused, warn_fallback
+                if not allocation_refused(exc, cp):
+                    raise
+                warn_fallback("Could not cache tile bands on the card. "
+                              "Moving them through host memory may slow stepping.")
+        _populate(False, reset=True)
 
     @property
     def nbytes(self) -> int:
@@ -937,6 +1136,8 @@ class RingArena:
                    else _gather._memcpy_kind(self.arena_on_device, True))
         groups = []
         for name, kind, depth in self.fields:
+            if name not in self.buffers:
+                continue
             tile_arr = tile_arrays[name]
             shape = tuple(int(s) for s in tile_arr.shape)
             itemsize = int(tile_arr.dtype.itemsize)
@@ -958,13 +1159,38 @@ class RingArena:
                                        op.h, op.w, depth))
             if blocks:
                 groups.append((name, shape, blocks))
-        return _BlockList(direction, groups)
+        return _BlockList(direction, groups, mapped=True)
 
     def _save_blocks(self, itile: int, tile_arrays) -> _BlockList:
         return self._group("save", self.plan.saves[itile], tile_arrays)
 
     def _patch_blocks(self, itile: int, tile_arrays) -> _BlockList:
         return self._group("patch", self.plan.patches[itile], tile_arrays)
+
+    def _select(self, blocks):
+        # "inputs" names fields that the current gather deliberately
+        # omits. Their time-t values are not inputs to any tile this
+        # sweep. Do not save stale tile words or patch them back over
+        # newly initialised data. Scatter exclusions do NOT imply this.
+        if self._step_inventory is None:
+            return blocks
+        skip = self._step_inventory.inputs
+        if not skip or not blocks.groups:
+            return blocks
+        # Cache a small set of masks (ordinary, pre-rad, rad, output) so
+        # stepping across file/radiation boundaries never rebuilds _BlockList
+        # and _WordBands metadata on the default stream.
+        by_blocks = self._selected.get(skip)
+        if by_blocks is None:
+            if len(self._selected) >= 8:
+                self._selected.clear()
+            by_blocks = self._selected[skip] = {}
+        selected = by_blocks.get(blocks)
+        if selected is None:
+            groups = [g for g in blocks.groups if g[0] not in skip]
+            selected = by_blocks[blocks] = _BlockList(
+                blocks.direction, groups, mapped=True)
+        return selected
 
     # -- the two operations ---------------------------------------------
 
@@ -980,14 +1206,32 @@ class RingArena:
         ``tile_arrays`` must be a CURRENT inventory of the buffer, taken
         after the previous step it served; see :class:`_BlockList`.
         """
-        return self.saves[itile].execute(tile_arrays, stream)
+        blocks = self._select(self.saves[itile])
+        moved = blocks.execute(tile_arrays, stream)
+        # The geometric save/patch disjointness proof is per field.
+        # Aliased tendencies can have different x and y pitches, so a
+        # patch of one could overwrite another field still being saved.
+        if moved and self.patches[itile].groups and hasattr(stream, "record"):
+            names = {n for n, _, _ in blocks.groups}
+            names.update(n for n, _, _ in self._select(self.patches[itile]).groups)
+            if _gather._overlapping_fields(
+                    (a.data.ptr, a.data.ptr + a.nbytes, n)
+                    for n in names if (a := tile_arrays.get(n)) is not None):
+                self._alias_events[itile] = stream.record()
+        return moved
 
     def patch(self, itile: int, tile_arrays, stream) -> int:
         """Restore time-t values into the parts of the window already rewritten."""
-        return self.patches[itile].execute(tile_arrays, stream)
+        saved = self._alias_events.pop(itile, None)
+        if saved is not None:
+            stream.wait_event(saved)
+        return self._select(self.patches[itile]).execute(tile_arrays, stream)
 
     def free(self) -> None:
+        self._selected.clear()
+        self._alias_events.clear()
         self.buffers.clear()
         self.views.clear()
         self.saves.clear()
         self.patches.clear()
+        self._pending = frozenset()

@@ -77,6 +77,8 @@ from typing import Mapping
 
 import numpy as np
 
+from gpuwm.ingest import field_formula, host_arrays
+
 from gpuwm.progress import prep_stage
 
 from .build import HALO
@@ -973,15 +975,17 @@ def _fetch_and_bind(bbox: FootprintBBox, cache_root: Path, case_date: date,
 
 def _replacement_counts(baseline, merged, names=_REPLACED_FIELDS
                         ) -> dict[str, int]:
-    counts: dict[str, int] = {}
-    for name in names:
-        before = np.asarray(baseline[name])
-        after = np.asarray(merged[name])
-        changed = before != after
-        while changed.ndim > 2:          # category/fraction leading axes
-            changed = changed.any(axis=0)
-        counts[name] = int(np.count_nonzero(changed))
-    return counts
+    return {name: host_arrays.flagged(_changed_cells(baseline[name], merged[name])) for name in names}
+
+
+def _changed_cells(before, after):
+    """The cells where a field, or any of its categories or months, differs."""
+    before, after = np.asarray(before), np.asarray(after)
+    before, after = (value.reshape(-1, *value.shape[-2:]) for value in (before, after))
+    changed = field_formula.compute("before != after", before=before[0], after=after[0])
+    for old, new in zip(before[1:], after[1:], strict=True):
+        field_formula.compute("changed | (before != after)", changed=changed, before=old, after=new, into=changed)
+    return changed
 
 
 def _any_cell_covered(coverage) -> bool:
@@ -1558,13 +1562,8 @@ def _apply(baseline, grid, *, config: HighresStaticConfig,
     cell_count = int(np.asarray(baseline["HGT_M"]).size)
     changed_any = np.zeros(np.asarray(baseline["HGT_M"]).shape, dtype=bool)
     for name in _REPLACED_FIELDS:
-        before = np.asarray(baseline[name])
-        after = np.asarray(merged[name])
-        changed = before != after
-        while changed.ndim > 2:
-            changed = changed.any(axis=0)
-        changed_any |= changed
-    total_changed = int(np.count_nonzero(changed_any))
+        changed_any = host_arrays.either(changed_any, _changed_cells(baseline[name], merged[name]))
+    total_changed = host_arrays.flagged(changed_any)
     all_water = total_changed == 0 and _footprint_is_all_water(baseline)
     if total_changed == 0 and _any_cell_covered(field_coverage) and not all_water:
         raise HighresRefusal(

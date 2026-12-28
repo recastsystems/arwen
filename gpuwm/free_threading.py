@@ -17,17 +17,11 @@ took 289 s per forecast hour under the lock (radiation steps 17-40 s) and
 A free-threaded build (``python3.14t``, PEP 703) has no such lock and the
 rank threads run at once.  It re-enables the lock the moment any extension
 module that has not declared itself free-threading safe is imported, and
-netCDF4 is one: the RRTMGP coefficient tables (:mod:`gpuwm.core.rrtmgp`)
-and the netCDF4 writer workarounds still open it during a forecast, so
-without this module every rank would quietly go back to taking turns.
-No module imports netCDF4 at import time any more
-(:data:`gpuwm.io.netcdf_serialization.netCDF4`, D-10): a process that
-never opens a netCDF4 dataset -- a preparation hosted in another
-program's process, which this re-exec cannot reach -- keeps the lock off.  The lock is not what keeps netCDF4 safe in this process: every
-netCDF4 session runs under :data:`gpuwm.io.netcdf_serialization.NETCDF4_IO_LOCK`
-(netCDF4 releases the interpreter lock inside HDF5 anyway, which is why
-that lock exists).  So a command-line run re-executes itself once with
-``PYTHON_GIL=0`` before it imports anything heavy, and that import can no
+one such module among a run's packages is enough to make every rank quietly
+go back to taking turns.  (netCDF4 was the one that did; no default run
+imports it any more, and an old Python writer asked for by name still
+does.)  So a command-line run re-executes itself once with
+``PYTHON_GIL=0`` before it imports anything heavy, and such an import can no
 longer serialize the ranks.  An explicit ``PYTHON_GIL`` in the environment
 is always respected, including ``PYTHON_GIL=1`` to force the lock on.
 

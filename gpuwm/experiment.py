@@ -476,6 +476,10 @@ _DOMAIN_KEY_ROWS = key_rows(
            "WRF's staggered west-east point count, nx + 1; give e_we or nx"),
     KeyRow("e_sn", "integer", None,
            "WRF's staggered south-north point count, ny + 1; give e_sn or ny"),
+    KeyRow("moves", "array", None,
+           "this nest's own scheduled moves, rows of at_seconds, "
+           "di_parent_cells and dj_parent_cells as in [[relocation.move]]; "
+           "absent the nest moves only by follow or [relocation]"),
 )
 
 _DOMAIN_KEYS = frozenset({
@@ -494,6 +498,9 @@ _DOMAIN_KEYS = frozenset({
     # carrying `spawn = {...}` is declared, reserved in the memory plan,
     # and integrates nothing until its trigger fires mid-run.
     "spawn", "retire", "rearm", "follow",
+    # A nest's own list of scheduled moves (``[[relocation.move]]`` rows),
+    # so several nests of one run each move on their own schedule.
+    "moves",
     # The per-domain [tiles] override (gpuwm/core/streaming.py): a domain
     # carrying `tiles = {...}` chooses its OWN road, and the tree-wide
     # [tiles] table is the default for every domain that does not.  This
@@ -2143,6 +2150,54 @@ def _reject_moving_nest_keys(table_name: str, entries: dict,
             "writes that table from these keys in a WRF namelist.")
 
 
+def _domain_moves(dom: dict, grid_id: int, source, *, is_root: bool, spawned: bool):
+    """``[[domain]] moves = [...]``: this nest's own scheduled moves.
+
+    Each row is a ``[[relocation.move]]`` row (``at_seconds``,
+    ``di_parent_cells``, ``dj_parent_cells``).  Named breakage: a run could
+    move one nest by schedule, so a WRF namelist whose ``move_id`` rows move
+    two nests was refused.
+    """
+    label = f"moves on [[domain]] grid_id = {grid_id} of {source}"
+    if is_root:
+        raise ValueError(f"{label} is refused: only a child has a placement inside a parent")
+    if "follow" in dom:
+        raise ValueError(
+            f"{label} beside follow: a nest is placed by a storm tracker or by a "
+            "list of moves, not both.  Keep one.")
+    if spawned:
+        raise ValueError(
+            f"{label} beside spawn: a spawned nest is placed where its storm "
+            "forms, so a list of shifts has no start to shift.  Give it follow "
+            "instead, or start the nest with the run.")
+    rows = dom["moves"]
+    if not isinstance(rows, list) or not rows:
+        raise ValueError(
+            f"{label} must be a non-empty list of tables, e.g. moves = "
+            "[{ at_seconds = 1800.0, di_parent_cells = 1, dj_parent_cells = 0 }]")
+    moves = []
+    for index, row in enumerate(rows):
+        if not isinstance(row, dict):
+            raise ValueError(f"{label}: row {index} is not a table")
+        row = dict(row)
+        _reject_unknown_keys(f"domain[{grid_id}].moves[{index}]", row,
+                             _RELOCATION_MOVE_KEYS, source)
+        _require_keys(f"domain[{grid_id}].moves[{index}]", row, ("at_seconds",), source)
+        try:
+            moves.append(ScheduledRelocationMove(
+                at_seconds=float(row["at_seconds"]),
+                di_parent_cells=row.get("di_parent_cells", 0),
+                dj_parent_cells=row.get("dj_parent_cells", 0)))
+        except ValueError as err:
+            raise ValueError(f"{label}: row {index}: {err}") from None
+    from gpuwm.core.nest_lifecycle import DomainFollowConfig
+    try:
+        return DomainFollowConfig(tracker=None, cadence_seconds=None,
+                                  moves=tuple(moves))
+    except ValueError as err:
+        raise ValueError(f"{label}: {err}") from None
+
+
 def _build_relocation(raw: dict, source: str, domains,
                       run_seconds: float) -> RelocationConfig:
     """Validate ``[relocation]``, refusing every key while it is off."""
@@ -2685,7 +2740,7 @@ def _leave_unusable_tree_settings_off(raw: dict, dom: dict, grid_id: int, kw: di
     moved = (isinstance(table, dict) and table.get("enabled") is True
              and table.get("grid_id") == grid_id
              and (table.get("move") or "follow" in table))
-    if moved or "follow" in dom or "spawn" in dom:
+    if moved or "follow" in dom or "moves" in dom or "spawn" in dom:
         off = [key for key in REBUILT_NEST_RUNS_WITHOUT if key not in dom and kw.get(key)]
         kw.update(dict.fromkeys(off, 0))
         if off:
@@ -4190,6 +4245,10 @@ def build_experiment(raw: dict, source: str) -> ExperimentConfig:
                 raise ValueError(f"rearm on d{grid_id:02d} must be an inline TABLE")
             from gpuwm.core.nest_lifecycle import build_rearm_config
             rearm_cfg = build_rearm_config(dict(dom["rearm"]), source, grid_id=grid_id)
+        if "moves" in dom:
+            # Before follow is read, so a nest given both hears that first.
+            follow_cfg = _domain_moves(dom, grid_id, source, is_root=is_root,
+                                       spawned=spawn_cfg is not None)
         if "follow" in dom:
             if is_root:
                 raise ValueError(f"follow on root d{grid_id:02d} is refused: only a child has a placement inside a parent")
@@ -4794,7 +4853,7 @@ def build_experiment(raw: dict, source: str) -> ExperimentConfig:
             raise ValueError("umove/vmove with nests or moving nests needs nested ground geometry translated each step")
     relocation = _build_relocation(raw, source, domains, run_seconds)
     from gpuwm.core.nest_lifecycle import validate_follow_tracks
-    domains = validate_follow_tracks(domains, relocation, source)
+    domains = validate_follow_tracks(domains, relocation, source, run_seconds)
     _refuse_windowed_stash_watch(domains, source)
     _refuse_rebuilt_nest_noah_mosaic(domains, relocation, source)
     _refuse_rebuilt_nest_shortwave_interpolation(domains, relocation, source)
@@ -5980,6 +6039,7 @@ def _public_config_value(value):
     """Like asdict, without traversing derived execution contexts."""
     from copy import deepcopy
     from dataclasses import fields, is_dataclass
+    from gpuwm.core.nest_lifecycle import DomainFollowConfig
     from gpuwm.core.streaming import StreamingOptions
     from gpuwm.core.storm_tracking import FollowConfig, ATTRIBUTE_KEYS
     if isinstance(value, DeviceOptions):
@@ -6001,6 +6061,12 @@ def _public_config_value(value):
                             and ((value.field != "attribute" and item.name in ATTRIBUTE_KEYS)
                                  or (value.field != "pressure" and item.name in {
                                      "pressure_center", "fallback_level_hpa", "fallback_deficit_m"})))}
+        if isinstance(value, DomainFollowConfig) and not value.moves:
+            # A nest that follows a storm has no list of its own (3.1.2), and
+            # its document keeps the bytes it had.  Breakage: every checkpoint
+            # and preparation an earlier release made with a storm-following
+            # nest was refused.
+            document.pop("moves", None)
         from gpuwm.io.history_selection import HistorySelection
         if isinstance(value, HistorySelection):
             if value.formats == ("netcdf",):

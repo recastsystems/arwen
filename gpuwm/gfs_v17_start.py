@@ -31,7 +31,6 @@ import json
 import os
 import re
 import struct
-import subprocess
 import time
 import uuid
 from pathlib import Path
@@ -745,12 +744,32 @@ def glacier_vtype(table) -> int:
     return int(table["isice"]) if table and "isice" in table else 15
 
 
+def _of(*arrays):
+    """NumPy, or CuPy where one of ``arrays`` lies on the card."""
+    if any(hasattr(a, "__cuda_array_interface__") for a in arrays):
+        import cupy
+        return cupy
+    return np
+
+
+def _on_card(cp, words):
+    """A file's binary32 or binary64 words on the card as binary64.  The card's own conversion makes a binary32 number
+    below its smallest normal one (a trace of rain) zero; those are made from their bits."""
+    words = cp.asarray(np.ma.getdata(words))
+    wide = words.astype(cp.float64)
+    if words.dtype != np.float32:
+        return wide
+    bits = words.view(cp.int32)
+    tiny = (bits & 0x007FFFFF).astype(cp.float64) * 2.0 ** -149
+    return cp.where((bits & 0x7F800000) == 0, cp.where(bits < 0, -tiny, tiny), wide)
+
+
 def split_glacier_points(stype: np.ndarray, vtype: np.ndarray, ice_vtype: int) -> np.ndarray:
     """Source class bits with every land point of vegetation type ``ice_vtype`` moved from LAND to LANDICE."""
-    vt = np.rint(np.nan_to_num(np.asarray(vtype, dtype=np.float64), nan=0.0)).reshape(stype.shape)
-    out = np.asarray(stype, dtype=np.uint8).copy()
-    out[(out == LAND) & (vt == ice_vtype)] = LANDICE
-    return out
+    xp = _of(stype, vtype)
+    vt = xp.rint(xp.nan_to_num(xp.asarray(vtype, dtype=np.float64), nan=0.0)).reshape(stype.shape)
+    out = xp.asarray(stype, dtype=np.uint8)
+    return xp.where((out == LAND) & (vt == ice_vtype), np.uint8(LANDICE), out)
 
 
 POROSITY_SLACK = 1e-6
@@ -767,19 +786,17 @@ def clamp_soil_to_porosity(smc, slc, vtype, stype, is_land, table):
     its porosity keeps its value: the analysis stores a saturated column's porosity in binary32, a hair above the
     table's binary64 value (0.43900001 for 0.439 at 688 cells of the 60 km mesh, GFS 8 Dec 2026 00Z), and Noah-MP has
     always run from it."""
-    smc = np.array(smc, dtype=np.float64, copy=True)
-    slc = np.array(slc, dtype=np.float64, copy=True)
-    vtype = np.asarray(vtype).astype(np.int64)
-    stype = np.asarray(stype).astype(np.int64)
-    smcmax_t = np.asarray(table["smcmax"], dtype=np.float64)
-    soil = is_land & (vtype != glacier_vtype(table)) & (stype >= 1) & (stype <= smcmax_t.size)
-    cap = np.full(smc.shape[-1], np.inf)
-    cap[soil] = smcmax_t[stype[soil] - 1]
-    cap[soil & (vtype == int(table["isurban"]))] = 0.45
+    xp = _of(smc, slc, vtype, stype, is_land)
+    smc, slc = xp.asarray(smc, dtype=np.float64), xp.asarray(slc, dtype=np.float64)
+    vtype, stype = xp.asarray(vtype).astype(np.int64), xp.asarray(stype).astype(np.int64)
+    smcmax_t = xp.asarray(table["smcmax"], dtype=np.float64)
+    soil = xp.asarray(is_land) & (vtype != glacier_vtype(table)) & (stype >= 1) & (stype <= smcmax_t.size)
+    cap = xp.where(soil, smcmax_t[xp.clip(stype, 1, smcmax_t.size) - 1], np.inf)
+    cap = xp.where(soil & (vtype == int(table["isurban"])), 0.45, cap)
     over = smc > cap[None, :] + POROSITY_SLACK
     changed = int(over.any(axis=0).sum())
-    smc = np.where(over, cap[None, :], smc)
-    slc = np.where(over & (slc > smc), smc, slc)
+    smc = xp.where(over, cap[None, :], smc)
+    slc = xp.where(over & (slc > smc), smc, slc)
     return smc, slc, changed
 
 
@@ -847,18 +864,18 @@ def partition_soil_water(stc, smc, slc, vtype, stype, is_land, table, frz=1):
 
 
 # ------------------------------------------------------------------------------------------------ Noah-MP cold start
-def noahmp_cold_start(inputs, table, month, precision="double"):
-    """GPU Noah-MP cold start.  ``inputs``: dict of numpy arrays landfrac, tsfcl, snowd, canopy, weasd, vtype, stype,
-    tg3 (n,), stc, smc, slc (4, n).  Returns a dict of numpy outputs (layered ones as (layers, n)); stc/smc/slc and
-    weasd come back as the block leaves them."""
+def noahmp_cold_start(inputs, table, month, precision="double", on_card=False):
+    """GPU Noah-MP cold start.  ``inputs``: dict of arrays (NumPy's or on the card) landfrac, tsfcl, snowd, canopy, weasd, vtype, stype,
+    tg3 (n,), stc, smc, slc (4, n).  Returns a dict of numpy outputs, or with ``on_card`` the card's own arrays (layered ones
+    as (layers, n)); stc/smc/slc and weasd come back as the block leaves them."""
     import cupy as cp
     dt = np.float64 if precision == "double" else np.float32
     mod = _module(precision)
     k = mod.get_function("noahmp_cold_start")
     n = int(inputs["landfrac"].shape[0])
-    d = lambda a: cp.asarray(np.ascontiguousarray(a, dtype=dt))
-    di = lambda a: cp.asarray(np.ascontiguousarray(a, dtype=np.int32))
-    io = {name: d(inputs[name]) for name in ("stc", "smc", "slc", "weasd")}
+    d = lambda a: cp.ascontiguousarray(cp.asarray(a, dtype=dt))
+    di = lambda a: cp.ascontiguousarray(cp.asarray(a, dtype=np.int32))
+    io = {name: cp.array(inputs[name], dtype=dt, order="C") for name in ("stc", "smc", "slc", "weasd")}
     outs = {name: cp.empty(n, dtype=dt) for name in NOAHMP_SCALARS}
     lay = {name: cp.empty((m, n), dtype=dt) for name, m in NOAHMP_LAYERED}
     err = cp.zeros(1, dtype=np.int32)
@@ -873,17 +890,16 @@ def noahmp_cold_start(inputs, table, month, precision="double"):
     block = 128
     k(((n + block - 1) // block,), (block,), tuple(args))
     cp.cuda.Stream.null.synchronize()
-    result = {name: cp.asnumpy(v) for name, v in outs.items()}
-    result.update({name: cp.asnumpy(v) for name, v in lay.items()})
-    result.update({name: cp.asnumpy(v) for name, v in io.items()})
+    result = {name: v if on_card else cp.asnumpy(v) for name, v in {**outs, **lay, **io}.items()}
     result["errflg"] = int(err.get()[0])
     return result
 
 
 # ------------------------------------------------------------------------------------------------ WPS intermediate
-def read_wps_intermediate(path, field):
-    """(levels Pa, slabs (nlev, ny, nx) float32, lat0, dlat, lon0, dlon) of one field of a WPS intermediate file."""
-    raw = Path(path).read_bytes()
+def read_wps_intermediate(path, field, on_card=False):
+    """(levels Pa, slabs (nlev, ny, nx) float32, (lat0, dlat, lon0, dlon, nx, ny)) of one field of a WPS intermediate
+    file; ``on_card``: the slabs on the card, which puts their bytes in its order."""
+    raw = memoryview(Path(path).read_bytes())
     pos, end = 0, len(raw)
     endian = ">" if struct.unpack(">i", raw[:4])[0] == 4 else "<"
 
@@ -898,7 +914,7 @@ def read_wps_intermediate(path, field):
     while pos < end:
         record()  # version
         h = record()
-        name = h[24 + 4 + 32:24 + 4 + 32 + 9].decode().strip()
+        name = bytes(h[24 + 4 + 32:24 + 4 + 32 + 9]).decode().strip()
         xlvl = struct.unpack(endian + "f", h[24 + 4 + 32 + 9 + 25 + 46:24 + 4 + 32 + 9 + 25 + 46 + 4])[0]
         nx, ny, iproj = struct.unpack(endian + "3i", h[-12:])
         p = record()
@@ -911,15 +927,22 @@ def read_wps_intermediate(path, field):
         lat0, lon0, dlat, dlon = struct.unpack(endian + "4f", p[8:24])
         geo = (float(lat0), float(dlat), float(lon0), float(dlon), nx, ny)
         levels.append(float(xlvl))
-        slabs.append(np.frombuffer(data, dtype=endian + "f4").reshape(ny, nx).astype(np.float32))
+        slabs.append(np.frombuffer(data, dtype=endian + "f4").reshape(ny, nx))
     if not levels:
         raise ValueError(f"{path} holds no {field}")
     order = np.argsort(levels)[::-1]
-    return np.array(levels)[order], np.stack([slabs[i] for i in order]), geo
+    if on_card:
+        import cupy as cp
+        words = cp.stack([cp.asarray(slabs[i].view(np.uint8)) for i in order])
+        if slabs[0].dtype != np.float32:
+            words = cp.ascontiguousarray(words.reshape(-1, 4)[:, ::-1])
+        return np.array(levels)[order], words.reshape(-1).view(np.float32).reshape(len(order), *slabs[0].shape), geo
+    return np.array(levels)[order], np.stack([slabs[i] for i in order]).astype(np.float32), geo
 
 
 def decode_ozone(grib, workdir, met_intermediate, date):
     """O3MR of a GFS pgrb2 analysis through the engine's Rust decoder (WPS intermediate)."""
+    from gpuwm.prep_output import run_tool
     workdir = Path(workdir); workdir.mkdir(parents=True, exist_ok=True)
     token = f"{os.getpid()}.{uuid.uuid4().hex[:8]}"
     vt = workdir / f"Vtable.GFS-O3MR.{token}"
@@ -927,8 +950,8 @@ def decode_ozone(grib, workdir, met_intermediate, date):
     out = workdir / f"O3:{date[:13]}"
     tmp = workdir / f".O3:{date[:13]}.{token}.part"
     try:
-        subprocess.run([str(met_intermediate), "--vtable", str(vt), "--date", date, "--map-source", "ncep-gfs",
-                        "--out", str(tmp), str(grib)], check=True, capture_output=True, text=True)
+        run_tool([str(met_intermediate), "--vtable", str(vt), "--date", date, "--map-source", "ncep-gfs",
+                  "--out", str(tmp), str(grib)], about=grib, text=True)
         tmp.replace(out)
     finally:
         vt.unlink(missing_ok=True)
@@ -942,15 +965,14 @@ def remap_tiles_categorical(files, var, lat, lon, is_land, dres=0.1, maxr=512):
     the mesh's land cells: the tiles' points binned on the card onto a ``dres`` raster, then the nearest bin with a
     value (land) for every land cell.  Water cells get 0.  Returns (values (n,), cells that found none)."""
     import cupy as cp
-    from netCDF4 import Dataset
-    from gpuwm.io.netcdf_serialization import netcdf4_session
+    from gpuwm.io.ncdata import Dataset
     n = lat.size
     land_idx = np.flatnonzero(is_land)
     if land_idx.size == 0:
         return np.zeros(n, dtype=np.float64), 0
     plat, plon, pval = [], [], []
     for path in sorted(files):
-        with netcdf4_session(), Dataset(path) as d:
+        with Dataset(path) as d:
             d.set_auto_mask(False)
             plat.append(np.asarray(d["geolat"][:], np.float32).ravel())
             plon.append(np.asarray(d["geolon"][:], np.float32).ravel())
@@ -1014,15 +1036,14 @@ def build_start(init, sfcanl, ozone_met, out, month, *, precision="double", tabl
     if isinstance(month, bool) or not isinstance(month, int) or not (1 <= month <= 12):
         raise ValueError(f"gfs_v17_start: month must be an integer in 1..12, got {month!r}")
     import cupy as cp
-    from netCDF4 import Dataset
-    from gpuwm.io.netcdf_serialization import netcdf4_session
+    from gpuwm.io.ncdata import Dataset
     times = {}
     t0 = time.perf_counter()
     mod = _module("double")
     use_indexed = _indexed_remap_enabled()
     imod = _indexed_module() if use_indexed else None
     remap = imod.get_function("remap_gauss_masked_indexed") if use_indexed else mod.get_function("remap_gauss_masked")
-    with netcdf4_session(), Dataset(init) as ds:
+    with Dataset(init) as ds:
         lat = np.asarray(ds["latCell"][:], dtype=np.float64)
         lon = np.asarray(ds["lonCell"][:], dtype=np.float64)
         landmask = np.asarray(ds["landmask"][:]).astype(np.int32)
@@ -1033,7 +1054,7 @@ def build_start(init, sfcanl, ozone_met, out, month, *, precision="double", tabl
     times["read_mesh_s"] = time.perf_counter() - t0
 
     t0 = time.perf_counter()
-    with netcdf4_session(), Dataset(sfcanl) as s:
+    with Dataset(sfcanl) as s:
         slat = np.asarray(s["grid_yt"][:], dtype=np.float64)
         slon = np.asarray(s["grid_xt"][:], dtype=np.float64)
         if np.ndim(s["lat"]) == 2 and abs(slat[0]) < 2 and slat.size > 1 and np.all(np.diff(slat) == 1):
@@ -1045,13 +1066,16 @@ def build_start(init, sfcanl, ozone_met, out, month, *, precision="double", tabl
         # index far outside the Noah-MP tables and the cold start read out of bounds (cudaErrorIllegalAddress)
         fields = {}
         for v in names:
-            raw = np.ma.masked_invalid(np.ma.asarray(s[v][0] if s[v].ndim == 3 else s[v][:]).astype(np.float64))
-            raw = np.ma.masked_where(np.abs(raw.filled(0.0)) > 1e19, raw)
-            fields[v] = raw.filled(np.nan)
+            raw = s[v][0] if s[v].ndim == 3 else s[v][:]
+            words = _on_card(cp, raw)
+            missing = ~cp.isfinite(words) | (cp.abs(words) > 1e19)
+            if np.ma.getmask(raw) is not np.ma.nomask:
+                missing |= cp.asarray(np.ma.getmask(raw))
+            fields[v] = cp.where(missing, np.nan, words)
         units = {v: getattr(s[v], "units", "") for v in names}
     ny, nx = fields["land"].shape
     dlon = 360.0 / nx
-    stype = (1 << np.clip(np.rint(np.nan_to_num(fields["land"], nan=0.0)), 0, 2).astype(np.uint8)).astype(np.uint8)
+    stype = (1 << cp.clip(cp.rint(cp.nan_to_num(fields["land"], nan=0.0)), 0, 2).astype(cp.uint8)).astype(cp.uint8)
     ice_vtype = glacier_vtype(table)
     stype = split_glacier_points(stype, fields["vtype"], ice_vtype)
     times["read_sfcanl_s"] = time.perf_counter() - t0
@@ -1067,13 +1091,12 @@ def build_start(init, sfcanl, ozone_met, out, month, *, precision="double", tabl
     # as every other land cell does, instead of no value (THE BREAKAGE: three NaN land cells at 15 km)
     def run(names, want, categorical=False, want_masks=None, cells=None):
         # ``cells``: the mesh cells to remap (all when None); ``want`` then holds one entry per listed cell
-        stack = np.stack([fields[v] for v in names]).reshape(len(names), -1)
-        valid = np.isfinite(stack).all(axis=0)
+        stack = cp.stack([fields[v] for v in names]).reshape(len(names), -1)
+        valid = cp.isfinite(stack).all(axis=0)
         if categorical:
             valid &= (stack > 0).all(axis=0)
-        masked_stype = np.where(valid, stype.ravel(), 0).astype(np.uint8)
-        g_type = cp.asarray(masked_stype)
-        src = cp.asarray(np.where(valid, stack, 0.0))
+        g_type = cp.where(valid, stype.ravel(), 0).astype(cp.uint8)
+        src = cp.where(valid, stack, 0.0)
         if cells is None:
             m, c_lat, c_lon, c_grid = n, g_lat, g_lon, grid
         else:
@@ -1087,7 +1110,7 @@ def build_start(init, sfcanl, ozone_met, out, month, *, precision="double", tabl
         maxr = max(nx, ny)
         if use_indexed and want_masks is not None:
             multi = 1 if len(want_masks) > 1 else 0
-            start_ring = _gpu_start_ring(cp, imod, g_type, masked_stype.reshape(ny, nx), nx, ny, want_masks, maxr)
+            start_ring = _gpu_start_ring(cp, imod, g_type, None, nx, ny, want_masks, maxr)
             remap(c_grid, (block,), (np.int32(m), c_lat, c_lon, want, np.int32(nx), np.int32(ny), g_slat,
                                      np.float64(slon[0]), np.float64(dlon), g_type, np.int32(len(names)), src,
                                      np.int32(1 if categorical else 0), np.int32(maxr),
@@ -1099,45 +1122,41 @@ def build_start(init, sfcanl, ozone_met, out, month, *, precision="double", tabl
                                    np.int32(1 if categorical else 0), np.int32(maxr), o, how))
         return o, how
 
-    is_land = landmask == 1
+    # every field stays on the card until the file is written
+    is_land = cp.asarray(landmask) == 1
     # first pass: ice concentration over water decides which water cells are ice-covered
-    want_water = cp.asarray(np.where(is_land, LAND_ANY, SEA | ICE).astype(np.uint8))
+    want_water = cp.where(is_land, LAND_ANY, SEA | ICE).astype(cp.uint8)
     fice_o, _ = run(["icec"], want_water, want_masks=None)
-    fice = cp.asnumpy(fice_o[0])
-    fice = np.where(is_land, 0.0, fice)
+    fice = cp.where(is_land, 0.0, fice_o[0])
     is_ice = (~is_land) & (fice >= MIN_SEAICE)
-    fice = np.where(fice >= MIN_SEAICE, fice, 0.0)
-    slmsk = np.where(is_land, 1, np.where(is_ice, 2, 0)).astype(np.int32)
-    own = np.where(is_land, LAND, np.where(is_ice, ICE, SEA)).astype(np.uint8)
-    wants = {"land": np.full(n, LAND, np.uint8), "water": np.full(n, SEA | ICE, np.uint8),
-             "sea": np.full(n, SEA, np.uint8), "ice": np.full(n, ICE, np.uint8), "own": own,
-             "any": np.full(n, SEA | LAND_ANY | ICE, np.uint8)}
+    fice = cp.where(fice >= MIN_SEAICE, fice, 0.0)
+    slmsk = cp.where(is_land, 1, cp.where(is_ice, 2, 0)).astype(cp.int32)
+    own = cp.where(is_land, LAND, cp.where(is_ice, ICE, SEA)).astype(cp.uint8)
+    wants = {"land": cp.full(n, LAND, cp.uint8), "water": cp.full(n, SEA | ICE, cp.uint8),
+             "sea": cp.full(n, SEA, cp.uint8), "ice": cp.full(n, ICE, cp.uint8), "own": own,
+             "any": cp.full(n, SEA | LAND_ANY | ICE, cp.uint8)}
     class_masks = {"land": (LAND,), "water": (SEA | ICE,), "sea": (SEA,), "ice": (ICE,),
                    "own": (SEA, LAND, ICE), "any": (SEA | LAND_ANY | ICE,)}
     out_fields, how_counts = {}, {}
     # each category from the nearest land point (glacier or not) where that category itself is valid; first, because
     # the cell's vegetation type decides which land points its land fields come from
-    g_want_land_any = cp.asarray(np.full(n, LAND_ANY, np.uint8))
+    g_want_land_any = cp.full(n, LAND_ANY, cp.uint8)
     for r in CATEGORICAL_ROWS:
         o, how = run([r[1]], g_want_land_any, categorical=True, want_masks=(LAND_ANY,))
-        out_fields[r[0]] = np.rint(cp.asnumpy(o)[0])
-        h = cp.asnumpy(how)
-        how_counts["categorical_" + r[1]] = {"nearest": int((h == 1).sum()),
-                                             "none": int(((h == 2) & is_land).sum())}
-    glacier_cells = np.flatnonzero(is_land & (out_fields["gfs_vtype"] == ice_vtype)).astype(np.int64)
+        out_fields[r[0]] = cp.rint(o[0])
+        how_counts["categorical_" + r[1]] = {"nearest": int((how == 1).sum()),
+                                             "none": int(((how == 2) & is_land).sum())}
+    glacier_cells = cp.flatnonzero(is_land & (out_fields["gfs_vtype"] == ice_vtype)).astype(cp.int64)
     for cls in ("land", "water", "sea", "ice", "own", "any"):
         rows = [r for r in SURFACE_ROWS if r[2] == cls]
         if not rows:
             continue
-        o, how = run([r[1] for r in rows], cp.asarray(wants[cls]), want_masks=class_masks[cls])
-        o = cp.asnumpy(o)
-        h = cp.asnumpy(how)
+        o, h = run([r[1] for r in rows], wants[cls], want_masks=class_masks[cls])
         how_counts[cls] = {"bilinear": int((h == 0).sum()), "nearest": int((h == 1).sum()), "none": int((h == 2).sum())}
         if cls in ("land", "own") and glacier_cells.size:
             # a glacier cell's land fields from glacier points (masked bilinear, then the nearest glacier point)
-            og, hg = run([r[1] for r in rows], cp.asarray(np.full(glacier_cells.size, LANDICE, np.uint8)),
+            og, hg = run([r[1] for r in rows], cp.full(glacier_cells.size, LANDICE, cp.uint8),
                          want_masks=(LANDICE,), cells=glacier_cells)
-            og, hg = cp.asnumpy(og), cp.asnumpy(hg)
             took = hg != 2       # no glacier point with these fields at all: the cell keeps its land value
             o[:, glacier_cells[took]] = og[:, took]
             h[glacier_cells[took]] = hg[took]
@@ -1153,29 +1172,30 @@ def build_start(init, sfcanl, ozone_met, out, month, *, precision="double", tabl
     # it was the analysis's 13 km terrain at the cell centre, which differs from the mean surface of a 120 km cell by
     # 386 m rms over mountains, so the top of the cell's terrain (gfs_elvmax) stood that much too high or too low.
     if surface_height is not None:
-        out_fields["gfs_orog"] = surface_height
+        out_fields["gfs_orog"] = cp.asarray(surface_height)
     out_fields["gfs_fice"] = fice
-    out_fields["gfs_slmsk"] = slmsk.astype(np.float64)
-    out_fields["gfs_landfrac"] = is_land.astype(np.float64)
-    out_fields["gfs_lakefrac"] = np.zeros(n)
+    out_fields["gfs_slmsk"] = slmsk.astype(cp.float64)
+    out_fields["gfs_landfrac"] = is_land.astype(cp.float64)
+    out_fields["gfs_lakefrac"] = cp.zeros(n)
     for name in ("gfs_hice", "gfs_tisfc", "gfs_tiice1", "gfs_tiice2", "gfs_zorli"):
-        out_fields[name] = np.where(is_ice, out_fields[name], 0.0)
-    out_fields["gfs_tisfc"] = np.where(is_ice, out_fields["gfs_tisfc"], out_fields["gfs_tsfco"])
+        out_fields[name] = cp.where(is_ice, out_fields[name], 0.0)
+    out_fields["gfs_tisfc"] = cp.where(is_ice, out_fields["gfs_tisfc"], out_fields["gfs_tsfco"])
     for name in [r[0] for r in SURFACE_ROWS if r[2] == "land"] + [r[0] for r in CATEGORICAL_ROWS]:
         if name in ("gfs_tsfcl",):
             continue
-        out_fields[name] = np.where(is_land, out_fields[name], 0.0)
-    out_fields["gfs_tsfcl"] = np.where(is_land, out_fields["gfs_tsfcl"], out_fields["gfs_tsfc"])
-    out_fields["gfs_tg3"] = np.where(is_land, out_fields["gfs_tg3"], out_fields["gfs_tsfc"])
+        out_fields[name] = cp.where(is_land, out_fields[name], 0.0)
+    out_fields["gfs_tsfcl"] = cp.where(is_land, out_fields["gfs_tsfcl"], out_fields["gfs_tsfc"])
+    out_fields["gfs_tg3"] = cp.where(is_land, out_fields["gfs_tg3"], out_fields["gfs_tsfc"])
     for name in [r[0] for r in SURFACE_ROWS if r[2] in ("water", "sea")]:
         if name == "gfs_fice":
             continue
-        out_fields[name] = np.where(is_land, 0.0, out_fields[name])
-    out_fields["gfs_tref"] = np.where(is_land, out_fields["gfs_tsfc"], out_fields["gfs_tref"])
-    out_fields["gfs_tsfco"] = np.where(is_land, out_fields["gfs_tsfc"], out_fields["gfs_tsfco"])
+        out_fields[name] = cp.where(is_land, 0.0, out_fields[name])
+    out_fields["gfs_tref"] = cp.where(is_land, out_fields["gfs_tsfc"], out_fields["gfs_tref"])
+    out_fields["gfs_tsfco"] = cp.where(is_land, out_fields["gfs_tsfc"], out_fields["gfs_tsfco"])
     if soil_color_tiles:
         t0 = time.perf_counter()
-        out_fields["gfs_scolor"], missing = remap_tiles_categorical(soil_color_tiles, "soil_color", lat, lon, is_land)
+        colour, missing = remap_tiles_categorical(soil_color_tiles, "soil_color", lat, lon, landmask == 1)
+        out_fields["gfs_scolor"] = cp.asarray(colour)
         how_counts["soil_color_land_cells_without_source"] = missing
         times["soil_color_gpu_s"] = time.perf_counter() - t0
     # GFS's own units for the state it reads: the gaussian sfcanl.nc writes snod in m and veg in %, while GFS's
@@ -1186,28 +1206,28 @@ def build_start(init, sfcanl, ozone_met, out, month, *, precision="double", tabl
     if units.get("snod", "").strip().lower() in ("m", "meters", "metre", "metres", "meter"):
         out_fields["gfs_snowd"] = out_fields["gfs_snowd"] * 1000.0
         units["snod"] = "mm"
-    if units.get("veg", "").strip() == "%" or np.nanmax(out_fields["gfs_vfrac"]) > 1.0:
+    if units.get("veg", "").strip() == "%" or float(cp.nanmax(out_fields["gfs_vfrac"])) > 1.0:
         out_fields["gfs_vfrac"] = out_fields["gfs_vfrac"] / 100.0
         units["veg"] = "1"
-    out_fields["gfs_ifd"] = np.zeros(n)        # NSST index of time integration: cold (absent from the analysis)
-    out_fields["gfs_zm"] = np.zeros(n)         # NSST mixed-layer depth: cold (absent from the analysis)
+    out_fields["gfs_ifd"] = cp.zeros(n)        # NSST index of time integration: cold (absent from the analysis)
+    out_fields["gfs_zm"] = cp.zeros(n)         # NSST mixed-layer depth: cold (absent from the analysis)
 
     # Noah-MP cold start (land cells)
     t0 = time.perf_counter()
     table = table or {}
     nmp_in = {"landfrac": out_fields["gfs_landfrac"], "tsfcl": out_fields["gfs_tsfcl"],
-              "snowd": np.where(is_land, out_fields["gfs_snowd"], 0.0),
-              "canopy": out_fields["gfs_canopy"], "weasd": np.where(is_land, out_fields["gfs_weasd"], 0.0),
-              "vtype": out_fields["gfs_vtype"].astype(np.int32), "stype": out_fields["gfs_stype"].astype(np.int32),
+              "snowd": cp.where(is_land, out_fields["gfs_snowd"], 0.0),
+              "canopy": out_fields["gfs_canopy"], "weasd": cp.where(is_land, out_fields["gfs_weasd"], 0.0),
+              "vtype": out_fields["gfs_vtype"].astype(cp.int32), "stype": out_fields["gfs_stype"].astype(cp.int32),
               "tg3": out_fields["gfs_tg3"],
-              "stc": np.stack([out_fields[f"gfs_stc{i}"] for i in range(1, 5)]),
-              "smc": np.stack([out_fields[f"gfs_smc{i}"] for i in range(1, 5)]),
-              "slc": np.stack([out_fields[f"gfs_slc{i}"] for i in range(1, 5)])}
+              "stc": cp.stack([out_fields[f"gfs_stc{i}"] for i in range(1, 5)]),
+              "smc": cp.stack([out_fields[f"gfs_smc{i}"] for i in range(1, 5)]),
+              "slc": cp.stack([out_fields[f"gfs_slc{i}"] for i in range(1, 5)])}
     bad = is_land & ~((nmp_in["vtype"] >= 1) & (nmp_in["vtype"] <= table["nveg"])
                       & (nmp_in["stype"] >= 1) & (nmp_in["stype"] <= table["bexp"].size))
     if bad.any():
         # the cold start indexes the Noah-MP tables by these; out of range is an out-of-bounds read on the card
-        idx = np.flatnonzero(bad)[:5]
+        idx = cp.asnumpy(cp.flatnonzero(bad)[:5])
         raise ValueError(f"{int(bad.sum())} land cells have no valid vegetation/soil type after the remap, e.g. "
                          + ", ".join(f"lat {np.degrees(lat[i]):.3f} lon {np.degrees(lon[i]):.3f} vtype "
                                      f"{nmp_in['vtype'][i]} stype {nmp_in['stype'][i]}" for i in idx)
@@ -1215,7 +1235,7 @@ def build_start(init, sfcanl, ozone_met, out, month, *, precision="double", tabl
     nmp_in["smc"], nmp_in["slc"], clamped = clamp_soil_to_porosity(nmp_in["smc"], nmp_in["slc"], nmp_in["vtype"],
                                                                    nmp_in["stype"], is_land, table)
     how_counts["soil_moisture_above_porosity_cells_clamped"] = clamped
-    nmp = noahmp_cold_start(nmp_in, table, month, precision=precision)
+    nmp = noahmp_cold_start(nmp_in, table, month, precision=precision, on_card=True)
     if nmp["errflg"]:
         raise RuntimeError("Noah-MP cold start: snow-layer logic failed on a column (ccpp errflg 1)")
     times["noahmp_cold_start_gpu_s"] = time.perf_counter() - t0
@@ -1225,33 +1245,36 @@ def build_start(init, sfcanl, ozone_met, out, month, *, precision="double", tabl
         # first land step has no phase change to make and the soil keeps the analysed temperature.
         from gpuwm.core.noahmp_gfs import suite_options
         frz = int(suite_options()["FRZ"])
-        nmp["slc"], split = partition_soil_water(nmp["stc"], nmp["smc"], nmp["slc"], nmp_in["vtype"], nmp_in["stype"],
-                                                 is_land, table, frz=frz)
+        # (its power function is the host's: the card's gives another last bit)
+        liquid, split = partition_soil_water(*(cp.asnumpy(nmp[name]) for name in ("stc", "smc", "slc")),
+                                             cp.asnumpy(nmp_in["vtype"]), cp.asnumpy(nmp_in["stype"]), landmask == 1,
+                                             table, frz=frz)
+        nmp["slc"] = cp.asarray(liquid)
         how_counts["soil_liquid"] = {"mode": liquid_mode, "frz": frz, **split}
     else:
         how_counts["soil_liquid"] = {"mode": liquid_mode}
     for i in range(4):
-        out_fields[f"gfs_stc{i+1}"] = np.where(is_land, nmp["stc"][i], out_fields[f"gfs_stc{i+1}"])
-        out_fields[f"gfs_smc{i+1}"] = np.where(is_land, nmp["smc"][i], out_fields[f"gfs_smc{i+1}"])
-        out_fields[f"gfs_slc{i+1}"] = np.where(is_land, nmp["slc"][i], out_fields[f"gfs_slc{i+1}"])
-    out_fields["gfs_weasd"] = np.where(is_land, nmp["weasd"], out_fields["gfs_weasd"])
+        out_fields[f"gfs_stc{i+1}"] = cp.where(is_land, nmp["stc"][i], out_fields[f"gfs_stc{i+1}"])
+        out_fields[f"gfs_smc{i+1}"] = cp.where(is_land, nmp["smc"][i], out_fields[f"gfs_smc{i+1}"])
+        out_fields[f"gfs_slc{i+1}"] = cp.where(is_land, nmp["slc"][i], out_fields[f"gfs_slc{i+1}"])
+    out_fields["gfs_weasd"] = cp.where(is_land, nmp["weasd"], out_fields["gfs_weasd"])
 
     # ozone (slab-tiled by contiguous destination cells to keep peak host/VRAM ~10x smaller at 15 km; bit-exact)
     t0 = time.perf_counter()
-    plev, slabs, (lat0, dlat, lon0, dlon_o, onx, ony) = read_wps_intermediate(ozone_met, "O3MR")
+    plev, slabs, (lat0, dlat, lon0, dlon_o, onx, ony) = read_wps_intermediate(ozone_met, "O3MR", on_card=True)
     times["read_ozone_s"] = time.perf_counter() - t0
     t0 = time.perf_counter()
     bil = mod.get_function("remap_latlon_bilinear")
     k_pres = mod.get_function("mpas_layer_pressure")
     k_vint = mod.get_function("vinterp_logp")
-    g_slabs = cp.asarray(slabs)
+    g_slabs = slabs
     g_plev = cp.asarray(plev)
     slab_size = min(n, _ozone_slab_cells())
     prof = cp.empty((plev.size, slab_size), dtype=cp.float64)
     pmod = cp.empty((slab_size, nlev), dtype=cp.float64)
     o3_slab = cp.empty((slab_size, nlev), dtype=cp.float64)
     o3_f32 = np.empty((1, n, nlev), dtype=np.float32)
-    with netcdf4_session(), Dataset(init) as ds:
+    with Dataset(init) as ds:
         v_rho, v_theta, v_qv = ds["rho"], ds["theta"], ds["qv"]
         for start_c in range(0, n, slab_size):
             end_c = min(n, start_c + slab_size)
@@ -1263,15 +1286,15 @@ def build_start(init, sfcanl, ozone_met, out, month, *, precision="double", tabl
             bil(s_grid, (block,), (np.int32(m), g_lat[start_c:end_c], g_lon[start_c:end_c],
                                    np.int32(onx), np.int32(ony), np.float64(lat0), np.float64(dlat),
                                    np.float64(lon0), np.float64(dlon_o), np.int32(plev.size), g_slabs, prof_view))
-            rho_s = cp.asarray(np.asarray(v_rho[0, start_c:end_c, :], dtype=np.float64))
-            theta_s = cp.asarray(np.asarray(v_theta[0, start_c:end_c, :], dtype=np.float64))
-            qv_s = cp.asarray(np.asarray(v_qv[0, start_c:end_c, :], dtype=np.float64))
+            rho_s = _on_card(cp, v_rho[0, start_c:end_c, :])
+            theta_s = _on_card(cp, v_theta[0, start_c:end_c, :])
+            qv_s = _on_card(cp, v_qv[0, start_c:end_c, :])
             tot = m * nlev
             k_pres(((tot + block - 1) // block,), (block,),
                    (np.int32(m), np.int32(nlev), rho_s, theta_s, qv_s, pmod_view))
             k_vint(((tot + block - 1) // block,), (block,),
                    (np.int32(m), np.int32(plev.size), g_plev, prof_view, np.int32(nlev), pmod_view, o3_view))
-            o3_f32[0, start_c:end_c, :] = cp.asnumpy(cp.maximum(o3_view, 0.0)).astype(np.float32)
+            cp.maximum(o3_view, 0.0).astype(cp.float32).get(out=o3_f32[0, start_c:end_c, :])
     cp.cuda.Stream.null.synchronize()
     times["ozone_gpu_s"] = time.perf_counter() - t0
 
@@ -1302,7 +1325,7 @@ def build_start(init, sfcanl, ozone_met, out, month, *, precision="double", tabl
     # the mesh's own statistics files (made from the 30 arc-second terrain on this mesh by the hex static step)
     oro_names = []
     for path in orography or ():
-        with netcdf4_session(), Dataset(path) as od:
+        with Dataset(path) as od:
             for src_name, gfs_name in OROGRAPHY_ROWS:
                 if src_name in od.variables and gfs_name not in {item[0] for item in new}:
                     data = np.asarray(od[src_name][:], dtype=np.float64)
@@ -1320,7 +1343,7 @@ def build_start(init, sfcanl, ozone_met, out, month, *, precision="double", tabl
     # THE BREAKAGE A MERGED COPY CAUSED: rewriting the whole classic-format init through netCDF took 236 s at 60 km
     # on the box's NVMe (171 s on a test host) and would take about an hour at 15 km (28 GB), all of it holding a card.
     tmp = Path(str(out) + f".{os.getpid()}.part")
-    with netcdf4_session(), Dataset(init) as src, Dataset(tmp, "w", format="NETCDF4") as dst:
+    with Dataset(init) as src, Dataset(tmp, "w", format="NETCDF4") as dst:
         dst.set_fill_off()
         dst.setncattr("gfs_v17_start", "gpuwm gfs_v17_start: experimental")
         dst.setncattr("init", str(init))
@@ -1332,7 +1355,7 @@ def build_start(init, sfcanl, ozone_met, out, month, *, precision="double", tabl
         for name, dims, dtype, data, attrs in new:
             v = dst.createVariable(name, dtype, dims)
             v.setncatts(attrs)
-            v[:] = data
+            v[:] = cp.asnumpy(data)
     tmp.replace(out)
     times["write_s"] = time.perf_counter() - t0
     receipt = {"schema": "gpuwm.gfs-v17-start/v1", "init": str(init), "sfcanl": str(sfcanl), "ozone_met": str(ozone_met),

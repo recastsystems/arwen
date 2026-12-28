@@ -363,7 +363,8 @@ def strict_mass_header(manifest, scalars: Mapping[str, Any]) -> dict:
     header: dict[str, Any] = {"strict_mass_carriers": {
         "ready": bool(scalars.get("wrf_mass_carriers_ready", True)),
         "start_diagnostics_carried": bool(scalars.get(
-            "wrf_start_diagnostics_carried", False))}}
+            "wrf_start_diagnostics_carried", False))},
+        **_restart.strict_theta_header(manifest)}
     if scalars.get("wrf_mass_carriers_cold", False):
         header["wrf_mass_carriers_cold"] = True
     return header
@@ -475,6 +476,8 @@ def store_restart_header(arrays: Mapping[str, np.ndarray],
     instead of from a state that does not exist.  ``arrays`` is the store's
     carrier map; only its shapes and dtypes are read here.
     """
+    _restart._require_severe_planes(
+        arrays, cfg, getattr(cfg, "enable_severe_diagnostics", False))
     driver_header = driver_restart_header(scalars)
     physics_setup = setup.physics_setup
     if physics_setup is None:
@@ -648,7 +651,7 @@ def read_store_restart(path, store, setup: DomainSetup, cfg, *,
             "preparation before resuming")
     elapsed = _restart._admissible_elapsed_seconds(
         header["elapsed_seconds"], f"restart file {path}")
-    if header["setup_fingerprint"] != setup.setup_fingerprint:
+    if not _restart.setup_fingerprint_matches(setup, header["setup_fingerprint"]):
         raise _restart.RestartMismatchError(
             f"restart file {path} was written on a different model setup "
             "(base state / coordinates / map factors / terrain fingerprint "
@@ -670,12 +673,14 @@ def read_store_restart(path, store, setup: DomainSetup, cfg, *,
     # Compared against the CHECKPOINTED subset for the same reason the
     # writer emits only that subset; the rest is zeroed below.
     arrays = _physinv.checkpointed_carriers(whole_store)
+    drop, zero, severe_note = _restart._severe_restore(
+        header, stored, arrays, cfg, path)
     # The checkpoint-only driver carriers are tolerant both ways, as the
     # resident reader is (physics_inventory.is_absent_tolerant).
     stored = {key: value for key, value in stored.items()
-              if key in arrays or not _physinv.is_absent_tolerant(key)}
+              if key not in drop and (key in arrays or not _physinv.is_absent_tolerant(key))}
     arrays = {key: value for key, value in arrays.items()
-              if key in stored or not _physinv.is_absent_tolerant(key)}
+              if key not in zero and (key in stored or not _physinv.is_absent_tolerant(key))}
     if set(stored) != set(arrays):
         missing = sorted(set(arrays) - set(stored))
         extra = sorted(set(stored) - set(arrays))
@@ -704,6 +709,10 @@ def read_store_restart(path, store, setup: DomainSetup, cfg, *,
         # resumed run keeps a window measured before the checkpoint.
         for target in _physinv.carried_only_carriers(whole_store).values():
             target[...] = 0.0
+        for key in zero:
+            whole_store[key][...] = 0.0
+        if severe_note:
+            print(severe_note)
     scalars = restart_scalars(header)
     if scalars["elapsed_seconds"] != elapsed:
         raise CheckpointError(

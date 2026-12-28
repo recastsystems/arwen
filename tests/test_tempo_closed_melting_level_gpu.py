@@ -76,12 +76,13 @@ def _step(monkeypatch, version, limiter, fast_float, hail, dt=20.0, cases=_cases
     return before, {k: cp.asnumpy(v)[:, :, 0].astype(np.float64) for k, v in f.items()}
 
 
-def _heat_residual(a, b):
+def _heat_residual(a, b, closed):
     """K: what the temperature changed by beyond the latent heat of the mass that changed phase, with
-    TEMPO's own coefficients (lvap at the start temperature, lfus = lsub - lvap below 0 C, lfus above)."""
+    TEMPO's own coefficients (lvap at the start temperature, lfus = lsub - lvap; upstream keeps the lfus
+    of 0 C above it)."""
     tc = a["t"] - 273.15
     lvap = 2.5e6 + (2106.0 - 4218.0) * tc
-    lfus = np.where(tc < 0, 2.834e6 - lvap, 3.34e5)
+    lfus = np.where(closed | (tc < 0), 2.834e6 - lvap, 3.34e5)
     cpm = 1004.0 * (1.0 + 0.887 * a["qv"])
     ice = sum(b[k] - a[k] for k in ("qi", "qs", "qg"))
     return b["t"] - a["t"] + (lvap * (b["qv"] - a["qv"]) - lfus * ice) / cpm
@@ -95,7 +96,7 @@ def test_collected_cloud_water_gives_its_fusion_heat_above_freezing(version, fas
         # levels where nothing evaporates or condenses to speak of, so the vapour term's own form is not judged
         warm = (a["t"] >= 273.16) & (np.abs(b["qv"] - a["qv"]) < 5e-5)
         assert warm.sum() > 200
-        res[limiter] = _heat_residual(a, b)[warm]
+        res[limiter] = _heat_residual(a, b, limiter == "closed")[warm]
         print("HEAT", version, limiter, "coldest %.3f K warmest %.3f K" % (res[limiter].min(), res[limiter].max()))
     assert res["upstream"].min() < -0.5
     assert np.abs(res["closed"]).max() < 0.03, float(np.abs(res["closed"]).max())

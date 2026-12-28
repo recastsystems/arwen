@@ -42,6 +42,7 @@ from dataclasses import dataclass
 from datetime import datetime, timedelta
 from fractions import Fraction
 import hashlib
+import math
 from pathlib import Path
 
 from gpuwm.offline_child import OfflineChildContractError
@@ -78,6 +79,10 @@ class ChildRestart:
 
 
 def _sha256(path: Path) -> str:
+    from gpuwm.child_inputs import take_digest
+    ready = take_digest(path)
+    if ready is not None:
+        return ready
     digest = hashlib.sha256()
     with open(path, "rb") as stream:
         for block in iter(lambda: stream.read(1 << 20), b""):
@@ -144,6 +149,9 @@ def claim_stopped_child(outdir, *, flag: str = "--out"):
 def _validate_member(path: Path) -> None:
     from gpuwm.supervisor import validate_manifest_checkpoint
 
+    from gpuwm.child_inputs import start_digest
+
+    start_digest(path)
     validate_manifest_checkpoint(path)
 
 
@@ -211,8 +219,56 @@ def locate_child_checkpoint(outdir, spec, *, grid_id: int,
     return path, ()
 
 
+def wrong_strict_child(path: Path, header) -> str | None:
+    """Why an old strict checkpoint of a child holds a wrong temperature, or None.
+
+    Up to 3.1.1 a child was not converted to WRF's t = theta - 300.  One
+    without tiles, or split over cards, ran 10 K too warm at the ground and
+    164 K too cold at the top.  A tile store converted it, and once more at
+    every restart, whose checkpoint held converted theta already.  What tells
+    them apart is recorded: the mark a strict checkpoint carries since, the
+    writer it names, and the folder's plan and event stream, where every
+    start of the child's forecast has its own line.
+    """
+    import json
+
+    from gpuwm.io.restart import (RESIDENT_WRITTEN_MODE, header_written_mode,
+                                  unmarked_strict_theta)
+
+    if not unmarked_strict_theta(header):
+        return None
+    folder = Path(path).parent
+    try:
+        plan = json.loads((folder / "downscale-plan.json").read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        plan = {}
+    # A store on the card converts the child too; its writer says resident.
+    card_store = ((plan.get("tiles") or {}).get("store") == "device"
+                  and (plan.get("streaming") or {}).get("mode") == "streamed")
+    if header_written_mode(header) == RESIDENT_WRITTEN_MODE and not card_store:
+        return ("the version that wrote it ran this child at a wrong temperature in WRF-exact mode "
+                "(GPUWM_WRF_EXACT=1), too warm near the ground and far too cold above")
+    written = datetime.fromisoformat(header["created"]).timestamp() * 1000.0
+    starts = 0
+    try:
+        events = (folder / "events.jsonl").read_text(encoding="utf-8").splitlines()
+    except OSError:
+        events = []
+    for line in events:
+        try:
+            event = json.loads(line)
+        except ValueError:   # a line torn by the stop
+            continue
+        starts += (event.get("event") == "stage_started" and event.get("stage") == "forecast"
+                   and float(event.get("emitted_unix_ms", 0)) <= written)
+    if starts > 1:
+        return ("it was written after this child had been continued once, and the version that did so continued tiled "
+                "children at a wrong temperature in WRF-exact mode (GPUWM_WRF_EXACT=1)")
+    return None
+
+
 def admit_child_checkpoint(path: Path, cfg, *, steps: int, requested: str,
-                           skipped=(), exact_step=None) -> ChildRestart:
+                           skipped=(), exact_step=None, checkpoint_read=None) -> ChildRestart:
     """Read the checkpoint header and hold it to this child before preparation.
 
     The configuration echo (:func:`gpuwm.io.restart._require_config_match`,
@@ -237,6 +293,11 @@ def admit_child_checkpoint(path: Path, cfg, *, steps: int, requested: str,
         raise OfflineChildContractError(
             f"{RESTART_FLAG} {path} does not belong to this child: {error}"
         ) from None
+    wrong = wrong_strict_child(Path(path), header)
+    if wrong:
+        raise OfflineChildContractError(
+            f"{RESTART_FLAG} {path} cannot be continued: {wrong}. Start the child again: the same gpuwm downscale "
+            f"command without {RESTART_FLAG} and with a new --out")
     try:
         elapsed = float(header["elapsed_seconds"])
     except (KeyError, TypeError, ValueError):
@@ -257,18 +318,29 @@ def admit_child_checkpoint(path: Path, cfg, *, steps: int, requested: str,
             f"{int(steps)}); there is nothing left to integrate")
     return ChildRestart(path=Path(path), requested=str(requested),
                         skipped=tuple(skipped), elapsed_seconds=elapsed,
-                        step=int(step), sha256=_sha256(Path(path)))
+                        step=int(step),
+                        sha256=(_sha256(Path(path)) if checkpoint_read is None
+                                else checkpoint_read.digest(Path(path))))
 
 
 def checkpoint_step(elapsed_seconds: float, dt) -> int | None:
     """The whole step count ``elapsed_seconds`` is, or ``None`` when it is not.
 
-    The clock writes ``ticks / tick_den``, the float nearest the exact time,
-    so the count is whole exactly when its own time rounds to that float.
+    The clock writes ``ticks / tick_den``, the float nearest the exact time.
+    Versions up to 3.1.1 wrote the sum of the steps instead, which is off by
+    rounding when the step is no binary fraction: 54.00000000000004 after 45
+    steps of 1.2 s, 1.2e-7 s after 72,000.  Both are the same step.  Each
+    addition rounds by at most the spacing of floats at the sum, so a time
+    further off than that many roundings lies between two steps: ``None``.
     """
+    elapsed = float(elapsed_seconds)
+    if not math.isfinite(elapsed):
+        return None
     step_seconds = dt if isinstance(dt, Fraction) else Fraction(dt).limit_denominator(1_000_000)
-    count = round(Fraction(elapsed_seconds) / step_seconds)
-    return count if float(count * step_seconds) == float(elapsed_seconds) else None
+    count = round(Fraction(elapsed) / step_seconds)
+    rounding = Fraction(math.ulp(elapsed)) + abs(Fraction(dt) - step_seconds)
+    off = abs(Fraction(elapsed) - count * step_seconds)
+    return count if off <= count * rounding else None
 
 
 def seek_child_clock(clock, step: int) -> None:
@@ -304,7 +376,11 @@ def kept_frames(outdir, *, start: datetime, grid_id: int, output_steps: int,
     frames, missing = [], []
     for index in range(0, int(step) + 1, int(output_steps)):
         valid = start + timedelta(seconds=float(index) * float(dt))
-        path = outdir / wrfout_filename(valid, domain_id=int(grid_id))
+        # Match the second used in Times. The frame itself carries the
+        # sub-second lead and exact step in XTIME and ITIMESTEP.
+        path = outdir / wrfout_filename(valid.replace(microsecond=0), domain_id=int(grid_id))
+        if frames and frames[-1] == path:
+            raise OfflineChildContractError(f"two history frames would share {path}")
         (frames if path.is_file() else missing).append(path)
     if missing:
         raise OfflineChildContractError(

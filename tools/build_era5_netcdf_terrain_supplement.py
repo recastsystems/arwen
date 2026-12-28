@@ -9,7 +9,7 @@ import json
 import os
 from pathlib import Path
 
-import netCDF4
+from gpuwm.io import ncdata as netCDF4
 import numpy as np
 
 from gpuwm.mapped_composition import _partition_mapping

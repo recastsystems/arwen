@@ -131,6 +131,7 @@ class HealthLedger:
         self._pinned_mem = None
         self._pinned_host = None
         self._poll_event = None
+        self._synchronous_poll = False
         self.polls = 0
         # Ledgers drained with this one (see attach()).
         self._children: list[HealthLedger] = []
@@ -201,6 +202,10 @@ class HealthLedger:
         import cupy as cp
         import numpy as np
 
+        if self._synchronous_poll:
+            self.polls += 1
+            self._drain_own()
+            return
         stream = self._poll_stream
         with cp.cuda.Device(self._device):
             if stream is None:
@@ -213,8 +218,15 @@ class HealthLedger:
                     return
                 if (self._pinned_host is None
                         or self._pinned_host.size != self._slots.size):
-                    self._pinned_mem = cp.cuda.alloc_pinned_memory(
-                        self._slots.nbytes)
+                    from gpuwm.core.optional_pinned import try_pinned
+                    self._pinned_mem = try_pinned(
+                        cp, self._slots.nbytes, "Could not lock health-check memory. "
+                        "Checking synchronously can pause stepping.")
+                    if self._pinned_mem is None:
+                        # Read every flag on the owning stream before clearing.
+                        self._synchronous_poll = True
+                        self._drain_own()
+                        return
                     self._pinned_host = np.frombuffer(
                         self._pinned_mem, dtype=np.uint32,
                         count=self._slots.size)

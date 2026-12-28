@@ -208,6 +208,11 @@ def test_the_plan_reports_the_mode_the_child_will_actually_use(
         plan["streaming"]["peak_envelope_bytes"])
     assert plan["streaming"]["tile"] is None
 
+    # A split child holds one part on each card and streams nothing, here as
+    # in the run, which used to refuse a child this review had planned in tiles.
+    assert cli_main(args + ["--child-config", str(auto), "--devices", "2"]) == 0
+    assert _plan(capsys)["streaming"]["why"] == "[tiles] mode = 'off'"
+
     # A 12x10 child pinned to mode = "on" cannot be tiled at all (the
     # smallest legal compute window is wider than the domain), and that
     # refusal now lands HERE, at plan review, in the planner's own words,

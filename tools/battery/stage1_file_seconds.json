@@ -666,6 +666,7 @@
   "tests/test_every_test_file_is_listed.py": 0.3,
   "tests/test_evidence_axes.py": 0.18,
   "tests/test_exact_cumulus_history.py": 0.0,
+  "tests/test_exact_theta_routes.py": 2.7,
   "tests/test_exact_written_field_inventory.py": 0.05,
   "tests/test_exact_written_radiation_total.py": 0.0,
   "tests/test_excluded_subsystem_scan_is_armed.py": 0.03,

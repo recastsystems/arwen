@@ -2731,7 +2731,8 @@ def _run_cycle_impl(plan: StreamPlan, *, backend, progress=print,
                 state_path, state, "root_preparation", "started_at",
                 _iso(backend.now()))
             with fetch_guard.hold(
-                    "fetch-geog", plan.geog_root, progress=progress):
+                    "fetch-geog", plan.geog_root, progress=progress,
+                    holder_progress=fetch_guard.DirectoryProgress(plan.geog_root)):
                 _verify_pinned_authorities(plan)
                 _stage_output(
                     root, valid=lambda path: _valid_root(
@@ -2757,7 +2758,8 @@ def _run_cycle_impl(plan: StreamPlan, *, backend, progress=print,
                 state_path, state, "hierarchy", "started_at",
                 _iso(backend.now()))
             with fetch_guard.hold(
-                    "fetch-geog", plan.geog_root, progress=progress):
+                    "fetch-geog", plan.geog_root, progress=progress,
+                    holder_progress=fetch_guard.DirectoryProgress(plan.geog_root)):
                 _verify_pinned_authorities(plan)
                 _stage_output(
                     hierarchy, valid=lambda path: _valid_hierarchy(

@@ -70,11 +70,12 @@ def test_reference_matches_fortran_and_freezes_border(setting):
     bits(got[[0,-1],:], orig[[0,-1],:])
     bits(got[:,[0,-1]], orig[:,[0,-1]])
 
-def test_default_keeps_legacy_arithmetic(monkeypatch):
+def test_default_keeps_legacy_arithmetic():
     a = plane()
     expected = build.smth_desmth_special(a, passes=1)
     bits(smooth_terrain_reference(a, WPS_DEFAULT), expected)
-    monkeypatch.setattr(rust_bridge, 'route', lambda op: pytest.fail('default overlay must keep legacy call'))
+    if rust_bridge.unavailable_reason():
+        pytest.skip(rust_bridge.unavailable_reason())
     bits(smooth_terrain(a, TerrainSmoothing('smth-desmth_special',1)), expected)
     assert not np.array_equal(expected, fortran_loop(a, WPS_DEFAULT))
 
@@ -104,11 +105,12 @@ def test_diagnostic_route(monkeypatch, capsys):
     # stderr, so a door whose stdout is a JSON receipt stays parseable on the fallback
     assert 'WORKAROUND' in captured.err and 'WORKAROUND' not in captured.out
 
-def test_old_library_missing_symbol_refuses_only_new_option(monkeypatch):
+def test_old_library_missing_symbol_refuses_every_option(monkeypatch):
     monkeypatch.setattr(rust_bridge,'load',lambda:SimpleNamespace())
     with pytest.raises(rust_bridge.StaticBridgeError,match='predates terrain-smoothing options.*rebuild'):
         rust_bridge.terrain_smooth(plane(),TerrainSmoothing('none'))
-    bits(smooth_terrain(plane(),WPS_DEFAULT),build.smth_desmth_special(plane(),1))
+    with pytest.raises(rust_bridge.StaticBridgeError,match='predates terrain-smoothing options.*rebuild'):
+        smooth_terrain(plane(),WPS_DEFAULT)
 
 @pytest.mark.parametrize('text,want',[
  ('name=HGT_M\nsmooth_option=smth-desmth_special',WPS_DEFAULT),
@@ -683,8 +685,6 @@ def test_old_library_names_the_precision_option_stale(monkeypatch):
                        match='predates terrain-smoothing options for '
                              'smooth_precision.*rebuild'):
         rust_bridge.terrain_smooth(plane(), WPS_EXACT_DEFAULT)
-    bits(smooth_terrain(plane(), WPS_DEFAULT),
-         build.smth_desmth_special(plane(), 1))
 
 
 def test_build_terrain_keeps_the_stale_library_refusal_whole(monkeypatch, tmp_path):

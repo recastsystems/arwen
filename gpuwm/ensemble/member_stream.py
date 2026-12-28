@@ -11,6 +11,8 @@ from contextlib import contextmanager
 from operator import index
 import sys
 import gc
+import threading
+import time
 from types import ModuleType
 
 from gpuwm.core.cfl_member import member_cfl_scope
@@ -25,6 +27,15 @@ _STREAM_LOCAL_RELEASERS = (
 )
 
 
+#: The members running now, by device.
+_RUNNING: dict[int, list] = {}
+_RUNNING_LOCK = threading.Lock()
+#: How long an allocation waits for the other members of its card before it fails. Members take their call-peak
+#: arrays (radiation, a history frame) at different moments and give them back within a step.
+ROOM_WAIT_SECONDS = 60.0
+ROOM_POLL_SECONDS = 0.1
+
+
 def _nonnegative(value, label):
     if isinstance(value, bool):
         raise TypeError(f"{label} must be an integer")
@@ -37,7 +48,7 @@ def _nonnegative(value, label):
 class MemberCudaScope:
     """One ordinary member's private queue and measured allocation owner."""
 
-    def __init__(self, *, device_id, member_id, stream, pool):
+    def __init__(self, *, device_id, member_id, stream, pool, array_module=None):
         self.device_id = device_id
         self.member_id = member_id
         self.stream = stream
@@ -45,9 +56,47 @@ class MemberCudaScope:
         self._release = None
         self._live_peak = 0
         self._reserved_peak = 0
+        self._array_module = array_module
+        #: Allocations that found room only in blocks other members held unused, and the seconds waited for it.
+        self._borrowed = 0
+        self._waited_seconds = 0.0
+
+    def _others(self):
+        with _RUNNING_LOCK:
+            return [member for member in _RUNNING.get(self.device_id, ()) if member is not self]
+
+    def _malloc_beside(self, size, error):
+        """Allocate on a full card: take back what the other members' pools hold unused, then wait for a step.
+
+        THE BREAKAGE THIS PREVENTS: a private pool that finds no room returns only its own unused blocks to the
+        driver, so one member failed the whole ensemble while its neighbours held gigabytes nobody was using.
+        """
+        default = getattr(self._array_module, "get_default_memory_pool", None)
+        started = time.monotonic()
+        while True:
+            others = self._others()
+            if default is not None:
+                default().free_all_blocks()
+            for member in others:
+                member.pool.free_all_blocks()
+            try:
+                pointer = self.pool.malloc(size)
+            except type(error):
+                if not others or time.monotonic() - started >= ROOM_WAIT_SECONDS:
+                    raise error
+                time.sleep(ROOM_POLL_SECONDS)
+                continue
+            self._borrowed += 1
+            self._waited_seconds += time.monotonic() - started
+            return pointer
 
     def malloc(self, size):
-        pointer = self.pool.malloc(size)
+        try:
+            pointer = self.pool.malloc(size)
+        except Exception as error:
+            if type(error).__name__ != "OutOfMemoryError":
+                raise
+            pointer = self._malloc_beside(size, error)
         self._live_peak = max(self._live_peak, int(self.pool.used_bytes()))
         self._reserved_peak = max(self._reserved_peak, int(self.pool.total_bytes()))
         return pointer
@@ -65,6 +114,9 @@ class MemberCudaScope:
             "pool_reserved_peak_bytes": self._reserved_peak,
             "pool_peak_sampling": "after_every_successful_member_allocation",
         }
+        if self._borrowed:
+            result.update(allocations_beside_other_members=self._borrowed,
+                          allocation_wait_seconds=round(self._waited_seconds, 3))
         if self._release is not None:
             result.update(self._release)
         return result
@@ -91,15 +143,19 @@ def member_cuda_scope(*, device_id, member_id, array_module=None):
         stream = cuda.Stream(non_blocking=True, priority=-(1 << 31))
         pool = cuda.MemoryPool()
         owned = MemberCudaScope(device_id=device_id, member_id=member_id,
-                                stream=stream, pool=pool)
+                                stream=stream, pool=pool, array_module=array_module)
         with member_cfl_scope() as cfl_owner, stream, cuda.using_allocator(owned.malloc):
             failure = None
+            with _RUNNING_LOCK:
+                _RUNNING.setdefault(device_id, []).append(owned)
             try:
                 yield owned
             except BaseException as error:
                 failure = error
                 raise
             finally:
+                with _RUNNING_LOCK:
+                    _RUNNING[device_id].remove(owned)
                 try:
                     stream.synchronize()
                     before_live, before_reserved = int(pool.used_bytes()), int(pool.total_bytes())

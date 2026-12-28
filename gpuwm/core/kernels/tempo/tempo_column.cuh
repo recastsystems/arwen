@@ -570,7 +570,7 @@ TEMPO_HDN inline void check_over_depletion(const TempoParams& P, const TempoCtx&
 }
 
 // 1422-1494
-TEMPO_HDN inline void sum_tendencies(const TempoParams& P, int nz, const double* rho,
+TEMPO_HDN inline void sum_tendencies(const TempoParams& P, const TempoCtx& C, int nz, const double* rho,
     const double* temp, const int* idx, const double* lvap, const double* ocp,
     const TempoTend& T, double* tten, double* qvten, double* qcten, double* ncten,
     double* qiten, double* niten, double* qsten, double* qrten, double* nrten, double* qgten,
@@ -610,8 +610,12 @@ TEMPO_HDN inline void sum_tendencies(const TempoParams& P, int nz, const double*
              + T.prg_scw[k] + T.prg_gcw[k] + T.prg_rcs[k] + T.prs_rcs[k] + T.prr_rci[k]
              + T.prg_rcg[k])) * orho;
     } else {
+      // closed: water that freezes or melts at temp takes lsub - lvap(temp), above 0 C as below.  Upstream melts with the
+      // heat of 0 C at every temperature, 0.6 % less a kelvin: what freezes and melts again leaves heat behind.
+      double melt = PS(lfus);
+      if (C.rain_snow_closed_flag) melt = lfus2;
       tten[k] = tten[k]
-          + (PS(lfus) * ocp[k] * (-T.prr_sml[k] - T.prr_gml[k] - T.prr_rcg[k] - T.prr_rcs[k])
+          + (melt * ocp[k] * (-T.prr_sml[k] - T.prr_gml[k] - T.prr_rcg[k] - T.prr_rcs[k])
              + PS(lsub) * ocp[k] * (T.prs_sde[k] + T.prg_gde[k])) * orho;
     }
   }
@@ -622,10 +626,10 @@ TEMPO_HDN inline void sum_tendencies(const TempoParams& P, int nz, const double*
 // below freezing: 2.0 g/kg of cloud water collected by snow at 3 C left the layer 0.7 K too cold in one
 // call (the melting of the same ice, prr_sml and the rest, is charged in full).
 TEMPO_HDN inline void collected_cloud_fusion_heat(const TempoParams& P, int nz, const double* rho,
-    const double* temp, const double* ocp, const TempoTend& T, double* tten) {
+    const double* temp, const double* lvap, const double* ocp, const TempoTend& T, double* tten) {
   for (int k = 1; k <= nz; ++k) {
     if (temp[k] >= PS(t0)) {
-      tten[k] = tten[k] + PS(lfus) * ocp[k] * (T.prs_scw[k] + T.prg_scw[k] + T.prg_gcw[k]) / rho[k];
+      tten[k] = tten[k] + (PS(lsub) - lvap[k]) * ocp[k] * (T.prs_scw[k] + T.prg_scw[k] + T.prg_gcw[k]) / rho[k];
     }
   }
 }
@@ -1171,9 +1175,9 @@ TEMPO_HDN inline void tempo_main_column(const TempoParams& P, const TempoCtx& C,
 
   check_over_depletion(P, C, nz, W.rho, W.temp, W.qvsi, W.qv, W.l_qc, W.rc, W.l_qi, W.ri, W.l_qr,
                        W.rr, W.l_qs, W.rs, W.l_qg, W.rg, T);
-  sum_tendencies(P, nz, W.rho, W.temp, W.idx_bg, W.lvap, W.ocp, T, W.tten, W.qvten, W.qcten,
+  sum_tendencies(P, C, nz, W.rho, W.temp, W.idx_bg, W.lvap, W.ocp, T, W.tten, W.qvten, W.qcten,
                  W.ncten, W.qiten, W.niten, W.qsten, W.qrten, W.nrten, W.qgten, W.ngten, W.qbten);
-  if (C.rain_snow_closed_flag) collected_cloud_fusion_heat(P, nz, W.rho, W.temp, W.ocp, T, W.tten);
+  if (C.rain_snow_closed_flag) collected_cloud_fusion_heat(P, nz, W.rho, W.temp, W.lvap, W.ocp, T, W.tten);
 
   for (int k = 1; k <= nz; ++k) {
     W.temp[k] = t1d[k] + W.tten[k] * C.global_dt;

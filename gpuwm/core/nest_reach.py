@@ -170,6 +170,10 @@ def follow_source(exp, grid_id: int) -> dict | None:
     if dc is None:
         return None
     follow = getattr(dc, "follow", None)
+    if follow is not None and getattr(follow, "moves", ()):
+        return {"kind": "itinerary", "table": "[[domain]].moves",
+                "moves": tuple(follow.moves),
+                "max_move_parent_cells": follow.max_move_parent_cells}
     if follow is not None:
         return {"kind": "follow", "table": "[[domain]].follow",
                 "tracker": follow.tracker,

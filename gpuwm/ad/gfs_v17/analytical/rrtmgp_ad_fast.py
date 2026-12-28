@@ -1,14 +1,14 @@
 # SPDX-License-Identifier: Apache-2.0
-"""Source-generated pure-FP32 + Dekker df32 (0 .f64 PTX ops) twin for GFS v17 RRTMGP radiation.
+"""Source-generated float32 radiation twin with compensated transport and wide adjoint accumulation for GFS v17 RRTMGP radiation.
 
 Compiles the SHA256-pinned forward source ``gpuwm/core/kernels/gfs_rrtmgp.cu`` directly with:
   * Forward: ``R = float``, ``D = gad_f32::df32`` (48-bit Dekker double-float for SW 2-stream),
     compensated ``df32`` ``lw_sources`` and ``gfs_rad_reduce``, and exact integer McICA masks.
   * Tangent-linear (``mode='tl'``): ``R = gad_f32::DualF32``, ``D = gad_f32::DualDf32`` (48-bit
     primal and tangent for SW 2-stream, compensated ``DualDf32`` ``lw_sources`` and ``gfs_rad_reduce``).
-  * Adjoint (``mode='ad'``): ``R = gad_f32::AV`` (8-byte pure-FP32 reverse scalar) with warp-local
+  * Adjoint (``mode='ad'``): ``R = gad_f32::AV`` (8-byte reverse scalar with a float32 primal) with warp-local
     L1/L2-hot tape for ``gfs_rad_lw_rev_f32`` / ``gfs_rad_sw_rev_f32`` (calling pinned ``gfs_rrtmgp.cu``
-    device functions directly) and 48-bit ``df32`` ``sw_2stream`` reverse + ``df32`` warp reductions.
+    device functions directly) and compensated shortwave transport. Cancellation-prone adjoint sums use binary64.
 
 Zero forward files are modified and ``check_pins()`` is enforced on every build.
 """
@@ -28,7 +28,7 @@ _RAD_DIR = Path(RT.__file__).resolve().parent
 _ROOT = RT._ROOT
 
 # Exact integer/df32 replacements for the 3 double-only McICA routines in pinned gfs_rrtmgp.cu
-# so the entire compiled module emits 0 .f64 PTX instructions while preserving McICA sampling.
+# to preserve sampling without binary64 operations in the mask generator.
 _OLD_MT_NEXT = """  // UFS physics is built with default reals promoted to 8 bytes: both branches of the
   // Fortran give the unsigned value over 2**32 - 1.
   return (double)y / 4294967295.0;
@@ -261,7 +261,7 @@ def _replace_trig_pure(src: str) -> str:
 
 
 def build_lw_sw_rev_source() -> str:
-    """Generate zero-tape pure-FP32 + DualN<6/7/8> + df32 LW/SW reverse source from pinned gfs_rrtmgp.cu."""
+    """Generate the LW/SW reverse with float32 primal fields and wide adjoint accumulators from pinned gfs_rrtmgp.cu."""
     RT.check_pins()
     src = (_ROOT / "gpuwm/core/kernels/gfs_rrtmgp.cu").read_text()
 
@@ -290,7 +290,7 @@ def build_lw_sw_rev_source() -> str:
         cld_funcs = cld_funcs[:idx_c]
 
     # Strip double literals and adapt table pointers to passive const float*
-    funcs_tpl = gas_funcs + "\n\n" + cld_funcs
+    funcs_tpl = gas_funcs.replace("if (cm >", "if (cm * colgas[16] >") + "\n\n" + _normalized_optics(cld_funcs)
     funcs_tpl = re.sub(r"\(R\)((\d+\.\d*|\.\d+)([eE][+-]?\d+)?|\d+[eE][+-]?\d+)(?![fF\w])",
                        lambda m: f"(R){m.group(1)}f", funcs_tpl)
     for old, new in (
@@ -331,7 +331,7 @@ def build_lw_sw_rev_source() -> str:
         + "struct SwPrecip { float a0r, a0s, a1s; const float* b0r; const float* b0s; "
         + "const float* b1s; const float* c0r; const float* c0s; };\n\n"
         + "\n".join(ns_blocks)
-        + '\n#include "gfs_rad_rev_kernels_f32.cuh"\n'
+        + "\n" + _shortwave_face_seeds((_RAD_DIR / "gfs_rad_rev_kernels_f32.cuh").read_text())
     )
 
 
@@ -601,8 +601,245 @@ def _fuse_fwd_lw_sw_reduction(src: str) -> str:
     return head + _FUSED_SW_FWD_BODY + "\n\n// ------------------------------------------------------------------------------------------\n" + tail
 
 
+def _seed_scale(max_seed, exponent):
+    """Normalize by a power of two so the direction keeps its float32 significand."""
+    if not (max_seed > 0 and np.isfinite(max_seed)):
+        return 1.0
+    shift = exponent - int(np.frexp(max_seed)[1])
+    # Preserve representable, invertible scaling for extreme binary64 seeds.
+    return float(np.ldexp(1.0, min(1023, max(-1023, shift))))
+
+
+def _emitting_surface(src, down, emis, source, albedo):
+    # The original two products have large, opposing emissivity tangents.
+    old = f"{down} * {albedo} + {emis} * {source}"
+    if src.count(old) != 2:
+        raise RuntimeError("clear-sky and all-sky emission expressions changed")
+    return src.replace(old, f"{down} + {emis} * ({source} - {down})")
+
+
+def _gas_column_units(source, *, reverse=False):
+    """Use fixed column units for intensive gas optics. Restore layer mass on optical depth."""
+    pairs = [("colgas[0] = cd;",
+              "const R unit = cd > (R)0 ? (R)0x1p76f : cd;\n"
+              "  colgas[16] = cd > (R)0 ? cd * (R)0x1p-76f : (R)1;\n  colgas[0] = unit;"),
+             ("colgas[j] = v * cd;", "colgas[j] = v * unit;")]
+    for old, new in pairs:
+        source = _replace_once(source, old, new, "gas column units")
+    for name in (("colgas_f", "colgas6") if reverse else ("colgas",)):
+        decl = name + "[16];"
+        source = source.replace(decl, name + "[17];")
+        # Only absorption optical depths go into the LW transport.
+        # SW first computes a dimensionless albedo at fixed gas column.
+        source, count = re.subn(r"(const (?:R|float|D6) tg = [^;]*?\b" + name + r",[^;]*?\));",
+                                r"\1 * " + name + "[16];", source)
+        if count != 1:
+            raise RuntimeError("missing LW gas optical depth for " + name)
+        pred = ("(tt > tiny2)" if not reverse else
+                ("(tt > tiny2) ? tray / tt" if name == "colgas_f" else "(tt > tiny2) ? (tray / tt)"))
+        source = _replace_once(source, pred, pred.replace("tt >", "tt * " + name + "[16] >"), "SW albedo threshold")
+        anchor = ("R gg = 0, tv = tt;" if not reverse else
+                  ("float gg = 0.0f, tv = tt;" if name == "colgas_f" else "D6 gg(0.0f), tv = tt;"))
+        source = _replace_once(source, anchor, anchor[:-1] + " * " + name + "[16];", "SW depth")
+    return source
+
+
+def _precip_optics(source, kind):
+    """Normalize rain and snow properties before mixing their optical depths."""
+    # The same source expression supplies the scalar tangent, passive replay
+    # and vector local Jacobian. Retain the original floor branches.
+    ns = {"R": "", "float": "fwd_f32::", "D7": "dn7::"}[kind]
+    floor = {"R": "(R)1.e-12", "float": "1.e-12f", "D7": "D7(1.e-12f)"}[kind]
+    for phase in ("rain", "snow"):
+        pat = rf"const {kind} ssa_{phase} = tau_{phase} \* (.+?);"
+        m = re.search(pat, source)
+        if m is None:
+            raise RuntimeError(f"missing {kind} {phase} optical coefficient")
+        coef = f"single_{phase}"
+        source = _replace_once(source, m[0], f"const {kind} {coef} = {m[1]}; "
+                               f"const {kind} ssa_{phase} = tau_{phase} * {coef};", "precipitation albedo")
+    if kind == "R" and "asy_prec / rmax((R)1.e-12f" in source:
+        floor += "f"
+    old = f"asy_prec / {ns}rmax({floor}, ssa_prec)"
+    expr = f"{ns}mix_optics(ssa_rain, P.c0r[band], ssa_snow, P.c0s[band], {floor})"
+    source = _replace_once(source, f"const {kind} asyw = {old};",
+                           f"const {kind} asyw = asy_prec > {floor} && ssa_prec > {floor} ? {expr} : {old};",
+                           "precipitation asymmetry")
+    m = re.search(rf"const {kind} ssaw = (.+?), ssa_prec / tau_prec\);", source)
+    if m is None:
+        raise RuntimeError("missing precipitation albedo bound")
+    expr = f"{ns}mix_optics(tau_rain, single_rain, tau_snow, single_snow, {floor})"
+    return _replace_once(source, m[0], f"const {kind} ssaw = {m[1]}, ssa_prec > {floor} && tau_prec > {floor}"
+                         f" ? {expr} : ssa_prec / tau_prec);", "precipitation albedo bound")
+
+
+def _normalized_optics(src):
+    """Form normalized optical properties directly from the tabulated per-species values."""
+    marker = "__device__ __forceinline__ void lut_one("
+    mix = """
+__device__ __forceinline__ R mix_optics(R wa, R a, R wb, R b, R floor_value) {
+    const R w = wa + wb;
+    if (!(w > floor_value)) return (wa * a + wb * b) / floor_value;
+    return wa > wb ? a + (b - a) * (wb / w) : b + (a - b) * (wa / w);
+}
+"""
+    src = _replace_once(src, marker, mix + marker, "optical mixture")
+    # Interpolate the albedo and asymmetry themselves. Multiplying by the
+    # species path only to divide it back out loses its directional derivative.
+    src = _replace_once(src, "tss = t * (ts[", "tss = (ts[", "tabulated scattering albedo")
+    src = _replace_once(src, "tssg = tss * (ta[", "tssg = (ta[", "tabulated asymmetry")
+    src = _replace_once(src, "const R t = lt + it, ts = ls + is;", "const R t = lt + it;", "cloud weights")
+    src = _replace_once(src, "g = (lg + ig) / rmax(epst, ts);",
+                        "g = mix_optics(lt * ls, lg, it * is, ig, epst);", "cloud asymmetry")
+    src = _replace_once(src, "ssa = ts / rmax(epst, t);",
+                        "ssa = mix_optics(lt, ls, it, is, epst);", "cloud scattering albedo")
+    old = ("  const R ts12 = t1 * s1 + t2 * s2;\n"
+           "  g1 = (t1 * s1 * g1 + t2 * s2 * g2) / rmax((R)OP_EPS, ts12);\n"
+           "  s1 = ts12 / rmax((R)OP_EPS, t12);")
+    new = ("  g1 = mix_optics(t1 * s1, g1, t2 * s2, g2, (R)OP_EPS);\n"
+           "  s1 = mix_optics(t1, s1, t2, s2, (R)OP_EPS);")
+    return _replace_once(src, old, new, "normalized optical increment")
+
+
+# Offsets in the layer's shortwave heating numerator in the pinned post kernel.
+_SW_FACES = (("up", 1, "+"), ("up", 0, "-"), ("dn", 1, "-"), ("dn", 0, "+"))
+_SW_ARRAY = {"up": "fswu", "dn": "fswd"}
+
+
+def _sw_difference(term):
+    return "(" + " ".join((sign + " " if j else "") + term(face, offset)
+                          for j, (face, offset, sign) in enumerate(_SW_FACES)) + ")"
+
+
+def _shortwave_heating(src, mode):
+    """Bring compensated g-point differences to the post kernel's float32 boundary."""
+    broadband = _sw_difference(lambda face, off: f"A(P.{_SW_ARRAY[face]}, {'k + 1' if off else 'k'})")
+    difference = _sw_difference(lambda face, off: f"{face}[{'k' if off else 'k-1'}]")
+    if mode == "tl":
+        # Only the surface direct beam is consumed. The remaining scratch
+        # levels can carry the compensated layer differences through reduction.
+        src = _replace_once(src, "o.dir[idx] = (R)dir[k];",
+                            f"o.dir[idx] = (R)(k ? {difference} : dir[0]);", "g-point heating difference")
+    elif mode == "fwd":
+        anchor = "  sh_v[threadIdx.x] = act ? (float)dir[0] : 0.0f;"
+        body = ("  for (int k = 1; k <= L; ++k) {\n"
+                f"    float v = gad_f32::block128_sum_comp(act ? (float){difference} : 0.0f, sh_hi, sh_lo);\n"
+                "    if (threadIdx.x == 0) o.dir[(size_t)k * nc + i] = v;\n  }\n")
+        src = _replace_once(src, anchor, body + anchor, "fused g-point heating difference")
+    src = _replace_once(src, "const PostOut* op) {", "const PostOut* op, const R* sw_div) {",
+                        "shortwave heating input")
+    return _replace_once(src, broadband, "A(sw_div, k + 1)", "shortwave heating numerator")
+
+
+def _wide_sw_seeds(source):
+    """Pass the post tape's surface and heating adjoints into compensated transport without narrowing."""
+    begin = source.index("struct SwSeedsF32")
+    end = source.index("};", begin)
+    split = """
+__device__ __forceinline__ gad_f32::df32 transport_seed(double value) {
+    const float high = (float)value;
+    return gad_f32::df32(high, (float)(value - (double)high));
+}
+"""
+    source = source[:begin] + split + source[begin:end].replace("const float*", "const double*") + source[end:]
+    begin = source.index('void gfs_rad_sw_rev_f32(')
+    before, solver = source[:begin], source[begin:]
+    solver = re.sub(r"S\.(?:fsw\w+|sw_\w+)\[[^\]]+\]", r"transport_seed(\g<0>)", solver)
+    for old,new in (("float s_dir[MAXLAY + 1];", "gad_f32::df32 s_dir[MAXLAY + 1];"),
+                    ("float sr = 0.0f;", "gad_f32::df32 sr(0.0f);")):
+        solver = _replace_once(solver, old, new, "direct beam adjoint")
+    before = _replace_once(before, "const float* s_dir,", "const gad_f32::df32* s_dir,", "direct beam seed")
+    return before + solver
+
+
+def _wide_radiation_bars(source):
+    """Keep the transpose sums wide through both solvers and the prep tape."""
+    first = source.index("struct ColWorkAdjF32")
+    end = source.index("struct SwSeedsF32", first)
+    source = source[:first] + source[first:end].replace("float*", "double*") + source[end:]
+    names = ("a_taucl a_tl a_Cn a_sfc_src a_D a_tsum ar ad atl atr a_pf_tot g_tsfg g_loc g_p "
+             "a_mu0 a_ta a_t2 at2 a_tc a_sc a_gc ata a_tv0 a_sv0 g_at g_as g_ag g_nd").split()
+    for name in names:
+        source = re.sub(r"\bfloat (" + name + r"\b)", r"double \1", source)
+    source = _replace_once(source, "const float at = a_taucl", "const double at = a_taucl",
+                           "longwave gas optical-depth adjoint")
+    source = source.replace("const float c = a_lev", "const double c = a_lev")
+    source = re.sub(r"float([*&]) (a_(?:tau|ssa|g|t|lsrc|lev0|lev1|mu0_out|adir_out|adif_out)\b)", r"double\1 \2", source)
+    # SW transport already carries compensated numbers. Keep both parts when
+    # accumulating the column's clear and all-sky contributions.
+    source = re.sub(r"\+= \(float\)(a_(?:ts|w0|gs|mu0|adir|adif));",
+                    r"+= (double)\1.hi + \1.lo;", source)
+    return source
+
+
+def _basis_units(source):
+    """A power-of-two Jacobian basis rescales without rounding the significand."""
+    scale = "__device__ __forceinline__ float basis_unit(float x) { return scalbnf(1.0f, ilogbf(x)); }"
+    source = _replace_once(source, "struct ColWorkF32 {", scale + "\nstruct ColWorkF32 {", "local Jacobian units")
+    source, count = re.subn(r"fmaxf\(::fabsf\([^()]+?\),\s*[0-9.e+-]+f\)", r"basis_unit(\g<0>)", source)
+    if count != 38:
+        raise RuntimeError(f"expected 38 local Jacobian scales, found {count}")
+    return source
+
+
+def _shortwave_face_seeds(source):
+    """Transpose the same four face terms into the compensated solver seed."""
+    def seed(face):
+        terms = []
+        for name, offset, sign in _SW_FACES:
+            if name == face:
+                layer = "k" if offset else "k+1"
+                inside = "k > 0" if offset else "k < L"
+                terms.append(f"{sign} ({inside} ? df32(S.sw_div[(size_t)({layer})*nc+i]) : df32(0))")
+        return " ".join(terms)
+    replacements = [
+        ("const float* fswu;", "const float* sw_div; const float* fswu;"),
+        ("const float* s_up, const float* s_dn", "const df32* s_up, const df32* s_dn"),
+        ("float s_up[MAXLAY + 1], s_dn[MAXLAY + 1], s_dir[MAXLAY + 1];",
+         "df32 s_up[MAXLAY + 1], s_dn[MAXLAY + 1]; float s_dir[MAXLAY + 1];"),
+        ("float su = S.fswuc[ki];", "df32 su(S.fswuc[ki]);"),
+        ("float sd = S.fswdc[ki] +", "df32 sd = df32(S.fswdc[ki]) +"),
+        ("su += S.fswu[ki];", f"su += df32(S.fswu[ki]) {seed('up')};"),
+        ("sd += S.fswd[ki] +", f"sd += df32(S.fswd[ki]) {seed('dn')} +"),
+        ("s_up[k] = S.fswu[ki];", f"s_up[k] = df32(S.fswu[ki]) {seed('up')};"),
+        ("s_dn[k] = S.fswd[ki] +", f"s_dn[k] = df32(S.fswd[ki]) {seed('dn')} +"),
+    ]
+    for old, new in replacements:
+        source = _replace_once(source, old, new.replace("df32", "gad_f32::df32"), "compensated shortwave face seeds")
+    # Heating seeds on adjacent levels oppose one another throughout the
+    # transport recurrence. Keep the radiance adjoints wide until contraction.
+    source = _replace_once(source, "const float* flwu; const float* flwd;",
+                           "const double* flwu; const double* flwd;", "all-sky radiance adjoints")
+    source = _replace_once(source, "float a_Cn[MAXLAY], a_An[MAXLAY], a_rdn0[MAXLAY + 1], a_rup1[MAXLAY + 1];",
+                           "float a_Cn[MAXLAY], a_An[MAXLAY]; double a_rdn0[MAXLAY + 1], a_rup1[MAXLAY + 1];",
+                           "longwave radiance accumulation")
+    for decl in ("float a_rn1 =", "const float ar = a_rup1[", "const float ad = a_rdn0["):
+        source = _replace_once(source, decl, decl.replace("float", "double"), "longwave seed propagation")
+    source = _wide_sw_seeds(source)
+    source = _precip_optics(_precip_optics(source, "float"), "D7")
+    return _emitting_surface(_wide_radiation_bars(_basis_units(_gas_column_units(source, reverse=True))), "rdn0_v[0]", "emis_v", "sfc_src_v", "salb_v")
+
+
+def _wide_tape_accumulators():
+    """Preserve small adjoints when adjacent levels send opposite seeds to one tape node."""
+    src = (_RAD_DIR / "gfs_rad_rev_f32.cuh").read_text()
+    # The separately scheduled diurnal slot shares the tape allocation.
+    # Use its original float32 seed and sweep on the low word of each slot.
+    a = src.index('extern "C" __global__ void gad_f32_seed(')
+    b = src.index('extern "C" __global__ void gad_f32_tag(', a)
+    diurnal = src[a:b].replace("gad_f32_seed(", "gad_f32_seed_diurnal(").replace(
+        "gad_f32_sweep(", "gad_f32_sweep_diurnal(")
+    diurnal = re.sub(r"gad_ctx_f32\.adj\[([^\]]+)\]",
+                     r"reinterpret_cast<float*>(gad_ctx_f32.adj)[2 * (\1)]", diurnal)
+    for name in ("float* adj;", "const float a = gad_ctx_f32.adj[s];", "float* A", "const float s = A[gid];"):
+        if name not in src:
+            raise RuntimeError(f"missing tape accumulator {name!r}")
+        src = src.replace(name, name.replace("float", "double"))
+    return src + "\n" + diurnal
+
+
 def build_f32_source(mode: str) -> str:
-    """Generate pure-FP32 + df32 CUDA source from SHA256-pinned gfs_rrtmgp.cu."""
+    """Generate mode-specific CUDA source from SHA256-pinned gfs_rrtmgp.cu."""
     RT.check_pins()
     src = (_ROOT / "gpuwm/core/kernels/gfs_rrtmgp.cu").read_text()
 
@@ -626,6 +863,11 @@ def build_f32_source(mode: str) -> str:
         src = _fuse_fwd_lw_sw_reduction(src)
     elif mode != "ad":
         raise ValueError(f"mode {mode!r}: expected 'fwd', 'tl', or 'ad'")
+
+    src = _emitting_surface(src, "rdn[0]", "emis", "sfc_src", "salb")
+    src = _gas_column_units(src.replace("if (cm >", "if (cm * colgas[16] >"))
+    src = _precip_optics(_normalized_optics(src), "R")
+    src = _shortwave_heating(src, mode)
 
     # Strip double literals in sw_2stream and R expressions
     src = _strip_sw_double_literals(src)
@@ -658,7 +900,7 @@ def build_f32_source(mode: str) -> str:
         return (
             f'// gfs_rad_df32.cuh sha256 {df_sha}\n'
             f'// gfs_rad_rev_f32.cuh sha256 {rev_sha}\n'
-            '#include "gfs_rad_rev_f32.cuh"\n'
+            + _wide_tape_accumulators() + "\n"
             + src
         )
     return (
@@ -840,8 +1082,9 @@ class _FwdRunnerF32(gr.GfsRadiation):
         sw_bdnc = cp.empty((nbs, nc), dt)
         lwo = self._struct([(n, "P") for n in ("up", "dn", "upc", "dnc")],
                            dict(up=out["flwu"], dn=out["flwd"], upc=out["flwuc"], dnc=out["flwdc"]))
+        sw_div = cp.zeros((L + 1, nc), dt)
         swo = self._struct([(n, "P") for n in ("up", "dn", "dir", "upc", "dnc", "bdn", "bdir", "bdnc")],
-                           dict(up=out["fswu"], dn=out["fswd"], dir=None, upc=out["fswuc"], dnc=out["fswdc"],
+                           dict(up=out["fswu"], dn=out["fswd"], dir=sw_div, upc=out["fswuc"], dnc=out["fswdc"],
                                 bdn=sw_bdn, bdir=sw_bdir, bdnc=sw_bdnc))
         cs_i = np.int32(1 if clear_sky else 0)
         f("gfs_rad_lw")((nc,), (128,), (self._gaslw_d, self._cldlw_d, colwork, np.int32(nc), np.int32(L),
@@ -866,19 +1109,19 @@ class _FwdRunnerF32(gr.GfsRadiation):
                                 "topfsw_up", "topfsw_dn")],
             post,
         )
-        f("gfs_rad_post")(((nc + 127) // 128,), (128,), (colwork, np.int32(nc), np.int32(L), pin, pout))
+        f("gfs_rad_post")(((nc + 127) // 128,), (128,), (colwork, np.int32(nc), np.int32(L), pin, pout, sw_div))
         res = dict(w)
         res.update(out)
         res.update(post)
         res["icsdsw"], res["icsdlw"] = seeds_sw, seeds_lw
         res["mask_lw"], res["mask_sw"] = mlw, msw
-        self._captured_post = (sw_bdn, sw_bdir, sw_bdnc)
+        self._captured_post = (sw_bdn, sw_bdir, sw_bdnc, sw_div)
         self._last_c = c
         return res
 
 
 class RrtmgpAnalyticalF32Twin(gr.GfsRadiation):
-    """Pure-FP32 + Dekker df32 (0 .f64 PTX ops) twin for GFS v17 RRTMGP radiation (LW + SW + dcyc2t3).
+    """Float32 radiation twin with compensated transport and wide adjoint accumulation for GFS v17 RRTMGP radiation (LW + SW + dcyc2t3).
 
     Drop-in compatible with ``gpuwm.ad.gfs_v17.radiation.twin.GfsRadiationTwin`` (both direct methods
     and via ``twin.tangent_linear`` / ``twin.adjoint`` / ``twin.dcyc2t3_tl`` / ``twin.dcyc2t3_ad``).
@@ -969,7 +1212,7 @@ class RrtmgpAnalyticalF32Twin(gr.GfsRadiation):
             "pb": cp.empty(total_slots, np.int32),
             "da": cp.empty(total_slots, np.float32),
             "db": cp.empty(total_slots, np.float32),
-            "adj": cp.zeros(total_slots, np.float32),
+            "adj": cp.zeros(total_slots, np.float64),
             "cnt": cp.zeros(max_thr, np.int32),
             "nout": cp.zeros(max_thr, np.int32),
             "outs": cp.empty(max_out_slots, np.uint64),
@@ -995,7 +1238,7 @@ class RrtmgpAnalyticalF32Twin(gr.GfsRadiation):
             p["pb"] = cp.empty(need_slots, np.int32)
             p["da"] = cp.empty(need_slots, np.float32)
             p["db"] = cp.empty(need_slots, np.float32)
-            p["adj"] = cp.zeros(need_slots, np.float32)
+            p["adj"] = cp.zeros(need_slots, np.float64)
         if need_thr > p["cnt"].size:
             p["cnt"] = cp.zeros(need_thr, np.int32)
             p["nout"] = cp.zeros(need_thr, np.int32)
@@ -1242,7 +1485,7 @@ class RrtmgpAnalyticalF32Twin(gr.GfsRadiation):
                                 "topfsw_up", "topfsw_dn")],
             post,
         )
-        f("gfs_rad_post")(((nc + 127) // 128,), (128,), (colwork, np.int32(nc), np.int32(L), pin, pout))
+        f("gfs_rad_post")(((nc + 127) // 128,), (128,), (colwork, np.int32(nc), np.int32(L), pin, pout, dummy))
         res = dict(w)
         res.update(out)
         res.update(post)
@@ -1290,7 +1533,7 @@ class RrtmgpAnalyticalF32Twin(gr.GfsRadiation):
         blocks = (nthr + 127) // 128
         raw.get_function("gad_f32_capture")((blocks,), (128,), (np.int64(nthr), p["onode"]))
 
-        A = cp.zeros(ntracked, np.float32)
+        A = cp.zeros(ntracked, np.float64)
         for key, src_adj in seed_pairs:
             g0 = g0_map[key]
             A[g0:g0 + src_adj.size] += src_adj.reshape(-1)
@@ -1305,7 +1548,7 @@ class RrtmgpAnalyticalF32Twin(gr.GfsRadiation):
             g0 = g0_map[key]
             dst_adj[...] += A[g0:g0 + dst_adj.size].reshape(dst_adj.shape)
 
-    def _reverse_post_tiled(self, res, sw_bdn, sw_bdir, sw_bdnc, adj_post, adj_flux, adj_cw, nc, L):
+    def _reverse_post_tiled(self, res, sw_bdn, sw_bdir, sw_bdnc, sw_div, adj_post, adj_flux, adj_cw, nc, L):
         cp = self.cp
         p = self._pool
         nbs = self.sw["nbnd"]
@@ -1336,6 +1579,7 @@ class RrtmgpAnalyticalF32Twin(gr.GfsRadiation):
 
             fl_names = ("flwu", "flwd", "fswu", "fswd", "fswuc", "fswdc")
             fl_t = {n: _to_av_f32(cp.ascontiguousarray(res[n][:, s])) for n in fl_names}
+            div_t = _to_av_f32(cp.ascontiguousarray(sw_div[:, s]))
             bdn_t = _to_av_f32(cp.ascontiguousarray(sw_bdn[:, s]))
             bdir_t = _to_av_f32(cp.ascontiguousarray(sw_bdir[:, s]))
             bdnc_t = _to_av_f32(cp.ascontiguousarray(sw_bdnc[:, s]))
@@ -1359,6 +1603,7 @@ class RrtmgpAnalyticalF32Twin(gr.GfsRadiation):
 
             tracked = [("p_lev", p_lev_t, False), ("sw_bdn", bdn_t, False),
                        ("sw_bdir", bdir_t, False), ("sw_bdnc", bdnc_t, False)]
+            tracked.append(("sw_div", div_t, False))
             tracked += [(n, fl_t[n], False) for n in fl_names]
             tracked += [(n, post_t[n], False) for n in RT._POST_OUTS]
 
@@ -1374,11 +1619,12 @@ class RrtmgpAnalyticalF32Twin(gr.GfsRadiation):
                           ("sw_bdn", adj_flux["sw_bdn"][:, s]),
                           ("sw_bdir", adj_flux["sw_bdir"][:, s]),
                           ("sw_bdnc", adj_flux["sw_bdnc"][:, s])]
+            read_pairs.append(("sw_div", adj_flux["sw_div"][:, s]))
             read_pairs += [(n, adj_flux[n][:, s]) for n in fl_names]
 
             self._run_tiled_legacy_rev_f32(
                 "gfs_rad_post", nthr, ((nt + 127) // 128,), (128,),
-                (colwork_s, np.int32(nt), np.int32(L), pin_d, pout_d),
+                (colwork_s, np.int32(nt), np.int32(L), pin_d, pout_d, div_t),
                 tracked, seed_pairs, read_pairs,
             )
         if int(p["overflow"].get()[0]):
@@ -1475,7 +1721,7 @@ class RrtmgpAnalyticalF32Twin(gr.GfsRadiation):
 
     # ----------------------------------------------------------------------- AD front door
     def adjoint(self, cols, ts, cells, nmesh, seeds, aer=None, clear_sky=True, cw_seeds_fn=None, timers=None):
-        """Pure-FP32 + Dekker df32-SW adjoint (0 .f64 PTX ops)."""
+        """Reverse radiation with float32 primal fields and wide cotangent sums."""
         import cupy as cp
         assert self.mode == "ad"
         self._reset_ad()
@@ -1492,7 +1738,7 @@ class RrtmgpAnalyticalF32Twin(gr.GfsRadiation):
         fwd = self._fwd
         fwd._captured_post = None
         res = fwd.run_fast(cols, ts, cells, nmesh, aer=aer, clear_sky=clear_sky)
-        sw_bdn, sw_bdir, sw_bdnc = fwd._captured_post
+        sw_bdn, sw_bdir, sw_bdnc, sw_div = fwd._captured_post
         _mark("fwd")
 
         # Sync TOA into 8-byte passive _toa_dev
@@ -1530,9 +1776,7 @@ class RrtmgpAnalyticalF32Twin(gr.GfsRadiation):
             max_seed = float(cp.max(cp.stack(max_vals)).item())
         else:
             max_seed = 0.0
-        seed_scale = (1.0e4 / max_seed) if (max_seed > 0.0 and np.isfinite(max_seed)) else 1.0
-        if not (np.isfinite(seed_scale) and seed_scale > 0.0):
-            seed_scale = 1.0
+        seed_scale = _seed_scale(max_seed, 14)
         inv_seed_scale = 1.0 / seed_scale
 
         # Allocate float32 adjoint arrays
@@ -1540,27 +1784,29 @@ class RrtmgpAnalyticalF32Twin(gr.GfsRadiation):
         has_post_seed = False
         for k in RT._POST_OUTS:
             if k in seed_f64:
-                adj_post[k] = (seed_f64[k] * seed_scale).astype(np.float32)
+                adj_post[k] = seed_f64[k] * seed_scale
                 has_post_seed = True
 
         adj_flux = {}
         for k in RT._FLUX_OUTS:
+            dtype = np.float64
             if k in seed_f64:
-                adj_flux[k] = (seed_f64[k] * seed_scale).astype(np.float32)
+                adj_flux[k] = (seed_f64[k] * seed_scale).astype(dtype)
             else:
-                adj_flux[k] = cp.zeros((L + 1, nc), dtype=np.float32)
-        adj_flux["sw_bdn"] = cp.zeros((nbs, nc), dtype=np.float32)
-        adj_flux["sw_bdir"] = cp.zeros((nbs, nc), dtype=np.float32)
-        adj_flux["sw_bdnc"] = cp.zeros((nbs, nc), dtype=np.float32)
+                adj_flux[k] = cp.zeros((L + 1, nc), dtype=dtype)
+        adj_flux["sw_bdn"] = cp.zeros((nbs, nc), dtype=np.float64)
+        adj_flux["sw_div"] = cp.zeros((L + 1, nc), dtype=np.float64)
+        adj_flux["sw_bdir"] = cp.zeros((nbs, nc), dtype=np.float64)
+        adj_flux["sw_bdnc"] = cp.zeros((nbs, nc), dtype=np.float64)
 
         adj_cw = {}
         for k in RT._CW_FLOAT:
             if k in seed_f64:
-                adj_cw[k] = (seed_f64[k] * seed_scale).astype(np.float32)
+                adj_cw[k] = seed_f64[k] * seed_scale
             else:
-                adj_cw[k] = cp.zeros_like(res[k], dtype=np.float32)
+                adj_cw[k] = cp.zeros_like(res[k], dtype=np.float64)
 
-        grads = {k: cp.zeros(cols[k].shape, dtype=np.float32) for k in RT.INPUT_COLS}
+        grads = {k: cp.zeros(cols[k].shape, dtype=np.float64) for k in RT.INPUT_COLS}
         adj_semis = cp.zeros(nc, dtype=np.float32)
         adj_alb4 = cp.zeros((4, nc), dtype=np.float32)
 
@@ -1580,14 +1826,14 @@ class RrtmgpAnalyticalF32Twin(gr.GfsRadiation):
         # 3. Reverse gfs_rad_post (tiled)
         mx_post = 0
         if has_post_seed:
-            mx_post = self._reverse_post_tiled(res, sw_bdn, sw_bdir, sw_bdnc, adj_post, adj_flux, adj_cw, nc, L)
+            mx_post = self._reverse_post_tiled(res, sw_bdn, sw_bdir, sw_bdnc, sw_div, adj_post, adj_flux, adj_cw, nc, L)
         self._launches.append(("gfs_rad_post", nc, None, None, mx_post))
         _mark("post_rev")
 
         cw_f32_d = RT._pack_ptr_struct(cp, RT._CW_F64_FIELDS, [res[k] for k in RT._CW_F64_FIELDS])
         cw_adj_d = RT._pack_ptr_struct(cp, RT._CW_ADJ_FIELDS, [adj_cw[k] for k in RT._CW_ADJ_FIELDS])
 
-        # 4. ZERO-TAPE fused 128-thread reverse of gfs_rad_sw (pure FP32 + DualN<6/7> + df32 sw_2stream)
+        # 4. ZERO-TAPE fused 128-thread reverse of gfs_rad_sw (local optics Jacobian and compensated sw_2stream)
         alb4_f = cp.ascontiguousarray(cp.stack([
             cp.asarray(cols["alb_nir_dir"], dtype=np.float32),
             cp.asarray(cols["alb_nir_dif"], dtype=np.float32),
@@ -1595,8 +1841,8 @@ class RrtmgpAnalyticalF32Twin(gr.GfsRadiation):
             cp.asarray(cols["alb_vis_dif"], dtype=np.float32),
         ]))
         sw_seeds_d = RT._pack_ptr_struct(
-            cp, ("fswu", "fswd", "fswuc", "fswdc", "sw_bdn", "sw_bdir", "sw_bdnc"),
-            [adj_flux[k] for k in ("fswu", "fswd", "fswuc", "fswdc", "sw_bdn", "sw_bdir", "sw_bdnc")],
+            cp, ("sw_div", "fswu", "fswd", "fswuc", "fswdc", "sw_bdn", "sw_bdir", "sw_bdnc"),
+            [adj_flux[k] for k in ("sw_div", "fswu", "fswd", "fswuc", "fswdc", "sw_bdn", "sw_bdir", "sw_bdnc")],
         )
         self._raw_lw_sw.get_function("gfs_rad_sw_rev_f32")(
             (nc,), (128,),
@@ -1613,7 +1859,7 @@ class RrtmgpAnalyticalF32Twin(gr.GfsRadiation):
         self._launches.append(("gfs_rad_sw", nc * 128, None, None, 0))
         _mark("sw_rev")
 
-        # 5. ZERO-TAPE fused 128-thread reverse of gfs_rad_lw (pure FP32 + DualN<6/8> + df32 lw_sources)
+        # 5. ZERO-TAPE fused 128-thread reverse of gfs_rad_lw (local optics Jacobian and compensated lw_sources)
         semis_f = cp.ascontiguousarray(cp.asarray(cols["semis"], dtype=np.float32))
         lw_seeds_d = RT._pack_ptr_struct(
             cp, ("flwu", "flwd", "flwuc", "flwdc"),
@@ -1640,7 +1886,7 @@ class RrtmgpAnalyticalF32Twin(gr.GfsRadiation):
                 "sw_ssa": adj_ass.astype(np.float64) * inv_seed_scale,
                 "sw_g": adj_asg.astype(np.float64) * inv_seed_scale,
             }).items():
-                adj_cw[k] += (cp.asarray(v, dtype=np.float64) * seed_scale).astype(np.float32)
+                adj_cw[k] += cp.asarray(v, dtype=np.float64) * seed_scale
 
         # 6. Reverse gfs_rad_prep (tiled, reusing float32 GPU inputs from fwd)
         mx_prep = self._reverse_prep_tiled(fwd._last_c, ts, adj_cw, grads, nc, L)
@@ -1709,8 +1955,8 @@ class RrtmgpAnalyticalF32Twin(gr.GfsRadiation):
 
     def _reverse_legacy(self, A):
         import cupy as cp
-        seed = self._raw.get_function("gad_f32_seed")
-        sweep = self._raw.get_function("gad_f32_sweep")
+        seed = self._raw.get_function("gad_f32_seed_diurnal")
+        sweep = self._raw.get_function("gad_f32_sweep_diurnal")
         ranges = np.zeros((len(self._tracked), 3), np.int64)
         for j, (a, g0, _) in enumerate(self._tracked):
             ranges[j] = (a.data.ptr, a.data.ptr + 8 * a.size, g0)

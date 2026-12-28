@@ -81,6 +81,11 @@ class TransientBlock:
             self.buffer = None
             if self.xp.__name__ == "cupy":
                 self.xp.get_default_memory_pool().free_all_blocks()
+                # An ensemble member allocates from its own pool, and the
+                # block just dropped went back there.
+                own = getattr(getattr(self.xp.cuda.get_allocator(), "__self__", None), "pool", None)
+                if own is not None:
+                    own.free_all_blocks()
             self.buffer = self.xp.empty(_round_up(want, GROW_QUANTUM), dtype=np.uint8)
             self.grows += 1
         lease = Lease(self, owner)

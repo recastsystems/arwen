@@ -45,6 +45,15 @@ def test_a_storm_parents_mm5_surface_layer_options_stay_with_its_surface_layer()
     assert profile is None and (cfg["sf_sfclay_physics"], cfg["isftcflx"], cfg["iz0tlnd"]) == (1, 2, 1)
 
 
+def test_a_noahmp_suite_does_not_take_the_monthly_albedo_and_leaf_area_of_its_parent():
+    """`gpuwm downscale --physics-profile` with a Noah-MP suite was refused for them on every parent that ran from HRRR."""
+    parent = {**_MORRISON_PARENT, "rdlai2d": True, "usemonalb": True}
+    for profile, land, kept in (("thompson-mp8-ysu-mm5-noahmp-rte-rrtmgp-v1", 4, False),
+                                ("thompson-mp8-ysu-mm5-noah-rte-rrtmgp-v1", 2, True)):
+        cfg, _, _ = child_physics_config(parent, child_dx_m=1000.0, requested=profile)
+        assert (cfg["sf_surface_physics"], cfg["rdlai2d"], cfg["usemonalb"]) == (land, kept, kept)
+
+
 def test_a_hex_global_child_finer_than_4km_defaults_to_the_same_suite():
     assert default_profile_for("hex-global", 3000.0, 1) == ROUTE_DEFAULT_PHYSICS_PROFILE
     assert default_profile_for("hex-global", 9000.0, 1) != ROUTE_DEFAULT_PHYSICS_PROFILE

@@ -314,45 +314,6 @@ def test_blend_frame_capture_is_the_whole_capture_on_the_frame():
     assert ni._blend_frame_windows(20, 61, 10) is None
 
 
-def test_level_slabs_write_the_one_call_bytes(monkeypatch):
-    from gpuwm.core.nest_interp import blend_terrain
-
-    monkeypatch.setattr("gpuwm.ingest.cpu_backend.automatic_workers", lambda: 7)
-    monkeypatch.setattr(ni, "_LEVEL_SLAB_MIN_CELLS", 1)
-    rng = np.random.default_rng(3)
-    coarse, fine = rng.uniform(0, 1, (2, 23, 40, 50))
-    one = fine.copy()
-    blend_terrain(coarse, one, spec_bdy_width=5, blend_width=5)
-    sliced = fine.copy()
-    ni._on_level_slabs(23, lambda k0, k1: blend_terrain(
-        coarse[k0:k1], sliced[k0:k1], spec_bdy_width=5, blend_width=5),
-        cells=sliced.size)
-    assert one.tobytes() == sliced.tobytes()
-
-
-def test_adjust_tempqv_on_level_slabs_writes_the_one_call_bytes(monkeypatch):
-    from gpuwm.core.nest_interp import adjust_tempqv
-
-    monkeypatch.setattr("gpuwm.ingest.cpu_backend.automatic_workers", lambda: 4)
-    monkeypatch.setattr(ni, "_LEVEL_SLAB_MIN_CELLS", 1)
-    rng = np.random.default_rng(5)
-    nz, ny, nx = 9, 6, 7
-    mub = rng.uniform(8e4, 9e4, (ny, nx)).astype(np.float32)
-    save = (mub + rng.uniform(-300, 300, (ny, nx))).astype(np.float32)
-    c3 = np.linspace(1.0, 0.0, nz).astype(np.float32)
-    c4 = np.linspace(0.0, 4000.0, nz).astype(np.float32)
-    th = rng.uniform(-10, 40, (nz, ny, nx)).astype(np.float32)
-    pp = rng.uniform(-50, 50, (nz, ny, nx)).astype(np.float32)
-    qv = rng.uniform(1e-5, 1.5e-2, (nz, ny, nx)).astype(np.float32)
-    th1, qv1 = th.copy(), qv.copy()
-    adjust_tempqv(mub, save, c3, c4, 1e4, th1, pp, qv1)
-    th2, qv2 = th.copy(), qv.copy()
-    ni._on_level_slabs(nz, lambda k0, k1: adjust_tempqv(
-        mub, save, c3[k0:k1], c4[k0:k1], 1e4, th2[k0:k1], pp[k0:k1],
-        qv2[k0:k1]), cells=th2.size)
-    assert th1.tobytes() == th2.tobytes() and qv1.tobytes() == qv2.tobytes()
-
-
 def test_pending_child_inputs_empty_hierarchy_allocates_no_workers():
     pending = ni.PendingChildInputs((), {}, object(), None, workers=8)
     assert pending.result() == ()
@@ -1328,6 +1289,10 @@ def test_mixed_parent_only_init_reuses_flat_force_slot_and_resets_heating(
     result = ni.parent_only_init(child_dc, parent_node)
     state = result.state
     assert state._microphysics_transition_init_count == 1
+    # A run whose move list moved such a nest stopped at its next checkpoint
+    # while the manifest did not know this name.
+    from gpuwm.io.restart import classify_state_attr
+    assert classify_state_attr("_microphysics_transition_init_count") == "infra"
     expected_capacity = max(
         3 * 12 * 12, 3 * 12 * 13, 3 * 13 * 12, 4 * 12 * 12)
     assert state._scratch["nest_parent_field"].shape == (expected_capacity,)

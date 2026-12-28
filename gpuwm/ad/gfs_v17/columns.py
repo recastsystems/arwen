@@ -11,11 +11,10 @@ import time
 
 def load_pool(path: str) -> dict:
     import cupy as cp
-    import netCDF4
+    from gpuwm.io import ncdata as netCDF4
     import numpy as np
-    from gpuwm.io.netcdf_serialization import netcdf4_session
     out = {}
-    with netcdf4_session(), netCDF4.Dataset(path) as d:
+    with netCDF4.Dataset(path) as d:
         d.set_auto_mask(False)
         for k, v in d.variables.items():
             a = v[...]

@@ -311,6 +311,13 @@ def forecast_column_config(run):
     # stepped.
     if getattr(run, "dfi_opt", 0):
         common["dfi_opt"] = 0
+    # The sea temperature series belongs to the real domain's grid; the
+    # 16 x 16 column has none to read.  Breakage (72 h ERA5 tree with
+    # sst_update = 1 as `gpuwm domain` writes it, 2026-12-21): the column
+    # stopped at "sst_update=1 needs surface_analysis ...", so no domain's
+    # kernels warmed before the forecast.
+    if getattr(run, "sst_update", 0):
+        common.update(sst_update=0, surface_analysis="")
     if bool(getattr(run, "specified", False) or getattr(run, "nested", False)):
         extent = max(_NX, 2 * int(run.spec_bdy_width) + 4)
         return validate_run_config(replace(

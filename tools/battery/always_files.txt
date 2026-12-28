@@ -330,6 +330,6 @@ tests/test_acceptance_band.py
 tests/test_clock.py
 tests/test_did_not_finish_banner.py
 tests/test_exact_chain_default_sources.py
-tests/test_netcdf_rust_only_sweep.py
+tests/test_no_c_data_libraries.py
 tests/test_no_local_gpu_contract.py
 tests/test_wrf_output_schema.py

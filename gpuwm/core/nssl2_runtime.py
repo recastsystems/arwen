@@ -15,7 +15,7 @@ outer acceptance remains the sole authority that advances
 
 from __future__ import annotations
 
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from numbers import Integral
 from typing import Protocol
 
@@ -91,6 +91,8 @@ class NSSL2RuntimeHooks:
     nucond: NSSL2RuntimeStageCallback | None = None
     qv_excess: NSSL2RuntimeStageCallback | None = None
     nucond_qvexcess: NSSL2RuntimeStageCallback | None = None
+    # Only the original combined hook can consume a snapshot taken in GS.
+    _ss_consumer: NSSL2RuntimeStageCallback | None = None
 
 
 @dataclass(frozen=True)
@@ -112,6 +114,9 @@ class NSSL2RuntimeFields:
     dz: object
     w: object
     qv: object = None
+    # Optional per-invocation NUCOND kernel with the standard launch ABI.
+    nucond_kernel: object = None
+    prepared_gs: object = None
 
 
 def _require_callback(name: str, value):
@@ -289,6 +294,38 @@ def _validate_driver_bindings(state, cfg, shape):
     return driver, precipitation_values, raw_rates
 
 
+def _prepare_fast(state, shape, temperature, dz, prepared_gs=None):
+    """Prepare MP18 without a height or pre-GS temperature copy."""
+    from gpuwm.core.nssl2_shape import launch_prepare
+    theta = state.scratch(shape, "mp_th")
+    rho = state.scratch(shape, "mp_rho")
+    pii = state.scratch(shape, "mp_pii")
+    pressure_args = ()
+    if cp.cuda.Device().compute_capability == "120":
+        pressure_args = (state.p, DTYPE(c.P0), DTYPE(c.RCP))
+    else:
+        cp.divide(state.p, DTYPE(c.P0), out=pii)
+        cp.power(pii, DTYPE(c.RCP), out=pii)
+    n = state.p.size
+    saved = (state.scratch(shape, "mp_theta_m_qv_before")
+             if getattr(state, "use_theta_m", 0) else np.uint64(0))
+    args = (state.thb, state.thp, state.phb, state.php, state.alt, pii,
+            theta, rho, dz, state.h_diabatic, temperature, np.int32(n),
+            np.int32(shape[1] * shape[2]), np.int32(state.thb.ndim == 3),
+            np.int32(state.phb.ndim == 3), DTYPE(c.G),
+            state.qv, saved, DTYPE(c.RVOVRD))
+    if prepared_gs is None:
+        launch_prepare(n, args, pressure_args)
+    else:
+        from gpuwm.core import nssl2_fast
+        nssl2_fast.kernel("nssl2_prepare_ice", "nssl2_prepare_theta")(
+            ((n + 255) // 256,), (256,),
+            (*args, *pressure_args, prepared_gs.primary_ice_target_m3))
+    return NSSL2RuntimeFields(
+        theta=theta, rho=rho, pressure=state.p, pii=pii, dz=dz,
+        w=state.w, qv=state.qv, prepared_gs=prepared_gs)
+
+
 def _prepare_fields(state, shape) -> NSSL2RuntimeFields:
     nz, ny, nx = shape
     theta = state.scratch(shape, "mp_th")
@@ -423,7 +460,36 @@ def apply_nssl2_production(
         raise NSSL2ProductionConfigurationError(
             "NSSL REFL_10CM stash was not consumed before the due call")
 
-    fields = _prepare_fields(state, shape)
+    from gpuwm.core import nssl2_fast
+    fast_prep = (binding is not None and not validate_values
+                 and hasattr(state.p, "__cuda_array_interface__")
+                 and nssl2_fast.enabled())
+    if fast_prep:
+        # Gather and fallout only read temperature. Radar
+        # still gets a separate, refreshed post-condensation temperature.
+        temperature = (state.scratch(shape, "refl_t") if output_due
+                       else binding.fused_gs.temperature_k)
+        # The final reader of layer depth is GS. Its prepared form writes
+        # the complete supersaturation snapshot after each cell is done.
+        # Both kernels run in order on the step's stream. Keep the
+        # original workspace for callers supplying separate hooks.
+        dz = (binding.nucond_scratch if hooks.nucond_qvexcess is not None
+              else state.scratch(shape, "mp_dz8w"))
+        # On ordinary calls gather copies qv unchanged and fallout
+        # reads t0 without writing it. Preserve the separate GS prepass
+        # for initialization, KF tendencies and radar's own t0 buffer.
+        from gpuwm.core.nssl2_fused_gs import NSSL2FusedGS
+        prepared = None
+        if (not output_due and int(driver.microphysics_updates) > 0
+                and not cfg.cu_physics and shapes == (0.0, 1.0)
+                and dz is binding.nucond_scratch and mode.predicted_ccn
+                and hooks.nucond_qvexcess is hooks._ss_consumer
+                and type(fused_gs) is NSSL2FusedGS and fused_gs is binding.fused_gs
+                and cp.cuda.Device().compute_capability == "120"):
+            prepared = binding.fused_gs
+        fields = _prepare_fast(state, shape, temperature, dz, prepared)
+    else:
+        fields = _prepare_fields(state, shape)
     if validate_values:
         _validate_prepared_values(fields)
     registry = NSSL2RegistryFields(**{
@@ -431,8 +497,9 @@ def apply_nssl2_production(
     })
     precipitation = NSSL2PrecipitationFields(**precipitation_values)
 
-    temperature = state.scratch(shape, "refl_t")
-    cp.multiply(fields.theta, fields.pii, out=temperature)
+    if not fast_prep:
+        temperature = state.scratch(shape, "refl_t")
+        cp.multiply(fields.theta, fields.pii, out=temperature)
     reflectivity = None
     if output_due:
         reflectivity = state.scratch(shape, "refl_10cm")
@@ -450,8 +517,23 @@ def apply_nssl2_production(
         for index, callback in enumerate(condensation)
     ]
 
+    combine = (fast_prep and radiation_due and shapes == (0.0, 1.0)
+               and nssl2_fast.distinct_buffers(
+                   fields.rho, bound_workspace.state, *registry.as_tuple(),
+                   state.effc, state.effi, state.effs))
+
+    # Radar must see the completed workspace before scatter. On ordinary
+    # calls, NUCOND can publish both Registry fields and micron radii.
+    scatter = nssl2_fast.scatter_microns
+    if (combine and not output_due and hooks.nucond_qvexcess is not None
+            and mode.predicted_ccn and cfg.nssl_cccn == 0.5e9
+            and cp.cuda.Device().compute_capability == "120"):
+        scatter = nssl2_fast.NucondScatter(
+            bound_workspace, registry.as_tuple(), (state.effc, state.effi, state.effs))
+        fields = replace(fields, nucond_kernel=scatter.launch)
+
     def finish(_workspace):
-        if radiation_due:
+        if radiation_due and not combine:
             _convert_radii_to_microns(
                 state, validate_values=validate_values)
         moist_physics_finish(state, cfg, fields.theta, step)
@@ -464,7 +546,8 @@ def apply_nssl2_production(
         **dict(zip(condensation_names, wrapped_condensation)),
     )
 
-    save_pre_mp_theta(state)
+    if not fast_prep:
+        save_pre_mp_theta(state)
     coordinator_kwargs = dict(
         first_step=(int(driver.microphysics_updates) == 0),
         cu_used=bool(cfg.cu_physics),
@@ -480,6 +563,8 @@ def apply_nssl2_production(
         nssl_cccn=cfg.nssl_cccn, shapes=shapes,
         **raw_rates,
     )
+    if combine:
+        coordinator_kwargs["_scatter_microns"] = scatter
     if bound_workspace is not None:
         coordinator_kwargs["workspace"] = bound_workspace
     run_nssl2_production_step(

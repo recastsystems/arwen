@@ -66,7 +66,7 @@ def earth2_table() -> dict:
     """gpuwm's Earth-2 table (gpuwm/authorities/earth2-models.v1.json), read by gpuwm's interpreter."""
     code = ("import json, gpuwm.earth2_run as e; "
             "print(json.dumps(e.model_table()))")
-    out = subprocess.run([gpuwm_python(), "-c", code], check=True, capture_output=True, text=True)
+    out = subprocess.run([gpuwm_python(), "-c", code], check=True, stdout=subprocess.PIPE, text=True)
     return json.loads(out.stdout)
 
 
@@ -83,14 +83,14 @@ def profile_boundary_hours(profile: str) -> int:
     code = ("import json, sys; from importlib import resources; "
             "p = resources.files('gpuwm') / 'authorities' / ('rw-wps-' + sys.argv[1].removesuffix('-v1') + '.mapping.json'); "
             "print(json.loads(p.read_text())['target']['boundary_interval_seconds'])")
-    out = subprocess.run([gpuwm_python(), "-c", code, profile], check=True, capture_output=True, text=True)
+    out = subprocess.run([gpuwm_python(), "-c", code, profile], check=True, stdout=subprocess.PIPE, text=True)
     return int(out.stdout.strip()) // 3600
 
 
 def default_geog_root() -> str:
     """The static-geography tree gpuwm itself defaults to ($GPUWM_CASE_DATA_ROOT/WPS_GEOG)."""
     code = "from gpuwm.geog_assets import default_geog_root; print(default_geog_root())"
-    out = subprocess.run([gpuwm_python(), "-c", code], check=True, capture_output=True, text=True)
+    out = subprocess.run([gpuwm_python(), "-c", code], check=True, stdout=subprocess.PIPE, text=True)
     return out.stdout.strip()
 
 

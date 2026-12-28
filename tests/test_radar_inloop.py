@@ -78,6 +78,17 @@ class InloopTest(unittest.TestCase):
         self.assertEqual(list((self.root / ".radar-scratch").rglob("wrfout*")), [])
         self.assertEqual(len(live._scratch_deleted), 2)
 
+    def test_a_snapshot_between_two_seconds_is_named_as_its_frame_is(self):
+        named = []
+        module = sys.modules["gpuwm.io.wrfout"]
+        spelled = module.wrfout_filename
+        module.wrfout_filename = lambda time, grid: named.append(time) or spelled(time, grid)
+        with self.live(lambda paths, **kw: None) as live:
+            live.capture(self.node, self.when + timedelta(seconds=121.5), self.template, {})
+            live.drain()
+        # The real spelling refuses a time between two seconds.
+        self.assertEqual(named, [self.when + timedelta(seconds=121)])
+
     def test_quicklook_keeps_only_radar_columns_and_two_moments(self):
         configs = []
         with self.live(lambda paths, **kw: configs.append(kw["config"])) as live:

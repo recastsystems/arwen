@@ -25,6 +25,7 @@ import cupy as cp
 import numpy as np
 
 _MODULES: dict[tuple[int, bool], "cp.RawModule"] = {}
+_PSD_MODULES: dict[int, "cp.RawModule"] = {}
 _LOCK = threading.Lock()
 
 _KERNELS = r"""
@@ -120,6 +121,67 @@ def one_stone_source(source: str) -> str:
         raise RuntimeError("the stone loop of kernels/hailcast_wrf.cuh or hailcast_wrf39.cuh moved: "
                            f"{loops} loops and {members} columns found, 2 and 2 expected")
     return level_remembered(source) + _KERNELS
+
+
+def _psd_source(source: str) -> str:
+    """Combine the updraft test with the size walk between integrations.
+
+    Keep the standard size and gamma-tail helpers. Their mass gate also
+    lets us defer loading number and volume until the mass can contribute.
+    The ordinary unit and the arguments used by the adjoint are unchanged.
+    """
+    start = source.index('extern "C" __global__ void hail_psd(')
+    helpers = source[source.index("__device__ double hail_tail("):
+                     source.index('extern "C" __global__ void hail_psd_moments(')]
+    body = source[start:source.index("\n}", start) + 2]
+
+    def change(before, after):
+        nonlocal body
+        if body.count(before) != 1:
+            raise RuntimeError(f"Hail PSD column layout changed at {before!r}")
+        body = body.replace(before, after)
+
+    change("    const float* rho,const float* qg,", """    const float* alt,const float* qv,const float* w,float* mask,
+    const float* qg,""")
+    change("    float mx=0,low=0;", "    float mx=0,low=0,strong=0;")
+    change("        int i=k*n+c;", """        int i=k*n+c;
+        const float air=(1.f+qv[i])/alt[i];
+        if(w[i]>=10.f) strong=1;""")
+    change("    lowest[c]=", """    mask[c]=w[nz*n+c]>=10.f ? 1.f : strong;
+    lowest[c]=""")
+    if body.count("rho[i]") != 4:
+        raise RuntimeError("Hail PSD air-density inputs changed")
+    body = body.replace("rho[i]", "air")
+    change("        double density=volume_g", """        float size=0;
+        if(m>1.e-6) {
+        double density=volume_g""")
+    change("if(!number_g&&m>1.e-6)", "if(!number_g)")
+    change("        float size=hail_psd_size(m,number,density,alpha_g);", """        size=hail_psd_size(m,number,density,alpha_g);
+        }""")
+    change("            double dh=volume_h", """            if(mh>1.e-6) {
+            double dh=volume_h""")
+    change("if(!number_h && mh>1.e-6)", "if(!number_h)")
+    last = "            size=fmaxf(size,hail_psd_size(mh,number,dh,alpha_h));"
+    change(last, last + "\n            } else { size=fmaxf(size,0.f); }")
+    return helpers + body
+
+
+def psd_kernel():
+    """Return the fast PSD entry with its own updraft mask output."""
+    from gpuwm.core.kernels import module_options, module_source
+    from gpuwm.certify.kernel_manifest import record_module
+
+    device = int(cp.cuda.Device().id)
+    with _LOCK:
+        module = _PSD_MODULES.get(device)
+        if module is None:
+            source = _psd_source(module_source("hail"))
+            options = tuple(module_options("hail"))
+            module = cp.RawModule(code=source, options=options)
+            module.compile()
+            record_module("gpuwm.core.hail_fast.psd", source=source, options=options, module=module)
+            _PSD_MODULES[device] = module
+    return module.get_function("hail_psd")
 
 
 def _kernel(name: str):

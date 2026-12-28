@@ -140,6 +140,17 @@ def test_untouched_tables_and_positive_vapour():
                 assert evaluate_boundary_side(value, t)[0].min() > 0.0
 
 
+def test_a_member_keeps_the_ring_moved_with_the_wind():
+    """A member's perturbed interval still serves the moved hydrometeor ring of the shared one."""
+    from gpuwm.ingest.lateral_bc import RingMotion, attach_ring_motion, interval_ring_motion
+    base = _boundaries()
+    motions = [RingMotion(2, {("qr", "west"): np.ones((1, NZ, NY, WIDTH), np.float32)}) for _ in base.intervals]
+    for interval, motion in zip(base.intervals, motions):
+        attach_ring_motion(interval, motion)
+    member, _ = _member(base=base)
+    assert [interval_ring_motion(interval) for interval in member.intervals] == motions
+
+
 def test_the_time_correlation_keeps_later_frames_unit_variance():
     member, record = _member(base=_boundaries(frames=5))
     u = next(entry for entry in record["fields"] if entry["name"] == "u")

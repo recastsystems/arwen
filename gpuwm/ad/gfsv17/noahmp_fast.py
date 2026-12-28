@@ -1,10 +1,8 @@
 # SPDX-License-Identifier: Apache-2.0
-"""Pure-FP32, 1-global-land-launch wrapper for the generator-emitted GFS v17 Noah-MP twins.
+"""Fast generated Noah-MP derivatives with float32 state and tape weights.
 
-Uses the exact cuda-ad-gen + tools/ad/gfsv17/noahmp_twin.py generated sources (gpuwm/ad/gfsv17/noahmp/)
-with SHA256 forward pin checked, compiled with pure-FP32 (-DAD_REAL=float -DAD_PURE_FP32=1 -DNMP_FP32=1,
-0 .f64 PTX ops), warp-coalesced tape (-DAD_TAPE_WARP_STRIDE), O(1) L1 store table (-DAD_FAST_STORE_TABLE=1),
-and persistent-grid loop (-DNMP_PERSISTENT_GRID=1).
+Both products replay the recorded column in float64 accumulators. Round once
+when returning a derivative to the float32 state.
 """
 from __future__ import annotations
 
@@ -17,7 +15,7 @@ import numpy as np
 from gpuwm.ad.gfsv17.noahmp import HERE, KERNEL, STEM, ForwardChanged, forward_source_matches
 
 HEADERS = Path(__file__).resolve().parents[1] / "headers"
-NODE_BYTES_F32 = 16  # 16 B unified CompactRevNode (p0,p1,w0,w1,adj)
+TAPE_BYTES_PER_NODE = 16 + 4 + 8  # edge record, store-list links, linear accumulator
 
 
 @lru_cache(maxsize=None)
@@ -36,13 +34,13 @@ def _module(mode: str, options: tuple[str, ...], device: int):
 
 
 class NoahmpAdFastTwin:
-    """Pure-FP32, 1-global-launch tangent-linear and adjoint of NoahmpGFS (generator-emitted)."""
+    """Tangent and adjoint of one generated float32 Noah-MP column trace."""
 
     def __init__(
         self,
         *,
         held_phase_change: bool = False,
-        nthr_max: int = 49152,
+        nthr_max: int = 28032,
         block: int = 64,
         max_nodes: int = 16_384,
         tape_mode: str = "aos",
@@ -63,11 +61,11 @@ class NoahmpAdFastTwin:
             "-std=c++17",
             "-DAD_REAL=float",
             "-DAD_PURE_FP32=1",
-            "-DAD_COMPACT_TAPE16=1",
+            "-DNMP_LINEAR_SWEEP=1",
             "-DNMP_FP32=1",
             "-DNMP_PERSISTENT_GRID=1",
             "-diag-suppress=177,550,549",
-            "--fmad=true",
+            "--fmad=false",
             f"-I{HEADERS}",
         ]
         if tape_mode == "warp":
@@ -90,6 +88,7 @@ class NoahmpAdFastTwin:
         self._tabs = None
         self._tape_nodes = None
         self._tape_adj = None
+        self._work = None
         self._tape_cap = 0
         self._thread_n = None
         self._overflow = None
@@ -160,9 +159,10 @@ class NoahmpAdFastTwin:
         t_pad = ((int(nthr) + 31) // 32) * 32
         need = t_pad * int(max_nodes)
         if self._tape_nodes is None or need > self._tape_cap:
-            self._tape_nodes = self._tape_adj = None
+            self._tape_nodes = self._tape_adj = self._work = None
             self._tape_nodes = cp.empty(need * 16, dtype=cp.uint8)
-            self._tape_adj = cp.zeros(1, dtype=cp.float32)
+            self._tape_adj = cp.empty(need, dtype=cp.float32)
+            self._work = cp.empty(need, dtype=cp.float64)
             self._tape_cap = need
         if self._thread_n is None or self._thread_n.size < t_pad:
             self._thread_n = cp.zeros(t_pad, dtype=cp.uint32)
@@ -174,41 +174,13 @@ class NoahmpAdFastTwin:
         return t_pad
 
     def tangent(self, values: dict, tangents: dict, scalars: dict, ncol: int):
-        import cupy as cp
-        vals = self._values_f32(values, ncol)
-        sc = self._scalars_f32(scalars, ncol)
-        outs, out_tans = {}, {}
-        args = []
-        for a in self.kmeta["args"]:
-            nm, role = a["name"], a["role"]
-            if role == "in":
-                tv = tangents.get(nm)
-                dt = cp.zeros_like(vals[nm]) if tv is None else cp.ascontiguousarray(cp.asarray(tv, dtype=cp.float32))
-                args += [vals[nm], dt]
-            elif role == "inout":
-                tv = tangents.get(nm)
-                dt = cp.zeros_like(vals[nm]) if tv is None else cp.ascontiguousarray(cp.asarray(tv, dtype=cp.float32))
-                vo = vals[nm].copy()
-                do = dt.copy()
-                outs[nm] = vo
-                out_tans[nm] = do
-                args += [vals[nm], dt, vo, do]
-            elif role == "passive_ptr":
-                args.append(vals[nm])
-            elif role == "passive_scalar":
-                args.append(sc[nm])
-            else:
-                raise ValueError(f"unexpected role {role} for {nm}")
-        blk = self.block
-        nthr = min(ncol, self.nthr_max)
-        nthr = ((nthr + blk - 1) // blk) * blk
-        grid = (max(1, nthr // blk),)
-        fn = _module("tl", self.options, cp.cuda.Device().id).get_function(f"{KERNEL}_tl")
-        fn(grid, (blk,), tuple(args))
-        return ({k: v.astype(cp.float64) for k, v in outs.items()},
-                {k: v.astype(cp.float64) for k, v in out_tans.items()})
+        vals, derivatives, _ = self._product(values, tangents, scalars, ncol, tangent=True)
+        return vals, derivatives
 
     def adjoint(self, values: dict, seeds: dict, scalars: dict, ncol: int, *, max_nodes: int | None = None):
+        return self._product(values, seeds, scalars, ncol, tangent=False, max_nodes=max_nodes)
+
+    def _product(self, values, direction, scalars, ncol, *, tangent, max_nodes=None):
         import cupy as cp
         vals = self._values_f32(values, ncol)
         sc = self._scalars_f32(scalars, ncol)
@@ -222,41 +194,54 @@ class NoahmpAdFastTwin:
         _SENTINEL_F32 = np.uint32(0x7FC0DEAD)
         while True:
             t_pad = self._ensure_tape(nthr, mn)
-            outs, grads, passthrough = {}, {}, []
+            outs, derivatives = {}, {}
             args = []
             for a in self.kmeta["args"]:
                 nm, role = a["name"], a["role"]
-                if role == "in":
-                    g = cp.zeros_like(vals[nm])
-                    grads[nm] = g
-                    args += [vals[nm], g]
-                elif role == "inout":
+                if role in ("in", "inout"):
                     vin = vals[nm]
-                    vo = cp.full(vin.shape, _SENTINEL_F32, dtype=cp.uint32).view(cp.float32)
-                    sd = seeds.get(nm)
-                    gy = cp.zeros_like(vin) if sd is None else cp.ascontiguousarray(cp.asarray(sd, dtype=cp.float32))
-                    g = cp.zeros_like(vin)
+                    seed = direction.get(nm)
+                    if tangent or role == "inout":
+                        seed = (cp.zeros_like(vin) if seed is None
+                                else cp.ascontiguousarray(seed, dtype=cp.float32))
+                    # A single input word may be read at many different leaves.
+                    # Sum all of its reverse contributions before rounding.
+                    leaf = seed if tangent else cp.zeros(vin.shape, dtype=cp.float64)
+                    if not tangent:
+                        derivatives[nm] = leaf
+                    if role == "in":
+                        args += [vin, leaf]
+                        continue
+                    if tangent:
+                        vo = vin.copy()
+                        store = seed.copy()
+                        derivatives[nm] = store
+                    else:
+                        vo = cp.full(vin.shape, _SENTINEL_F32, dtype=cp.uint32).view(cp.float32)
+                        store = seed.copy() if nm in direction else seed
                     outs[nm] = vo
-                    grads[nm] = g
-                    passthrough.append((vin, vo, gy, g))
-                    args += [vin, vo, gy, g]
+                    args += [vin, vo, store, leaf]
                 elif role == "passive_ptr":
                     args.append(vals[nm])
                 elif role == "passive_scalar":
                     args.append(sc[nm])
                 else:
                     raise ValueError(f"unexpected role {role} for {nm}")
-            args += [self._tape_nodes, self._tape_adj, np.uint64(t_pad), np.uint32(mn),
-                     self._overflow, np.int32(0), np.uint64(0), self._peak]
+            args += [self._work, self._tape_nodes, self._tape_adj, np.uint64(t_pad), np.uint32(mn),
+                     self._overflow, np.int32(3 if tangent else 0), np.uint64(0), self._peak]
             fn(grid, (blk,), tuple(args))
             if int(self._overflow.item()) == 0:
-                for vin, vo, gy, g in passthrough:
-                    untouched = vo.view(cp.uint32) == _SENTINEL_F32
-                    vo[untouched] = vin[untouched]
-                    g += cp.where(untouched, gy, cp.float32(0.0))
+                if not tangent:
+                    for nm, vo in outs.items():
+                        untouched = vo.view(cp.uint32) == _SENTINEL_F32
+                        outs[nm] = cp.where(untouched, vals[nm], vo)
+                        if nm in direction:
+                            derivatives[nm] += cp.where(untouched, cp.asarray(direction[nm], dtype=cp.float32), 0)
                 self.max_nodes = mn
                 info = {"peak_nodes": int(self._peak.item()), "max_nodes": mn,
-                        "nthr": nthr, "tape_bytes": t_pad * mn * NODE_BYTES_F32}
+                        "nthr": nthr, "tape_bytes": t_pad * mn * TAPE_BYTES_PER_NODE}
                 return ({k: v.astype(cp.float64) for k, v in outs.items()},
-                        {k: v.astype(cp.float64) for k, v in grads.items()}, info)
+                        {k: v.astype(cp.float32, copy=False).astype(cp.float64) for k, v in derivatives.items()}, info)
+            if mn >= 1 << 20:
+                raise RuntimeError(f"Noah-MP derivative tape overflow at {mn} nodes per column")
             mn = min(1 << 20, ((max(mn + 4096, (mn * 3) // 2) + 255) // 256) * 256)

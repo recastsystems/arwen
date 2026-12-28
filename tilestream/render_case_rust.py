@@ -111,7 +111,7 @@ def boundary_zone_box(frame: Path, cells: int):
     the one the run was configured with.
     """
 
-    import netCDF4
+    from gpuwm.io import ncdata as netCDF4
     import numpy as np
 
     with netCDF4.Dataset(frame) as dataset:
@@ -164,7 +164,7 @@ def main(argv=None) -> int:
         crop_dir.mkdir(parents=True, exist_ok=True)
         cropped = []
         window = None
-        import netCDF4
+        from gpuwm.io import ncdata as netCDF4
         import numpy as np
         for src in files:
             if window is None:

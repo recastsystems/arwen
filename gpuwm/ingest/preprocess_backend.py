@@ -36,6 +36,7 @@ from types import MappingProxyType
 
 import numpy as np
 
+from gpuwm.ingest import host_arrays
 from gpuwm.ingest.backend_contract import _sha256
 
 from gpuwm.ingest.memory_refusal import InitializationMemoryRefused
@@ -452,14 +453,11 @@ def _masked_nearest_cpu(field, latitude, longitude, target_lat, target_lon,
 
 
 def _rotate_earth_to_grid_cpu(u_earth, v_earth, sinalpha, cosalpha):
-    u = np.asarray(_host(u_earth), dtype=np.float32)
-    v = np.asarray(_host(v_earth), dtype=np.float32)
-    sina = np.asarray(_host(sinalpha), dtype=np.float32)
-    cosa = np.asarray(_host(cosalpha), dtype=np.float32)
+    u, v, sina, cosa = (host_arrays.contiguous(_host(value), np.float32) for value in (u_earth, v_earth, sinalpha, cosalpha))
     if u.shape != v.shape:
         raise ValueError("u_earth and v_earth shapes differ")
-    return (np.asarray(u * cosa + v * sina, dtype=np.float32),
-            np.asarray(v * cosa - u * sina, dtype=np.float32))
+
+    return host_arrays.wind_to_earth(u, v, sina, cosa, back=True)
 
 
 def _era5_rh_to_water_cpu(relative_humidity, temperature, curve="gfs_mixed"):
@@ -619,7 +617,7 @@ class ParallelCpuPreprocessBackend:
 
     @staticmethod
     def float32(value):
-        return np.asarray(_host(value), dtype=np.float32)
+        return host_arrays.contiguous(_host(value), np.float32)
 
     @staticmethod
     def bool_array(value):
@@ -1734,14 +1732,18 @@ def admit_preparation(backend, price, *, workers=None, probe=None):
     return admit_preparation(backend, price, workers=workers, probe=reading)
 
 
-def decide_preparation_device(requested: str, price, *, probe=None
+def decide_preparation_device(requested: str, price, *, probe=None,
+                              overflows: bool = False
                               ) -> tuple[str, dict | None]:
     """The same decision for a door that passes the backend by NAME.
 
     Returns ``("cuda" | "cpu", selection)``.  ``requested`` is ``cuda``
     or ``auto`` (``cpu`` is returned unchanged); the door must already
     hold CUDA for its own work, so auto here only chooses where the
-    preparation's transforms run.
+    preparation's transforms run.  ``overflows`` says that this door serves
+    what the card has no room for from host memory
+    (:class:`gpuwm.core.build_spill.BuildSpill`), so no price keeps the
+    preparation off the card.
     """
 
     normalized = str(requested).strip().lower()
@@ -1767,6 +1769,10 @@ def decide_preparation_device(requested: str, price, *, probe=None
             NAMED_BY_CALLER if normalized == "cuda" else
             "the CUDA preparation fits the card's free memory"
             if free is not None else "the card's free memory was not read"))
+        return "cuda", selection
+    if overflows:
+        selection.update(backend="cuda", reason=(
+            "what the card cannot hold of the preparation goes through host memory"))
         return "cuda", selection
     reading, waited = _wait_for_preparation_memory(None, int(price.need_bytes),
                                                     _reading, price=price)

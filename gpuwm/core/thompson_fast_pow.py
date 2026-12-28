@@ -173,7 +173,15 @@ def _module(unit: str):
             module = _MODULES.get(key)
             if module is None:
                 from gpuwm.core.kernels import _load_module_preserving_subnormals
-                module = _load_module_preserving_subnormals(unit, unit_source(unit), OPTIONS)
+                source = unit_source(unit)
+                if unit == F32_UNIT:
+                    # Apply the named-kernel numerical policy to the original
+                    # unit first. Adding an entry point before it would
+                    # disable binary32 selection for the entire source.
+                    from gpuwm import fp32
+                    from gpuwm.core.thompson_f32 import _moist_entry
+                    source = _moist_entry(fp32.source_for(source, OPTIONS))
+                module = _load_module_preserving_subnormals(unit, source, OPTIONS)
                 _MODULES[key] = module
     return module
 

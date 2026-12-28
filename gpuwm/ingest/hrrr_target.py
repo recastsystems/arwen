@@ -14,6 +14,8 @@ from typing import Mapping
 
 import numpy as np
 
+from gpuwm.ingest import host_arrays
+
 from gpuwm.ingest.source_coverage import SourceCoverageRefusal
 from gpuwm.static.lambert import LambertGrid
 from gpuwm.grid_requirements import NATIVE_TARGET_INTERIOR_AXIS, boundary_axis
@@ -401,8 +403,8 @@ class HrrrTargetDomain:
         grid = self.grid()
         latitude, longitude = grid.latlon_mass()
         if (latitude.shape != (self.ny, self.nx)
-                or not np.isfinite(latitude).all()
-                or not np.isfinite(longitude).all()):
+                or not host_arrays.all_finite(latitude)
+                or not host_arrays.all_finite(longitude)):
             raise ValueError("target Lambert grid is non-finite or mis-shaped")
 
     @classmethod
@@ -571,37 +573,33 @@ def required_hrrr_source_window(
             target_source_i_range=(0.0, float(HRRR_SOURCE_NX - 1)),
             target_source_j_range=(0.0, float(HRRR_SOURCE_NY - 1)),
             route="identity")
-    coordinates = []
-    mass_coordinates = None
+    from gpuwm.ingest import host_arrays
+
+    # Every answer below is of a coordinate's least and greatest value: one shift moves all of a grid's points alike.
+    spans = []
     for latitude, longitude in (
             grid.latlon_mass(), grid.latlon_u(), grid.latlon_v()):
         source_x, source_y = source.latlon_to_ij(latitude, longitude)
-        zero_x = np.asarray(source_x, dtype=np.float64) - 1.0
-        zero_y = np.asarray(source_y, dtype=np.float64) - 1.0
-        if not np.isfinite(zero_x).all() or not np.isfinite(zero_y).all():
+        found = [host_arrays.scan(value) for value in (source_x, source_y)]
+        if any(value.non_finite for value in found):
             raise ValueError("target maps to non-finite HRRR source coordinates")
-        coordinates.append((zero_x, zero_y))
-        if mass_coordinates is None:
-            mass_coordinates = (zero_x, zero_y)
+        spans.append([(value.least - 1.0, value.greatest - 1.0) for value in found])
 
-    parabolic_i_min = min(
-        int(np.floor(x).min()) - 1 for x, _ in coordinates)
-    parabolic_i_max = max(
-        int(np.floor(x).max()) + 2 for x, _ in coordinates)
-    parabolic_j_min = min(
-        int(np.floor(y).min()) - 1 for _, y in coordinates)
-    parabolic_j_max = max(
-        int(np.floor(y).max()) + 2 for _, y in coordinates)
-    assert mass_coordinates is not None
-    mass_x, mass_y = mass_coordinates
+    (mass_x, mass_y) = spans[0]
+    source_i_range, source_j_range = (
+        (min(span[axis][0] for span in spans), max(span[axis][1] for span in spans)) for axis in (0, 1))
+    parabolic_i_min = math.floor(source_i_range[0]) - 1
+    parabolic_i_max = math.floor(source_i_range[1]) + 2
+    parabolic_j_min = math.floor(source_j_range[0]) - 1
+    parabolic_j_max = math.floor(source_j_range[1]) + 2
     # Candidate donors must have integer coordinates inside the radius-R
     # disk.  ceil(min(q)-R)..floor(max(q)+R) is the exact union bounding box;
     # round(q)+/-R is safe in the interior but can falsely reject a valid
     # near-edge target by requesting an ineligible extra cell.
-    fallback_i_min = int(np.ceil(mass_x.min() - radius))
-    fallback_i_max = int(np.floor(mass_x.max() + radius))
-    fallback_j_min = int(np.ceil(mass_y.min() - radius))
-    fallback_j_max = int(np.floor(mass_y.max() + radius))
+    fallback_i_min = math.ceil(mass_x[0] - radius)
+    fallback_i_max = math.floor(mass_x[1] + radius)
+    fallback_j_min = math.ceil(mass_y[0] - radius)
+    fallback_j_max = math.floor(mass_y[1] + radius)
     # What HRRR must hold: every target's bilinear cell.  The parabolic
     # halo past HRRR's own edge is not demanded: there WPS metgrid's
     # sixteen-point stencil leaves the source and falls through to
@@ -609,10 +607,8 @@ def required_hrrr_source_window(
     # (gpuwm.ingest.hrrr._parabolic_stencil_leaves_window).  Demanding
     # it refused a domain one row inside the HRRR grid
     # (configs/recipes/hrrr_v4_gsd41.toml) whose atmosphere HRRR covers.
-    bilinear_i_min = min(int(np.floor(x).min()) for x, _ in coordinates)
-    bilinear_i_max = max(int(np.floor(x).max()) + 1 for x, _ in coordinates)
-    bilinear_j_min = min(int(np.floor(y).min()) for _, y in coordinates)
-    bilinear_j_max = max(int(np.floor(y).max()) + 1 for _, y in coordinates)
+    bilinear_i_min, bilinear_i_max = parabolic_i_min + 1, parabolic_i_max - 1
+    bilinear_j_min, bilinear_j_max = parabolic_j_min + 1, parabolic_j_max - 1
     if (bilinear_i_min < 0 or bilinear_j_min < 0
             or bilinear_i_max >= HRRR_SOURCE_NX
             or bilinear_j_max >= HRRR_SOURCE_NY):
@@ -634,14 +630,6 @@ def required_hrrr_source_window(
     i_end = min(HRRR_SOURCE_NX - 1, max(parabolic_i_max, fallback_i_max))
     j_start = max(0, min(parabolic_j_min, fallback_j_min))
     j_end = min(HRRR_SOURCE_NY - 1, max(parabolic_j_max, fallback_j_max))
-    source_i_range = (
-        min(float(value[0].min()) for value in coordinates),
-        max(float(value[0].max()) for value in coordinates),
-    )
-    source_j_range = (
-        min(float(value[1].min()) for value in coordinates),
-        max(float(value[1].max()) for value in coordinates),
-    )
     return HrrrSourceWindow(
         i_start=i_start,
         i_end=i_end,

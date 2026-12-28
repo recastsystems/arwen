@@ -54,7 +54,7 @@ def main(argv=None):
             if key != "__gpuwm_restart_header__":
                 digest.update(key.encode())
                 digest.update(np.ascontiguousarray(data[key]).tobytes())
-    import netCDF4
+    from gpuwm.io import ncdata as netCDF4
     fields = hashlib.sha256()
     with netCDF4.Dataset(history) as ds:
         ds.set_auto_maskandscale(False)

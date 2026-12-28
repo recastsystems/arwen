@@ -144,7 +144,7 @@ class HrrrReflectivity:
         return self.reference_dir / f"hrrr.t{self.cycle.hour:02d}z.wrfsfcf{lead:02d}.grib2"
 
     def _refc_row(self, path: Path) -> dict[str, str]:
-        text = subprocess.run([self.inventory, str(path)], check=True, capture_output=True,
+        text = subprocess.run([self.inventory, str(path)], check=True, stdout=subprocess.PIPE,
                               text=True).stdout
         lines = [line for line in text.splitlines() if not line.startswith("#")]
         header = lines[0].split("\t")
@@ -164,7 +164,7 @@ class HrrrReflectivity:
         if out.exists():
             shutil.rmtree(out)
         subprocess.run([self.dump, str(path), str(out), row["index"]], check=True,
-                       capture_output=True)
+                       stdout=subprocess.PIPE)
         values = np.fromfile(out / f"field-{int(row['index']):04d}.f64le", dtype="<f8")
         shutil.rmtree(out, ignore_errors=True)
         field = values.reshape(ny, nx)
@@ -257,7 +257,7 @@ def radar_scores(registration, model, obs, case: planmod.Case, leads: Sequence[i
 
 def _run_request(scoreboard: str, request: Mapping[str, object], path: Path) -> dict:
     path.write_text(json.dumps(request, indent=1), encoding="utf-8")
-    subprocess.run([scoreboard, "--request", str(path)], check=True, capture_output=True)
+    subprocess.run([scoreboard, "--request", str(path)], check=True, stdout=subprocess.PIPE)
     output = Path(str(request["output"]))
     return json.loads(output.read_text(encoding="utf-8"))
 
@@ -521,7 +521,7 @@ def score_family_frame(request: Mapping, *, matcher: Path, request_path: Path,
     request_path.write_text(json.dumps(dict(request), indent=2, allow_nan=False) + "\n",
                             encoding="utf-8")
     result = subprocess.run([str(matcher), "match-grid", str(request_path), str(product_dir)],
-                            check=True, text=True, capture_output=True)
+                            check=True, text=True, stdout=subprocess.PIPE)
     receipt = json.loads(result.stdout)
     if (receipt.get("schema") != "gpuwm-ensemble-grid-match.v1"
             or receipt.get("status") != "complete"

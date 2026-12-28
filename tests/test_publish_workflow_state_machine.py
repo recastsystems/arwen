@@ -387,6 +387,52 @@ def test_draft_promotion_checks_both_indexes_before_the_only_write(publication, 
     assert publication.read_json(case.args.out)["public_before_pypi"] is True
 
 
+def _images(case, *names):
+    rows = [{"filename": name, "bytes": len(name), "sha256": hashlib.sha256(name.encode()).hexdigest()} for name in names]
+    case.proven["captured"]["assets"] = rows
+    return rows
+
+
+def test_kernel_images_are_read_back_from_their_public_address_before_pypi(publication, controller_case, monkeypatch):
+    """The wheels pin these files; a run fetches them from the page without a token."""
+    case = controller_case
+    rows = _images(case, "gpuwm-kernel-images-v9.9.9-0123456789abcdef.json.xz", "bridge-bundle-manifest.json")
+    asked, turns = [], iter([OSError("HTTP 404"), (3, "0" * 64), (rows[0]["bytes"], rows[0]["sha256"])])
+
+    def fetch(url, expected):
+        asked.append((url, expected, case.state["draft"]))
+        answer = next(turns)
+        if isinstance(answer, Exception):
+            raise answer
+        return answer
+
+    monkeypatch.setitem(publication.read_back.__kwdefaults__, "fetch", fetch)
+    monkeypatch.setitem(publication.read_back.__kwdefaults__, "sleep", lambda seconds: None)
+    publication.promote(case.args)
+    url = f"https://github.com/FahrenheitResearch/arwen/releases/download/v{VERSION}/{rows[0]['filename']}"
+    assert asked == [(url, rows[0]["bytes"], False)] * 3
+    assert publication.read_json(case.args.out)["read_back"] == [{"url": url, "bytes": rows[0]["bytes"], "sha256": rows[0]["sha256"]}]
+
+
+@pytest.mark.parametrize("name", ["gpuwm-kernel-images-v9.9.9-0123456789abcdef.json.xz", "gpuwm-bridges-v9.9.9-linux-x86_64.zip"])
+@pytest.mark.parametrize("missing", [False, True])
+def test_a_fetched_file_served_differently_or_not_at_all_stops_before_pypi(publication, controller_case, monkeypatch, name, missing):
+    """The jobs that upload to PyPI need this step, so nothing goes there."""
+    case = controller_case
+    row, = _images(case, name)
+
+    def fetch(url, expected):
+        if missing:
+            raise OSError("HTTP 404")
+        return row["bytes"], "f" * 64
+
+    monkeypatch.setitem(publication.read_back.__kwdefaults__, "fetch", fetch)
+    monkeypatch.setitem(publication.read_back.__kwdefaults__, "sleep", lambda seconds: None)
+    with pytest.raises(publication.PublicationError, match="does not serve the prepared file"):
+        publication.promote(case.args)
+    assert not case.args.out.exists()
+
+
 def test_an_already_public_retry_makes_no_github_write(publication, controller_case):
     case = controller_case
     case.state["draft"] = False

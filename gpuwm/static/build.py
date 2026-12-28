@@ -49,6 +49,7 @@ import time
 import numpy as np
 
 from gpuwm import perf_timing
+from gpuwm.ingest import field_formula, host_arrays
 from .geog import GeogDataset, GeogWindow
 from .lambert import EARTH_RADIUS_M, LambertGrid, _parse_wps_namelist
 from .terrain_smoothing import (TerrainSmoothing, WPS_DEFAULT,
@@ -1090,32 +1091,19 @@ def smth_desmth_special(a, passes=1):
 
 def landmask_from_landusef(luf, iswater, islake=None):
     """LANDMASK: 0 where the water fraction is >= 0.5, else 1."""
-    w = luf[iswater - 1].copy()
-    if islake is not None:
-        w += luf[islake - 1]
-    return np.where(w >= 0.5, 0.0, 1.0)
+    return host_arrays.land_index(luf, iswater, islake, index=False)[0]
 
 
 def lu_index_from_landusef(luf, landmask, iswater, islake=None):
     """Dominant landuse: water cells get the dominant water type (lake only
     when strictly larger than ocean); land cells get the dominant land
     category, water types excluded; ties go to the lowest category."""
-    masked = np.array(luf, dtype=np.float64, copy=True)
-    masked[iswater - 1] = -1.0
-    if islake is not None:
-        masked[islake - 1] = -1.0
-    dom_land = np.argmax(masked, axis=0) + 1.0
-    if islake is not None:
-        dom_water = np.where(luf[islake - 1] > luf[iswater - 1],
-                             float(islake), float(iswater))
-    else:
-        dom_water = np.full(luf.shape[1:], float(iswater))
-    return np.where(landmask < 0.5, dom_water, dom_land)
+    return host_arrays.land_index(luf, iswater, islake, landmask)[1]
 
 
 def dominant_category(frac):
     """Plain dominant category (argmax + 1; lowest category wins ties)."""
-    return np.argmax(frac, axis=0) + 1.0
+    return host_arrays.dominant_category(frac)
 
 
 # ---------------------------------------------------------------------------
@@ -1645,7 +1633,7 @@ def monthly_interp_to_date(monthly, valid_time):
     """
     from datetime import datetime as _datetime
 
-    monthly = np.asarray(monthly, dtype=np.float64)
+    monthly = host_arrays.contiguous(monthly, np.float32)
     if monthly.shape[0] != 12:
         raise ValueError("monthly climatology must have a leading 12-axis")
     year = valid_time.year
@@ -1667,13 +1655,9 @@ def monthly_interp_to_date(monthly, valid_time):
             # reference build).  Blending in float64 and rounding once made
             # 843 of 4,380 start VEGFRA words differ from native WRF on the
             # January 2000 tutorial case; this order makes 0.
-            f32 = np.float32
-            later = monthly[month2 - 1].astype(f32, copy=False)
-            earlier = monthly[month1 - 1].astype(f32, copy=False)
-            blended = (later * f32(target - middle[anchor])
-                       + earlier * f32(middle[anchor + 1] - target))
-            return (blended
-                    / f32(middle[anchor + 1] - middle[anchor])).astype(f32)
+            return host_arrays.blend_fields(
+                monthly, [month2 - 1], [month1 - 1],
+                ([target - middle[anchor]], [middle[anchor + 1] - target], [middle[anchor + 1] - middle[anchor]]))[0]
     raise ValueError(f"no mid-month interval brackets {valid_time!r}")
 
 
@@ -2188,7 +2172,8 @@ def deep_soil_temperature_at_terrain(soiltemp, terrain, landmask):
     """
     if np.shape(soiltemp) != np.shape(terrain) or np.shape(soiltemp) != np.shape(landmask):
         raise ValueError("deep soil climatology, terrain and land mask shapes differ")
-    return np.where(landmask > 0.5, soiltemp - 0.0065 * terrain, soiltemp)
+    return field_formula.compute("where(land > 0.5, soil - 0.0065 * terrain, soil)", land=landmask, soil=soiltemp,
+                                 terrain=terrain)
 
 
 _CATALOG_STATIC_CACHE: dict[tuple, dict[str, np.ndarray]] = {}

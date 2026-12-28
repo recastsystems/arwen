@@ -501,6 +501,25 @@ def test_real_adapter_output_is_logged_and_failure_remedy_is_visible(
     assert events[-1]["exit_code"] == 78
 
 
+def test_a_stage_process_that_stopped_is_reported_with_its_tools_reason(
+        tmp_path, monkeypatch, capsys):
+    """The run ended on "go: stage exited 1" and named only the log."""
+
+    config = emit(tmp_path)
+    allow_launch_resources(monkeypatch)
+    out = tmp_path / "stopped-child"
+    tool = "raise ValueError('the tool gives its reason')"
+    stage = ("import subprocess, sys; "
+             f"subprocess.run([sys.executable, '-c', {tool!r}], check=True)")
+    monkeypatch.setattr(runplan, "_run_fetch", lambda *a, **k: go_cli._run_stage(
+        "prepare", [sys.executable, "-c", stage], explain=False))
+    capsys.readouterr()
+    assert main(["go", str(config), "--outdir", str(out), "--run-stamp", "off"]) == 1
+    said = "stage exited 1: ValueError: the tool gives its reason"
+    assert f"go: {said}\n" in capsys.readouterr().err
+    assert runplan.read_events(out / runplan.EVENTS_FILENAME)[-1]["message"] == said
+
+
 def test_a_chain_whose_pictures_were_not_drawn_completes_and_names_them(tmp_path, monkeypatch):
     class Observer:
         products_missing = []

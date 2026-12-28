@@ -9,6 +9,19 @@ regular CF sources are table rows. Downloads are cropped and cached; no
 credentials are discovered. GLSEA is free to use and redistribute under its
 NOAA metadata terms.
 
+GLSEA has one public server. A site that keeps the server's daily files names their folder in
+`GPUWM_LAKE_STATE_COPY_ROOT` (a `file://` or `https://` prefix holding `<dataset>-<YYYYMMDD>.nc`, each the server's own
+answer for that day). The server is still asked first, at most twice; when it does not answer, the newest copy up to
+72 hours old is read, and the run's lake line says which of the two it read.
+
+When neither the server nor a copy gives a water temperature, `auto` starts the Great Lakes from `nos-great-lakes`, the
+surface temperature of NOAA's operational lake models (LSOFS, LMHOFS, LOOFS, LEOFS; the newest 6-hourly nowcast in
+NOAA's open data store), and the run's lake line says so with a WARNING. These are model states, not analyses of
+observations, and their files carry no ice, so the forcing's ice stays. On 22 December 2026 they were 0.60 C from GLSEA
+on average, where the HRRR surface was 0.85 C and the GFS surface 1.30 C from it (one day, no ice). The store holds the
+days since March 2026; before that the lakes keep the forcing. A source chosen by name is never replaced. One file per
+lake basin the domain touches is downloaded, 54 to 301 MB each.
+
 The analysis decides the lake's ice as well as its temperature:
 
 * **Lake model off (`sf_lake_physics = 0`).** A lake cell whose ice
@@ -144,6 +157,10 @@ it also binds the sparse CLM columns after lakeini:
 Existing serialized `lake_columns`, `lake_static`, `lake_latitude` and surface
 fields retain prognostic state across restart. Source acquisition runs only on
 cold start; provenance is run-local metadata and never overwrites a restart.
+
+The members of an ensemble start from one analysis: the first member to ask settles the day (or that none was
+served), and the others take its answer, on one card or several. The answers are kept in the run folder's
+`lake-analysis/`; `GPUWM_LAKE_STATE_RUN` names another folder, for runs that are started apart and belong together.
 
 `GPUWM_LAKE_STATE_CACHE` sets the download cache. `GPUWM_LAKE_RECEIPT_DIR` sets
 the JSON receipt directory. The native preprocess library must be rebuilt from

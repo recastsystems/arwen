@@ -30,6 +30,7 @@ import subprocess
 import numpy as np
 
 from gpuwm.obs.nexrad import find_nexrad_bin, nexrad_remedy
+from gpuwm.io import npfiles
 
 #: The descriptor the binary reads.
 GRID_SCHEMA = "gpuwm-obs.radar-tten-grid.v1"
@@ -184,7 +185,7 @@ def read_reflectivity(prefix, *, grid=None, identity_sha256: str | None = None):
     if digest != data.get("sha256"):
         raise RadarTtenGridError(
             f"{data_path} has sha256 {digest}, the receipt states {data.get('sha256')}")
-    ref = np.fromfile(data_path, dtype="<f4").reshape(shape)
+    ref = npfiles.fromfile(data_path, dtype="<f4").reshape(shape)
     return ref, receipt
 
 

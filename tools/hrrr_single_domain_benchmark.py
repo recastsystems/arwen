@@ -27,6 +27,8 @@ from types import MappingProxyType, SimpleNamespace
 
 import numpy as np
 
+from gpuwm.io import npfiles
+
 TOOLS = Path(__file__).resolve().parent
 REPO = TOOLS.parent
 if REPO.name == "_own":  # an install keeps this folder in gpuwm/_own (gpuwm.own_folders)
@@ -35,6 +37,7 @@ if str(REPO) not in sys.path:
     sys.path.insert(0, str(REPO))
 
 from gpuwm import runtime_manifest  # noqa: E402
+from gpuwm.ingest import host_arrays  # noqa: E402
 from gpuwm.ingest.hrrr import _read_gate, aerosol_fill_receipt  # noqa: E402
 from gpuwm.ingest.preprocess_backend import preprocess_math_call
 from gpuwm.aerosol_source_receipt import (  # noqa: E402
@@ -460,7 +463,7 @@ def runner_capabilities() -> dict[str, object]:
                 "required_for_mode": "history",
                 "accepted_for_prepare_only_cache_identity": True,
                 "finite_positive_required": True,
-                "must_be_whole_model_steps": True,
+                "must_be_whole_model_steps": False,
                 "must_evenly_divide_run": False,
                 "schedule_policy": (
                     "initial-and-floor-multiples-at-or-before-run-end"),
@@ -503,43 +506,33 @@ def _strict_json(value):
     return value
 
 
-def _history_period_count(run_seconds: float, cadence_seconds: float) -> int:
-    """Return complete output periods due at or before model stop."""
+def _history_output_schedule(exp) -> tuple[tuple[float, datetime, str], ...]:
+    """d01's frames as the run writes them: seconds, valid time, name.
 
-    run_seconds = float(run_seconds)
-    cadence_seconds = float(cadence_seconds)
-    if not math.isfinite(run_seconds) or run_seconds <= 0.0:
-        raise ValueError("run-seconds must be finite and positive")
-    if not math.isfinite(cadence_seconds) or cadence_seconds <= 0.0:
-        raise ValueError(
-            "history-interval-seconds must be finite and positive")
-    return Fraction(run_seconds) // Fraction(cadence_seconds)
+    An interval that is not a whole number of steps is written on the first
+    step at or after it, as WRF does; an adaptive step lands on it.  Worked
+    out here and held to the run's clock by a test: the clock needs the
+    forecast's modules, which a preparation-only install does not have.
+    """
 
-
-def _history_output_schedule(
-        *, start_time: datetime, run_seconds: float, cadence_seconds: float,
-        domain_id: int = 1,
-) -> tuple[tuple[float, datetime, str], ...]:
-    """Resolve model-relative output seconds, valid times, and WRF names."""
-
-    periods = _history_period_count(run_seconds, cadence_seconds)
-    cadence = Fraction(float(cadence_seconds))
+    root = exp.root
+    step = exp.dt_exact(root.grid_id)
+    cadence = Fraction(float(root.history_interval_s))
+    run_seconds = Fraction(float(exp.run_seconds))
+    adaptive = bool(getattr(root.run, "use_adaptive_time_step", False))
     records = []
-    for index in range(periods + 1):
-        offset_seconds = float(index * cadence)
-        valid_time = start_time + timedelta(seconds=offset_seconds)
-        if valid_time.microsecond != 0:
-            raise ValueError(
-                "history cadence produces sub-second valid times that cannot "
-                "be represented by second-complete WRF history filenames")
+    for index in range(run_seconds // cadence + 1):
+        offset = index * cadence
+        if not adaptive:
+            offset = -(-offset // step) * step
+        if offset > run_seconds:
+            break
+        valid_time = exp.start_time + timedelta(seconds=float(offset))
         records.append((
-            offset_seconds,
-            valid_time,
+            float(offset), valid_time,
             valid_time.strftime(
-                f"wrfout_d{int(domain_id):02d}_%Y-%m-%d_%H_%M_%S"),
-        ))
-    names = [record[2] for record in records]
-    if len(names) != len(set(names)):
+                f"wrfout_d{int(root.grid_id):02d}_%Y-%m-%d_%H_%M_%S")))
+    if len({name for _seconds, _valid, name in records}) != len(records):
         raise ValueError("history cadence produces duplicate WRF filenames")
     return tuple(records)
 
@@ -558,26 +551,26 @@ def _validate_history_output_cadence(
         raise ValueError(
             "history-interval-seconds must be finite, positive, and exactly "
             "match the generated experiment history cadence")
-    exact_steps = Fraction(configured) / exp.dt_exact(domain.grid_id)
-    if exact_steps.denominator != 1 or exact_steps < 1:
-        raise ValueError(
-            "history cadence is not a positive whole number of exact model "
-            "time steps")
-    schedule = _history_output_schedule(
-        start_time=exp.start_time, run_seconds=exp.run_seconds,
-        cadence_seconds=configured)
+    from gpuwm.experiment import _say_rounded_cadence
+
+    step = exp.dt_exact(domain.grid_id)
+    if not getattr(domain.run, "use_adaptive_time_step", False):
+        _say_rounded_cadence("history_interval_s", configured, step,
+                             domain.grid_id, "this preparation", "history")
+    exact_steps = Fraction(configured) / step
+    schedule = _history_output_schedule(exp)
     periods = len(schedule) - 1
-    first = schedule[0][1]
+    first_offset, first, _name = schedule[0]
     last_offset, last_scheduled, _name = schedule[-1]
-    run_end = first + timedelta(seconds=float(exp.run_seconds))
-    last_equals_run_end = (
-        Fraction(periods) * Fraction(configured)
-        == Fraction(float(exp.run_seconds)))
+    run_end = exp.start_time + timedelta(seconds=float(exp.run_seconds))
+    last_equals_run_end = last_offset == float(exp.run_seconds)
     return {
         "schema": "gpuwm-native-hrrr-history-cadence-v1",
         "requested_seconds": requested,
         "configured_seconds": configured,
-        "exact_model_steps_per_interval": int(exact_steps),
+        "exact_model_steps_per_interval": (
+            int(exact_steps) if exact_steps.denominator == 1
+            else float(exact_steps)),
         "complete_intervals": periods,
         "expected_frame_count": periods + 1,
         "initial_valid_time": first.isoformat(),
@@ -586,7 +579,7 @@ def _validate_history_output_cadence(
         "run_end_offset_seconds": float(exp.run_seconds),
         "run_end_valid_time": run_end.isoformat(),
         "last_scheduled_equals_run_end": last_equals_run_end,
-        "initial_frame_required": True,
+        "initial_frame_required": first_offset == 0.0,
         "run_end_frame_scheduled": last_equals_run_end,
     }
 
@@ -2996,7 +2989,7 @@ def _load_static(
     if actual != expected:
         raise ValueError(
             f"native static cache SHA mismatch: expected {expected}, got {actual}")
-    with np.load(cache, allow_pickle=False) as stored:
+    with npfiles.load(cache, allow_pickle=False) as stored:
         fields = {name: np.asarray(stored[name], dtype=np.float64)
                   for name in stored.files}
     validation = validate_static(fields, target)
@@ -3151,7 +3144,9 @@ def _detach_mapped_snapshot(met):
     for name, value in met.fields.items():
         if hasattr(value, "get"):
             value = value.get()
-        fields[name] = np.array(value, copy=True, order="C", subok=False)
+        value = np.asarray(value)
+        fields[name] = (host_arrays.duplicate(value) if value.flags.c_contiguous
+                        else np.array(value, copy=True, order="C"))
     return SimpleNamespace(
         valid_time=met.valid_time,
         levels_hpa=np.array(met.levels_hpa, copy=True),
@@ -3291,8 +3286,13 @@ def _initialize_boundary_sides(
 
     from gpuwm.core.grid import make_vertical_coord
     from gpuwm.ingest.lateral_bc import (
-        _coupled_device_fields, extract_lateral_side)
+        _coupled_device_fields, extract_lateral_side, ring_bands)
     from gpuwm.ingest.real import initialize_real
+
+    # ``width`` is the strip's depth: the ring's own spec_bdy_width, or the
+    # moved ring's band (gpuwm.ingest.lateral_bc.RingMotion) when deeper.
+    ring = int(run_cfg.spec_bdy_width)
+    moved = {}
 
     preprocess = resolve_preprocess_backend(
         preprocess_backend, workers=preprocess_workers,
@@ -3365,16 +3365,27 @@ def _initialize_boundary_sides(
             if stream is not None:
                 stream.synchronize()
             coupled = {
-                name: np.asarray(
-                    value.get() if hasattr(value, "get") else value
-                ).astype(np.float64, copy=False)
+                name: host_arrays.contiguous(value.get() if hasattr(value, "get") else value)
                 for name, value in coupled_device.items()}
-            sides[side] = dict(extract_lateral_side(coupled, side, width))
+            sides[side] = dict(extract_lateral_side(coupled, side, ring))
+            if width > ring:
+                band = ring_bands(coupled, result.state, width, float(run_cfg.dx), (side,))
+                if band is not None:
+                    moved[side] = band[side]
             timings[side] = time.perf_counter() - started
             record_memory()
             del coupled, coupled_device, result, strip_static
     if stream is not None:
         stream.synchronize()
+    if moved:
+        from gpuwm.ingest.lateral_bc import _RING_SIDES
+        for side in _RING_SIDES:
+            if side not in moved:
+                shape = next(iter(sides[side].values())).shape
+                length = shape[-2] if side in ("west", "east") else shape[-1]
+                still = np.zeros((shape[0], length))
+                moved[side] = ({}, (still, still))
+        sides["ring_bands"] = moved
     record_memory()
     memory = {
         # memGetInfo is device-global, so concurrent worker observations also
@@ -3679,17 +3690,22 @@ def _chained_bundle(args):
     return document
 
 
-def _interval_host_pricing(sides_by_side):
+def _interval_host_pricing(sides_by_side, *, run_cfg=None):
     """What one written interval of these side snapshots holds in host RAM.
 
-    Its value and its tendency, each a float64 copy of the four sides
-    (the same count :class:`gpuwm.ingest.lateral_bc.StateBoundaryFrames`
-    gives a route that builds from whole states).
+    Its value and its tendency, each a float64 copy of the four sides, and
+    the knots of an hour's ring moved for ``run_cfg`` (the same count
+    :class:`gpuwm.ingest.lateral_bc.StateBoundaryFrames` gives a route that
+    builds from whole states).
     """
+    from gpuwm.ingest.lateral_bc import ring_knot_bytes, ring_motion_pieces, ring_motion_plan
 
-    return SimpleNamespace(interval_host_bytes=2 * sum(
-        int(np.asarray(array).size) * np.dtype(np.float64).itemsize
-        for side in sides_by_side.values() for array in side.values()))
+    sizes = [(name, int(np.asarray(array).size))
+             for side in sides_by_side.values() for name, array in side.items()]
+    return SimpleNamespace(interval_host_bytes=(
+        2 * np.dtype(np.float64).itemsize * sum(size for _, size in sizes)
+        + (0 if run_cfg is None or ring_motion_plan(run_cfg) is None
+           else ring_knot_bytes(sizes, ring_motion_pieces(3600.0)))))
 
 
 def _bundle_root_in_place(staging, output_root) -> None:
@@ -3883,7 +3899,7 @@ def _write_chained_head(
              "fields": sorted(boundary_sides["west"])},
         proof_head=head_bundle["proof_head"],
         input_manifest_sha256=head_bundle["handoff"]["source_manifest_sha256"],
-        forcing=_interval_host_pricing(boundary_sides),
+        forcing=_interval_host_pricing(boundary_sides, run_cfg=dc.run),
         seal_completes=CHAINED_SEAL_COMPLETES)
     writer.native_bundle_head = head_bundle
     return (writer, _LbcPayloadDigest(), identity, root_surface,
@@ -4225,7 +4241,7 @@ def _write_posted_head(
                           for k in range(len(requested_hours) - 1)],
              "fields": sorted(boundary_sides["west"])},
         proof_head=head_bundle["proof_head"], input_manifest_sha256=None,
-        forcing=_interval_host_pricing(boundary_sides),
+        forcing=_interval_host_pricing(boundary_sides, run_cfg=dc.run),
         seal_completes=CHAINED_SEAL_COMPLETES,
         **({"ensemble_physical": ensemble_physical}
            if ensemble_physical is not None else {}),
@@ -5224,10 +5240,18 @@ def run(args):
         valid_time_by_hour = {}
         setup_record_by_hour = {}
         width = int(dc.run.spec_bdy_width)
+        # The moved hydrometeor ring (gpuwm.ingest.lateral_bc.RingMotion)
+        # reads each hour's band inward from every edge: the side strips
+        # are initialized that deep and the ring is cut from them.
+        from gpuwm.ingest.lateral_bc import (
+            attach_moved_ring, ring_bands, ring_motion_band_columns)
+        band_columns = ring_motion_band_columns(dc.run, dc.run.ny, dc.run.nx)
+        strip = width if band_columns is None else band_columns
+        ring_bands_by_hour = {}
         static_sides = _boundary_static_sides(
-            static, grid, dc.run, width=width)
+            static, grid, dc.run, width=strip)
         boundary_targets = _boundary_mapping_targets(
-            grid, static, dc.run, width=width)
+            grid, static, dc.run, width=strip)
         try:
             # f00 is the sole full-domain initialization.  It is retained as
             # the integration state and supplies the first boundary snapshot.
@@ -5309,6 +5333,9 @@ def run(args):
                 side: dict(extract_lateral_side(coupled, side, width))
                 for side in ("west", "east", "south", "north")
             }
+            if band_columns is not None:
+                ring_bands_by_hour[0] = ring_bands(
+                    coupled, root_result.state, band_columns, float(dc.run.dx))
             del coupled, met, snapshot
             free_setup_pool()
             setup_record_by_hour[0] = {
@@ -5393,11 +5420,13 @@ def run(args):
                 # in; hour k's sides are let go once interval k is written.
                 while (next_segment[0] + 1) in boundary_sides_by_hour:
                     k = next_segment[0]
-                    interval = build_lateral_interval_from_sides(
+                    interval = attach_moved_ring(build_lateral_interval_from_sides(
                         boundary_sides_by_hour[k],
                         boundary_sides_by_hour[k + 1],
                         start_seconds=float(k * 3600),
-                        end_seconds=float((k + 1) * 3600))
+                        end_seconds=float((k + 1) * 3600)),
+                        ring_bands_by_hour.get(k), ring_bands_by_hour.get(k + 1), width)
+                    ring_bands_by_hour.pop(k, None)
                     lbc_digest.add(k, interval)
                     if shared_posted is None:
                         writer.write_segment(k, interval)
@@ -5435,7 +5464,7 @@ def run(args):
                         raise ValueError("physical boundary valid time differs from the native source")
                     from gpuwm.ensemble.hrrr_physical_contract import validate_hrrr_physical_snapshot
                     validate_hrrr_physical_snapshot(met)
-                    compact = _compact_boundary_inputs(met, dc, width=width)
+                    compact = _compact_boundary_inputs(met, dc, width=strip)
                     mapping.update(_physical_mapping_receipt(hour_physical, hour_preprocess))
                     if physical_output is not None:
                         physical_output.write(met)
@@ -5526,6 +5555,9 @@ def run(args):
                         started=worker["worker_started_monotonic"],
                         finished=worker["worker_finished_monotonic"])
                 boundary_sides_by_hour[hour] = worker.pop("sides")
+                bands = boundary_sides_by_hour[hour].pop("ring_bands", None)
+                if bands is not None:
+                    ring_bands_by_hour[hour] = bands
                 memory = worker["memory"]
                 pid = int(worker["worker_pid"])
                 setup_gpu_peak_used = max(
@@ -5597,7 +5629,7 @@ def run(args):
                     (sides, side_timings, memory,
                      worker_preprocess_receipt) = _initialize_boundary_sides(
                         compact, dc.run, static_sides, eta,
-                        p_top=p_top, width=width,
+                        p_top=p_top, width=strip,
                         sfcp_to_sfcp=case_policy["sfcp_to_sfcp"],
                         preprocess_backend=hour_preprocess)
                     finished = time.perf_counter()
@@ -5621,7 +5653,7 @@ def run(args):
                     max_workers=schedule_slots, mp_context=context,
                     initializer=_prepare_worker_init,
                     initargs=(
-                        dc.run, static_sides, tuple(eta), p_top, width,
+                        dc.run, static_sides, tuple(eta), p_top, strip,
                         preprocess_receipt["backend"],
                         (str(args.cpu_preprocess_bridge)
                          if args.cpu_preprocess_bridge is not None else None),
@@ -5712,11 +5744,13 @@ def run(args):
                         f"of {len(requested_hours) - 1} boundary intervals")
             else:
                 for hour in requested_hours[1:]:
-                    intervals.append(build_lateral_interval_from_sides(
+                    intervals.append(attach_moved_ring(build_lateral_interval_from_sides(
                         boundary_sides_by_hour[hour - 1],
                         boundary_sides_by_hour[hour],
                         start_seconds=float((hour - 1) * 3600),
-                        end_seconds=float(hour * 3600)))
+                        end_seconds=float(hour * 3600)),
+                        ring_bands_by_hour.get(hour - 1), ring_bands_by_hour.get(hour),
+                        width))
             last_valid_time = valid_time_by_hour[requested_hours[-1]]
             if shared_posted is not None:
                 pipeline_report, source_hash_receipt = shared_posted.seal(args)
@@ -6178,9 +6212,7 @@ def run(args):
 
     output_schedule = ()
     if writers is not None:
-        output_schedule = _history_output_schedule(
-            start_time=exp.start_time, run_seconds=exp.run_seconds,
-            cadence_seconds=history_interval_seconds)
+        output_schedule = _history_output_schedule(exp)
         if len(wrfout_paths) != len(output_schedule):
             raise RuntimeError(
                 f"history writer published {len(wrfout_paths)} frames, "

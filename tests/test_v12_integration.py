@@ -522,7 +522,7 @@ def numpy_pseudo_state(nz=8, ny=16, nx=20, dz=1150.0):
     is visible, which would make every test below a ``gpu`` test for no
     reason: the seam is an ordering question, not a kernel question.  This
     namespace carries the mass/geopotential/coefficient set
-    ``_update_diagnostics_numpy`` reads and the ``thp``/``qv``/``u``/``v``/
+    ``_update_host_diagnostics`` reads and the ``thp``/``qv``/``u``/``v``/
     ``p`` set ``gpuwm.da.perturb`` reads, and nothing else, so a field
     either side starts depending on shows up as an AttributeError here
     rather than as a silent divergence in a run.

@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+from contextlib import contextmanager
+from contextvars import ContextVar
 from dataclasses import dataclass
 import threading
 from collections.abc import Mapping
@@ -13,6 +15,7 @@ import cupy as cp
 import numpy as np
 
 from gpuwm.core.kernels import get_kernel
+from gpuwm.core.optional_pinned import upload_buffer
 from gpuwm.core.ruc import (
     RUC_SOIL_PROPERTY_COLUMN_INPUTS,
     RUC_SOIL_PROPERTY_PROFILE_INPUTS,
@@ -2046,6 +2049,7 @@ def ruc_snow_temperature_step_cuda(
     ncolumn = int(np.prod(horizontal_shape))
     constant_flux_depth = _device_constant_flux_depth(
         raw_flux_depth, ncolumn, "snowtemp", batch=batch)
+    books = _snow_book_args(columns, values, batch)
     batch.flush()
     threads = 128
     blocks = (ncolumn + threads - 1) // threads
@@ -2076,7 +2080,7 @@ def ruc_snow_temperature_step_cuda(
                 for name in _RUC_SNOW_TEMPERATURE_SCALAR_OUTPUTS
             ),
             layer_out,
-            *(_closure_snow_args(columns, values, ncolumn) if closure else ()),
+            *(_closure_snow_args(columns, values, ncolumn) if closure else books),
             np.int32(ncolumn),
         ),
     )
@@ -2295,6 +2299,7 @@ def ruc_snow_soil_step_cuda(
     # kernel parameter that is now a pointer.
     constant_flux_depth = _device_constant_flux_depth(
         raw_flux_depth, ncolumn, "snowsoil", batch=batch)
+    books = _snow_book_args(columns, values, batch)
     batch.flush()
     threads = 128
     blocks = (ncolumn + threads - 1) // threads
@@ -2390,11 +2395,16 @@ def ruc_snow_soil_step_cuda(
             updated_tso,
             *(snow[name] for name in _RUC_SNOW_TEMPERATURE_SCALAR_OUTPUTS),
             updated_layers,
-            *(_closure_snow_args(columns, values, ncolumn) if closure else ()),
+            *(_closure_snow_args(columns, values, ncolumn) if closure else books),
             np.int32(ncolumn),
         ),
     )
     tso = updated_tso
+    if books:
+        # The pack is per grid cell. The following soil solve on a
+        # mosaic sees melt per covered area, as in ruc_sfctmp_stage1.
+        cover, mosaic = books
+        snow["smelt"] /= cp.where(mosaic & (cover > 0), cover, cp.float32(1))
 
     prepared_names = ("ett1", "dew", "prcp")
     prepared = {
@@ -2953,14 +2963,15 @@ __all__ += ["ruc_sfctmp_full_width_reference"]
 # The fused sfctmp layout is generated with its kernel source by
 # tools/ruc_fused/gen_sfctmp.py.
 from gpuwm.core.ruc_sfctmp_layout import (  # noqa: E402
-    _SFCTMP_ARRAYS, _SFCTMP_CHECKS, _SFCTMP_CPU_CHECKS, _SFCTMP_OUTPUTS,
-    _SFCTMP_SLOTS)
+    _SFCTMP_ARRAYS, _SFCTMP_CHECKS, _SFCTMP_CPU_CHECKS, _SFCTMP_OUTPUTS)
 
 _SFCTMP_FLAG_WORDS = (len(_SFCTMP_CHECKS) + 63) // 64
 RUC_SFCTMP_FLAGS_SIZE = _SFCTMP_FLAG_WORDS + len(_SFCTMP_CHECKS)
 #: The entries of the pointer table a call supplies, and the ones its outputs take; the rest are scratch.
 _SFCTMP_BOUND = tuple((index, row[0]) for index, row in enumerate(_SFCTMP_ARRAYS) if row[0])
 _SFCTMP_OWN_OUTPUTS = frozenset(_SFCTMP_OUTPUTS.values())
+_SURFACE_INTERNAL = tuple((i, row[3]) for i, row in enumerate(_SFCTMP_ARRAYS)
+                          if not row[0] and i not in _SFCTMP_OWN_OUTPUTS)
 _SFCTMP_SCRATCH = {}
 _SFCTMP_FLAG_CONTEXT = {}
 _SFCTMP_CONTEXT_STREAMS = {}
@@ -3032,24 +3043,162 @@ def _sfctmp_tables(parameters, mminlu, nzs):
     return cached
 
 
+# Only the coupled driver owns both calls. A direct sfctmp call returns
+# its outputs to the caller and must keep independent storage.
+_SURFACE_LEASE = ContextVar("ruc_surface_lease", default=None)
+
+
+@lru_cache(maxsize=32)
+def _surface_bytes(n, nzs):
+    from gpuwm.core import ruc_memory
+    _, elements = ruc_memory.sfctmp_scratch_layout(n, nzs)
+    return ((elements * 4 + 511) // 512 * 512
+            + ruc_memory.allocation_bytes(ruc_memory.sfctmp_output_allocations(n, nzs)))
+
+
+@contextmanager
+def surface_workspace(state, cfg, n, nzs):
+    """Lend the domain's MYNN block to RUC until its driver commits.
+
+    The sfctmp temporaries and its 55 outputs are dead by then. The
+    validation words, driver scratch and pointer uploads remain stream
+    owned. Graphs must not retain addresses of a block that can grow.
+    """
+    from gpuwm.core import regional_speed
+    from gpuwm.core.transient_block import mynn_borrows
+    if (getattr(cfg, "bl_pbl_physics", 0) != 5
+            or not regional_speed.fast_libm_enabled()
+            or not mynn_borrows(state, getattr(cfg, "bl_mynn_version", "wrf_461"))
+            or cp.cuda.get_current_stream().is_capturing()):
+        yield
+        return
+    lease = state.transient_block().lease("ruc_surface", _surface_bytes(n, nzs))
+    token = _SURFACE_LEASE.set(lease)
+    try:
+        yield
+    finally:
+        _SURFACE_LEASE.reset(token)
+        lease.close()
+
+
+
+_RUC_U64_COPY_KERNEL = None
+_RUC_RESET_DEV: dict = {}
+_RUC_LAST_PTR_BYTES: dict = {}
+
+
+def _ruc_u64_copy_kernel():
+    global _RUC_U64_COPY_KERNEL
+    if _RUC_U64_COPY_KERNEL is None:
+        _RUC_U64_COPY_KERNEL = cp.RawKernel(r"""
+extern "C" __global__ void ruc_copy_u64(
+    unsigned long long* __restrict__ dst,
+    const unsigned long long* __restrict__ src,
+    int n) {
+    int i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i < n) dst[i] = src[i];
+}
+""", "ruc_copy_u64")
+    return _RUC_U64_COPY_KERNEL
+
+
+def _upload_u64_bypass_h2d(dst: cp.ndarray, host_arr: np.ndarray, stream) -> bool:
+    """Copy a small uint64 pointer/flag vector to ``dst`` on ``stream`` via SM
+    mapped-pinned read, bypassing the hardware H2D copy engine FIFO.
+    Returns True if the SM path was used, False if caller must fall back."""
+    n = int(dst.size)
+    if not dst.flags.c_contiguous or not host_arr.flags.c_contiguous:
+        return False
+    if n <= 0:
+        return True
+    try:
+        attrs = cp.cuda.runtime.pointerGetAttributes(int(host_arr.ctypes.data))
+    except (AttributeError, NotImplementedError):
+        return False
+    except cp.cuda.runtime.CUDARuntimeError as error:
+        if error.status not in (1, 801):  # unregistered host buffer or unsupported lookup
+            raise
+        return False
+    dptr = int(attrs.devicePointer or 0)
+    if getattr(attrs, "type", None) != 1 or not dptr:
+        return False
+    # No retry after submission. A failed kernel can also surface here.
+    with stream:
+        _ruc_u64_copy_kernel()(
+            ((n + 255) // 256,), (256,),
+            (dst, np.uint64(dptr), np.int32(n)))
+    return True
+
+
+def _stage_u64(dst, owner, host, stream, pending):
+    """Hand off ownership only after recording the final use of host."""
+    from gpuwm.io.checkpoint_staging import allocation_refused, warn_fallback
+    try:
+        ready = cp.cuda.Event(disable_timing=True)
+    except Exception as error:
+        if not allocation_refused(error, cp):
+            raise
+        warn_fallback("Could not allocate a RUC transfer event. "
+                      "Synchronous uploads may slow land-surface steps.")
+        ready = None
+    try:
+        if not dst.flags.c_contiguous:
+            with stream:
+                dst[...] = cp.asarray(host)
+        elif not _upload_u64_bypass_h2d(dst, host, stream):
+            dst.set(host, stream=stream)
+        if ready is not None:
+            ready.record(stream)
+            pending.append((ready, owner, host))
+        else:
+            stream.synchronize()
+    except BaseException:
+        stream.synchronize()
+        raise
+
+
+def _reset_flags_device(active_flags: cp.ndarray, reset: np.ndarray, stream) -> None:
+    """Reset ``active_flags`` from a device-resident copy of ``reset`` via SM
+    kernel, avoiding any H2D copy engine FIFO stall behind async tile gathers."""
+    if not active_flags.flags.c_contiguous:
+        active_flags[...] = cp.asarray(reset)
+        return
+    dev_id = int(cp.cuda.runtime.getDevice())
+    key = (dev_id, int(reset.size))
+    rdev = _RUC_RESET_DEV.get(key)
+    if rdev is None:
+        with cp.cuda.Device(dev_id):
+            # Publish only a completed reset vector. Member streams may
+            # consume this device-wide cache without waiting on this one.
+            rdev = cp.asarray(reset, blocking=True)
+        _RUC_RESET_DEV[key] = rdev
+    n = int(active_flags.size)
+    with stream:
+        _ruc_u64_copy_kernel()(
+            ((n + 255) // 256,), (256,),
+            (active_flags, rdev, np.int32(n)))
+
+
 def _sfctmp_scratch(n, nzs):
+    from gpuwm.core.ruc_memory import sfctmp_scratch_layout
     stream = cp.cuda.get_current_stream()
     key = (int(cp.cuda.runtime.getDevice()), stream.ptr, n, nzs)
+    lease = _SURFACE_LEASE.get()
+    if lease is not None:
+        key += ("borrowed",)
     result = _SFCTMP_SCRATCH.get(key)
     if result is None:
-        offsets = []
-        units = 0
-        for size in _SFCTMP_SLOTS:
-            offsets.append(units * n)
-            units += nzs if size == 9 else 1
-        scratch = cp.empty(units * n, dtype=cp.float32)
+        offsets, size = sfctmp_scratch_layout(n, nzs)
+        scratch = cp.empty(size, dtype=cp.float32) if lease is None else size
         pointers = cp.empty(len(_SFCTMP_ARRAYS), dtype=cp.uint64)
-        host_memory = cp.cuda.alloc_pinned_memory(pointers.nbytes)
+        # Pool addresses can be recycled after retiring a member stream.
+        _RUC_LAST_PTR_BYTES.pop((key[0], int(pointers.data.ptr)), None)
+        host_memory = upload_buffer(cp, pointers.nbytes)
         host_pointers = np.frombuffer(host_memory, dtype=np.uint64, count=len(_SFCTMP_ARRAYS))
         for index, (binding, _, _, location) in enumerate(_SFCTMP_ARRAYS):
-            if not binding and index not in _SFCTMP_OWN_OUTPUTS:
+            if lease is None and not binding and index not in _SFCTMP_OWN_OUTPUTS:
                 host_pointers[index] = scratch.data.ptr + offsets[location] * 4
-        reset_memory = cp.cuda.alloc_pinned_memory(RUC_SFCTMP_FLAGS_SIZE * 8)
+        reset_memory = upload_buffer(cp, RUC_SFCTMP_FLAGS_SIZE * 8)
         reset = np.frombuffer(reset_memory, dtype=np.uint64, count=RUC_SFCTMP_FLAGS_SIZE)
         reset[:_SFCTMP_FLAG_WORDS] = 0
         reset[_SFCTMP_FLAG_WORDS:] = np.iinfo(np.uint64).max
@@ -3058,6 +3207,15 @@ def _sfctmp_scratch(n, nzs):
         result = (scratch, offsets, pointers, host_memory, host_pointers,
                   reset_memory, reset, private_flags, alive)
         _SFCTMP_SCRATCH[key] = result
+    if lease is not None:
+        # A larger MYNN call may have replaced the slab since last step.
+        # Refresh the host template, never cache a view of the borrowed block.
+        offsets, host_pointers = result[1], result[4]
+        scratch = lease.array((result[0],), cp.float32)
+        base = scratch.data.ptr
+        for index, location in _SURFACE_INTERNAL:
+            host_pointers[index] = base + offsets[location] * 4
+        return (scratch, *result[1:])
     return result
 
 
@@ -3119,6 +3277,27 @@ def _swe_ptr(values, n):
     return work
 
 
+def _snow_book_args(columns, values, batch):
+    """Bind the extra snowtemp pointers only for the snow-books kernel.
+
+    The dispatcher supplies the cell cover separately because the snow
+    tile itself has snowfrac=1. A standalone leaf has no mosaic.
+    """
+    from gpuwm.core.ruc_tier import snow_books
+
+    if not snow_books():
+        return ()
+    fraction = columns["snowfrac"]
+    if "_snow_mosaic" not in values:
+        return fraction, cp.zeros_like(fraction, dtype=cp.bool_)
+    cover = _float_field(values["_snow_cover"], fraction.shape, "_snow_cover", batch=batch)
+    mosaic = cp.ascontiguousarray(values["_snow_mosaic"], dtype=cp.bool_)
+    if mosaic.shape != fraction.shape:
+        batch.flush()
+        raise ValueError("Snow mosaic mask must match snowfrac")
+    return cover, mosaic
+
+
 def _closure_snow_args(columns, values, ncolumn):
     """The four arguments the closure's snow temperature step adds."""
     return (columns["cst"], columns["tsnav"], _swe_ptr(values, ncolumn),
@@ -3133,7 +3312,7 @@ def ruc_sfctmp_full_width_fused(
 ) -> dict[str, cp.ndarray]:
     """Execute full-width sfctmp in three stages with deferred device flags.
 
-    A supplied flags buffer is uint64 with RUC_SFCTMP_FLAGS_SIZE entries.
+    A supplied flags buffer is contiguous uint64 with RUC_SFCTMP_FLAGS_SIZE entries.
     The function resets it asynchronously. Call ruc_sfctmp_raise_from_flags
     before publishing outputs. Every returned field owns its allocation.
     ``spp`` is an ensemble member's (pattern, diagnostic or None), each contiguous
@@ -3221,12 +3400,19 @@ def ruc_sfctmp_full_width_fused(
     if flags is None:
         active_flags = private_flags
     else:
-        if flags.dtype != cp.uint64 or flags.shape != (RUC_SFCTMP_FLAGS_SIZE,):
-            raise ValueError(f'RUC sfctmp flags must be uint64 shape ({RUC_SFCTMP_FLAGS_SIZE},)')
+        if (flags.dtype != cp.uint64 or flags.shape != (RUC_SFCTMP_FLAGS_SIZE,)
+                or not flags.flags.c_contiguous):
+            raise ValueError(f'RUC sfctmp flags must be contiguous uint64 shape ({RUC_SFCTMP_FLAGS_SIZE},)')
         active_flags = flags
-    out = {name: cp.empty(profile_shape if _SFCTMP_ARRAYS[index][2] else (n,),
-                          dtype=_SFCTMP_ARRAYS[index][1])
-           for name, index in _SFCTMP_OUTPUTS.items()}
+    lease = _SURFACE_LEASE.get()
+    if lease is None:
+        out = {name: cp.empty(profile_shape if _SFCTMP_ARRAYS[index][2] else (n,),
+                              dtype=_SFCTMP_ARRAYS[index][1])
+               for name, index in _SFCTMP_OUTPUTS.items()}
+    else:
+        out = {name: lease.array(profile_shape if _SFCTMP_ARRAYS[index][2] else (n,),
+                                 _SFCTMP_ARRAYS[index][1])
+               for name, index in _SFCTMP_OUTPUTS.items()}
     output_pointers = {index: out[name].data.ptr for name, index in _SFCTMP_OUTPUTS.items()}
     # The scratch arrays' addresses were written when the scratch was made (_sfctmp_scratch).
     for index, binding in _SFCTMP_BOUND:
@@ -3246,26 +3432,27 @@ def ruc_sfctmp_full_width_fused(
     # step as the list grew by one or two entries per RUC call, and the
     # retained pinned buffers never returned to the pool.
     pending[:] = [entry for entry in pending if not entry[0].done]
-    # Keep the pinned source alive and immutable until its transfer ends.
-    upload_memory = cp.cuda.alloc_pinned_memory(pointers.nbytes)
-    upload = np.frombuffer(upload_memory, dtype=np.uint64, count=len(_SFCTMP_ARRAYS))
-    upload[:] = host_pointers
-    pointers.set(upload, stream=stream)
-    uploaded = cp.cuda.Event(disable_timing=True)
-    uploaded.record(stream)
-    pending.append((uploaded, upload_memory, upload))
+    _ptr_key = (int(cp.cuda.runtime.getDevice()), int(pointers.data.ptr))
+    _ptr_bytes = host_pointers.tobytes()
+    if _RUC_LAST_PTR_BYTES.get(_ptr_key) != _ptr_bytes:
+        # Keep the pinned source alive and immutable until its transfer ends.
+        upload_memory = upload_buffer(cp, pointers.nbytes)
+        upload = np.frombuffer(upload_memory, dtype=np.uint64, count=len(_SFCTMP_ARRAYS))
+        upload[:] = host_pointers
+        # Invalidate before submission. An interrupted event record can
+        # leave the new bytes on the device without certifying the upload.
+        _RUC_LAST_PTR_BYTES.pop(_ptr_key, None)
+        _stage_u64(pointers, upload_memory, upload, stream, pending)
+        _RUC_LAST_PTR_BYTES[_ptr_key] = _ptr_bytes
     if errors:
-        error_memory = cp.cuda.alloc_pinned_memory(reset.nbytes)
+        error_memory = upload_buffer(cp, reset.nbytes)
         error_reset = np.frombuffer(error_memory, dtype=np.uint64, count=RUC_SFCTMP_FLAGS_SIZE)
         error_reset[:] = reset
         for index in errors:
             error_reset[index // 64] |= np.uint64(1) << np.uint64(index % 64)
-        active_flags.set(error_reset, stream=stream)
-        reset_done = cp.cuda.Event(disable_timing=True)
-        reset_done.record(stream)
-        pending.append((reset_done, error_memory, error_reset))
+        _stage_u64(active_flags, error_memory, error_reset, stream, pending)
     else:
-        active_flags.set(reset, stream=stream)
+        _reset_flags_device(active_flags, reset, stream)
     context_key = (int(cp.cuda.runtime.getDevice()), active_flags.data.ptr)
     _SFCTMP_FLAG_CONTEXT[context_key] = (
         nzs, ncategory, mminlu, {index: (type(error), str(error)) for index, error in errors.items()})

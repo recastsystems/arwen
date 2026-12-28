@@ -26,14 +26,12 @@ NEVER_ZERO = frozenset({"T", "THM", "PB", "PHB", "MUB", "PSFC", "QVAPOR"})
 
 def zero_frames(paths) -> list[tuple[str, int, str, str]]:
     """``(path, frame, Times, variable)`` for each frame flagged, in run order."""
-    import netCDF4
-
-    from gpuwm.io.netcdf_serialization import netcdf4_session
+    from gpuwm.io import ncdata as netCDF4
 
     seen_nonzero: set[str] = set()
     flagged = []
     for path in sorted(Path(p) for p in paths):
-        with netcdf4_session(), netCDF4.Dataset(path) as dataset:
+        with netCDF4.Dataset(path) as dataset:
             dataset.set_auto_mask(False)
             frames = len(dataset.dimensions["Time"]) if "Time" in dataset.dimensions else 0
             times = dataset.variables.get("Times")

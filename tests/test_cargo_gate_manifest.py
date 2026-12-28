@@ -525,8 +525,8 @@ def test_the_runner_names_unit_test_failures_by_their_module_path() -> None:
 # at link time ("unable to find library -lnetcdf"; LNK1181 netcdf.lib) on
 # three rw-mpas proof examples declaring #[link(name = "netcdf")]. The release
 # hosts have libnetcdf, so the battery and the nine-route rehearsal passed.
-# A target the export carries loads netCDF at run time (as rw_mpas_static's
-# verify does through libloading) or stays out of the export
+# A target the export carries reads through netcdf-writer (as rw_mpas_static's
+# verify does) or stays out of the export
 # (RELEASE-EXCLUDE.txt).
 
 import re as _re

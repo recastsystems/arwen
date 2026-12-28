@@ -207,10 +207,17 @@ def build_rearm_config(table: dict, source: str, *, grid_id: int) -> RearmConfig
 
 @dataclass(frozen=True)
 class DomainFollowConfig:
-    """Per-domain follow policy plus relocation cadence/bounds."""
+    """Per-domain follow policy plus relocation cadence/bounds.
 
-    tracker: FollowConfig
-    cadence_seconds: float
+    A nest is placed by ONE source: a storm ``tracker`` consulted every
+    ``cadence_seconds``, or a list of scheduled ``moves`` (``[[domain]]
+    moves = [...]``, the rows of ``[[relocation.move]]``), which needs no
+    cadence.  A list per nest is how several nests of one run each follow
+    their own schedule, as WRF's ``move_id`` rows move several nests.
+    """
+
+    tracker: "FollowConfig | None"
+    cadence_seconds: "float | None"
     max_move_parent_cells: int | None = None
     min_overlap_fraction: float | None = None
     track: TrackConfig | None = None
@@ -219,12 +226,43 @@ class DomainFollowConfig:
     #: runner clamps a move past it and the statics corridor is sized to
     #: it (gpuwm.core.nest_reach).
     reach_speed_m_s: float | None = None
+    #: The scheduled moves (``ScheduledRelocationMove`` rows), when this nest
+    #: follows a list instead of a tracker.
+    moves: tuple = ()
+
+    @property
+    def scheduled(self) -> bool:
+        """True when the nest follows its list of moves, not a tracker."""
+        return bool(self.moves)
 
     def __post_init__(self) -> None:
         from gpuwm.core.nest_reach import validate_reach_speed
+        object.__setattr__(self, "moves", tuple(self.moves or ()))
         object.__setattr__(self, "reach_speed_m_s", validate_reach_speed(
             self.reach_speed_m_s, "follow"))
-        if not math.isfinite(float(self.cadence_seconds)) or float(self.cadence_seconds) <= 0.0:
+        if self.moves:
+            if self.tracker is not None:
+                raise ValueError(
+                    "a nest takes a storm tracker (follow) or a list of moves "
+                    "(moves), not both: two placement sources for one nest")
+            if self.track is not None or self.reach_speed_m_s is not None:
+                raise ValueError(
+                    "track and reach_speed_m_s follow a storm; a nest on a list "
+                    "of moves has none")
+            previous = 0.0
+            for move in self.moves:
+                at = float(move.at_seconds)
+                if at <= previous:
+                    raise ValueError(
+                        "moves must be strictly increasing in at_seconds; "
+                        f"{at} follows {previous}")
+                previous = at
+            if self.cadence_seconds is None:
+                return
+        elif self.tracker is None:
+            raise ValueError("follow needs a storm tracker, or the nest a list of moves")
+        if (self.cadence_seconds is None or not math.isfinite(float(self.cadence_seconds))
+                or float(self.cadence_seconds) <= 0.0):
             raise ValueError("follow cadence_seconds must be finite and > 0")
         if self.max_move_parent_cells is not None and int(self.max_move_parent_cells) < 1:
             raise ValueError("follow max_move_parent_cells must be >= 1 when present")
@@ -232,6 +270,12 @@ class DomainFollowConfig:
             raise ValueError("follow min_overlap_fraction must lie in [0, 1]")
 
     def to_json(self) -> dict[str, object]:
+        if self.moves:
+            return {"moves": [move.to_json() for move in self.moves],
+                    "cadence_seconds": (None if self.cadence_seconds is None
+                                        else float(self.cadence_seconds)),
+                    "max_move_parent_cells": self.max_move_parent_cells,
+                    "min_overlap_fraction": self.min_overlap_fraction}
         return {
             **self.tracker.to_json(),
             "cadence_seconds": float(self.cadence_seconds),
@@ -475,7 +519,7 @@ def follower_label(grid_id, source=None) -> str:
     return label if source is None else f"{label} of {source}"
 
 
-def validate_follow_tracks(domains, relocation, source):
+def validate_follow_tracks(domains, relocation, source, run_seconds=None):
     """Apply the existing track admission contract to each independent follower.
 
     AT LOAD, which is the point.  The per-domain followers went through
@@ -511,7 +555,28 @@ def validate_follow_tracks(domains, relocation, source):
     resolved = []
     for dc in domains:
         follow = dc.follow
-        if follow is not None:
+        if follow is not None and follow.moves:
+            # A nest on its own list of moves: the rows of [[relocation.move]],
+            # with that table's refusals (strictly increasing, on whole root
+            # steps, inside the run).
+            label = follower_label(dc.grid_id, source)
+            RelocationConfig(enabled=True, grid_id=dc.grid_id, moves=follow.moves,
+                             cadence_seconds=follow.cadence_seconds,
+                             max_move_parent_cells=follow.max_move_parent_cells,
+                             min_overlap_fraction=follow.min_overlap_fraction)
+            for move in follow.moves:
+                steps = float(move.at_seconds) / root_dt
+                if abs(steps - round(steps)) > _REL_TOL * max(1.0, abs(steps)):
+                    raise ValueError(
+                        f"{label}: moves at_seconds = {move.at_seconds} is not a "
+                        f"whole number of root steps (root dt = {root_dt} s); it "
+                        "can never fire.")
+                if run_seconds is not None and float(move.at_seconds) >= float(run_seconds):
+                    raise ValueError(
+                        f"{label}: moves at_seconds = {move.at_seconds} is at or "
+                        f"past the end of the run (run_seconds = {run_seconds}); "
+                        "it can never fire.")
+        elif follow is not None:
             label = follower_label(dc.grid_id, source)
             reserve(follow.track, label)
             policy = RelocationConfig(enabled=True, grid_id=dc.grid_id,

@@ -1470,12 +1470,18 @@ def _root_preparation_metadata(content_sha256: str | None
 
     ``None`` is a chained tree's head, which holds the mapping empty and
     names it ``seal_completes``; its seal adds the digest, so the sealed
-    header is the one-shot writer's.
+    header is the one-shot writer's.  Under GPUWM_WRF_EXACT=1 it also says
+    that d01's theta is the root preparation's own word, which the forecast
+    asks for (prepared_cache.refuse_twice_converted_theta).
     """
+
+    from gpuwm.ingest.prepared_cache import ROOT_THETA_KEY
+    from gpuwm.wrf_exact import ENABLED
 
     return {"root_preparation": ({} if content_sha256 is None
                                  else _root_preparation_record(
-                                     content_sha256))}
+                                     content_sha256)),
+            **({ROOT_THETA_KEY: "as prepared"} if ENABLED else {})}
 
 
 def _export_provenance(provenance, content_sha256: str) -> dict[str, object]:
@@ -1502,10 +1508,14 @@ def _interval_host_bytes(interval) -> int:
     """What one written boundary interval holds in host RAM.
 
     Its value and its tendency, each a float64 copy of the four sides
-    (tools/hrrr_single_domain_benchmark.py ``_interval_host_pricing``).
+    (tools/hrrr_single_domain_benchmark.py ``_interval_host_pricing``), and
+    the knots of its moved ring.
     """
+    from gpuwm.ingest.lateral_bc import interval_ring_motion
 
-    return int(sum(
+    motion = interval_ring_motion(interval)
+    knots = 0 if motion is None else sum(int(table.nbytes) for table in motion.knots.values())
+    return knots + int(sum(
         (np.asarray(side.value).size + np.asarray(side.tendency).size)
         * np.dtype(np.float64).itemsize
         for boundary in interval.fields.values()
@@ -1766,7 +1776,7 @@ def _chained_hierarchy_tail(c) -> dict[str, object]:
         restored = restore_prepared_cache(
             c.paths["prepared_cache"], expected_identity=c.expected_identity,
             cfg=c.native_exp.root.run, static=c.static_fields,
-            array_module=np)
+            array_module=np, adopt_dynamics_carrier=False)
         root_soil = _surface_state(
             restored, c.static_fields,
             sf_surface_physics=c.native_exp.root.run.sf_surface_physics,
@@ -2072,11 +2082,16 @@ def prepare_hrrr_hierarchy(
         # A host state: this stage prepares on the CPU (see
         # preprocess_backend="cpu" below) and never integrates the root,
         # so it must not need CUDA to read the root it builds from.
+        # adopt_dynamics_carrier=False: a preparation read, as the children's
+        # (boundary_stream.reread_children).  Under GPUWM_WRF_EXACT=1 the
+        # root came back as theta - 300 here, was sealed beside its own base,
+        # and the forecast's restore re-expressed it a second time: d01
+        # started 140 K too warm at the model top.
         if root_head is None:
             restored = restore_prepared_cache(
                 paths["prepared_cache"], expected_identity=expected_identity,
                 cfg=native_exp.root.run, static=static_fields,
-                array_module=np)
+                array_module=np, adopt_dynamics_carrier=False)
         else:
             # The root's start state from its head; its boundary intervals
             # stream from the root preparation as it writes them, and the
@@ -2088,7 +2103,7 @@ def prepare_hrrr_hierarchy(
                 cfg=native_exp.root.run, static=static_fields, reader=reader,
                 boundary_source=streamed_boundaries(
                     Path(root_preparation), head=root_head),
-                array_module=np)
+                array_module=np, adopt_dynamics_carrier=False)
         root_soil = _surface_state(
             restored, static_fields,
             sf_surface_physics=native_exp.root.run.sf_surface_physics,

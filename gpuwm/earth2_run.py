@@ -14,9 +14,6 @@ import subprocess
 import sys
 import time
 
-# netCDF4's HDF5 build is not thread-safe; the ensemble door prepares members on threads of one
-# process, and concurrent opens failed with "NetCDF: Can't open HDF5 attribute". The process lock, not one of its own.
-from gpuwm.io.netcdf_serialization import NETCDF4_IO_LOCK as _HDF5_LOCK  # noqa: E402
 
 TABLE = Path(__file__).with_name("authorities") / "earth2-models.v1.json"
 RECEIPT = "earth2-run.json"
@@ -181,7 +178,8 @@ def require_inference_vram(model_id, row):
     command = [*__import__('gpuwm.gpu_smi', fromlist=['command']).command(), "--query-gpu=memory.total,memory.free",
                "--format=csv,noheader,nounits", "--id=" + selector]
     try:
-        result = subprocess.run(command, capture_output=True, text=True, timeout=10, check=True)
+        from gpuwm.prep_output import run_tool
+        result = run_tool(command, text=True, timeout=10)
         lines = result.stdout.strip().splitlines()
         if len(lines) != 1:
             raise ValueError("expected one selected GPU")
@@ -537,9 +535,9 @@ def reuse_completed(*, root, out, model_id, row, cycle, hours, crop,
     with ThreadPoolExecutor(max_workers=min(4, len(files) + 1)) as pool:
         list(pool.map(verify, [*files, {"path": analysis, "sha256": donor["sha256"]}]))
     # Keep the same native member/seed checks as preparation's handoff verifier.
-    from netCDF4 import Dataset
+    from gpuwm.io.ncdata import Dataset
     for item in files:
-        with _HDF5_LOCK, Dataset(item["path"]) as frame:
+        with Dataset(item["path"]) as frame:
             if (int(frame.getncattr("earth2_member")) != item["member"] or
                     int(frame.getncattr("earth2_generation_seed")) != item.get("seed", saved["runner"]["seed"])):
                 raise ValueError("Completed fetch native member/seed differs: " + item["path"])
@@ -863,9 +861,9 @@ def verify_handoff(hints, handoff, *, out):
                 "lead_hours": item["lead_hours"]}
     # HDF5 metadata is inspected serially because its C library is not thread
     # safe; the full-file reads and hashes use independent thread workers.
-    from netCDF4 import Dataset
+    from gpuwm.io.ncdata import Dataset
     for item in expected:
-        with _HDF5_LOCK, Dataset(item["path"]) as frame:
+        with Dataset(item["path"]) as frame:
             if (int(frame.getncattr("earth2_member")) != member or
                     int(frame.getncattr("earth2_generation_seed")) != item.get("seed", fetched["runner"]["seed"])):
                 raise MemberIdentityRefusal("Generated frame's member attribute differs: " + item["path"])

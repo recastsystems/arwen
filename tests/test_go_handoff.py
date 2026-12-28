@@ -72,6 +72,26 @@ def test_resume_continues_the_newest_checkpoint_of_a_go_run(case, leaf, named):
     assert seen["outdir"] is None
 
 
+@pytest.mark.parametrize("leaf", ["chain/run", "run"])
+@pytest.mark.parametrize("prepared_first", [False, True], ids=["go", "prepare-only, then go"])
+@pytest.mark.parametrize("place", ["storm-go", "big-disk/monday"])
+def test_the_line_a_stopped_run_prints_goes_on_beside_it(case, leaf, prepared_first, place):
+    """After --prepare-only the forecast's folder is <run>/forecast; the rest was sent into it and refused."""
+    import shlex
+
+    config, seen = case
+    folder = config.parent / place
+    run = folder / "run-20261213-170000Z_i202405070000Z"
+    forecast = run / "forecast" if prepared_first else run
+    newest = checkpoint(forecast, leaf, 2, 2100)
+    line = go_handoff.continue_line(config, forecast)
+    words = shlex.split(line.split(" UTC: ", 1)[1].replace("\\", "/"))
+    assert words[:2] == ["gpuwm", "resume"]
+    assert cli.main(words[1:]) == 0
+    assert Path(seen["restart"]).resolve() == newest.resolve()
+    assert seen["outdir"] is None if place == "storm-go" else Path(seen["outdir"]).resolve() == folder.resolve()
+
+
 def test_the_rest_of_a_run_draws_what_the_run_was_asked_for(case):
     """A run of ``--products refl`` that stopped drew every product once resumed."""
     import json

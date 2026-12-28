@@ -65,8 +65,19 @@ def shape_defines(shapes):
     return (*alpha, *drag)
 
 
-@cuda_cache(maxsize=None)
 def shape_kernel(module, function, shapes=DEFAULT_SHAPES, defines=()):
+    # Resolve the numerical mode outside the device cache. A strict call
+    # must never reuse a fast handle from an earlier call on this card.
+    if (function in ("nssl2_fused_gs", "nssl2_sediment_all_parallel_64")
+            and shapes == DEFAULT_SHAPES and not defines):
+        from gpuwm.core import nssl2_fast
+        if nssl2_fast.enabled():
+            return nssl2_fast.kernel(module, function)
+    return _shape_kernel(module, function, shapes, defines)
+
+
+@cuda_cache(maxsize=None)
+def _shape_kernel(module, function, shapes, defines):
     from gpuwm.core.kernels import get_kernel, get_kernel_int_defines
     if module == "nssl2_diagnostics":
         shapes = tuple(shapes[:2])  # Drag does not enter radar.
@@ -76,6 +87,13 @@ def shape_kernel(module, function, shapes=DEFAULT_SHAPES, defines=()):
     if defines:
         return get_kernel_int_defines(module, function, tuple(sorted(defines)))
     return get_kernel(module, function)
+
+
+def launch_prepare(n, args, pressure_args):
+    """Launch the shape-independent adapter with caller-owned buffers."""
+    defines = (("NSSL2_INLINE_EXNER", 1),) if pressure_args else ()
+    prepare = _shape_kernel("nssl2_prepare", "nssl2_prepare_theta", DEFAULT_SHAPES, defines)
+    prepare(((n + 255) // 256,), (256,), args + pressure_args)
 
 
 def requires_cd_carry(shapes):

@@ -23,7 +23,7 @@ import sys
 import tempfile
 from typing import Iterable, Mapping
 
-import netCDF4
+from gpuwm.io import ncdata as netCDF4
 import numpy as np
 
 

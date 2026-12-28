@@ -49,6 +49,7 @@ from gpuwm.bridges import (RUSTWX_CRATE_RELATIVE, artifact_remedy,
                            legacy_bridge_candidates, lazy_build_hints,
                            rustwx_build_hint,
                            executable_name, packaged_bridge_dir)
+from gpuwm.prep_output import why_it_stopped
 
 #: Environment variable naming a prebuilt renderer executable.
 RENDERER_ENV = "GPUWM_RW_WRFBATCH"
@@ -84,7 +85,7 @@ NATIVE_WARNING_PREFIXES = ("warning:", "WARNING ")
 
 SIMULATED_RADAR_ABI = (
     "rw_simradar --request REQUEST.json schema=simulated-radar.request/v1 "
-    "manifest=simulated-radar.manifest/v1 volume_paths=v1 scene_shapes=v1 bands=v1"
+    "manifest=simulated-radar.manifest/v1 volume_paths=v1 scene_shapes=v1 bands=v1 receiver=v1"
 )
 CANONICAL_RADAR_ABI = (
     "native-atmosphere.columns/v1 temperature=temperature_k "
@@ -350,7 +351,8 @@ def require_simulated_radar_binary() -> Path:
             f"{binary} answers a different simulated radar request contract "
             f"than this release writes (expected {SIMULATED_RADAR_ABI!r}, got "
             f"{probe.stdout.strip()!r}), so its requests would be refused or "
-            "misread. Next: rebuild or re-stage it.\n" + _simulated_radar_remedy())
+            f"misread.{why_it_stopped(probe, binary)} Next: rebuild or re-stage it.\n"
+            + _simulated_radar_remedy())
     return binary
 
 
@@ -363,7 +365,8 @@ def canonical_radar_binary() -> Path:
         raise SimulatedRadarRefusal(
             "the simulated radar binary lacks the native atmosphere and "
             "temperature contract, so it would read native columns without "
-            "their actual temperature. Next: rebuild or re-stage rw_simradar.\n"
+            f"their actual temperature.{why_it_stopped(probe, binary)} "
+            "Next: rebuild or re-stage rw_simradar.\n"
             + _simulated_radar_remedy())
     return binary
 
@@ -478,6 +481,9 @@ def simulate_radar(history_paths, *, outdir: Path, config: dict, volume_paths=No
                "outdir": str(outdir), "config": config}
     if volume_paths is not None:
         request["volume_paths"] = [str(Path(path).resolve()) for path in volume_paths]
+    if config.get("receiver", "ideal") != "ideal":
+        # The native starts this helper for the scans it computes on the card.
+        request["receiver_command"] = [sys.executable, "-m", "gpuwm.radar_receiver"]
     with tempfile.TemporaryDirectory(prefix=".simulated-radar-", dir=outdir) as tmp:
         request_path = Path(tmp) / "request.json"
         request_path.write_text(json.dumps(request, allow_nan=False), encoding="utf-8")
@@ -2393,7 +2399,8 @@ def require_ensemble_diagnostic_reducer(renderer: Path | None = None) -> Path:
     _sibling_refusal(result)
     if result.returncode or result.stdout.strip() != CPU_ENSEMBLE_REDUCTION_ABI:
         raise RuntimeError("the native artifact lacks the Rust CPU ensemble reduction contract; "
-            "build rw_ensbatch from this source tree before starting the forecast")
+            "build rw_ensbatch from this source tree before starting the forecast."
+            + why_it_stopped(result, renderer))
     return renderer
 
 
@@ -2570,6 +2577,7 @@ def read_ensemble_diagnostic_rows(renderer: Path, path: Path, field: str, *, row
     import json
     import tempfile
     import numpy as np
+    from gpuwm.io import npfiles
     renderer = find_ensemble_product_renderer(renderer)
     with tempfile.TemporaryDirectory(prefix="gpuwm-ensemble-read-") as directory:
         output = Path(directory) / "words.bin"
@@ -2590,7 +2598,7 @@ def read_ensemble_diagnostic_rows(renderer: Path, path: Path, field: str, *, row
             raise RuntimeError("Rust ensemble diagnostic slab has invalid dimensions")
         if output.stat().st_size != int(np.prod(shape)) * 4:
             raise RuntimeError("Rust ensemble diagnostic read returned an incomplete stored-word slab")
-        return np.fromfile(output, dtype="<f4").reshape(shape)
+        return npfiles.fromfile(output, dtype="<f4").reshape(shape)
 
 
 def reduce_ensemble_diagnostics(renderer: Path, *, packs, member_order, shape,
@@ -2600,6 +2608,7 @@ def reduce_ensemble_diagnostics(renderer: Path, *, packs, member_order, shape,
     import hashlib
     import tempfile
     import numpy as np
+    from gpuwm.io import npfiles
     from gpuwm.ensemble.batch_products import neighbourhood_cells
     from gpuwm.filesystem_paths import plain_path
     renderer = find_ensemble_product_renderer(renderer)
@@ -2661,7 +2670,7 @@ def reduce_ensemble_diagnostics(renderer: Path, *, packs, member_order, shape,
                 return (stat.st_dev, stat.st_ino, stat.st_size, stat.st_mtime_ns)
             with path.open("rb") as source:
                 before = revision(os.fstat(source.fileno()))
-                values = np.fromfile(source, dtype=dtype).reshape(spec["shape"])
+                values = npfiles.fromfile(source, dtype=dtype).reshape(spec["shape"])
                 after = revision(os.fstat(source.fileno()))
                 if os.name == "nt":
                     # Descriptor ctime is change time, while a Windows path

@@ -169,7 +169,21 @@ def unit_source(unit: str, *, time_reversed: bool = False) -> str:
     if unit == "dycore_slow_fast":
         return module_source("dycore") + "\n" + (_KDIR / "dycore_slow_fast.cu").read_text(encoding="utf-8")
     if unit == "eos_fast":
-        return module_source("diagnostics") + "\n" + (_KDIR / "eos_fast.cu").read_text(encoding="utf-8")
+        eos = (_KDIR / "eos_fast.cu").read_text(encoding="utf-8")
+        # Both entries use the complete pressure calculation from the
+        # full EOS. Only the source of the specific volume changes.
+        pressure = eos[eos.index("    real x = (RD * th) / (P0 * a);"):]
+        return module_source("diagnostics") + "\n" + eos + r"""
+extern "C" __global__
+void refresh_p_fast(
+    const real* __restrict__ thp, const real* __restrict__ thb,
+    const real* __restrict__ alt, real* __restrict__ p, int n)
+{
+    int idx = blockIdx.x * blockDim.x + threadIdx.x;
+    if (idx >= n) return;
+    real th = thb[idx] + thp[idx];
+    real a = alt[idx];
+""" + pressure
     raise ValueError(f"no fast dycore unit {unit!r}")
 
 
@@ -231,6 +245,15 @@ def slow_applies(state, cfg) -> bool:
         note_slow_path(SLOW_ENV, why)
         return False
     return True
+
+
+def launch_pressure(state) -> None:
+    """Refresh moist-theta pressure with the current specific volume."""
+    import numpy as np
+    n = state.p.size
+    get_kernel("eos_fast", "refresh_p_fast")(
+        ((n + 255) // 256,), (256,),
+        (state.thp, state.thb, state.alt, state.p, np.int32(n)))
 
 
 def launch_eos(state, hypsometric_opt: int) -> None:
@@ -361,9 +384,13 @@ def launch_slow_geopotential(state, cfg, ww) -> None:
          np.int32(nz), np.int32(ny), np.int32(nx)))
 
 
-def prepare_small_step_init(state, cfg):
-    """The per-step acoustic seed launcher of ``dycore.step``: its first call (RK stage 1, whose time-t
-    copies are the stage state) zeroes the nine perturbation arrays; every later call forms them."""
+def prepare_small_step_init(state, cfg, *, ordered_init=None):
+    """Bind the RK seed. With ordered_init, form it on every stage.
+
+    The original fast kernel short-circuits the first stage and forms
+    later ones with contraction. The ordered caller provides a kernel
+    compiled for separate products and sums, including on stage one.
+    """
     import numpy as np
     dycore = _dycore()
     nz, ny, nx = state.p.shape
@@ -379,6 +406,8 @@ def prepare_small_step_init(state, cfg):
         state.msft, state.msfu, state.msfv,
         np.int32(state.has_msf), np.int32(state.thb.ndim == 3),
         np.int32(dycore._boundary_x(cfg)), np.int32(dycore._boundary_y(cfg))) + dims
+    if ordered_init is not None:
+        return lambda: ordered_init(grid, _BLOCK, init_args)
     zero = get_kernel("dycore_slow_fast", "small_step_zero_pp_3d_fast")
     init = get_kernel("dycore_slow_fast", "small_step_init_3d_fast")
     calls = [0]

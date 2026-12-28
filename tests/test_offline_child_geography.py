@@ -452,9 +452,9 @@ def test_a_parent_whose_coordinates_are_its_projection_is_placed(tmp_path):
 
 @requires_netcdf_bridge
 def test_a_downscaled_parent_is_placed_on_its_own_first_point(tmp_path):
-    """A child's history carries its parent's CEN_LAT/CEN_LON, as WRF's
-    ndown writes them (main/ndown_em.F:446,773); a grandchild still finds
-    the grid its coordinates are on."""
+    """A history of WRF's ndown (main/ndown_em.F:446,773), and a child's from
+    before 3.1.2, carries its parent's CEN_LAT/CEN_LON; a grandchild still
+    finds the grid its coordinates are on."""
     frame = tmp_path / "wrfout_d02_1974-04-03_12_00_00"
     _lambert_history(frame, datetime(1974, 4, 3, 12))
     with netCDF4.Dataset(frame, "a") as dataset:
@@ -539,3 +539,17 @@ def test_parent_terrain_keeps_the_route_every_child_ran_before(
     assert "child terrain: the parent's, interpolated" in captured.out
     config = (tmp_path / "child-run.child.toml").read_text(encoding="utf-8")
     assert '\n[static]\nterrain = "parent"\n' in config
+
+
+@pytest.mark.parametrize("parent,child,refused", [
+    (9, 4, True), (6, 9, True), (9, 9, False), (4, 9, False), (4, 4, False)])
+def test_a_soil_column_the_child_cannot_start_from_is_named_from_the_header(
+        tmp_path, parent, child, refused):
+    """The run stopped on it only after the parent had been interpolated."""
+    from gpuwm.offline_child import parent_soil_refusal
+    path = tmp_path / "wrfout.nc"
+    with netCDF4.Dataset(path, "w") as dataset:
+        dataset.createDimension("soil_layers_stag", parent)
+    text = parent_soil_refusal(path, child)
+    assert (text is not None) == refused
+    assert not refused or f"{parent} soil levels" in text and f"uses {child}" in text

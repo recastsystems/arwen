@@ -753,7 +753,6 @@ def test_native_static_contract_admits_the_urban_legend_and_nothing_else():
 @pytest.mark.parametrize("compressed", [False, True])
 def test_parallel_static_npz_words_and_validation(tmp_path, monkeypatch, compressed):
     import gpuwm.native_wrf_contract as contract
-    monkeypatch.setattr(contract, "_NATIVE_STATIC_PARALLEL_BYTES", 0)
     grid = _grid()
     fields = {k: v.astype(np.float32) for k, v in _complete_native_static(grid).items()}
     fields.update(EROD=np.full((3, 3, 4), 0.25),
@@ -789,37 +788,26 @@ def test_parallel_static_npz_words_and_validation(tmp_path, monkeypatch, compres
         load_native_static_cache(path, grid, 3, 4)
 
 
-def test_static_mapping_and_small_npz_remain_serial(tmp_path, monkeypatch):
-    import threading
+def test_a_static_mapping_is_read_in_order():
     import gpuwm.native_wrf_contract as contract
-    caller = threading.get_ident()
     reads = []
+
     class Mapping(dict):
         def __getitem__(self, key):
-            reads.append((key, threading.get_ident()))
+            reads.append(key)
             return super().__getitem__(key)
+
     fields = Mapping(B=np.arange(7), A=np.arange(4))
-    contract._decode_native_static_fields(fields, fields)
-    assert reads == [("A", caller), ("B", caller)]
-    path = tmp_path / "small.npz"
-    np.savez(path, **fields)
-    original = np.lib.npyio.NpzFile.__getitem__
-    reads.clear()
-    def read(self, key):
-        reads.append((key, threading.get_ident()))
-        return original(self, key)
-    monkeypatch.setattr(np.lib.npyio.NpzFile, "__getitem__", read)
-    with np.load(path, allow_pickle=False) as archive:
-        contract._decode_native_static_fields(archive, ["B", "A"])
-    assert reads == [("A", caller), ("B", caller)]
+    got = contract._decode_native_static_fields(fields, fields)
+    assert reads == ["A", "B"] and got["B"].dtype == np.float64 and got["B"].tolist() == list(range(7))
 
 
-def test_parallel_static_crc_failure_joins_readers(tmp_path, monkeypatch):
+def test_a_damaged_static_archive_is_refused(tmp_path):
     import struct
-    import threading
     import zipfile
     import gpuwm.native_wrf_contract as contract
-    monkeypatch.setattr(contract, "_NATIVE_STATIC_PARALLEL_BYTES", 0)
+    from gpuwm.io import npfiles
+    from gpuwm.io.ncdata import NcFileError
     path = tmp_path / "corrupt.npz"
     np.savez(path, A=np.arange(1024), B=np.arange(1024))
     data = bytearray(path.read_bytes())
@@ -830,7 +818,5 @@ def test_parallel_static_crc_failure_joins_readers(tmp_path, monkeypatch):
         end = offset + 30 + name_len + extra_len + info.compress_size
     data[end - 1] ^= 1
     path.write_bytes(data)
-    with np.load(path, allow_pickle=False) as archive:
-        with pytest.raises(zipfile.BadZipFile, match="CRC"):
-            contract._decode_native_static_fields(archive, ["A", "B"])
-    assert not any(t.name.startswith("native-static") for t in threading.enumerate())
+    with npfiles.load(path) as archive, pytest.raises(NcFileError, match="CRC"):
+        contract._decode_native_static_fields(archive, ["A", "B"])

@@ -363,6 +363,7 @@ def _latlon_from(path: Path) -> tuple:
     its parent's geography and should not be made to restate it.
     """
     import numpy as np
+    from gpuwm.io import npfiles
 
     path = Path(path)
     if path.suffix.lower() in (".nc", ".nc4", ".netcdf"):
@@ -370,7 +371,7 @@ def _latlon_from(path: Path) -> tuple:
 
         variables = read_radar_grid(path)["variables"]
     elif path.suffix.lower() == ".npz":
-        with np.load(path) as handle:
+        with npfiles.load(path) as handle:
             variables = {name: handle[name] for name in handle.files}
     else:
         raise CycleRefusal(
@@ -523,6 +524,7 @@ def _load_frames(pattern: str) -> list[dict]:
     import glob as globlib
 
     import numpy as np
+    from gpuwm.io import npfiles
 
     from gpuwm.cycle.anchor import REQUIRED_PROGNOSTIC_FIELDS
 
@@ -535,7 +537,7 @@ def _load_frames(pattern: str) -> list[dict]:
                    "'state/*.npz'")
     frames = []
     for path in paths:
-        with np.load(path) as handle:
+        with npfiles.load(path) as handle:
             fields = {name: np.asarray(handle[name], dtype=np.float64)
                       for name in handle.files}
         missing = [name for name in REQUIRED_PROGNOSTIC_FIELDS
@@ -564,6 +566,7 @@ def _increment_source(args):
     for a zero increment that must stay bit-stable through the anchor.
     """
     import numpy as np
+    from gpuwm.io import npfiles
 
     if not args.analysis_increment:
         return None
@@ -594,7 +597,7 @@ def _increment_source(args):
             # NULL ARM: shaped like the state, exactly zero.
             return {"rho_u": np.zeros_like(
                 np.asarray(prognostic["rho_u"], dtype=np.float64))}
-        with np.load(where) as handle:
+        with npfiles.load(where) as handle:
             arrays = {name: np.asarray(handle[name], dtype=np.float64)
                       for name in handle.files}
         usable = {name: value for name, value in arrays.items()

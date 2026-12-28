@@ -110,9 +110,10 @@ def test_every_ordered_edge_requires_its_explicit_policy():
             )
             assert contract.mixed is (source != target)
             resolved.append((source, target))
-    # Fourteen ported selectors (WSM5 and WSM6R appended last as mass-only
-    # edges) give 182 ordered mixed edges plus 14 same-scheme edges.
-    assert len(resolved) == 196
+    # Sixteen ported selectors (Thompson graupel-hail and TEMPO appended
+    # last, after WSM5 and WSM6R) give 240 ordered mixed edges plus 16
+    # same-scheme edges.
+    assert len(resolved) == 256
 
     with pytest.raises(ValueError, match="closure of another edge"):
         resolve_microphysics_transition(
@@ -342,7 +343,7 @@ def test_a_mixed_p3_edge_resolves_both_directions_with_the_matrix_policy():
     from gpuwm.core import microphysics_transition as mt
 
     partners = [mp for mp in mt.PORTED_MP_PHYSICS if mp != 50]
-    assert partners == [1, 6, 8, 10, 18, 9, 16, 28, 2, 24, 13, 4, 106]
+    assert partners == [1, 6, 8, 10, 18, 9, 16, 28, 2, 24, 13, 4, 106, 38, 900]
     for other in partners:
         for source, target in ((other, 50), (50, other)):
             contract = resolve_microphysics_transition(
@@ -655,7 +656,9 @@ def test_the_offline_cross_scheme_contract_is_derived_from_the_ported_set():
 @pytest.mark.parametrize("source,target", [
     (6, 16), (8, 16), (10, 16), (18, 16), (50, 16),
     (6, 50), (8, 50), (10, 50), (18, 50), (16, 50),
-    (50, 8), (50, 10), (50, 28), (16, 8), (16, 10), (16, 28)])
+    (50, 8), (50, 10), (50, 28), (16, 8), (16, 10), (16, 28),
+    (38, 16), (900, 16), (38, 50), (900, 50),
+    (50, 38), (50, 900), (16, 38), (16, 900)])
 def test_rain_and_ice_cross_p3_and_wdm6_edges_at_the_parents_sizes(source, target):
     """A drop is no other drop because the nest runs another scheme.
 
@@ -702,7 +705,7 @@ def test_rain_and_ice_cross_p3_and_wdm6_edges_at_the_parents_sizes(source, targe
     if target == 50 and source != 16:
         slope = (np.pi * 100.0 * 3.0e6 / (rho * snow)) ** 0.25
         flakes = 3.0e6 / slope / rho                                 # Gunn-Marshall snow
-        own = crystals if source in (8, 10) else edge("ni")[0, 0, 0] - flakes
+        own = crystals if source in (8, 10, 38, 900) else edge("ni")[0, 0, 0] - flakes
         np.testing.assert_allclose(edge("ni"), flakes + own, rtol=1e-5)
         assert 0.0 < own < 999.0e3 / rho * (1 + 1e-6)
     cp.cuda.Stream.null.synchronize()
@@ -731,7 +734,7 @@ def _iced_parent(source):
 
 
 @pytest.mark.gpu
-@pytest.mark.parametrize("target", [2, 4, 6, 8, 9, 10, 13, 16, 18, 24, 28, 50, 106])
+@pytest.mark.parametrize("target", [2, 4, 6, 8, 9, 10, 13, 16, 18, 24, 28, 38, 50, 106, 900])
 def test_no_ice_is_lost_at_a_mixed_edge(target):
     """A Morrison parent's rimed ice is "hail", a Thompson nest's "graupel".
 
@@ -742,7 +745,7 @@ def test_no_ice_is_lost_at_a_mixed_edge(target):
 
     from gpuwm.core.microphysics_transition import _MASS_FIELDS
 
-    for source in (2, 4, 6, 8, 9, 10, 13, 16, 18, 24, 28, 50, 106):
+    for source in (2, 4, 6, 8, 9, 10, 13, 16, 18, 24, 28, 38, 50, 106, 900):
         if source == target:
             continue
         parent = _iced_parent(source)
@@ -769,7 +772,7 @@ def test_no_ice_is_lost_at_a_mixed_edge(target):
 
 
 @pytest.mark.gpu
-@pytest.mark.parametrize("source", [6, 8, 18, 28, 50])
+@pytest.mark.parametrize("source", [6, 8, 18, 28, 38, 50, 900])
 def test_a_morrison_nest_does_not_start_at_its_largest_particles(source):
     """The numbers a parent does not hold are those of ordinary particles.
 
@@ -1055,8 +1058,9 @@ def _parent_planes_a_launcher_reads() -> set[str]:
         "transition_source_field_shape",
         "_carry_number_field",
     }
-    # _carry_number_field reads the carried numbers by name.
-    planes: set[str] = set(transition._CARRIED_NUMBERS)
+    # _carry_number_field reads the carried numbers and aerosols by name.
+    planes: set[str] = (set(transition._CARRIED_NUMBERS)
+                        | set(transition._CARRIED_AEROSOLS))
     for node in ast.walk(tree):
         if not (isinstance(node, ast.FunctionDef) and node.name in wanted):
             continue
@@ -1133,7 +1137,8 @@ def test_no_selector_is_refused_for_a_missing_closure():
     no phase-split closure, Ferrier-Aligo (mp=5) no rime-factor closure, and
     FAST_SBM (mp=30): a mixed edge would have to build 142 spectral distributions
     from another scheme's bulk moments, and no such entry closure is
-    validated.  MP38 also requires a density-consistent number and volume closure.
+    validated.  Thompson graupel-hail (38) and TEMPO (900) left the tables
+    when their graupel number and volume closure was written.
     """
     from gpuwm.core import microphysics_transition as mt
     from gpuwm.core.fast_sbm_contract import BIN_SPECIES
@@ -1143,10 +1148,11 @@ def test_no_selector_is_refused_for_a_missing_closure():
     # at a mixed edge for its rime factor, FAST_SBM (30) for its 142 bins.  The named WOOF schemes (2.8.8: TEMPO,
     # for the RRFS v2 hex preset) run same-scheme nests and are refused at
     # a mixed edge by name, with their own moment list.
-    named = tuple(s.mp_id for s in NAMED_SCHEMES.values())
+    named = tuple(s.mp_id for s in NAMED_SCHEMES.values()
+                  if s.mp_id not in PORTED_MP_PHYSICS)
     # 3.0 ports UDM (27), RCON (29) and old Eta Ferrier (95) run same-scheme
     # nests; a mixed edge needs their moments and is refused by name.
-    assert mt.UNVALIDATED_MIXED_EDGE_SELECTORS == (3, 5, 14, 15, 26, 27, 29, 30, 38, 40, 52, 55, 56, 95, 97, 51) + named + (53,)
+    assert mt.UNVALIDATED_MIXED_EDGE_SELECTORS == (3, 5, 14, 15, 26, 27, 29, 30, 40, 52, 55, 56, 95, 97, 51) + named + (53,)
     assert mt.UNVALIDATED_MIXED_EDGE_MOMENTS == {
         3: (),
         5: ("f_rimef",),
@@ -1163,10 +1169,10 @@ def test_no_selector_is_refused_for_a_missing_closure():
         55: ("nr", "ni", "ni2", "ni3", "qvoli", "qaoli", "qvoli2", "qaoli2", "qvoli3", "qaoli3"),
         97: (),
         30: BIN_SPECIES,
-        38: ("ng", "qvolg"),
         56: mt.UNVALIDATED_MIXED_EDGE_MOMENTS[56],
         **{s.mp_id: s.moment_species + s.aerosol_species
-           for s in NAMED_SCHEMES.values()}}
+           for s in NAMED_SCHEMES.values()
+           if s.mp_id not in PORTED_MP_PHYSICS}}
 def test_ntu_missing_cross_scheme_closure_names_the_moments():
     from gpuwm.core import microphysics_transition as mt
     assert 56 in mt.UNVALIDATED_MIXED_EDGE_SELECTORS
@@ -1269,7 +1275,7 @@ def test_the_registry_publishes_every_ratified_cross_edge():
          ).read_text(encoding="utf-8"))
     rows = registry["transitions"]["microphysics-one-way-v1"]["cross_options"]
     n = len(mt.PORTED_MP_PHYSICS)
-    assert len(rows) == n * (n - 1) == 182
+    assert len(rows) == n * (n - 1) == 240
     published = {(row["parent_option_id"], row["child_option_id"])
                  for row in rows}
     assert ("wdm6-mp16", "thompson-aerosol-mp28") in published
@@ -1367,3 +1373,197 @@ def test_every_ported_mixed_pair_resolves_in_both_directions():
             assert (reverse.source_mp_physics, reverse.target_mp_physics) == \
                 (forward.source_mp_physics, forward.target_mp_physics)
     assert pairs == len(PORTED_MP_PHYSICS) * (len(PORTED_MP_PHYSICS) - 1)
+
+
+# --------------------------------------------------------------------------
+# Item 278: Thompson graupel-hail (38) and TEMPO (900) at a mixed edge
+# --------------------------------------------------------------------------
+
+_THOMPSON_FAMILY_PAIRS = ((8, 900), (900, 8), (18, 38), (38, 18), (28, 900),
+                          (900, 38), (38, 900), (6, 38), (50, 900), (9, 38))
+
+
+@pytest.mark.parametrize("source,target", _THOMPSON_FAMILY_PAIRS)
+def test_a_tempo_or_graupel_hail_mixed_edge_resolves_both_ways(source, target):
+    """A TEMPO or graupel-hail nest under another scheme was refused at
+    plan review ("no validated cross-scheme entry closure"); both
+    directions now resolve to the edge matrix."""
+    forward = resolve_microphysics_transition(
+        _run(source), _run(target, nested=True, transition=EDGE_MATRIX_POLICY))
+    assert forward.mixed
+    assert (forward.source_mp_physics, forward.target_mp_physics) == (
+        source, target)
+    from gpuwm.core.microphysics_transition import (
+        resolve_reverse_microphysics_transition)
+    reverse = resolve_reverse_microphysics_transition(
+        _run(source), _run(target, nested=True,
+                           transition=EDGE_MATRIX_POLICY))
+    assert reverse.mixed
+
+
+def test_the_edge_graupel_relation_is_the_start_and_ring_relation():
+    """One relation for a graupel number nobody carried: the edge, the
+    analysis start and the ring (gpuwm.ingest.handover_numbers)."""
+    from pathlib import Path
+
+    from gpuwm.core import microphysics_transition as mt
+    from gpuwm.ingest import handover_numbers as hn
+
+    assert mt.THOMPSON_FAMILY_EDGE_GRAUPEL_RELATIONS == hn.GRAUPEL_RELATIONS
+    assert (mt.THOMPSON_FAMILY_EDGE_GRAUPEL_INTERCEPT_BOUNDS
+            == tuple(hn.GRAUPEL_INTERCEPT_BOUNDS))
+    source = (Path(mt.__file__).parent / "kernels"
+              / "nest_microphysics.cu").read_text(encoding="utf-8")
+    arm = source.split("float thompson_family_edge_graupel_moment(", 1)[1]
+    arm = arm.split("\n}\n", 1)[0]
+    import re
+    assert set(hn.GRAUPEL_RELATIONS) == {38, 900}
+    for column in (0, 1):
+        assert (f"(target_mp == 38) ? {hn.GRAUPEL_RELATIONS[38][column]!r}f : "
+                f"{hn.GRAUPEL_RELATIONS[900][column]!r}f") in arm
+    bounds = re.search(
+        r"fminf\(fmaxf\(intercept, ([0-9.eE+-]+)f\), ([0-9.eE+-]+)f\)", arm)
+    assert bounds is not None
+    assert (float(bounds.group(1)), float(bounds.group(2))) == tuple(
+        hn.GRAUPEL_INTERCEPT_BOUNDS)
+    codes = mt._EDGE_FIELD_CODES
+    assert (codes["ng"], codes["qvolg"], codes["volg"]) == (9, 18, 28)
+    assert (f"field == {codes['ng']} || field == {codes['qvolg']} || "
+            f"field == {codes['volg']}") in source
+
+
+def test_aerosol_aware_numbers_are_carried_inside_the_thompson_family():
+    """nc, nwfa and nifa pass from an aerosol-aware parent unchanged; the
+    mp=28 fallback seeds them only from a parent that has none."""
+    carried = resolve_microphysics_transition(
+        _run(28), _run(900, nested=True, transition=EDGE_MATRIX_POLICY))
+    for name in ("nc", "nwfa", "nifa", "nr", "ni"):
+        assert carried.number_source(name) == name
+    rows = {row["target_field"]: row for row in carried.species_actions()}
+    assert rows["nwfa"]["action"] == "mapped"
+    assert rows["nwfa"]["reason"] == "shared_aerosol_aware_thompson_moment"
+    assert rows["volg"]["graupel_density_kg_m3"] == 500.0
+    seeded = resolve_microphysics_transition(
+        _run(8), _run(38, nested=True, transition=EDGE_MATRIX_POLICY))
+    for name in ("nc", "nwfa", "nifa"):
+        assert seeded.number_source(name) is None
+    assert seeded.number_source("nr") == "nr"
+    rows = {row["target_field"]: row for row in seeded.species_actions()}
+    assert rows["nwfa"]["reason"] == "thompson_water_friendly_aerosol_floor_fallback"
+    assert rows["qvolg"]["graupel_density_kg_m3"] == 400.0
+    assert rows["ng"]["log10_intercept_at_1e-8_kg_m3"] == 3.0
+    # A Morrison parent's graupel number is NOT carried into TEMPO: its
+    # graupel density differs, so TEMPO's own relation diagnoses it.
+    morrison = resolve_microphysics_transition(
+        _run(10), _run(900, nested=True, transition=EDGE_MATRIX_POLICY))
+    assert morrison.number_source("ng") is None
+
+
+@pytest.mark.gpu
+@pytest.mark.parametrize("target", [38, 900])
+def test_tempo_and_graupel_hail_entry_kernels_seed_the_handover_graupel(target):
+    """The target_mp == 38 / 900 arm on device against handover_numbers.
+
+    Graupel number and volume enter by the relation the start and the ring
+    use, in binary32; the other moments are mp=28's, and an aerosol-aware
+    parent's nc/nwfa/nifa pass through, mass-coupled like nr and ni.
+    """
+    import cupy as cp
+
+    from gpuwm.core import microphysics_transition as mt
+    from gpuwm.ingest.handover_numbers import graupel_moments
+
+    shape = (3, 4, 5)
+    cell = cp.arange(np.prod(shape), dtype=cp.float32).reshape(shape)
+    graupel = cp.where(cell % 6 == 0, cp.float32(0.0),
+                       cp.float32(10.0) ** (-(cell % 9) - cp.float32(2.5)))
+    parent = SimpleNamespace(
+        alt=cp.float32(1.0) / (cp.float32(0.45) + cell * cp.float32(0.012)),
+        mub2d=cp.full(shape[1:], cp.float32(90000.0)),
+        mup=cp.full(shape[1:], cp.float32(100.0)),
+        c1h=cp.asarray([0.8, 0.6, 0.4], dtype=cp.float32),
+        c2h=cp.asarray([1.0, 2.0, 3.0], dtype=cp.float32),
+        qv=cp.float32(0.006) + cell * cp.float32(1.0e-5),
+        qc=(cell % 4) * cp.float32(5.0e-6),
+        qr=(cell % 5) * cp.float32(4.0e-6),
+        qi=(cell % 6) * cp.float32(3.0e-6),
+        qs=(cell % 7) * cp.float32(2.0e-6),
+        qg=graupel,
+        qh=cp.zeros(shape, dtype=cp.float32),
+        nr=cp.float32(1.0e4) + cell, ni=cp.float32(2.0e5) + cell,
+        nc=cp.float32(3.0e7) + cell, nwfa=cp.float32(4.0e8) + cell,
+        nifa=cp.float32(5.0e5) + cell,
+    )
+    rho = np.float32(1.0) / cp.asnumpy(parent.alt)
+    volume_name = "qvolg" if target == 38 else "volg"
+    number, volume = graupel_moments(target, cp.asnumpy(graupel), rho)
+    zero = cp.asnumpy(graupel) == 0.0
+    number[zero] = 0.0
+    volume[zero] = 0.0
+    for source in (8, 28):
+        contract = mt.resolve_microphysics_transition(
+            _run(source), _run(target, nested=True,
+                               transition=EDGE_MATRIX_POLICY))
+        for name, expected in (("ng", number), (volume_name, volume)):
+            actual = cp.empty(shape, dtype=cp.float32)
+            launch_microphysics_edge_parent_field(
+                contract, parent, name, out=actual, coupled=False)
+            np.testing.assert_allclose(cp.asnumpy(actual), expected,
+                                       rtol=6.0e-6, atol=0.0)
+        for name in ("nc", "nwfa", "nifa"):
+            actual = cp.empty(shape, dtype=cp.float32)
+            launch_microphysics_edge_parent_field(
+                contract, parent, name, out=actual, coupled=False)
+            if source == 28:
+                cp.testing.assert_array_equal(actual, getattr(parent, name))
+            else:
+                constant = {"nc": mt.MP28_EDGE_ENTRY_CLOUD_NUMBER_PER_M3,
+                            "nwfa": mt.MP28_EDGE_ENTRY_NWFA_PER_M3,
+                            "nifa": mt.MP28_EDGE_ENTRY_NIFA_PER_M3}[name]
+                expected = np.empty(shape, dtype=np.float32)
+                for index in np.ndindex(shape):
+                    expected[index] = np.float32(constant / rho[index])
+                cp.testing.assert_array_equal(actual, expected)
+        # Mass-coupled: the carried aerosol takes the hybrid column mass.
+        if source == 28:
+            coupled = cp.empty(shape, dtype=cp.float32)
+            launch_microphysics_edge_parent_field(
+                contract, parent, "nwfa", out=coupled, coupled=True)
+            mass = ((parent.c1h.reshape(-1, 1, 1) * parent.mub2d
+                     + parent.c2h.reshape(-1, 1, 1))
+                    + parent.c1h.reshape(-1, 1, 1) * parent.mup)
+            np.testing.assert_allclose(cp.asnumpy(coupled),
+                                       cp.asnumpy(mass * parent.nwfa),
+                                       rtol=1e-6)
+    cp.cuda.Stream.null.synchronize()
+
+
+@pytest.mark.gpu
+@pytest.mark.parametrize("source", [9, 10, 18, 24])
+@pytest.mark.parametrize("target", [38, 900])
+def test_the_graupel_number_and_volume_are_those_of_the_joined_mass(source, target):
+    """A parent with graupel and hail hands both to the one rimed category.
+
+    Its number and volume are sized from the same sum, not from the graupel
+    alone: the mass would otherwise arrive several times denser than it is.
+    """
+    import cupy as cp
+
+    from gpuwm.ingest.handover_numbers import graupel_moments
+
+    parent = _iced_parent(source)
+    contract = resolve_microphysics_transition(
+        _run(source), _run(target, nested=True, transition=EDGE_MATRIX_POLICY))
+
+    def edge(name):
+        out = cp.empty(parent.qv.shape, dtype=cp.float32)
+        launch_microphysics_edge_parent_field(
+            contract, parent, name, out=out, coupled=False)
+        return cp.asnumpy(out)
+
+    mass = edge("qg")
+    number, volume = graupel_moments(
+        target, mass, np.float32(1.0) / cp.asnumpy(parent.alt))
+    np.testing.assert_allclose(edge("ng"), number, rtol=6.0e-6)
+    np.testing.assert_allclose(
+        edge("qvolg" if target == 38 else "volg"), volume, rtol=6.0e-6)

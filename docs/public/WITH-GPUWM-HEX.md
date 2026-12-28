@@ -29,6 +29,8 @@ supplies the rest:
 - **Starts and boundaries.** The analyses gpuwm-hex starts from are fetched and decoded by gpuwm's Rust readers.
 - **Maps, soundings and meteograms.** `rw_mpas_convert`, `rw_wrfbatch` and `rw_hex_points` draw them; they ship in
   `gpuwm-native`. `$GPUWM_HEX_RW_HEX_POINTS` names another build of the last one.
+  `gpuwm point RUN --point PLACE` draws the same meteogram, and prints its table, from an ArWen run's point-forecast
+  series (`RUN/columns/<domain>/series.wser`, read by `rw_hex_points --series`).
 
 ## Global composed sources through rw-wps
 

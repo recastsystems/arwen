@@ -1,8 +1,8 @@
 diff --git a/gpuwm/core/kernels/tempo325/tempo_column.cuh b/gpuwm/core/kernels/tempo325/tempo_column.cuh
-index 5cee8a7a5d..8c5087e40b 100644
+index 73c7552c3e..9ad95ae222 100644
 --- a/gpuwm/core/kernels/tempo325/tempo_column.cuh
 +++ b/gpuwm/core/kernels/tempo325/tempo_column.cuh
-@@ -109,12 +109,10 @@
+@@ -109,12 +109,10 @@ TEMPO_HDN inline void cloud_check_and_update(const TempoParams& P, const TempoCt
        mvd_c[k] = tmax(tmin((3.0 + nu_c + 0.672) * ilamc[k], PS(d0r)), PS(d0c));
      } else {
        l_qc[k] = false;
@@ -16,7 +16,7 @@ index 5cee8a7a5d..8c5087e40b 100644
        if (nc1d != nullptr) {
          ncten[k] = -nc1d[k] * odt_;
          nc1d[k] = 0.0;
-@@ -159,13 +157,11 @@
+@@ -159,13 +157,11 @@ TEMPO_HDN inline void rain_check_and_update(const TempoParams& P, const TempoCtx
        ilamr[k] = 1.0 / lamr;
      } else {
        l_qr[k] = false;
@@ -31,7 +31,7 @@ index 5cee8a7a5d..8c5087e40b 100644
        nr1d[k] = 0.0;
      }
    }
-@@ -207,12 +203,10 @@
+@@ -207,12 +203,10 @@ TEMPO_HDN inline void ice_check_and_update(const TempoParams& P, const TempoCtx&
        ilami[k] = 1.0 / lami;
      } else {
        l_qi[k] = false;
@@ -45,7 +45,7 @@ index 5cee8a7a5d..8c5087e40b 100644
        ni1d[k] = 0.0;
      }
    }
-@@ -230,9 +224,7 @@
+@@ -230,9 +224,7 @@ TEMPO_HDN inline void snow_check_and_update(const TempoParams& P, const TempoCtx
        qs1d[k] = qs1d[k] + qsten[k] * dt_;
      } else {
        l_qs[k] = false;
@@ -56,7 +56,7 @@ index 5cee8a7a5d..8c5087e40b 100644
      }
    }
  }
-@@ -295,14 +287,12 @@
+@@ -295,14 +287,12 @@ TEMPO_HDN inline void graupel_check_and_update(const TempoParams& P, const Tempo
        mvd_g[k] = (3.0 + PS(mu_g) + 0.672) * ilamg[k];
      } else {
        l_qg[k] = false;
@@ -72,7 +72,7 @@ index 5cee8a7a5d..8c5087e40b 100644
        if (ng1d != nullptr && qb1d != nullptr) {
          ngten[k] = -ng1d[k] * C.global_inverse_dt;
          qbten[k] = -qb1d[k] * C.global_inverse_dt;
-@@ -333,11 +323,9 @@
+@@ -333,11 +323,9 @@ TEMPO_HDN inline void hail_check_and_update(const TempoParams& P, const TempoCtx
        qh1d[k] = qh1d[k] + qhten[k] * C.global_dt;
      } else {
        l_qh[k] = false;
@@ -85,7 +85,7 @@ index 5cee8a7a5d..8c5087e40b 100644
      }
    }
  }
-@@ -449,218 +437,106 @@
+@@ -449,218 +437,106 @@ TEMPO_HDN inline void thermo_vars(const TempoParams& P, const TempoCtx& C, int n
    }
  }
  
@@ -404,7 +404,7 @@ index 5cee8a7a5d..8c5087e40b 100644
    }
  }
  
-@@ -683,26 +559,13 @@
+@@ -683,26 +559,13 @@ TEMPO_HDN inline void sum_tendencies(const TempoParams& P, const TempoCtx& C, in
    for (int k = 1; k <= nz; ++k) {
      double orho = 1. / rho[k];
      double lfus2 = PS(lsub) - lvap[k];
@@ -431,7 +431,7 @@ index 5cee8a7a5d..8c5087e40b 100644
      ngten[k] = ngten[k] + (T.png_scw[k] + T.png_rfz[k] - T.png_rcg[k] + T.png_rci[k]
          + T.png_rcs[k] + T.png_gde[k] - T.pnr_gml[k]) * orho;
      qbten[k] = qbten[k] + (T.pbg_scw[k] + T.pbg_rfz[k] + T.pbg_gcw[k] + T.pbg_rci[k]
-@@ -731,22 +594,12 @@
+@@ -731,26 +594,12 @@ TEMPO_HDN inline void sum_tendencies(const TempoParams& P, const TempoCtx& C, in
          if (final_weight <= 1.0) qbten[k] = qbten[k] * final_weight;
        }
      }
@@ -446,8 +446,12 @@ index 5cee8a7a5d..8c5087e40b 100644
 -             + T.prg_scw[k] + T.prg_gcw[k] + T.prh_hcw[k] - T.prr_rcs[k] + T.prr_rci[k]
 -             - T.prr_rcg[k] - T.prr_rch[k])) * orho;
 -    } else {
+-      // closed: water that freezes or melts at temp takes lsub - lvap(temp), above 0 C as below.  Upstream melts with the
+-      // heat of 0 C at every temperature, 0.6 % less a kelvin: what freezes and melts again leaves heat behind.
+-      double melt = PS(lfus);
+-      if (closed) melt = lfus2;
 -      tten[k] = tten[k]
--          + (PS(lfus) * ocp[k] * (-T.prr_sml[k] - T.prr_gml[k] - T.prr_hml[k] - T.prr_rcg[k]
+-          + (melt * ocp[k] * (-T.prr_sml[k] - T.prr_gml[k] - T.prr_hml[k] - T.prr_rcg[k]
 -             - T.prr_rcs[k])
 -             + PS(lsub) * ocp[k] * (T.prs_sde[k] + T.prg_gde[k] + T.prh_hde[k])) * orho;
 -    }
@@ -460,7 +464,7 @@ index 5cee8a7a5d..8c5087e40b 100644
    }
  }
  
-@@ -767,185 +620,70 @@
+@@ -771,185 +620,70 @@ TEMPO_HDN inline void collected_cloud_fusion_heat(const TempoParams& P, int nz,
  TEMPO_HDN inline void sedimentation(const TempoParams& P, const TempoCtx& C, int nz,
      double* xr, const double* vt, const double* dz1d, const double* rho, double* xten,
      double limit, int steps, int ktop_sedi, double* precip, double* sed_r) {
@@ -494,6 +498,7 @@ index 5cee8a7a5d..8c5087e40b 100644
 -    if (C.rain_snow_closed_flag == 1 || xr[1] > PS(low_limit_mass_for_precip)) {
 -      *precip = *precip + sed_r[1] * C.global_dt * (1.0 / (double)steps);
 -    }
+-  }
 +  const double dt=C.global_dt/steps;
 +  double inflow=0.0;
 +  for(int k=nz;k>=1;--k){
@@ -503,7 +508,7 @@ index 5cee8a7a5d..8c5087e40b 100644
 +    xr[k]=(mass-flux+inflow)/dz1d[k];
 +    xten[k]+=(xr[k]-old)/(rho[k]*C.global_dt);
 +    inflow=flux;
-   }
++  }
 +  if(precip!=nullptr) *precip = *precip + inflow;
  }
  
@@ -571,7 +576,37 @@ index 5cee8a7a5d..8c5087e40b 100644
 -        qpi[k] = qa[k];
 -        qmi[k] = qa[k];
 -      }
--    }
++  const double dt=C.global_dt/steps;
++  double* z=W.sl_zi;
++  double* a=W.sl_za;
++  double* w=W.sl_wi;
++  double* h=W.sl_dza;
++  double* q=W.sl_qa;
++  z[1]=0.0;
++  for(int k=1;k<=nz;++k) z[k+1]=z[k]+dz1d[k];
++  w[nz+1]=0.0;
++  for(int k=nz;k>=1;--k){
++    double v=k==1 ? vt[1] : 0.5*(vt[k]+vt[k-1]);
++    if(k>=3 && k<nz)
++      v=(9.0*(vt[k]+vt[k-1])-vt[k+1]-vt[k-2])/16.0;
++    if(k>1 && vt[k]==0.0) v=vt[k-1];
++    w[k]=tmax(tmax(v,0.0),w[k+1]-0.05*dz1d[k]/dt);
++  }
++  a[nz+1]=z[nz+1];
++  for(int k=nz;k>=1;--k){
++    a[k]=z[k]-dt*w[k];
++    h[k]=a[k+1]-a[k];
++    q[k]=xr[k]*dz1d[k]/h[k];
++    W.sl_net_flx[k]=0.0;
++  }
++  int j=0;
++  for(int k=1;k<=nz;++k){
++    double slope=0.0;
++    if(k>1 && k<nz){
++      double l=(q[k]-q[k-1])*h[k]/(h[k]+h[k-1]);
++      double r=(q[k+1]-q[k])*h[k]/(h[k]+h[k+1]);
++      if(l*r>0.0) slope=tsign(tmin(q[k],tmin(fabs(l),fabs(r))),l);
+     }
 -  }
 -  qpi[1] = qa[1];
 -  qmi[1] = qa[1];
@@ -648,42 +683,6 @@ index 5cee8a7a5d..8c5087e40b 100644
 -      if (precip != nullptr) *precip = *precip + qqh * dza[k];
 -      net_flx[k] = qqh * dza[k];
 -      break;
--    }
--  }
--  for (k = nz; k >= 1; --k) {
--    if (k == nz) precip_flx[k] = net_flx[k];
--    else precip_flx[k] = precip_flx[k + 1] + net_flx[k];
-+  const double dt=C.global_dt/steps;
-+  double* z=W.sl_zi;
-+  double* a=W.sl_za;
-+  double* w=W.sl_wi;
-+  double* h=W.sl_dza;
-+  double* q=W.sl_qa;
-+  z[1]=0.0;
-+  for(int k=1;k<=nz;++k) z[k+1]=z[k]+dz1d[k];
-+  w[nz+1]=0.0;
-+  for(int k=nz;k>=1;--k){
-+    double v=k==1 ? vt[1] : 0.5*(vt[k]+vt[k-1]);
-+    if(k>=3 && k<nz)
-+      v=(9.0*(vt[k]+vt[k-1])-vt[k+1]-vt[k-2])/16.0;
-+    if(k>1 && vt[k]==0.0) v=vt[k-1];
-+    w[k]=tmax(tmax(v,0.0),w[k+1]-0.05*dz1d[k]/dt);
-+  }
-+  a[nz+1]=z[nz+1];
-+  for(int k=nz;k>=1;--k){
-+    a[k]=z[k]-dt*w[k];
-+    h[k]=a[k+1]-a[k];
-+    q[k]=xr[k]*dz1d[k]/h[k];
-+    W.sl_net_flx[k]=0.0;
-+  }
-+  int j=0;
-+  for(int k=1;k<=nz;++k){
-+    double slope=0.0;
-+    if(k>1 && k<nz){
-+      double l=(q[k]-q[k-1])*h[k]/(h[k]+h[k-1]);
-+      double r=(q[k+1]-q[k])*h[k]/(h[k]+h[k+1]);
-+      if(l*r>0.0) slope=tsign(tmin(q[k],tmin(fabs(l),fabs(r))),l);
-+    }
 +    double b=a[k];
 +    while(b<a[k+1]){
 +      while(j<nz && z[j+1]<=b) ++j;
@@ -694,8 +693,11 @@ index 5cee8a7a5d..8c5087e40b 100644
 +        if(precip!=nullptr) *precip = *precip + part;
 +      } else W.sl_net_flx[j]+=part;
 +      b=e;
-+    }
-+  }
+     }
+   }
+-  for (k = nz; k >= 1; --k) {
+-    if (k == nz) precip_flx[k] = net_flx[k];
+-    else precip_flx[k] = precip_flx[k + 1] + net_flx[k];
 +  for(int k=1;k<=nz;++k){
 +    double old=xr[k];
 +    xr[k]=W.sl_net_flx[k]/dz1d[k];
@@ -703,7 +705,7 @@ index 5cee8a7a5d..8c5087e40b 100644
    }
  }
  
-@@ -957,7 +695,7 @@
+@@ -961,7 +695,7 @@ TEMPO_HDN inline void rain_fallspeed(const TempoParams& P, const TempoCtx& C, in
    if (ktop_sedi) *ktop_sedi = 1;
    if (substeps_sedi) *substeps_sedi = 1;
    for (int k = nz; k >= 1; --k) {
@@ -712,7 +714,7 @@ index 5cee8a7a5d..8c5087e40b 100644
        lamr = 1.0 / ilamr[k];
        vt[k] = rhof[k] * PS(av_r) * PA1(crg, 6) * PS(org3) * tempo_pow(lamr, PA1(cre, 3))
              * (tempo_pow((lamr + PS(fv_r)), (-PA1(cre, 6))));
-@@ -987,7 +725,7 @@
+@@ -991,7 +725,7 @@ TEMPO_HDN inline void hail_fallspeed(const TempoParams& P, const TempoCtx& C, in
    if (ktop_sedi) *ktop_sedi = 1;
    if (substeps_sedi) *substeps_sedi = 1;
    for (int k = nz; k >= 1; --k) {
@@ -721,7 +723,7 @@ index 5cee8a7a5d..8c5087e40b 100644
        vth = rhof[k] * PA1(av_g, nrhg) * PA2(cgg, 6, nrhg) * PS(ogg3) * tempo_pow(ilamh[k], PA1(bv_g, nrhg));
        vt[k] = vth;
      } else {
-@@ -1014,7 +752,7 @@
+@@ -1018,7 +752,7 @@ TEMPO_HDN inline void graupel_fallspeed(const TempoParams& P, const TempoCtx& C,
    if (ktop_sedi) *ktop_sedi = 1;
    if (substeps_sedi) *substeps_sedi = 1;
    for (int k = nz; k >= 1; --k) {
@@ -730,7 +732,7 @@ index 5cee8a7a5d..8c5087e40b 100644
        if (has_qb1d) {
          dens_g = tmax(PA1(rho_g, 1), tmin(PS(meters3_to_liters) * rg[k] / rb[k], PA1(rho_g, nrhg)));
          // v3.2.0 #48: constant reference density (earth_gravity = 9.8)
-@@ -1054,7 +792,7 @@
+@@ -1058,7 +792,7 @@ TEMPO_HDN inline void snow_fallspeed(const TempoParams& P, const TempoCtx& C, in
    if (ktop_sedi) *ktop_sedi = 1;
    if (substeps_sedi) *substeps_sedi = 1;
    for (int k = nz; k >= 1; --k) {
@@ -739,7 +741,7 @@ index 5cee8a7a5d..8c5087e40b 100644
        xds = smoc[k] / smob[k];
        mrat = 1.0 / xds;
        ils1 = 1.0 / (mrat * PS(lam0) + PS(fv_s));
-@@ -1094,7 +832,7 @@
+@@ -1098,7 +832,7 @@ TEMPO_HDN inline void ice_fallspeed(const TempoParams& P, const TempoCtx& C, int
    *ktop_sedi = 1;
    *substeps_sedi = 1;
    for (int k = nz; k >= 1; --k) {
@@ -748,7 +750,7 @@ index 5cee8a7a5d..8c5087e40b 100644
        vt[k] = rhof[k] * PS(av_i) * PA1(cig, 3) * PS(oig2) * tempo_pow(ilami[k], PS(bv_i));
        vtn[k] = rhof[k] * PS(av_i) * PA1(cig, 6) / PA1(cig, 7) * tempo_pow(ilami[k], PS(bv_i));
      } else {
-@@ -1125,7 +863,7 @@
+@@ -1129,7 +863,7 @@ TEMPO_HDN inline void cloud_fallspeed(const TempoParams& P, const TempoCtx& C, i
      if (hgt > 500.0) break;
    }
    for (int k = *ktop_sedi; k >= 1; --k) {
@@ -757,7 +759,7 @@ index 5cee8a7a5d..8c5087e40b 100644
        nu_c = get_nuc(P, nc[k]);
        vt[k] = rhof[k] * PS(av_c) * PA2(ccg, 5, nu_c) * PA1(ocg2, nu_c) * tempo_pow(ilamc[k], PS(bv_c));
        vtn[k] = rhof[k] * PS(av_c) * PA2(ccg, 4, nu_c) * PA1(ocg1, nu_c) * tempo_pow(ilamc[k], PS(bv_c));
-@@ -1247,9 +985,9 @@
+@@ -1251,9 +985,9 @@ TEMPO_HDN inline void tempo_main_column(const TempoParams& P, const TempoCtx& C,
    // initialization
    for (int k = 1; k <= nz; ++k) {
      W.temp[k] = t1d[k];
@@ -769,7 +771,7 @@ index 5cee8a7a5d..8c5087e40b 100644
    }
  
    if (nwfa1d != nullptr) {
-@@ -1272,6 +1010,12 @@
+@@ -1276,6 +1010,12 @@ TEMPO_HDN inline void tempo_main_column(const TempoParams& P, const TempoCtx& C,
    }
  
    aerosol_check_and_update(P, C, nz, W.rho, nwfa1d, nifa1d, W.nwfa, W.nifa, W.nwfaten, W.nifaten);
@@ -782,7 +784,7 @@ index 5cee8a7a5d..8c5087e40b 100644
    rain_check_and_update(P, C, nz, W.rho, W.l_qr, qr1d, nr1d, W.rr, W.nr, W.qrten, W.nrten, W.ilamr, W.mvd_r);
    ice_check_and_update(P, C, nz, W.rho, W.l_qi, qi1d, ni1d, W.ri, W.ni, W.qiten, W.niten, W.ilami);
    snow_check_and_update(P, C, nz, W.rho, W.l_qs, qs1d, W.rs, W.qsten);
-@@ -1324,12 +1068,12 @@
+@@ -1328,12 +1068,12 @@ TEMPO_HDN inline void tempo_main_column(const TempoParams& P, const TempoCtx& C,
    hail_check_and_update(P, C, nz, W.rho, W.l_qh, W.qh1d, W.rh, W.nh, W.qhten, W.ilamh);
    bool any_qh = false;
    for (int k = 1; k <= nz; ++k) {
@@ -797,7 +799,7 @@ index 5cee8a7a5d..8c5087e40b 100644
        qb1d[k] = qb1d[k] - W.qh1d[k] * PS(meters3_to_liters) / PA1(rho_g, nrhg);
        W.qgten[k] = 0.0;
        W.ngten[k] = 0.0;
-@@ -1375,8 +1119,7 @@
+@@ -1379,21 +1119,20 @@ TEMPO_HDN inline void tempo_main_column(const TempoParams& P, const TempoCtx& C,
      }
    }
  
@@ -807,7 +809,9 @@ index 5cee8a7a5d..8c5087e40b 100644
    sum_tendencies(P, C, nz, W.rho, W.temp, W.idx_bg, W.lvap, W.ocp, T, W.tten, W.qvten, W.qcten,
                   W.ncten, W.qiten, W.niten, W.qsten, W.qrten, W.nrten, W.qgten, W.ngten, W.qbten,
                   W.qhten);
-@@ -1385,11 +1128,11 @@
+-  if (C.rain_snow_closed_flag) collected_cloud_fusion_heat(P, nz, W.rho, W.temp, W.lvap, W.ocp, T, W.tten);
++  // the sum above has the heat of the collected cloud water at every temperature: collected_cloud_fusion_heat is not added
+ 
    for (int k = 1; k <= nz; ++k) {
      W.temp[k] = t1d[k] + W.tten[k] * C.global_dt;
      tempc = W.temp[k] - t0;
@@ -821,7 +825,7 @@ index 5cee8a7a5d..8c5087e40b 100644
    }
    (void)tempc;
  
-@@ -1447,8 +1190,9 @@
+@@ -1451,8 +1190,9 @@ TEMPO_HDN inline void tempo_main_column(const TempoParams& P, const TempoCtx& C,
      cloud_condensation(P, C, nz, W.rho, W.temp, w1d, W.ssatw, W.lvap, W.tcond, W.diffu, W.lvt2,
                         nwfa1d, W.nwfa, ncsave, W.qv, W.qvs, W.l_qc, W.rc, W.nc, T);
      for (int k = 1; k <= nz; ++k) {
@@ -833,7 +837,7 @@ index 5cee8a7a5d..8c5087e40b 100644
        W.ncten[k] = W.ncten[k] + T.pnc_wcd[k];
        W.nwfaten[k] = W.nwfaten[k] - T.pnc_wcd[k];
        W.tten[k] = W.tten[k] + W.lvap[k] * W.ocp[k] * T.prw_vcd[k];
-@@ -1461,7 +1205,7 @@
+@@ -1465,7 +1205,7 @@ TEMPO_HDN inline void tempo_main_column(const TempoParams& P, const TempoCtx& C,
      cloud_check_and_update(P, C, nz, W.rho, W.l_qc, W.xrx, xncx, ncsave, W.rc, W.nc, W.qcten,
                             W.ncten, W.ilamc, W.mvd_c);
      for (int k = 1; k <= nz; ++k) {
@@ -842,7 +846,7 @@ index 5cee8a7a5d..8c5087e40b 100644
        W.temp[k] = t1d[k] + W.tten[k] * C.global_dt;
        W.rho[k] = PS(roverrv) * W.pres[k] / (PS(rdry) * W.temp[k] * (W.qv[k] + PS(roverrv)));
      }
-@@ -1473,8 +1217,9 @@
+@@ -1477,8 +1217,9 @@ TEMPO_HDN inline void tempo_main_column(const TempoParams& P, const TempoCtx& C,
      rain_evaporation(P, C, nz, W.rho, W.temp, W.ssatw, W.lvap, W.tcond, W.diffu, W.vsc2, W.rhof2,
                       W.qv, W.qvs, W.l_qr, W.rr, W.nr, W.ilamr, T);
      for (int k = 1; k <= nz; ++k) {
@@ -854,7 +858,7 @@ index 5cee8a7a5d..8c5087e40b 100644
        W.nrten[k] = W.nrten[k] - T.pnr_rev[k];
        W.nwfaten[k] = W.nwfaten[k] + T.pnr_rev[k];
        W.tten[k] = W.tten[k] - W.lvap[k] * W.ocp[k] * T.prv_rev[k];
-@@ -1483,15 +1228,20 @@
+@@ -1487,15 +1228,20 @@ TEMPO_HDN inline void tempo_main_column(const TempoParams& P, const TempoCtx& C,
      tempo_copy(W.xnx, nr1d, nz);
      rain_check_and_update(P, C, nz, W.rho, W.l_qr, W.xrx, W.xnx, W.rr, W.nr, W.qrten, W.nrten, W.ilamr, W.mvd_r);
      for (int k = 1; k <= nz; ++k) {
@@ -879,7 +883,7 @@ index 5cee8a7a5d..8c5087e40b 100644
    // sedimentation: rain.  v3.0.5 #29: the sub-stepped (not semi-Lagrangian)
    // path no longer recomputes the fall speeds inside the sub-steps.
    ktop_sedi = 1;
-@@ -1506,6 +1256,7 @@
+@@ -1510,6 +1256,7 @@ TEMPO_HDN inline void tempo_main_column(const TempoParams& P, const TempoCtx& C,
        for (n = 1; n <= substeps_sedi; ++n) {
          semilagrangian_sedimentation(P, C, nz, W, dz1d, W.rho, W.rr, W.qrten, W.vtrr, substeps_sedi, PS(r1), &W.rain_precip);
          semilagrangian_sedimentation(P, C, nz, W, dz1d, W.rho, W.nr, W.nrten, W.vtnr, substeps_sedi, PS(r2), nullptr);
@@ -887,7 +891,7 @@ index 5cee8a7a5d..8c5087e40b 100644
          tempo_fill(W.vtrr, 0.0, nz1);
          tempo_fill(W.vtnr, 0.0, nz1);
          tempo_copy(W.xrx, qr1d, nz);
-@@ -1517,6 +1268,7 @@
+@@ -1521,6 +1268,7 @@ TEMPO_HDN inline void tempo_main_column(const TempoParams& P, const TempoCtx& C,
        for (n = 1; n <= substeps_sedi; ++n) {
          sedimentation(P, C, nz, W.rr, W.vtrr, dz1d, W.rho, W.qrten, PS(r1), substeps_sedi, ktop_sedi, &W.rain_precip, W.sed_r);
          sedimentation(P, C, nz, W.nr, W.vtnr, dz1d, W.rho, W.nrten, PS(r2), substeps_sedi, ktop_sedi, nullptr, W.sed_r);
@@ -895,7 +899,7 @@ index 5cee8a7a5d..8c5087e40b 100644
        }
      }
    }
-@@ -1538,6 +1290,7 @@
+@@ -1542,6 +1290,7 @@ TEMPO_HDN inline void tempo_main_column(const TempoParams& P, const TempoCtx& C,
          semilagrangian_sedimentation(P, C, nz, W, dz1d, W.rho, W.rg, W.qgten, W.vtrg, substeps_sedi, PS(r1), &W.graupel_liquid_equiv_precip);
          semilagrangian_sedimentation(P, C, nz, W, dz1d, W.rho, W.ng, W.ngten, W.vtng, substeps_sedi, PS(r2), nullptr);
          semilagrangian_sedimentation(P, C, nz, W, dz1d, W.rho, W.rb, W.qbten, W.vtrg, substeps_sedi, rb_limit, nullptr);
@@ -903,7 +907,7 @@ index 5cee8a7a5d..8c5087e40b 100644
          tempo_fill(W.vtrg, 0.0, nz1);
          tempo_fill(W.vtng, 0.0, nz1);
          tempo_copy(W.xrx, qg1d, nz);
-@@ -1557,6 +1310,7 @@
+@@ -1561,6 +1310,7 @@ TEMPO_HDN inline void tempo_main_column(const TempoParams& P, const TempoCtx& C,
          sedimentation(P, C, nz, W.rg, W.vtrg, dz1d, W.rho, W.qgten, PS(r1), substeps_sedi, ktop_sedi, &W.graupel_liquid_equiv_precip, W.sed_r);
          sedimentation(P, C, nz, W.ng, W.vtng, dz1d, W.rho, W.ngten, PS(r2), substeps_sedi, ktop_sedi, nullptr, W.sed_r);
          sedimentation(P, C, nz, W.rb, W.vtrg, dz1d, W.rho, W.qbten, rb_limit, substeps_sedi, ktop_sedi, nullptr, W.sed_r);
@@ -911,7 +915,7 @@ index 5cee8a7a5d..8c5087e40b 100644
        }
      }
    }
-@@ -1573,6 +1327,7 @@
+@@ -1577,6 +1327,7 @@ TEMPO_HDN inline void tempo_main_column(const TempoParams& P, const TempoCtx& C,
        substeps_sedi = imax((int)(substeps_sedi / semi_sedi_factor) + 1, 1);
        for (n = 1; n <= substeps_sedi; ++n) {
          semilagrangian_sedimentation(P, C, nz, W, dz1d, W.rho, W.rh, W.qhten, W.vtrh, substeps_sedi, PS(r1), &W.hail_liquid_equiv_precip);
@@ -919,7 +923,7 @@ index 5cee8a7a5d..8c5087e40b 100644
          tempo_fill(W.vtrh, 0.0, nz1);
          tempo_copy(W.xrx, W.qh1d, nz);
          hail_check_and_update(P, C, nz, W.rho, W.l_qh, W.xrx, W.rh, W.nh, W.qhten, W.ilamh);
-@@ -1581,6 +1336,7 @@
+@@ -1585,6 +1336,7 @@ TEMPO_HDN inline void tempo_main_column(const TempoParams& P, const TempoCtx& C,
      } else {
        for (n = 1; n <= substeps_sedi; ++n) {
          sedimentation(P, C, nz, W.rh, W.vtrh, dz1d, W.rho, W.qhten, PS(r1), substeps_sedi, ktop_sedi, &W.hail_liquid_equiv_precip, W.sed_r);
@@ -927,7 +931,7 @@ index 5cee8a7a5d..8c5087e40b 100644
        }
      }
    }
-@@ -1599,6 +1355,7 @@
+@@ -1603,6 +1355,7 @@ TEMPO_HDN inline void tempo_main_column(const TempoParams& P, const TempoCtx& C,
        substeps_sedi = imax((int)(substeps_sedi / semi_sedi_factor) + 1, 1);
        for (n = 1; n <= substeps_sedi; ++n) {
          semilagrangian_sedimentation(P, C, nz, W, dz1d, W.rho, W.rs, W.qsten, W.vtrs, substeps_sedi, PS(r1), &W.snow_liquid_equiv_precip);
@@ -935,7 +939,7 @@ index 5cee8a7a5d..8c5087e40b 100644
          tempo_fill(W.vtrs, 0.0, nz1);
          tempo_copy(W.xrx, qs1d, nz);
          snow_check_and_update(P, C, nz, W.rho, W.l_qs, W.xrx, W.rs, W.qsten);
-@@ -1616,6 +1373,7 @@
+@@ -1620,6 +1373,7 @@ TEMPO_HDN inline void tempo_main_column(const TempoParams& P, const TempoCtx& C,
      for (n = 1; n <= substeps_sedi; ++n) {
        sedimentation(P, C, nz, W.rs, W.vtrs, dz1d, W.rho, W.qsten, PS(r1), substeps_sedi, ktop_sedi,
                      &W.snow_liquid_equiv_precip, W.sed_r);
@@ -943,7 +947,7 @@ index 5cee8a7a5d..8c5087e40b 100644
      }
      }
    }
-@@ -1635,6 +1393,7 @@
+@@ -1639,6 +1393,7 @@ TEMPO_HDN inline void tempo_main_column(const TempoParams& P, const TempoCtx& C,
        for (n = 1; n <= substeps_sedi; ++n) {
          semilagrangian_sedimentation(P, C, nz, W, dz1d, W.rho, W.ri, W.qiten, W.vtri, substeps_sedi, PS(r1), &W.ice_liquid_equiv_precip);
          semilagrangian_sedimentation(P, C, nz, W, dz1d, W.rho, W.ni, W.niten, W.vtni, substeps_sedi, PS(r2), nullptr);
@@ -951,7 +955,7 @@ index 5cee8a7a5d..8c5087e40b 100644
          tempo_fill(W.vtri, 0.0, nz1);
          tempo_fill(W.vtni, 0.0, nz1);
          tempo_copy(W.xrx, qi1d, nz);
-@@ -1648,6 +1407,7 @@
+@@ -1652,6 +1407,7 @@ TEMPO_HDN inline void tempo_main_column(const TempoParams& P, const TempoCtx& C,
                      &W.ice_liquid_equiv_precip, W.sed_r);
        sedimentation(P, C, nz, W.ni, W.vtni, dz1d, W.rho, W.niten, PS(r2), substeps_sedi, ktop_sedi,
                      nullptr, W.sed_r);
@@ -959,7 +963,7 @@ index 5cee8a7a5d..8c5087e40b 100644
      }
      }
    }
-@@ -1657,10 +1417,15 @@
+@@ -1661,10 +1417,15 @@ TEMPO_HDN inline void tempo_main_column(const TempoParams& P, const TempoCtx& C,
    substeps_sedi = 1;
    if (tempo_any(W.l_qc, nz)) {
      cloud_fallspeed(P, C, nz, W.rhof, w1d, W.l_qc, W.rc, W.nc, W.ilamc, dz1d, W.vtrc, W.vtnc, &ktop_sedi);
@@ -975,7 +979,7 @@ index 5cee8a7a5d..8c5087e40b 100644
    }
  
    if (!C.turn_off_micro_flag) {
-@@ -1671,7 +1436,6 @@
+@@ -1675,7 +1436,6 @@ TEMPO_HDN inline void tempo_main_column(const TempoParams& P, const TempoCtx& C,
    // final update
    for (int k = 1; k <= nz; ++k) {
      t1d[k] = t1d[k] + W.tten[k] * C.global_dt;
@@ -983,7 +987,7 @@ index 5cee8a7a5d..8c5087e40b 100644
      W.rho[k] = PS(roverrv) * W.pres[k] / (PS(rdry) * W.temp[k] * (W.qv[k] + PS(roverrv)));
      if (nwfa1d != nullptr)
        nwfa1d[k] = tmax(PS(nwfa_default), tmin(PS(aero_max), (nwfa1d[k] + W.nwfaten[k] * C.global_dt)));
-@@ -1702,12 +1466,10 @@
+@@ -1706,12 +1466,10 @@ TEMPO_HDN inline void tempo_main_column(const TempoParams& P, const TempoCtx& C,
        (W.ice_liquid_equiv_precip + W.snow_liquid_equiv_precip + W.graupel_liquid_equiv_precip
         + W.hail_liquid_equiv_precip) /
        (W.ice_liquid_equiv_precip + W.snow_liquid_equiv_precip + W.graupel_liquid_equiv_precip
@@ -998,7 +1002,7 @@ index 5cee8a7a5d..8c5087e40b 100644
    for (int k = 1; k <= nz; ++k) {
      W.cloud_number_mixing_ratio[k] = W.nc[k] * W.rho[k];
      W.rain_med_vol_diam[k] = W.mvd_r[k];
-@@ -1722,12 +1484,12 @@
+@@ -1726,12 +1484,12 @@ TEMPO_HDN inline void tempo_main_column(const TempoParams& P, const TempoCtx& C,
    // graupel and hail recombined for the model state and the hail-size
    // diagnostic, main.F90:913-937
    for (int k = 1; k <= nz; ++k) {

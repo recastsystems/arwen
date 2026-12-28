@@ -389,6 +389,17 @@ def test_lazy_saving_beats_the_four_sided_estimate():
         f"{four_sided}; the ordering argument has stopped paying")
 
 
+def test_prefetched_ring_keeps_only_bands_with_readers():
+    # On the last tile in the first row, the diagonal read comes before
+    # the full-width one. A greedy frame alone saves an unused 16x283.
+    specs = tspec.plan_tiles(699, 630, 233, 315, 16, periodic=False)
+    plan = rings.build_ring_plan(specs, prefetch_depth=1)
+    readers = {p.band.index for patches in plan.patches for p in patches}
+    assert {b.index for b in plan.bands} == readers
+    assert plan.plane_cells["mass"] == 699 * 32
+    rings.assert_ring_covers_reads(plan)
+
+
 def test_single_tile_plan_needs_no_ring_at_all():
     specs = tspec.plan_tiles(192, 192, 192, 192, 16, True)
     plan = rings.build_ring_plan(specs)

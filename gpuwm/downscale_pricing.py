@@ -28,6 +28,7 @@ from __future__ import annotations
 
 from dataclasses import dataclass, replace
 from datetime import datetime, timezone
+from functools import lru_cache
 
 from gpuwm.core import streaming
 from gpuwm.core.preflight import ExperimentMemoryEstimate
@@ -68,12 +69,43 @@ SNAPSHOT_SCRATCH_SUFFIXES = ("_driver_state",)
 #: the boundary tables at the run's own interval count (+0.13 GB).
 SNAPSHOT_RESIDUAL = 1.05
 
+#: Priced as physics arrays of the whole domain, but made by the first STEP,
+#: at the size of a tile, so a child that is given back before its tiles
+#: never holds them.  699x630x49 with RUC on nine levels, RTX 4090: the built
+#: child held 11.32 GB and was priced at 12.39 GB, 1.18 GB of it these two.
+STEP_WORKSPACES = ("ruc/sfctmp_workspace", "ruc/driver_workspace")
 
-def resident_snapshot_bytes(exp, estimate) -> int:
+
+#: Ordinary host memory at its peak, per child cell, while the parent is
+#: interpolated and put on the child's terrain: 12.8 GiB for a 699x630x49
+#: child and 25.5 GiB for a 999x900x49 one, both from a 396x360x49 parent.
+ANALYSIS_BYTES_PER_CELL = 640
+
+
+def analysis_host_bytes(cfg) -> int:
+    """Host memory the parent analysis takes before the child is built.
+
+    NOT PINNED, AND SO NOT IN THE HOST BUDGET.  That budget is the part of
+    the computer's RAM that may be page-locked (:mod:`tilestream.host_limit`),
+    and the store and a build's host share are checked against it.
+    The plan states this beside them, and a run that finds less memory free
+    says so.
+    """
+    return ANALYSIS_BYTES_PER_CELL * int(cfg.nx) * int(cfg.ny) * int(cfg.nz)
+
+
+def analysis_host_note(cfg) -> str:
+    """The interpolation comes before the pinned store and has its own price."""
+    return (f"Before filling the store, the conservative upper estimate for child interpolation is "
+            f"{analysis_host_bytes(cfg) / (1 << 30):.2f} GiB of ordinary host RAM.")
+
+
+def resident_snapshot_bytes(exp, estimate, *, released: bool = False) -> int:
     """Whole-grid bytes at initialization before copying into the tile store.
 
     The estimate includes the physics driver, retained boundary intervals
-    and diagnostic arrays. The host store releases these before stepping.
+    and diagnostic arrays. The host store releases these before stepping:
+    ``released`` leaves out what only a step makes (:data:`STEP_WORKSPACES`).
     """
     from gpuwm.core import preflight as pf
 
@@ -84,11 +116,26 @@ def resident_snapshot_bytes(exp, estimate) -> int:
         dc, spec_bdy_width=exp.spec_bdy_width,
         n_lbc_intervals=int(getattr(estimate, "retained_forcing_intervals", 0) or 0),
         p_top=exp.vertical.p_top, column_chunk=exp.column_chunk)
+    # DomainState initializes the severe output and filter planes before
+    # the store is filled. Only enabled slots occur in the itemized list.
+    from gpuwm.core.severe_diagnostics import PERSISTENT_SET
+    initial = set(PERSISTENT_SET)
+    if getattr(estimate, "offline_workspace", False):
+        from gpuwm.core.output_diagnostics import scratch_shapes
+        from gpuwm.core.prepared_tile_memory import with_child_forcing
+        from gpuwm.core.uh_diag import TRACKER_WINDOW_SLOTS, UP_HELI_MAX_SLOT
+
+        # Count the union once. The work planes in scratch_shapes are
+        # allocated by output_diagnostics.initialize, before the first step.
+        initial |= {*scratch_shapes(dc.run), UP_HELI_MAX_SLOT, *TRACKER_WINDOW_SLOTS}
+        domain = with_child_forcing(domain, dc.run)
     itemized = sum(item.nbytes for item in domain.items
                    if item.category in SNAPSHOT_CATEGORIES
                    or (item.category == "scratch"
-                       and str(getattr(item, "name", "")).endswith(
-                           SNAPSHOT_SCRATCH_SUFFIXES)))
+                       and (item.name in initial
+                            or item.name.endswith(SNAPSHOT_SCRATCH_SUFFIXES))))
+    if released:
+        itemized -= sum(item.nbytes for item in domain.items if item.name in STEP_WORKSPACES)
     return int(itemized * SNAPSHOT_RESIDUAL)
 
 
@@ -113,6 +160,10 @@ class ChildPricing:
     machine_name: str | None
     basis: str
     pricing_error: str | None = None
+    #: :func:`analysis_host_bytes` of a child built partly in host memory.
+    analysis_bytes: int | None = None
+    #: The sentence on tiles this function chose, None when it chose nothing.
+    road_note: str | None = None
 
     @property
     def peak_envelope_bytes(self) -> int | None:
@@ -147,6 +198,29 @@ class ChildPricing:
             return None
         return int(admission["budget_bytes"])
 
+    def pinned_host_bytes(self, cfg, machine) -> int:
+        """The most this streamed child page-locks at once, as planned."""
+        return streaming.streamed_envelope(
+            cfg, self.options, machine=machine, decision=self.decision,
+            resident_estimate=self.estimate).pinned_bytes
+
+    @property
+    def build_note(self) -> str | None:
+        """The sentence on a build that goes partly through host memory."""
+        share = (getattr(self.decision, "detail", None) or {}).get("child_build")
+        return None if share is None else streaming.child_build_text(share)
+
+    def build_entry(self) -> dict:
+        """That build's numbers; empty for a build the card holds."""
+        share = (getattr(self.decision, "detail", None) or {}).get("child_build")
+        if share is None:
+            return {}
+        return {"build_bytes": share["build_bytes"],
+                "build_card_bytes": share["card_bytes"],
+                "build_host_bytes": share["host_bytes"],
+                "analysis_host_bytes": self.analysis_bytes,
+                "build_note": self.build_note}
+
     def plan_entry(self) -> dict:
         """The ``streaming`` block of the plan document and the receipt."""
         decision = self.decision
@@ -175,6 +249,7 @@ class ChildPricing:
                 "nbuffers": decision.nbuffers, "halo": decision.halo,
                 "store": decision.store, "write_mode": decision.write_mode,
             }
+            entry.update(self.build_entry())
         if self.pricing_error is not None:
             entry["pricing_error"] = self.pricing_error
         return entry
@@ -360,13 +435,206 @@ class _ResidentChildEstimate(ExperimentMemoryEstimate):
                 f"memory {self.non_pool_device_bytes} = {self.peak_envelope_bytes} bytes")
 
 
-def estimate_child(exp, **kwargs):
-    """Use the measured launch set only on its matching offline child path."""
+@dataclass(frozen=True, kw_only=True)
+class _WholeNsslEstimate(ExperimentMemoryEstimate):
+    """Upper bounds on the pool, including retained blocks, by phase."""
+
+    initialization: int
+    ordinary: int
+    radiation: int
+    history: int
+    checkpoint: int
+    reserve: int
+
+    @property
+    def alloc_estimate_bytes(self):
+        return max(self.initialization, self.ordinary, self.radiation,
+                   self.history, self.checkpoint) + self.reserve
+
+    @property
+    def peak_envelope_bytes(self):
+        return self.alloc_estimate_bytes + self.non_pool_device_bytes
+
+    @property
+    def envelope_basis(self):
+        return ("Offline NSSL / MYNN / RUC, paired RTE on sm_120. The measured "
+                "pool covers initialization and restore, RK, radiation, "
+                "direct device-to-host history and the checkpoint.")
+
+    def peak_envelope_terms(self):
+        return (f"max(build {self.initialization}, step {self.ordinary}, "
+                f"radiation {self.radiation}, history {self.history}, "
+                f"checkpoint {self.checkpoint}) + one vertical face field {self.reserve} "
+                f"+ CUDA outside pool {self.non_pool_device_bytes} = {self.peak_envelope_bytes} bytes")
+
+
+def _whole_nssl_estimate(cfg, estimate, profile):
+    """Apply a local measured bound only for the qualified allocation plan."""
+    if ((cfg.nx, cfg.ny, cfg.nz) != (699, 630, 49) or cfg.mp_physics != 18
+            or cfg.dx != 300 or cfg.dy != 300 or cfg.ztop != 20000
+            or cfg.dt != 1.2 or cfg.bldt or cfg.m_opt
+            or cfg.moist_adv_opt != 1 or cfg.scalar_adv_opt != 1 or cfg.momentum_adv_opt != 1
+            or not cfg.moist or not cfg.specified or cfg.nested
+            or cfg.use_adaptive_time_step
+            or cfg.cu_physics or cfg.shcu_physics or cfg.sf_urban_physics
+            or cfg.chem_sets or cfg.nssl_cccn != 0.5e9
+            or cfg.bl_pbl_physics != 5 or cfg.sf_sfclay_physics != 5
+            or cfg.sf_surface_physics != 3 or cfg.num_soil_layers != 9
+            or cfg.bl_mynn_version != "wrf_461" or cfg.bl_mynn_mixscalars
+            or cfg.icloud != 1 or cfg.icloud_bl != 1 or cfg.sf_surface_mosaic
+            or cfg.km_opt != 4 or cfg.diff_opt != 1 or cfg.diff_6th_opt != 2
+            or cfg.nwp_diagnostics or cfg.gsd_diagnostics or cfg.hmix_k_diag
+            or cfg.spec_bdy_width != 7 or cfg.spec_zone != 1
+            or cfg.time_step_sound != 4 or cfg.bl_mynn_tkeadvect
+            or cfg.use_theta_m != 1 or cfg.use_mp_re != 1
+            or cfg.aer_ra_feedback or cfg.oz_phys_2015 or cfg.cu_rad_feedback
+            or cfg.slope_rad or getattr(cfg, "fire", False)
+            or profile is None or profile.backend != "cuda"
+            or profile.compile_platform != ("120", "13.4.92")
+            or profile.multiprocessor_count != 70
+            or profile.max_threads_per_multiprocessor != 1536
+            or profile.default_stack_limit_bytes != 1024
+            or estimate.envelope_family != "linux" or estimate.uses_legacy_radiation
+            or estimate.hydro_memory or estimate.retained_forcing_intervals != 1
+            or len(estimate.domains) != 1):
+        return estimate
+
+    import os
+    from gpuwm.config import DEFAULT_COLUMN_CHUNK
+    from gpuwm.core import nssl2_contract, nssl2_shape, preflight, regional_speed, rrtmg_fast
+    if (estimate.column_chunk != DEFAULT_COLUMN_CHUNK
+            or preflight.radiation_scheme_ids(cfg) != (4, 4)
+            or not regional_speed.fast_defaults_active()
+            or regional_speed._mode_now() != "fast" or regional_speed._adjoint_attached()
+            # RUC borrows the MYNN block and the fused
+            # atmosphere preparation reuses an RK tendency.
+            or not regional_speed.fast_libm_enabled("fast")
+            or not regional_speed.phy_prep_reuse_enabled("fast")
+            or not rrtmg_fast.enabled(rrtmgp=True)
+            or any(os.environ.get(k, "").strip() for k in (
+                "GPUWM_RRTMGP_COLUMN_CHUNK", "GPUWM_MYNN_COLUMN_CHUNK"))
+            or nssl2_contract.resolve_nssl2_mode_for_config(cfg) != nssl2_contract.DEFAULT_MODE
+            or nssl2_shape.resolved_shapes(cfg.nssl_alphah, cfg.nssl_alphahl,
+                                          cfg.nssl_icdx, cfg.nssl_icdxhl)
+            != nssl2_shape.DEFAULT_SHAPES):
+        return estimate
+
+    # Keep the measured inventory ceiling for every unrelated allocation.
+    # Severe output lives in the state from build through checkpoint.
+    # The generic estimator can also charge a device history frame. The
+    # offline child copies history directly to the host, including maxima.
+    ceiling = 25_948_065_432
+    severe_bytes = 0
+    if cfg.enable_severe_diagnostics:
+        from gpuwm.core.severe_diagnostics import PERSISTENT_SET
+        from gpuwm.io.history_layout import history_frame_bytes
+
+        severe_bytes = sum(item.nbytes for item in estimate.domains[0].items
+                           if item.category == "scratch" and item.name in PERSISTENT_SET)
+        if severe_bytes != len(PERSISTENT_SET) * 4 * cfg.nx * cfg.ny:
+            return estimate
+        ceiling += severe_bytes
+        if estimate.history_snapshot_bytes:
+            base = replace(cfg, enable_severe_diagnostics=False)
+            charged = min(estimate.history_snapshot_bytes, history_frame_bytes(cfg))
+            ceiling += max(0, charged - history_frame_bytes(base))
+    if estimate.subtotal_bytes > ceiling:
+        return estimate
+
+    # RTX 5070 Ti, 300m-storms steps 45 to 105, one-minute history.
+    # CuPy retained 11,839.58 MiB through restore and 13,400.57 MiB
+    # after the second radiation call. The pool retains this high water
+    # across ordinary steps, direct history copies and checkpoint staging.
+    # Count it once, rounded up to 32 MiB, plus room for another full
+    # float32 (nz + 1, ny, nx) allocation (83.99 MiB).
+    # Device use less retained pool peaked at 566.36 MiB. Include the
+    # full CUDA context even though the live free reading already paid
+    # for it. Auto admission separately withholds the external margin.
+    mib = 1 << 20
+    retained = 13_408 * mib + severe_bytes
+    adjusted = replace(estimate, history_snapshot_bytes=0,
+                       non_pool_device_bytes=576 * mib)
+    return _WholeNsslEstimate(
+        **vars(adjusted), initialization=11_840 * mib + severe_bytes, ordinary=retained,
+        radiation=retained, history=retained, checkpoint=retained,
+        reserve=84 * mib)
+
+
+def verified_zero_rates(cfg, restart, outdir):
+    """An unverified restart still pays for separate inactive tendencies.
+
+    This is a pricing hint only. The full native reader remains responsible
+    for selection, validation and restore. Check again on the device before
+    publishing an admitted resident child.
+    """
+    if restart is None:
+        return False
+    if getattr(cfg, "bl_pbl_physics", None) != 11:
+        return False
+    from pathlib import Path
+    from gpuwm.core import arwen_plus
+    from gpuwm.core.child_memory import _shin_noah
+    from gpuwm.resume import LATEST, discover_checkpoint_sets
+    if not _shin_noah(cfg) or not arwen_plus._automatic_child(cfg):
+        return False
+    try:
+        if str(restart) == LATEST:
+            groups = discover_checkpoint_sets(outdir)
+            if not groups or set(groups[0].members) != {cfg.grid_id}:
+                return False
+            path = groups[0].members[cfg.grid_id]
+        else:
+            path = Path(restart)
+        from gpuwm.child_inputs import _stamp
+        return _zero_rates(path.resolve(), _stamp(path.stat()), cfg.nx, cfg.ny, cfg.nz)
+    except (OSError, ValueError, TypeError):
+        return False
+
+
+@lru_cache(maxsize=4)
+def _zero_rates(path, stamp, nx, ny, nz):
+    """Keep a verdict per file generation, never an array or open archive."""
+    import numpy as np
+    from gpuwm.child_inputs import _stamp
+    from gpuwm.core.child_memory import held_rate_shapes
+    from gpuwm.io import npfiles
+    try:
+        with npfiles.load(path, allow_pickle=False) as archive:
+            for stack, name, shape in held_rate_shapes(nx, ny, nz):
+                key = f"driver/{stack}/{name}"
+                if (archive.shape(key) != shape or archive.dtype(key) != np.float32
+                        or np.any(archive[key].view(np.uint32))):
+                    return False
+        return _stamp(path.stat()) == stamp
+    except Exception:
+        # Incomplete and older archives follow ordinary admission.
+        return False
+
+
+def estimate_child(exp, *, parent_top_pa=10000., restoring=False, **kwargs):
+    """Account for child allocations on the supported fast execution paths."""
     from gpuwm.core import preflight as pf
 
     estimate = pf.estimate_experiment(exp, **kwargs)
     cfg = exp.domains[0].run
     profile = getattr(estimate, "local_memory_profile", None)
+    if cfg.mp_physics == 28 and cfg.bl_pbl_physics == 5:
+        from gpuwm.core.child_memory import estimate_workspace
+        priced = estimate_workspace(exp, estimate, profile, top_pa=parent_top_pa,
+                                    restoring=restoring)
+        return priced if priced is not None else estimate
+    if cfg.mp_physics == 18 and cfg.bl_pbl_physics in (5, 11):
+        from gpuwm.core import arwen_plus
+        from gpuwm.core.child_memory import estimate_workspace
+        # The execution selector is authoritative. Builds without a
+        # mapped Shin-Hong child keep their original admission policy.
+        if arwen_plus._automatic_child(cfg):
+            inventory = estimate_workspace(exp, estimate, profile, top_pa=parent_top_pa,
+                                           restoring=restoring)
+            return inventory if inventory is not None else estimate
+        if cfg.bl_pbl_physics == 5:
+            # Older scalar transport has a different slot ledger.
+            return _whole_nssl_estimate(cfg, estimate, profile)
     if (cfg.mp_physics != 18 or cfg.nz > 64 or not cfg.moist
             or not cfg.specified or cfg.nested or cfg.cu_physics
             or cfg.bl_pbl_physics != 11 or cfg.shinhong_version != "wrf_480"
@@ -410,10 +678,41 @@ def estimate_child(exp, **kwargs):
         **vars(adjusted), radiation_bytes=radiation, pbl_bytes=pbl)
 
 
+def _streams_when_too_big(options, estimate, machine):
+    """``(options, sentence)``: tiles for a child that names no road and is too big.
+
+    Breakage this prevents: ``gpuwm downscale`` refused a child the card
+    cannot hold whole and told the user to add ``--tiles auto``, while the
+    same domain under ``gpuwm go`` or ``gpuwm run`` ran in tiles by itself.
+    Whether it fits is the resident admission's own answer, so a child that
+    runs whole today is not touched.  ``--tiles off`` or a ``[tiles]`` table
+    names a road, and ``--no-memory-gate`` asks for the whole child.
+    """
+    from gpuwm.core.resident_admission import (ResidentMemoryRefused,
+                                               memory_gate_overridden)
+
+    if options.declared or options.enabled or memory_gate_overridden():
+        return options, None
+    try:
+        streaming.admit_resident_road(None, None, machine=machine,
+                                      estimate=estimate, what="this child")
+    except ResidentMemoryRefused:
+        gib = 1024 ** 3
+        return streaming.StreamingOptions(mode="auto", declared=False), (
+            f"this child needs {estimate.peak_envelope_bytes / gib:.2f} GiB "
+            f"whole and the card has {int(machine.vram_bytes) / gib:.2f} GiB "
+            "free, so it runs in tiles through host memory (identical "
+            "output; --tiles off refuses instead)")
+    return options, None
+
+
 def price_child(cfg, options: streaming.StreamingOptions | None, *,
                 machine, basis: str, vram_gib: float | None = None,
                 profile=None, forcing_intervals: int | None = None,
                 start_time: datetime | None = None,
+                choose_road: bool = False,
+                parent_top_pa: float | None = 10000.,
+                restoring: bool = False, rejoin_rates: bool = False,
                 _search_smaller: bool = True) -> ChildPricing:
     """Price one standalone child and decide its ``[tiles]`` mode, once.
 
@@ -425,8 +724,13 @@ def price_child(cfg, options: streaming.StreamingOptions | None, *,
     one, the declared capacity otherwise, so a Noah-MP child is priced
     from the card's own reading when there is one.
 
+    ``choose_road`` (a child on one card) lets a child that names no
+    ``[tiles]`` mode and does not fit the card whole run in tiles, as
+    ``gpuwm go`` and ``gpuwm run`` do (:func:`_streams_when_too_big`).
+
     Raises :class:`tilestream.autoplan.CannotPlan` when the card is too
-    small for the child even streamed, with the measured figure and the
+    small for the child's tiles, or the host for its store and the part of
+    its build the card does not hold, with the measured figure and the
     way out appended, so the sentence a reviewer reads at plan time is the
     sentence the runner would have raised before preprocessing.
     """
@@ -442,10 +746,14 @@ def price_child(cfg, options: streaming.StreamingOptions | None, *,
     pricing_error = None
     try:
         estimate = estimate_child(
-            exp, forcing_intervals=forcing_intervals, vram_gib=vram_gib,
-            profile=profile)
+            exp, parent_top_pa=parent_top_pa, forcing_intervals=forcing_intervals,
+            vram_gib=vram_gib, profile=profile,
+            **({"restoring": True} if restoring and not rejoin_rates else {}))
     except Exception as error:  # noqa: BLE001 - a price is not a gate
         pricing_error = f"{type(error).__name__}: {error}"
+    chosen = None
+    if choose_road and machine is not None and estimate is not None:
+        options, chosen = _streams_when_too_big(options, estimate, machine)
     if (options.enabled and machine is not None and basis == DECLARED_BASIS
             and options.tile_nx is not None):
         # Pinned windows skip the automatic search. Check their build and
@@ -458,9 +766,17 @@ def price_child(cfg, options: streaming.StreamingOptions | None, *,
     if estimate is not None and options.enabled:
         # With a host store, filling it and stepping the buffers have
         # separate peaks. Other stores retain the original device state.
-        options = replace(options, resident_snapshot_bytes=int(
-            resident_snapshot_bytes(exp, estimate)),
-            snapshot_released=(str(options.store) == "host"))
+        released = str(options.store) == "host"
+        snapshot = resident_snapshot_bytes(exp, estimate, released=released)
+        if (restoring and cfg.bl_pbl_physics == 11
+                and getattr(estimate, "offline_workspace", False)):
+            # Host tiles are filled from the independently restored
+            # components. Sharing only starts on the resident route,
+            # after restore and before the first step.
+            from gpuwm.core.child_memory import private_rate_bytes
+            snapshot += private_rate_bytes(cfg)
+        options = replace(options, resident_snapshot_bytes=int(snapshot),
+                          snapshot_released=released, price_ways=_search_smaller)
         # The same stamp ExperimentConfig puts on its own tree: the
         # configured, tiles-free experiment, so ``decide``'s admission path
         # answers resident when the configured envelope fits the budget
@@ -475,12 +791,22 @@ def price_child(cfg, options: streaming.StreamingOptions | None, *,
         return ChildPricing(
             decision=None, estimate=estimate, options=options,
             budget_bytes=None, machine_free_bytes=None, machine_name=None,
-            basis=basis, pricing_error=pricing_error)
+            basis=basis, pricing_error=pricing_error, road_note=chosen)
     try:
         decision = streaming.decide(
             cfg, options, machine=machine, resident_estimate=estimate)
+        if (decision.stream and options.tile_nx is not None
+                and machine is not None and options.snapshot_released
+                and "child_build" not in (decision.detail or {})):
+            # A pinned tiling on a measured card is decided unpriced; its
+            # build is divided here, as the runner divides it.
+            share = streaming.pinned_child_build(cfg, options, machine, estimate)
+            if share is not None:
+                decision = replace(decision, detail={**(decision.detail or {}),
+                                                     "child_build": share})
     except autoplan.CannotPlan as error:
-        if machine is None or error.resource != "vram":
+        host_bound = error.resource == "host" and options.snapshot_released
+        if machine is None or not (error.resource == "vram" or host_bound):
             # A geometry refusal (the domain is too SMALL to tile) already
             # names its own way out; the card sentence belongs to a card
             # that is too small, and only there.
@@ -488,7 +814,7 @@ def price_child(cfg, options: streaming.StreamingOptions | None, *,
         gib = 1024 ** 3
         envelope = ("" if estimate is None else
                     f" The configured resident envelope is "
-                    f"{estimate.peak_envelope_bytes / gib:.2f} GiB.")
+                    f"{estimate.peak_envelope_bytes / gib:.2f} GiB of device memory.")
         if basis == MEASURED_BASIS:
             card = (f"The card measured {free_bytes / gib:.2f} GiB free "
                     "when this decision was taken, before anything was "
@@ -503,14 +829,25 @@ def price_child(cfg, options: streaming.StreamingOptions | None, *,
                        "fewer levels (--child-levels), or pricing the real "
                        "card: --auto-vram measures the one in front of "
                        "you, --card or --vram-gib declares a larger one.")
+        where = "this card"
+        if host_bound:
+            # The computer's memory is short, not the card's.
+            where = "this computer"
+            envelope += f" {analysis_host_note(cfg)}"
+            card += (f"; the computer has {machine.host_bytes / gib:.2f} GiB of "
+                     "RAM" if options.host_budget_bytes is None else
+                     f"; [tiles] host_budget_bytes allows "
+                     f"{options.host_budget_bytes / gib:.2f} GiB of host memory")
+            way_out = ("The way out is a smaller child (--child-size), fewer "
+                       "levels (--child-levels), or more host memory.")
         fits = None
         if _search_smaller:
             fits = _largest_child_that_fits(
                 cfg, options, machine=machine, basis=basis, vram_gib=vram_gib,
                 profile=profile, forcing_intervals=forcing_intervals,
-                start_time=start_time)
+                start_time=start_time, parent_top_pa=parent_top_pa, restoring=restoring)
         if fits is not None:
-            way_out = (f"The largest child of this shape that fits this card "
+            way_out = (f"The largest child of this shape that fits {where} "
                        f"is {fits[0]} x {fits[1]} (--child-size "
                        f"{fits[0]},{fits[1]}).  " + way_out)
         raise autoplan.CannotPlan(
@@ -518,24 +855,30 @@ def price_child(cfg, options: streaming.StreamingOptions | None, *,
             error.resource,
             dict(error.detail, machine_free_bytes=free_bytes,
                  basis=basis,
-                 largest_child=(None if fits is None else list(fits)))) from error
+                 largest_child=(None if fits is None else list(fits)),
+                 **({"analysis_host_bytes": analysis_host_bytes(cfg)}
+                    if host_bound else {}))) from error
     budget = (None if decision.budget_bytes is None
               else int(decision.budget_bytes))
     return ChildPricing(
         decision=decision, estimate=estimate, options=options,
         budget_bytes=budget, machine_free_bytes=free_bytes,
-        machine_name=name, basis=basis, pricing_error=pricing_error)
+        machine_name=name, basis=basis, pricing_error=pricing_error,
+        road_note=chosen, analysis_bytes=(analysis_host_bytes(cfg) if "child_build"
+                        in (decision.detail or {}) else None))
 
 
 def _largest_child_that_fits(cfg, options, *, machine, basis, vram_gib,
-                             profile, forcing_intervals, start_time,
-                             steps: int = 7):
-    """The largest child of ``cfg``'s shape that this card can run, or None.
+                             profile, forcing_intervals, start_time, parent_top_pa=10000.,
+                             restoring=False):
+    """The largest child of ``cfg``'s shape this card and host can run, or None.
 
     The refusal's way out, priced by the same function: the child's extent
-    scaled down (aspect kept) by bisection, each candidate priced and
-    decided exactly as a real child of that size would be.  ``None`` when
-    even a quarter of the extent does not fit.
+    scaled down (aspect kept), each candidate priced and decided exactly as a
+    real child of that size would be.  From the top down, because fitting is
+    not one-sided: a long child made small enough is too narrow to tile while
+    a larger one still streams.  ``None`` when a 32nd of the extent does not
+    fit.
     """
     from tilestream import autoplan
 
@@ -547,17 +890,21 @@ def _largest_child_that_fits(cfg, options, *, machine, basis, vram_gib,
                                        resident_snapshot_bytes=0),
                         machine=machine, basis=basis, vram_gib=vram_gib,
                         profile=profile, forcing_intervals=forcing_intervals,
-                        start_time=start_time, _search_smaller=False)
+                        start_time=start_time, parent_top_pa=parent_top_pa,
+                        restoring=restoring, _search_smaller=False)
         except autoplan.CannotPlan:
             return None
         return (int(trial.nx), int(trial.ny))
 
-    lo, hi, best = 0.25, 1.0, None
-    found = fits(lo)
-    if found is None:
-        return None
-    best = found
-    for _ in range(int(steps)):
+    hi, best = 1.0, None
+    while best is None:
+        lo = hi * 2 ** -0.25
+        if lo < 1 / 32:
+            return None
+        best = fits(lo)
+        if best is None:
+            hi = lo
+    for _ in range(5):
         mid = (lo + hi) / 2
         found = fits(mid)
         if found is None:

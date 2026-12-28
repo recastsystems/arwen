@@ -378,11 +378,12 @@ def _decode_wif_climatology(path, engine) -> WifClimatology:
                     "port")
             by_level = records[name]
             levels = sorted(by_level)
-            months.append(np.stack([by_level[lvl] for lvl in levels]))
-        stacked = np.stack(months)
-        if stacked.shape != months[0].shape[:0] + (12,) + months[0].shape:
+            months.append([by_level[lvl] for lvl in levels])
+        if any(len(month) != len(months[0]) for month in months):
             raise WifClimatologyError("inconsistent WIF level counts")
-        return stacked
+        return host_arrays.stack(
+            [level for month in months for level in month]).reshape(
+                len(months), len(months[0]), *months[0][0].shape)
 
     qnwfa = stack("QNWFA")
     qnifa = stack("QNIFA")
@@ -486,11 +487,9 @@ def monthly_interp_weights(date_str):
 def monthly_interp_to_date(monthly, date_str):
     """Temporal weighting in float32, matching real.exe's REAL arithmetic."""
     month1, month2, w1, w2, den = monthly_interp_weights(date_str)
-    monthly = np.asarray(monthly, dtype=np.float32)
-    f1 = monthly[month1 - 1]
-    f2 = monthly[month2 - 1]
-    return ((f2 * np.float32(w2) + f1 * np.float32(w1))
-            / np.float32(den)).astype(np.float32)
+    from gpuwm.ingest.host_arrays import blend_fields
+
+    return blend_fields(np.asarray(monthly, dtype=np.float32), [month2 - 1], [month1 - 1], ([w2], [w1], [den]))[0]
 
 
 def orient_bottom_up(pressure_now, *fields_now):
@@ -669,11 +668,12 @@ def wif_surface_emission(w_wif_now_level1, phb):
     ``z1`` is the thickness of the first model layer from the base-state
     geopotential ``phb`` (staggered, ``(nz+1, ny, nx)``).
     """
-    z1 = (np.asarray(phb[1], dtype=np.float32)
-          - np.asarray(phb[0], dtype=np.float32)) / np.float32(_G)
-    qnwfa2d = (np.asarray(w_wif_now_level1, dtype=np.float32)
-               * np.float32(0.000196) * (np.float32(50.0) / z1))
-    return qnwfa2d.astype(np.float32), np.zeros_like(qnwfa2d)
+    from gpuwm.ingest import field_formula
+
+    qnwfa2d = field_formula.compute(
+        "float32(number) * 0.000196 * (50.0 / ((float32(above) - float32(below)) / gravity))", number=w_wif_now_level1,
+        above=phb[1], below=phb[0], gravity=float(np.float32(_G)))
+    return qnwfa2d, np.zeros_like(qnwfa2d)
 
 
 def wif_fields_for_grid(climatology: WifClimatology, target_lat, target_lon,
@@ -905,6 +905,7 @@ def is_wif_intermediate_file(path) -> bool:
 # It means here what it always meant: an EXPLICITLY named dataset is not
 # there.  An unset default that finds nothing is not this error; it is a
 # fallback, and it returns a :class:`WifSourceResolution` that says so.
+from gpuwm.ingest import host_arrays
 from gpuwm.ingest.wif_dataset import (      # noqa: E402
     WIF_DATASET_ROOT_ENV,
     MissingWifClimatologyDataset,
@@ -1146,16 +1147,9 @@ def _file_sha256(path) -> str:
     key = (str(path), stat.st_size, stat.st_mtime_ns)
     cached = _SHA256_CACHE.get(key)
     if cached is None:
-        import hashlib
+        from gpuwm.io import npfiles
 
-        digest = hashlib.sha256()
-        with Path(path).open("rb") as stream:
-            while True:
-                block = stream.read(1 << 22)
-                if not block:
-                    break
-                digest.update(block)
-        cached = _SHA256_CACHE[key] = digest.hexdigest()
+        cached = _SHA256_CACHE[key] = npfiles.sha256_file(path)
     return cached
 
 

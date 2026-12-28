@@ -39,6 +39,8 @@ from typing import Mapping
 
 import numpy as np
 
+from gpuwm.io import npfiles
+
 
 REPO = Path(__file__).resolve().parents[1]
 if str(REPO) not in sys.path:
@@ -1625,7 +1627,7 @@ def runner_capabilities() -> dict[str, object]:
                 "explicit_cli_value_required": True,
                 "finite_positive_required": True,
                 "must_equal_hash_bound_experiment": True,
-                "must_be_whole_model_steps": True,
+                "must_be_whole_model_steps": False,
                 "must_evenly_divide_run": False,
                 "schedule_policy": (
                     "initial-and-floor-multiples-at-or-before-run-end"),
@@ -6865,7 +6867,7 @@ def _validate_mapped_static_proof(
     if root_static is None or root_geometry_path is None:
         raise ValueError(f"mapped {source} hierarchy root authorities are missing")
     try:
-        with np.load(root_static, allow_pickle=False) as archive:
+        with npfiles.load(root_static, allow_pickle=False) as archive:
             root_fields = sorted(archive.files)
     except (OSError, ValueError) as exc:
         raise ValueError(
@@ -8513,6 +8515,28 @@ class _CheckpointPublisher:
         if then is not None:
             then()
 
+    @contextmanager
+    def landed_on_failure(self):
+        """Let the checkpoint in flight land before a failed run goes on ending.
+
+        It waits for the history frames queued before it, and closing the
+        history writers on a failure cancels those.  Entered inside ``with
+        writers``, so a run that stops seconds after a checkpoint has it.
+        The wait ends when the writers land or fail; an interrupt ends it
+        too.  The run's own error goes on in every case, and :meth:`wait`
+        reports a write that failed.
+        """
+        try:
+            yield
+        except BaseException:
+            thread = self._thread
+            if thread is not None:
+                try:
+                    thread.join()
+                except BaseException:  # noqa: BLE001 - the run's own error goes on
+                    pass
+            raise
+
 
 class _LandingObservers:
     """Fan the wrfout landing hook out to more than one consumer.
@@ -9126,6 +9150,15 @@ def _admit_devices_forecast(exp, cfg, *, geography, forcing_intervals,
                 max_threads_per_multiprocessor=int(props["maxThreadsPerMultiProcessor"]),
                 default_stack_limit_bytes=(0 if cp.cuda.runtime.is_hip else int(cp.cuda.runtime.deviceGetLimit(0))),
                 compile_platform=read_compile_platform())
+    # The card the door declared (--vram-gib / --card): each card is admitted
+    # against no more than that, as one card's streaming plan already is.  A
+    # split used to be admitted against the whole of every card whatever the
+    # door said.
+    declared = _declared_card_bytes()
+    if declared is not None:
+        for dev in budgets:
+            budget_terms[dev]["declared_card_bytes"] = declared
+            budgets[dev] = min(int(budgets[dev]), declared)
     # Leave a chunked producer's next batch free on its own card before the
     # rank widths are fitted, so the fitted widths respect that reserve.
     budgets = _devices_stream_budgets(budgets, stream_head, identities=identities)
@@ -9212,10 +9245,89 @@ def _admit_devices_forecast(exp, cfg, *, geography, forcing_intervals,
                   "--no-memory-gate: the per-card figures above are priced upper "
                   "bounds and each card's own allocation now decides", flush=True)
             return estimate
-        raise DevicesRefused("[devices] memory admission refused before ranks are built: "
-                             "prevent a card or pinned host allocation failure\n"
-                             + gate["verdict"])
+        cards_short = any(row.get("admission") == "REFUSED"
+                          for row in estimate.get("cards", ()))
+        error = (DevicesCardsTooSmall if cards_short else DevicesRefused)(
+            "[devices] memory admission refused before ranks are built: "
+            "prevent a card or pinned host allocation failure\n"
+            + gate["verdict"]
+            + ("\nWith [tiles] mode = \"auto\" or \"on\" (--tiles auto) the "
+               "domain streams over these cards from host memory instead."
+               if cards_short else ""))
+        raise error
     return estimate
+
+
+try:
+    from gpuwm.core.devices import DevicesRefused as _DevicesRefused
+except ImportError:  # pragma: no cover - the package always has it
+    _DevicesRefused = ValueError
+
+
+def _declared_card_bytes():
+    """The card budget a door declared (``--vram-gib``, ``--card``), or None."""
+    import os
+    from gpuwm.core.resident_admission import TILE_BUDGET_ENV
+    value = os.environ.get(TILE_BUDGET_ENV)
+    return None if value in (None, "") else int(value)
+
+
+class DevicesCardsTooSmall(_DevicesRefused):
+    """The split's parts do not fit their cards (not the host)."""
+
+
+def _cards_stream_decision(exp, cfg, table, *, reason, stream_head=None):
+    """:func:`gpuwm.core.streaming.decide_over_cards` on the cards as they are
+    now: planned on the one with the least room, less what a preparation
+    still running beside this forecast needs on it."""
+    from gpuwm.core.device_probe import cuda_device_identity
+    from tilestream.autoplan import Machine
+
+    cards = tuple(dict.fromkeys(int(d) for d in exp.devices.local_device_ids()))
+    reserved = bool(_stream_producer_reserve(stream_head))
+    machine = min((_stream_reserved_machine(
+        Machine.detect(device=dev, host_bytes=table.host_budget_bytes),
+        stream_head, device=dev,
+        identity=cuda_device_identity(dev) if reserved else None)
+        for dev in cards), key=lambda found: found.vram_bytes)
+    return streaming.decide_over_cards(exp, table, cards, machine=machine,
+                                       reason=reason, cfg=cfg)
+
+
+def cards_decision_options(exp):
+    """The ``[tiles]`` table a several-card stream was configured with, for
+    receipts, as the user wrote it; the decision beside it says what ran."""
+    from gpuwm.core.devices import tiles_set_aside
+    return tiles_set_aside(getattr(exp, "tiles", None), exp.domains)
+
+
+def _split_or_stream_over_cards(exp, cfg, admit, *, stream_head=None):
+    """``(split admission, None)`` or ``(None, several-card decision)``.
+
+    ``[tiles] mode = "on"`` beside ``[devices]`` streams the domain over the
+    cards; ``"auto"`` splits it, and streams it over the cards when the
+    split's parts cannot fit them (the refusal that used to end such a run,
+    although the host could hold it); anything else splits it or refuses.
+    """
+    from gpuwm.core.devices import tiles_set_aside
+    table = tiles_set_aside(getattr(exp, "tiles", None), exp.domains)
+    mode = getattr(table, "mode", "off")
+    if mode == "on":
+        return None, _cards_stream_decision(
+            exp, cfg, table, reason="[tiles] mode = 'on' beside [devices]",
+            stream_head=stream_head)
+    try:
+        return admit(), None
+    except DevicesCardsTooSmall as refusal:
+        if mode != "auto":
+            raise
+        del refusal  # its verdict is printed above, card by card
+        print("prepared forecast: [devices] the split's parts do not fit the "
+              "cards; [tiles] auto streams the domain over them instead",
+              flush=True)
+        return None, _cards_stream_decision(
+            exp, cfg, table, stream_head=stream_head,
+            reason="the split's parts do not fit the cards, and [tiles] is auto")
 
 
 def _devices_stepper(bundle, node, exp, decisions, *, admission=None,
@@ -9326,6 +9438,14 @@ def _devices_receipt(exp, stepper, decision, admission, history, peaks):
     actual = getattr(run, "transport_report", None)
     actual = actual() if callable(actual) else actual
     step_report = dict(stepper.report)
+    if "specs" in step_report:
+        # [devices] ids that name one card twice stream the domain there with
+        # one worker (streaming.decide_over_cards), whose sweep reports its
+        # tile and configuration objects too: json.dumps refused them after
+        # the last step, and the finished run had no report.json.
+        step_report = {key: step_report[key] for key in (
+            "tiles", "steps", "nbuffers", "halo", "write_mode", "gathered_bytes",
+            "scattered_bytes", "loop_seconds") if key in step_report}
     timing_report = getattr(run, "ranked_timing_report", None)
     timing_report = timing_report() if timing_report is not None else None
     if timing_report is not None:
@@ -10280,6 +10400,10 @@ def run_prepared_forecast(
         from gpuwm.core.devices import choose_cards
         inputs = replace(inputs, experiment=choose_cards(
             inputs.experiment, log=lambda line: print(line, flush=True)))
+        if inputs.experiment.devices.enabled:
+            from gpuwm.surface_series import held_where_divided
+            inputs = replace(inputs, experiment=held_where_divided(
+                inputs.experiment, (inputs.experiment.root.grid_id,), log=lambda line: print(line, flush=True)))
     dfi_startup = bool(inputs.experiment.root.run.dfi_opt) and restart is None
     if dfi_startup:
         resident = _dfi_resident_experiment(inputs.experiment,
@@ -10411,6 +10535,12 @@ def run_prepared_forecast(
 
             update_diagnostics(args[0].state, args[1].hypsometric_opt)
             return None
+        # sst_update = 1: the sea temperature and ice series the GFS and
+        # ERA5 preparations write beside the bundle (gpuwm/surface_series.py).
+        from gpuwm.surface_series import bind_prepared_series
+        args = (args[0], bind_prepared_series(
+            args[1], inputs.prepared_root, exp.root.grid_id, exp=exp,
+            sliced=domain_rows is not None and int(args[1].ny) != int(domain_rows)), *args[2:])
         return initialize_prepared_physics(
             *args, **kwargs, p_top=exp.vertical.p_top, column_chunk=exp.column_chunk,
             trace_gas_overrides=trace_gas_overrides)
@@ -10505,12 +10635,19 @@ def run_prepared_forecast(
     if urban_line is not None:
         print(f"prepared forecast: {urban_line}", flush=True)
     devices_admission = None
+    #: Set when the domain streams over the cards (tilestream.cards) instead
+    #: of being split resident over them.
+    cards_decision = None
     if getattr(getattr(exp, "devices", None), "enabled", False):
-        devices_admission = _admit_devices_forecast(
-            exp, cfg, geography=inputs.static,
-            forcing_intervals=_retained_interval_count(inputs.cache_reader),
-            source=priced_boundary, stream_head=getattr(inputs, "stream_head", None),
-            landuse=getattr(inputs, "landuse_identity", None))
+        devices_admission, cards_decision = _split_or_stream_over_cards(
+            exp, cfg, lambda: _admit_devices_forecast(
+                exp, cfg, geography=inputs.static,
+                forcing_intervals=_retained_interval_count(inputs.cache_reader),
+                source=priced_boundary, stream_head=getattr(inputs, "stream_head", None),
+                landuse=getattr(inputs, "landuse_identity", None)),
+            stream_head=stream_head)
+        if cards_decision is not None:
+            print(f"prepared forecast: {cards_decision.explain()}", flush=True)
         resident_estimate = stream_decision = None
         init_road, init_receipt = _devices_init_road(exp)
     else:
@@ -10533,6 +10670,10 @@ def run_prepared_forecast(
                 None if admission_machine is None or
                 not _stream_producer_reserve(stream_head, identity=admission_identity) else
                 (int(admission_machine.vram_bytes), _free_device_bytes()[1])))
+    if stream_decision is not None and stream_decision.stream:
+        from gpuwm.surface_series import held_where_divided
+        exp = held_where_divided(exp, (exp.root.grid_id,), log=lambda line: print(line, flush=True))
+        cfg, inputs = exp.root.run, replace(inputs, experiment=exp)
     if init_receipt is not None:
         print(f"prepared forecast: {init_receipt['why']}", flush=True)
     if init_road != "store":
@@ -11121,7 +11262,19 @@ def run_prepared_forecast(
     streaming_decisions: dict = {}
     devices_history = []
     devices_peaks = {}
-    if getattr(getattr(exp, "devices", None), "enabled", False):
+    if cards_decision is not None:
+        # ONE DOMAIN OVER SEVERAL CARDS: the store road's own builder, each
+        # card sweeping its share of the tiles (gpuwm.core.streaming.attach).
+        grid = int(node.cfg.grid_id)
+        steppers = {grid: streaming.make_stepper(
+            node.state, cfg, decision=cards_decision,
+            build=streaming.store_domain_builder(bundle, clock=node.clock))}
+        streaming_decisions[grid] = cards_decision
+        devices_admission = {"road": "tiles over cards",
+                             "cards": list(cards_decision.cards),
+                             "tiling": cards_decision.tiling_text(),
+                             "reason": cards_decision.reason}
+    elif getattr(getattr(exp, "devices", None), "enabled", False):
         devices_admission = _admit_devices_forecast(
             exp, cfg, geography=bundle.geography,
             forcing_intervals=_retained_interval_count(inputs.cache_reader),
@@ -11162,10 +11315,16 @@ def run_prepared_forecast(
             else {int(node.cfg.grid_id): streaming.store_domain_builder(
                 bundle, clock=node.clock)},
             decisions=streaming_decisions)
-    streaming_report = ({} if getattr(getattr(exp, "devices", None), "enabled", False)
-                        else streaming.streaming_receipt(exp.tiles, streaming_decisions))
+    streaming_report = (
+        streaming.streaming_receipt(cards_decision_options(exp), streaming_decisions)
+        if cards_decision is not None else
+        {} if getattr(getattr(exp, "devices", None), "enabled", False)
+        else streaming.streaming_receipt(exp.tiles, streaming_decisions))
     if streaming_report:
         print(f"prepared forecast: {streaming_report['summary']}", flush=True)
+        in_tiles = streaming.tiles_in_plain_words(streaming_decisions)
+        if in_tiles:
+            print(f"prepared forecast: {in_tiles}", flush=True)
     if bundle is not None:
         # ``decide`` was consulted twice -- once above to choose the road,
         # once inside ``steppers_for_tree`` -- and under ``auto`` it is a
@@ -11351,7 +11510,7 @@ def run_prepared_forecast(
         # a fixed step needs it switched on here.  The fold only reads the
         # stage's ww, mu, u and v, so no field changes.
         enable_wrf_cfl_recording()
-        with writers:
+        with writers, checkpoint_publisher.landed_on_failure():
             if already_complete:
                 from gpuwm.prepared_domain_tree_forecast import _completed_execution_report
                 execution = _completed_execution_report(model)
@@ -11864,7 +12023,9 @@ def run_prepared_forecast(
             "gpu_peak_sampling": memory_watch.summary(),
             # WHICH EXECUTION MODE produced the peaks above; empty, and the
             # receipt therefore unchanged, whenever [tiles] is off.
-            "tiles": ({} if getattr(getattr(exp, "devices", None), "enabled", False)
+            "tiles": (streaming.receipt_entry(cards_decision_options(exp), streaming_decisions)
+                      if cards_decision is not None else
+                      {} if getattr(getattr(exp, "devices", None), "enabled", False)
                       else streaming.receipt_entry(exp.tiles, streaming_decisions)),
             # How many carriers the final health gate and the canonical
             # digest were brought up to date from the store before they ran.
@@ -12624,7 +12785,8 @@ def _route_owned_columns(*, outdir: Path, observer, experiment=None, restart=Non
         except Exception as error:  # noqa: BLE001 - every frame on the cadence is tried instead
             warn("columns_frames_unknown", f"{type(error).__name__}: {error}")
     try:
-        columns = LiveColumns(Path(outdir) / "columns", warn=warn, frames=frames)
+        columns = LiveColumns(Path(outdir) / "columns", warn=warn, frames=frames,
+                              say=lambda line: print(f"prepared forecast: {line}", file=sys.stderr, flush=True))
         columns.restart = restart
         return columns
     except Exception as error:  # noqa: BLE001 - a store that cannot start never stops the run

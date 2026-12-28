@@ -49,8 +49,8 @@ GROUPS = (
     ("Input data and geography", (
         "sources", "fetch", "fetch-geog", "cds-credentials", "adapt", "prep", "sim")),
     ("Maps and output", (
-        "render", "soundings", "ensemble-products", "enprod", "href", "hiresw", "sref", "simulated-radar", "storm-diagnostics",
-        "storm-detect", "cells", "export", "export-grib2", "export-awips", "ml-export")),
+        "render", "soundings", "point", "ensemble-products", "enprod", "href", "hiresw", "sref", "simulated-radar",
+        "storm-diagnostics", "storm-detect", "cells", "export", "export-grib2", "export-awips", "ml-export")),
     ("Check a forecast against observations", (
         "obs", "scoreboard", "verify-visuals", "verify-ensemble")),
     ("Special forecasts", (

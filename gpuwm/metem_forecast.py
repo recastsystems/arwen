@@ -18,6 +18,7 @@ from gpuwm.progress_log import ProgressOptions, add_progress_arguments
 from gpuwm.wrfinput_forecast import (RENDER_ROOT_NAME, WrfTreeInputs, WrfLanduseIdentity,
     _sha, announce_render_readiness, arm_door_first_products, door_render_plan,
     draw_door_products, stop_door_renders)
+from gpuwm.io import npfiles
 
 
 
@@ -80,7 +81,6 @@ def born_from_parent_state(domain, parent_node, *, coord, base, static, window=N
     """
     from gpuwm.core.diagnostics import update_diagnostics
     from gpuwm.core.nest_interp import adjust_tempqv
-    from gpuwm.core.state import adopt_wrf_theta_carrier
     from gpuwm.ingest.nest_init import (POSITIVE_DEFINITE_MOMENTS, _clamp_one_moment,
                                         parent_only_init, seed_rk_time_t_copies)
     cfg = domain.run
@@ -120,8 +120,6 @@ def born_from_parent_state(domain, parent_node, *, coord, base, static, window=N
     state.thp[...] = (theta_300 + np.float32(300.0)
                       - (state.thb if state.thb.ndim == 3 else state.thb[:, None, None]))
     update_diagnostics(state, cfg.hypsometric_opt)
-    # The cache door's own order: strict mode holds theta as WRF's t.
-    adopt_wrf_theta_carrier(state)
     seeded = seed_rk_time_t_copies(state)
     return state, {
         'ground': "the nest's prepared own-grid terrain (met_em HGT_M)",
@@ -781,7 +779,8 @@ def prepare_metem_run(run, directory, *, run_seconds=None, preprocess_backend=No
     from gpuwm.ingest.real import initialize_real
     from gpuwm.ingest.preprocess_backend import resolve_preprocess_backend
     from gpuwm.preprocess_policy import preprocess_backend_choice
-    from gpuwm.ingest.lateral_bc import StateBoundaryFrames, start_last_forcing_order, attach_lateral_boundaries
+    from gpuwm.ingest.lateral_bc import (
+        StateBoundaryFrames, attach_lateral_boundaries, ring_motion_plan, start_last_forcing_order)
     from gpuwm.ingest.prepared_cache import prepared_cache_identity, write_prepared_cache, PreparedCacheReader
     from gpuwm.ingest.boundary_stream import say_prepared_sealed
     from gpuwm.prepared_domain_tree_forecast import resolve_execution_plan
@@ -926,7 +925,8 @@ def prepare_metem_run(run, directory, *, run_seconds=None, preprocess_backend=No
     root_blend: dict = {}
     for domain, grid in zip(exp.domains, grids):
         cfg = domain.run
-        frames = StateBoundaryFrames(spec_bdy_width=cfg.spec_bdy_width, spec_zone=cfg.spec_zone, relax_zone=cfg.relax_zone)
+        frames = StateBoundaryFrames(spec_bdy_width=cfg.spec_bdy_width, spec_zone=cfg.spec_zone, relax_zone=cfg.relax_zone,
+                                     motion=ring_motion_plan(cfg))
         files = run.paths[domain.grid_id]
         if cfg.sst_update:
             from gpuwm.surface_analysis import prepare_analysis, produce_wrflowinp
@@ -1002,7 +1002,7 @@ def prepare_metem_run(run, directory, *, run_seconds=None, preprocess_backend=No
         # new zip timestamp, which would make the cache beside it
         # unreadable for the run that wrote it.
         if not (reused and static_path.exists()):
-            np.savez(static_path, **static)
+            npfiles.savez(static_path, **static)
         artifacts[f'static_d{domain.grid_id:02d}'] = static_path
         identity = prepared_cache_identity(bridge_manifest_sha256=_sha(implementation),
             source_manifest_sha256=_sha(source_manifest), static_cache_sha256=_sha(static_path),
@@ -1166,8 +1166,9 @@ def run_metem_forecast(directory, outdir, *, run_seconds=None, restart=None,
             print(f'{DOOR}: --tiles {tiles}: [tiles] mode = "{tiles}" '
                   + ('' if tiles_vram_gib is None else
                      f'within {float(tiles_vram_gib):g} GiB of card memory (--tiles-vram-gib) ')
-                  + ('(every domain streams through host memory a tile at a time).' if tiles == 'on'
-                     else '(a domain the card cannot hold streams through host memory; one that fits runs resident).'),
+                  + ('(every domain runs in tiles, one after another).' if tiles == 'on'
+                     else '(every domain is held whole on the card, or refused).' if tiles == 'off'
+                     else '(a domain the card cannot hold whole runs in tiles; one that fits runs whole).'),
                   flush=True)
     # PLAN REVIEW, and it happens HERE.  Both of these used to fire inside
     # the spawned worker, after select_gpu, after the GPU file lock and
@@ -1322,9 +1323,8 @@ def build_parser():
              'refuses a different N')
     from gpuwm.metem_door import METEM_TILES_MODES
     parser.add_argument('--tiles',choices=METEM_TILES_MODES,default=None,
-        help="write [tiles] mode into the run's configuration: 'on' always streams each "
-             "domain through host memory a tile at a time, 'auto' streams a domain only "
-             'when tilestream.autoplan says the card cannot hold it. Absent: no [tiles] table')
+        help="run each domain in tiles, one after another: 'auto' when the card cannot "
+             "hold it whole, 'on' always, 'off' never. Default: auto")
     parser.add_argument('--tiles-vram-gib',type=float,default=None,metavar='GIB',
         help="with --tiles: the card memory the tile planner may use (the table's "
              'vram_budget_bytes), for a card shared with other work; absent, all of its free memory')

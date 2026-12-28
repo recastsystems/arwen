@@ -54,7 +54,8 @@ def _decoder():
     binary = find_netcdf_bin()
     if binary is None:
         raise BoundaryRemapError("composition input needs rw_netcdf; build tools/rustwx with cargo build --release -p rw-netcdf")
-    answer = subprocess.run([str(binary), "--abi"], capture_output=True, text=True, timeout=30, check=True)
+    from gpuwm.prep_output import run_tool
+    answer = run_tool([str(binary), "--abi"], text=True, timeout=30)
     if "composition_stack_v1" not in answer.stdout:
         raise BoundaryRemapError("rw_netcdf lacks composition_stack_v1; rebuild cargo build --release -p rw-netcdf")
     return binary

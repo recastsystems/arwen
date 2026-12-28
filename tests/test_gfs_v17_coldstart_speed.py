@@ -192,14 +192,16 @@ def test_module_memoization_reuses_same_rawmodule_and_respects_monkeypatch(monke
 
 
 def test_decode_ozone_atomic_publish_preserves_existing_on_failure(tmp_path, monkeypatch):
+    import subprocess
+
     existing = tmp_path / "O3:2024-05-21_00"
     existing.write_bytes(b"ORIGINAL-VALID-OZONE")
 
     def failing_run(*args, **kwargs):
-        raise gs.subprocess.CalledProcessError(1, args[0], stderr="boom")
+        raise subprocess.CalledProcessError(1, args[0], stderr="boom")
 
-    monkeypatch.setattr(gs.subprocess, "run", failing_run)
-    with pytest.raises(gs.subprocess.CalledProcessError):
+    monkeypatch.setattr(subprocess, "run", failing_run)
+    with pytest.raises(subprocess.CalledProcessError, match="boom"):
         gs.decode_ozone(tmp_path / "pgrb", tmp_path, "/bin/false", "2024-05-21_00:00:00")
     assert existing.read_bytes() == b"ORIGINAL-VALID-OZONE"
     assert not list(tmp_path.glob("*.part"))

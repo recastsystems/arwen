@@ -15,6 +15,7 @@ import os
 from pathlib import Path
 import subprocess
 import tempfile
+import weakref
 from types import MappingProxyType
 from typing import Iterable, Mapping, Sequence
 
@@ -24,6 +25,7 @@ from gpuwm.ingest.soil_contract import (
     MAPPED_SOIL_MOISTURE,
     MAPPED_SOIL_TEMPERATURE,
 )
+from gpuwm.io import npfiles
 
 
 @dataclass(frozen=True)
@@ -202,6 +204,29 @@ def canonical_units(entries: tuple[VtableEntry, ...]) -> Mapping[str, str]:
     })
 
 
+#: The arrays snapshots hold, by ``id``: read-only blocks no caller keeps a writable hold on.
+_OWNED: weakref.WeakValueDictionary = weakref.WeakValueDictionary()
+
+
+def own(value):
+    """Hand a finished C-ordered array over to the snapshots: it is read-only from here on, and a snapshot made of it
+    (or of another snapshot's fields) holds it instead of a copy."""
+
+    value.setflags(write=False)
+    _OWNED[id(value)] = value
+    return value
+
+
+def _kept(value):
+    """``value`` itself when it is a snapshot's own (:func:`own`), else a copy by the native workers."""
+
+    if _OWNED.get(id(value)) is value and not value.flags.writeable:
+        return value
+    from gpuwm.ingest.host_arrays import owned
+
+    return owned(value, workers=4)
+
+
 #: A materialized snapshot at least this large copies its fields on host
 #: threads (:func:`_copy_fields_in_parallel`); a smaller one copies inline.
 _PARALLEL_FIELD_COPY_BYTES = 32 * 1024 * 1024
@@ -215,8 +240,8 @@ def _copy_fields_in_parallel(snapshot, nlev, horizontal, copied_fields) -> bool:
     decoded lead copied field by field).  A mapping already holds every
     raw field, so copying them concurrently raises no peak; each field is
     validated first, in order, so the first refusal is the serial one, and
-    each copy is the same ``ndarray.copy`` (NumPy releases the GIL), so the
-    snapshot's bytes are unchanged.  A streamed ``from_field_items``
+    each copy is one native pass (:func:`_kept`), so the snapshot's bytes
+    are unchanged.  A streamed ``from_field_items``
     producer stays serial (it is not a Mapping).
     """
 
@@ -227,20 +252,13 @@ def _copy_fields_in_parallel(snapshot, nlev, horizontal, copied_fields) -> bool:
                for name, raw in items]
     if sum(int(value.nbytes) for _, value in checked) < _PARALLEL_FIELD_COPY_BYTES:
         for name, value in checked:
-            copied = value.copy()
-            copied.setflags(write=False)
-            copied_fields[name] = copied
+            copied_fields[name] = own(_kept(value))
         return True
     from gpuwm.ingest.host_parallel import map_ordered
 
-    def copy(value):
-        copied = value.copy()
-        copied.setflags(write=False)
-        return copied
-
     for (name, _), copied in zip(checked, map_ordered(
-            copy, [value for _, value in checked])):
-        copied_fields[name] = copied
+            _kept, [value for _, value in checked])):
+        copied_fields[name] = own(copied)
     return True
 
 
@@ -374,11 +392,9 @@ class Era5Snapshot:
 
         for name, raw in self.fields.items():
             value = self._checked_field(name, raw, nlev, horizontal)
-            copied = value.copy()
-            copied.setflags(write=False)
-            copied_fields[name] = copied
+            copied_fields[name] = own(_kept(value))
             # The item producer may read the next full field on resumption.
-            del raw, value, copied
+            del raw, value
 
     def _field_horizontal_shape(self, name, horizontal):
         return horizontal
@@ -454,13 +470,13 @@ class Era5Snapshot:
             payload["condensate_in_pressure"] = np.asarray(True)
         if self.soil_source is not None:
             payload["soil_source"] = np.asarray(self.soil_source)
-        np.savez(Path(path), **payload)
+        npfiles.savez(Path(path), **payload)
 
     @classmethod
     def load_npz(cls, path: str | Path) -> Era5Snapshot:
         """Load an archive written by :meth:`save_npz` without pickle."""
 
-        with np.load(Path(path), allow_pickle=False) as archive:
+        with npfiles.load(Path(path), allow_pickle=False) as archive:
             names = tuple(str(name) for name in archive["field_names"].tolist())
             fields = {name: np.asarray(archive[f"field__{name}"]).copy() for name in names}
             return cls(
@@ -764,7 +780,7 @@ def _load_bridge_partials(
     if shape != (latitude.size, longitude.size):
         raise ValueError("bridge coordinate axes do not match its grid shape")
 
-    values = np.fromfile(directory / "values.f64", dtype="<f8")
+    values = npfiles.fromfile(directory / "values.f64", dtype="<f8")
     canonical = _canonical_mapping(entries)
     from gpuwm.ingest.lake_temperature import LAKE_FIELDS
     mapped_messages = [message for message in metadata["messages"]

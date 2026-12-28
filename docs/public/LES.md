@@ -326,7 +326,7 @@ Every door that makes a grid applies the same rule, so a deep chain needs no
 hand edits:
 
 - `gpuwm domain --les-below-m M` (default 250) writes PBL off, the 3-D
-  closure, `mix_isotropic = 1` and `isfflx = 1` on every real-data domain at
+  closure, `diff_opt = 2`, `mix_isotropic = 1` and `isfflx = 1` on every real-data domain at
   or below `M` metres, the top grid included when it takes specified
   boundaries. `--les-closure smagorinsky|tke` picks `km_opt` 3 or 2.
   `--les-inflow-seeding on|off` (default on) turns the inflow generator on

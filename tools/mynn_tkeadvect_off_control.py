@@ -16,8 +16,9 @@ def main():
             if mode=='strict':env.update(GPUWM_WRF_EXACT='1',GPUWM_WRF_EXACT_ADVECTION='1')
             out=r/f'off-real/{mode}/{phase}'
             door=[sys.executable,'-m','gpuwm.cli','sim',str(r/'real-prepared'),'--experiment-config',str(r/'real-prepared/experiment.toml'),'--wps-namelist',str(r/'real-prepared/namelist.wps'),'--outdir',str(out),'--print-command']
-            p=subprocess.run(door,env=env,cwd=t,text=True,capture_output=True,check=True)
+            p=subprocess.run(door,env=env,cwd=t,text=True,capture_output=True)
             (r/f'receipts/off-real-{mode}-{phase}-command.log').write_text(p.stdout+p.stderr)
+            if p.returncode: raise SystemExit(p.stderr)
             line=next(line for line in p.stdout.splitlines() if ' -m gpuwm.prepared_single_domain_forecast ' in line);cmd=shlex.split(line);print(shlex.join(cmd),flush=True)
             existing=list(out.rglob("gpuwmrst_d01_*.npz"))
             if existing: print("REUSE COMPLETE CHECKPOINT",existing,flush=True)

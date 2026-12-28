@@ -27,10 +27,11 @@ times may be built on several threads: each time judges its own levels, and
 the shared receipt is written under a lock.
 
 Humidity: with ``moisture_bound = "pair"`` (every declaration the roster door
-writes) the specific-humidity increment is bounded at each point by the room
-BOTH members of the +/- pair have, ``min(q, qsat(+) - q, qsat(-) - q)``, so
-the plus and minus members stay within [0, saturation] and their mean is the
-centre's start exactly where the bound acts.  Without it (an older
+writes) the specific-humidity increment d is the largest both members of the
++/- pair can hold: q + d stays within [0, qsat(+)] and q - d within
+[0, qsat(-)], each at its own temperature, so
+``max(-q, q - qsat(-)) <= d <= min(q, qsat(+) - q)`` and the pair's mean is
+the centre's start where the bound acts too.  Without it (an older
 declaration) each member is clipped to its own [0, saturation] and the pair's
 mean departs from the centre at clipped points.
 """
@@ -294,9 +295,10 @@ class MemberAnomaly:
                    moisture_clipped_share_median_level=round(typical, 8),
                    moisture_detail=detail, moisture_refuse_share=self.moisture_refuse_share,
                    moisture_bound=self.moisture_bound,
-                   moisture_rule=("pair: the increment is bounded by the room both members have, so the +/- "
-                                  "pair's specific humidity averages to the centre's at every point except where a "
-                                  "member's own cooling leaves the centre's humidity above its saturation; there it "
+                   moisture_rule=("pair: the increment is the largest that keeps both members between dry and "
+                                  "saturated at their own temperatures, so the +/- pair's specific humidity averages "
+                                  "to the centre's at every point except where even the mean of the two saturations "
+                                  "is below the centre's humidity; there a member "
                                   "is held at saturation and the pair's mean is off the centre by at most "
                                   "pair_mean_residual_max_kg_kg (held_at_own_saturation: the share of the level)"
                                   if self.moisture_bound == "pair" else
@@ -339,11 +341,18 @@ class MemberAnomaly:
         outside = (q_old < 0.0) | (q_old > q_sat_old * (1.0 + 1e-6))
         if self.moisture_bound == "pair" and mirror is not None:
             q_sat_mirror = R.saturation_q(mirror[0], mirror[1], xp=xp)
-            room = xp.maximum(xp.minimum(xp.minimum(q_old, q_sat - q_old), q_sat_mirror - q_old), 0.0)
-            paired = q_old + xp.clip(dq, -room, room)
-            # Where this member's own cooling (or lower pressure) leaves even the centre's humidity above its
-            # saturation, it is held at saturation: the one place the pair's mean departs from the centre, by
-            # half of what is removed here (reported per level).
+            # This member holds q + dq at its own temperature, the mirror q - dq at its own.  Both stay within
+            # [0, saturation] when max(-q, q - qsat(mirror)) <= dq <= min(q, qsat(this) - q).
+            # THE BREAKAGE THIS PREVENTS (24 Dec 2026): one bound for both directions, min(q, qsat(+) - q,
+            # qsat(-) - q), was zero wherever the colder member would saturate: the warmer one got no moisture and
+            # the colder one was cut, so in moist air the pair came out up to 1 g/kg too dry and kept 35 to 41 %
+            # of the humidity difference where 68 to 72 % fits (Gulf states and Kansas, 23 Dec 2026, 925 hPa).
+            low = xp.maximum(-q_old, q_old - q_sat_mirror)
+            high = xp.minimum(q_old, q_sat - q_old)
+            paired = q_old + xp.where(low <= high, xp.minimum(xp.maximum(dq, low), high), 0.5 * (low + high))
+            # Saturation curves upward with temperature, so such a dq exists at nearly every point.  Where it does
+            # not (across 0 C, where ice takes over from liquid), the member is held at its saturation: the one
+            # place the pair's mean departs from the centre, by half of what is removed here (reported per level).
             q_new = xp.minimum(paired, q_sat)
             held = (q_new < paired) & ~outside
         else:

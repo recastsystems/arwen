@@ -175,8 +175,9 @@ def test_the_quickstart_reads_a_few_tiles_of_two_soil_folders(missouri):
     assert 1e6 < size < 80e6
 
 
-def test_a_run_gets_its_tiles_beside_the_root_and_a_whole_tree_stays_as_it_is(missouri, tmp_path, monkeypatch):
-    root = geog_assets.default_geog_root()
+@pytest.fixture
+def fetched(monkeypatch):
+    """The datasets a fetch asked for, their tiles written as zeros of the right size."""
     asked = []
 
     def fetch(need, absent, work, tree, progress, opener):
@@ -188,6 +189,11 @@ def test_a_run_gets_its_tiles_beside_the_root_and_a_whole_tree_stays_as_it_is(mi
     monkeypatch.setattr(geog_area, "_fetch_need", fetch)
     monkeypatch.setattr(geog_assets, "repair_gmted_east_of_180", lambda *a, **k: 0)
     monkeypatch.setattr(geog_assets, "validate_dataset_dir", lambda tree, name: ((tree / name / "index").is_file(), ""))
+    return asked
+
+
+def test_a_run_gets_its_tiles_beside_the_root_and_a_whole_tree_stays_as_it_is(missouri, tmp_path, fetched):
+    root, asked = geog_assets.default_geog_root(), fetched
     tree = geog_area.stage_for_run(root, missouri, progress=lambda line: None)
     assert tree == root / "regional" and asked
     # a reader that asks only for an index must not take four tiles for the world
@@ -218,7 +224,7 @@ def test_go_check_and_fetch_geog_say_the_size_and_need_nothing_staged(missouri, 
     assert main(["fetch-geog", "--config", str(missouri), "--tiles", "--list"]) == 0
     plan = json.loads(capsys.readouterr().out)
     assert plan["reads_from"].endswith("regional") and "tiles first" in plan["summary"]
-    # gpuwm prep and downscale read the root itself, and their refusals name this command: it stages whole datasets
+    # gpuwm prep reads the root itself, and its refusal names this command: it stages whole datasets
     asked = []
     monkeypatch.setattr(geog_assets, "fetch_geog", lambda **k: asked.append(k))
     assert main(["fetch-geog", "--config", str(missouri)]) == 0
@@ -231,3 +237,91 @@ def test_a_static_source_already_staged_is_not_fetched_again(tmp_path):
     held.write_bytes(b"soil")
     geog_area._share_static_sources(tmp_path, tmp_path / "regional")
     assert (tmp_path / "regional" / "static_sources" / "hrrr-conus-v4" / "soil.nc").read_bytes() == b"soil"
+
+
+# --- a downscaled child --------------------------------------------------------------------------------------------
+
+def _child(tmp_path, monkeypatch, *, table="", lon=-90.0, **options):
+    """A child's policy, its grid and its config, on a computer whose default geography is empty."""
+    from gpuwm.config import RunConfig
+    from gpuwm.offline_child_geography import load_child_static_policy
+    from gpuwm.static.lambert import LambertGrid
+    monkeypatch.setenv("GPUWM_CASE_DATA_ROOT", str(tmp_path / "case-data"))
+    config = tmp_path / "child.toml"
+    config.write_text(table or "[static]\nterrain = \"own\"\n", encoding="utf-8")
+    cfg = RunConfig(nx=120, ny=90, nz=40, dx=1000.0, dy=1000.0, ztop=20000.0, dt=5.0, run_seconds=3600.0,
+                    **{"bl_pbl_physics": 5, **options})
+    grid = LambertGrid(ref_lat=37.5, ref_lon=lon, truelat1=30.0, truelat2=60.0, stand_lon=lon, dx=1000.0,
+                       dy=1000.0, e_we=121, e_sn=91)
+    return load_child_static_policy(config, cfg), grid, cfg
+
+
+def test_a_child_fetches_the_tiles_under_itself(tmp_path, monkeypatch, fetched):
+    from gpuwm.offline_child_geography import child_geography_note, stage_child_geography
+    policy, grid, cfg = _child(tmp_path, monkeypatch)
+    root = geog_assets.default_geog_root()
+    plan, note = child_geography_note(policy, grid, cfg)
+    assert plan.geog_root == root / "regional" and "fetches this child's own tiles first" in note and "MiB" in note
+    assert not root.exists() and not fetched    # a plan downloads nothing
+    lines = []
+    assert stage_child_geography(policy, grid, cfg, progress=lines.append).geog_root == root / "regional"
+    assert "fetching this child's own tiles" in lines[0]
+    assert {"topo_gmted2010_30s", "soilgrids", "modis_landuse_20class_30s_with_lakes"} <= set(fetched)
+    assert [path.name for path in root.iterdir()] == ["regional"]
+    fetched.clear()
+    assert stage_child_geography(policy, grid, cfg).geog_root == root / "regional" and not fetched
+    assert child_geography_note(policy, grid, cfg)[1] == f"geography: this child's tiles are in {root / 'regional'}"
+    # What it prevents: the folder holds every dataset's index by now, and a child over other ground took it as whole.
+    policy, elsewhere, cfg = _child(tmp_path, monkeypatch, lon=10.0)
+    stage_child_geography(policy, elsewhere, cfg, progress=lines.append)
+    assert "topo_gmted2010_30s" in fetched
+
+
+def test_a_childs_drag_and_lake_datasets_are_fetched_with_the_rest(tmp_path, monkeypatch):
+    from gpuwm.offline_child_geography import _selection_to_fetch
+    policy, grid, cfg = _child(tmp_path, monkeypatch, gwd_opt=1, sf_surface_physics=2, sf_lake_physics=1)
+    plain = {need.archive.dataset for need in geog_area.child_needs(_selection_to_fetch(*_child(tmp_path, monkeypatch)),
+                                                                    grid)}
+    more = {need.archive.dataset for need in geog_area.child_needs(_selection_to_fetch(policy, grid, cfg), grid)}
+    assert "lake_depth" in more - plain and any(name.startswith("orogwd") for name in more - plain)
+
+
+def test_a_named_or_whole_tree_is_read_as_it_is(tmp_path, monkeypatch, fetched):
+    from gpuwm.offline_child_geography import (ChildGeographyError, child_geography_note, load_child_static_policy,
+                                               stage_child_geography)
+    from gpuwm.static.build import _DEFAULT_GEOG_DIRS
+    named = tmp_path / "named"
+    named.mkdir()
+    policy, grid, cfg = _child(tmp_path, monkeypatch, table=f"[static]\ngeog_root = {json.dumps(str(named))}\n")
+    by_flag = load_child_static_policy(tmp_path / "child.toml", cfg, geog_root=named)
+    parents = load_child_static_policy(tmp_path / "child.toml", cfg, terrain="parent")
+    for policy in (policy, by_flag):
+        for ask in (child_geography_note, stage_child_geography):
+            with pytest.raises(ChildGeographyError, match="lacks the datasets.*--parent-terrain"):
+                ask(policy, grid, cfg)
+    assert stage_child_geography(parents, grid, cfg) is parents
+    policy, grid, cfg = _child(tmp_path, monkeypatch)
+    root = geog_assets.default_geog_root()
+    for name in _DEFAULT_GEOG_DIRS.values():
+        (root / name).mkdir(parents=True)
+        (root / name / "index").write_text("")
+    assert child_geography_note(policy, grid, cfg) == (policy, None)
+    assert stage_child_geography(policy, grid, cfg) is policy
+    assert not fetched and not (root / "regional").exists()
+
+
+def test_a_child_without_a_network_is_told_the_ways_round(tmp_path, monkeypatch):
+    from urllib.error import URLError
+
+    from gpuwm.offline_child_geography import ChildGeographyError, stage_child_geography
+    policy, grid, cfg = _child(tmp_path, monkeypatch)
+
+    def offline(*args, **options):
+        raise URLError("Name or service not known")
+    monkeypatch.setattr(geog_area.time, "sleep", lambda seconds: None)
+    monkeypatch.setattr(geog_area.stage_for_child, "__kwdefaults__", {"progress": print, "opener": offline})
+    with pytest.raises(ChildGeographyError) as told:
+        stage_child_geography(policy, grid, cfg)
+    text = str(told.value)
+    assert all(word in text for word in ("could not be fetched", "Name or service not known", "--geog-root",
+                                         "gpuwm fetch-geog", "--highres-cache", "--parent-terrain"))

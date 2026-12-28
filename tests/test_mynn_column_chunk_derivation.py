@@ -696,8 +696,30 @@ def test_the_per_column_cost_is_the_scheme_s_own_accounting():
     """
     for nz in (49, 59, 79):
         per_column = scratch.mynn_pbl_column_bytes(nz)
-        for chunk in (1, 8192, 16384, 65280):
+        for chunk in (1, 2, 3, 8192, 16384, 65280):
+            # The warm WRF 4.6.1 walk borrows space beyond QSQ in the
+            # layer slab. Its DX vector is just one word per column.
+            shapes = scratch.mynn_pbl_scratch_shapes(chunk, nz)
+            assert shapes[scratch.SLOT_STAGE_DX] == (chunk,)
             assert (scratch.mynn_pbl_scratch_bytes(chunk, nz)
                     == chunk * per_column + 256)
+            # GSD still carries the cloud planes, so its address table
+            # must fit in the aligned tail of DX, including at odd widths.
+            gsd = dict(bl_mynn_version="gsd_41")
+            tail = 32 * 8 + 4 * (chunk % 2)
+            shapes = scratch.mynn_pbl_scratch_shapes(chunk, nz, **gsd)
+            assert shapes[scratch.SLOT_STAGE_DX] == (chunk + tail // 4,)
+            assert (scratch.mynn_pbl_scratch_bytes(chunk, nz, **gsd)
+                    == chunk * scratch.mynn_pbl_column_bytes(nz, **gsd) + 256 + tail)
     assert scratch.mynn_pbl_column_bytes(49) == 52352
     assert scratch.mynn_pbl_column_bytes(59) == 62952
+
+
+def test_vram_ceiling_includes_pointer_table_and_flags_at_the_quantum_boundary():
+    width = 4 * scratch.MYNN_PBL_CHUNK_VRAM_QUANTUM
+    needed = scratch.mynn_pbl_scratch_bytes(width, 49)
+    ceiling = scratch.mynn_pbl_vram_chunk_ceiling
+    assert ceiling(49, free_bytes=8 * needed, total_bytes=needed,
+                   total_fraction=1) == width
+    assert ceiling(49, free_bytes=8 * needed, total_bytes=needed - 1,
+                   total_fraction=1) == width - scratch.MYNN_PBL_CHUNK_VRAM_QUANTUM

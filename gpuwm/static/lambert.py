@@ -115,6 +115,9 @@ class LambertGrid(ProjectedGrid):
         """
         x = np.asarray(x, dtype=np.float64)
         y = np.asarray(y, dtype=np.float64)
+        routed = self._field_transform(0, x, y)
+        if routed is not None:
+            return routed
         chi1 = (90.0 - self.hemi * self.truelat1) * _RAD_PER_DEG
         chi2 = (90.0 - self.hemi * self.truelat2) * _RAD_PER_DEG
         xx = self.hemi * x - self.polei
@@ -150,6 +153,9 @@ class LambertGrid(ProjectedGrid):
         """
         lat = np.asarray(lat, dtype=np.float64)
         lon = np.asarray(lon, dtype=np.float64)
+        routed = self._field_transform(1, lat, lon)
+        if routed is not None:
+            return routed
         deltalon = _wrap180(lon - self.stand_lon)
         ctl1r = np.cos(self.truelat1 * _RAD_PER_DEG)
         rm = (self.rebydx * ctl1r / self.cone

@@ -26,6 +26,7 @@ import numpy as np
 
 from gpuwm.ad.gfs_v17 import host_build as HB
 from gpuwm.ad.gfsv17_drag_photochem.host_probe import HostProbeUnavailable, _host  # noqa: F401
+from gpuwm.io import npfiles
 
 #: run_device's inputs, in the order the column unit unpacks them (gpuwm.core.satmedmf._INPUTS).
 INPUTS = ("u", "v", "t", "q", "swh", "hlw", "prsi", "prsl", "prslk", "phii", "phil", "sfc")
@@ -183,7 +184,7 @@ def saturation_table():
         from gpuwm.table_assets import generated_table_root
         path = generated_table_root("satmedmf") / "fpvs-f64.bin"
         if path.is_file():
-            t = np.fromfile(path, dtype=np.float64)
+            t = npfiles.fromfile(path, dtype=np.float64)
             if t.size == satmedmf._table_manifest()["elements"]:
                 return t
     except Exception:

@@ -53,7 +53,7 @@ def required_scratch_slots(cfg):
         from gpuwm.core import open_pd_fct
         if open_pd_fct.requested() and open_pd_fct.open_domain(cfg):
             names.add('pd_scale')  # the opt-in open-edge step of a member run alone
-    registry = scratch_slot_registry(cfg)
+    registry = scratch_slot_registry(cfg, held_relaxation=True)
     if cfg.moist and cfg.specified:
         names.update(name for name in registry if name.startswith('lbc_') and name.endswith('_held'))
     if names - registry.keys():

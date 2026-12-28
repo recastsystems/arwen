@@ -503,6 +503,29 @@ def test_the_name_road_takes_the_same_decision(card, capsys, monkeypatch):
     assert backend.decide_preparation_device("cuda", price)[0] == "cuda"
 
 
+def test_a_door_that_overflows_into_host_memory_neither_waits_nor_refuses(card, capsys):
+    """A streamed child's interpolation: priced over the free card it waited for ever, over the whole card it was refused."""
+    price = _route_prices()["downscale child"]
+    for reading in (dict(free_bytes=GIB, total_bytes=4 * price.need_bytes), dict(free_bytes=GIB, total_bytes=GIB)):
+        card.reading.clear()
+        card.reading.update(reading)
+        for requested in ("auto", "cuda"):
+            name, selection = backend.decide_preparation_device(requested, price, overflows=True)
+            assert name == "cuda" and "through host memory" in selection["reason"]
+    assert backend.decide_preparation_device("cpu", price, overflows=True) == ("cpu", None)
+    assert "waiting" not in capsys.readouterr().err
+
+
+@pytest.mark.parametrize("nx,ny,held_gib", [(999, 900, 4.38), (699, 630, 2.12)])
+def test_an_own_terrain_child_is_priced_over_what_it_held_and_under_twice_that(nx, ny, held_gib):
+    from gpuwm.ingest.preparation_price import price_downscale_interpolation
+
+    shape = dict(parent_nx=396, parent_ny=360, parent_nz=49, parent_fields=24, child_cfg=_cfg(nx, ny, 49))
+    own = price_downscale_interpolation(**shape, own_terrain=True, converts=False).need_bytes / GIB
+    coupled = price_downscale_interpolation(**shape).need_bytes / GIB
+    assert held_gib < own < 2 * held_gib < coupled
+
+
 def test_native_hrrr_budgeted_backend_takes_the_price(card):
     from tools import hrrr_single_domain_benchmark as benchmark
 

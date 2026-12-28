@@ -84,10 +84,10 @@ def main() -> None:
     steps = []
     for step in range(1, a.steps + 1):
         out = subprocess.run([sys.executable, str(HERE / "cmp4.py"), a.wrf_dump, a.woof_dump, str(step)],
-                             capture_output=True, text=True, check=True).stdout
+                             stdout=subprocess.PIPE, text=True, check=True).stdout
         rows = _parse(out, "dycore")
         out = subprocess.run([sys.executable, str(HERE / "cmpq.py"), a.wrf_dump, a.woof_dump, str(step)],
-                             capture_output=True, text=True, check=True).stdout
+                             stdout=subprocess.PIPE, text=True, check=True).stdout
         rows += [r for r in _parse(out, "moist") if r["point"] != "WOOF update keys:"]
         compared = [r for r in rows if r["excluded"] is None]
         if not compared:
@@ -98,7 +98,7 @@ def main() -> None:
                       "points_excluded": len(rows) - len(compared), "rows": rows})
     hist = subprocess.run([sys.executable, str(HERE / "cmp_hashes.py"),
                            str(Path(a.wrf_rec) / "hashes.json"), str(Path(a.woof_rec) / "hashes.json")],
-                          capture_output=True, text=True, check=True).stdout
+                          stdout=subprocess.PIPE, text=True, check=True).stdout
     frames = {}
     for line in hist.splitlines():
         m = re.match(r"frame (\d+): (\d+) differ(?:: (.*))?", line)

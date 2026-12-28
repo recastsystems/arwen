@@ -1399,7 +1399,8 @@ def test_list_products_reports_the_full_catalog(wrfout, tmp_path, capsys):
     # The Hot-Dry-Windy Index reads height, vapour and wind of the lowest 500 m since 3.0.20 (15f96312d69; before,
     # the 10 m wind times the 2 m deficit). This fixture stores T and REFL_10CM as its only 3-D fields, so
     # var:wrf_hdw is not listed for it: 452 - 1 = 451.
-    assert "total=451" in out
+    # The 13 severe weather maps of enable_severe_diagnostics (3.1.2): 451 + 13 = 464.
+    assert "total=464" in out
     for slug in ("uh_0to1km", "uh_0to2km", "uh_0to3km",
                  "composite_reflectivity_uh0to1km",
                  "composite_reflectivity_uh0to2km",

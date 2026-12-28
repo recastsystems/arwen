@@ -18,7 +18,7 @@ def _planned_species(cfg):
     """Read the already priced transported scalar rows without importing CUDA."""
     from gpuwm.core.preflight import scratch_slot_registry
     fields = state_array_shapes(cfg)
-    registry = scratch_slot_registry(cfg)
+    registry = scratch_slot_registry(cfg, held_relaxation=True)
     return tuple(name for name in fields if name + '0' in fields and 'smag_r' + name in registry
                  and name not in ('u', 'v', 'w', 'thp', 'php', 'mup', 'tke'))
 
@@ -35,7 +35,7 @@ def required_scratch_slots(cfg):
     from gpuwm.ensemble.batch_mixing import required_scratch_slots as dry
     result = dict(dry(cfg))
     if cfg.moist and (cfg.km_opt == 4 or cfg.diff_6th_opt > 0):
-        registry = scratch_slot_registry(cfg)
+        registry = scratch_slot_registry(cfg, held_relaxation=True)
         for name in _planned_species(cfg):
             slot = 'smag_r' + name
             if registry[slot] != (cfg.nz, cfg.ny, cfg.nx):

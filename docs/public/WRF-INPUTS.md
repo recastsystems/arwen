@@ -96,7 +96,7 @@ controls fail with the missing capability named; the adapter does not silently
 replace explicit physics. `--run-seconds 600` shortens a run within its supplied
 forcing coverage.
 
-A met_em or WRF-input domain bigger than the card streams through host memory
+A met_em or WRF-input domain bigger than the card runs in tiles, one after another,
 with `--tiles`, the switch `gpuwm downscale --tiles` already has:
 
 ```console
@@ -113,8 +113,9 @@ streams. It is the `[tiles]` table a TOML run reads (see
 --tiles` writes it with. A streamed met_em domain is restored straight into the
 host store, as a prepared TOML run's is, and so is a single domain started from
 WRF input files, which also takes that road by itself when the card cannot hold
-it. A WRF-input run with nests, a digital filter, an analysis or a WRF restart
-still restores its domain on the card and streams beside it. Without the flag no
+it, in strict numerics and from a WRF restart as well. A WRF-input run with
+nests, a digital filter, an analysis or nudging still restores its domain on the
+card and streams beside it. Without the flag no
 table is written. `gpuwm check --met-em DIR --tiles MODE` prices the
 streamed run. On a card shared with other work, `--tiles-vram-gib GIB` adds the
 table's `vram_budget_bytes`, so the tile planner uses that much card memory

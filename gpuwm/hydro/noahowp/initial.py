@@ -6,7 +6,6 @@ import json
 import math
 import os
 from pathlib import Path
-import subprocess
 import sys
 from gpuwm import bridges
 
@@ -28,8 +27,9 @@ def prepare_initial(request, destination, *, parameter_dir=None):
     name = 'arwen-noahowp-init'+('.exe' if os.name == 'nt' else '')
     command = _artifact('GPUWM_NOAHOWP_INIT', name)
     parameters = Path(parameter_dir) if parameter_dir is not None else Path(__file__).with_name('parameters')
-    run = subprocess.run([str(command), str(request), str(destination), '--parameters', str(parameters)],
-                         check=True, capture_output=True, text=True)
+    from gpuwm.prep_output import run_tool
+    run = run_tool([str(command), str(request), str(destination), '--parameters', str(parameters)],
+                   about=request, text=True)
     return json.loads(run.stdout)
 
 

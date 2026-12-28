@@ -7,7 +7,8 @@ import json
 import math
 import numpy as np
 
-from gpuwm.io.wrfout import WrfoutWriter, _NETCDF4_IO_LOCK
+from gpuwm.io.netcdf_serialization import writer_session
+from gpuwm.io.wrfout import WrfoutWriter, resolve_wrfout_engine
 
 _UNITS = dict(U='m s-1', V='m s-1', T='K', RH='%', GHT='m', S='m s-1',
               TD='K', Q='kg/kg', P='Pa', Z='m')
@@ -107,7 +108,7 @@ class _Stream:
         node, cfg = self.node, self.node.cfg.run
         frames = getattr(cfg, f'frames_per_auxhist{self.stream}')
         valid_string = valid.strftime('%Y-%m-%d_%H:%M:%S')
-        with _NETCDF4_IO_LOCK:
+        with writer_session(resolve_wrfout_engine()):
             if self.tape is None:
                 template = getattr(cfg, f'auxhist{self.stream}_outname')
                 name = template.replace('<domain>', f'{node.cfg.grid_id:02d}').replace('<date>', valid_string)
@@ -129,7 +130,7 @@ class _Stream:
             for future in self.pending:
                 future.result()
             if self.tape is not None:
-                with _NETCDF4_IO_LOCK:
+                with writer_session(resolve_wrfout_engine()):
                     self.tape.close(); self.tape = None
         finally:
             self.executor.shutdown(wait=True)

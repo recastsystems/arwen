@@ -85,7 +85,10 @@ class _CpuStreamedDomain(streaming.StreamedDomain):
         self.scalars["elapsed_seconds"] += cfg.dt
 
 
-def _parent_checkpoint(tmp_path, monkeypatch, producer, choice, *, resumed=False):
+def _parent_checkpoint(tmp_path, monkeypatch, producer, choice, *, resumed=False,
+                       between=False):
+    # ``between``: 60 s output and checkpoints at a 4.5 s step.
+    dt, end, every = (4.5, 180., 60.) if between else (15., 600., 600.)
     parent_dir = tmp_path / "parent"
     parent_dir.mkdir()
     spelling = {"omitted": "", "auto": 'epssm = "auto"\n',
@@ -99,8 +102,8 @@ def _parent_checkpoint(tmp_path, monkeypatch, producer, choice, *, resumed=False
         replace(exp, auto_epssm=()))
     cfg = replace(
         exp.root.run, nx=36, ny=36, nz=4, eta_levels=None,
-        dx=3000., dy=3000., dt=15., ztop=9000., run_seconds=600.,
-        output_interval_s=600., restart_interval_s=600.,
+        dx=3000., dy=3000., dt=dt, ztop=9000., run_seconds=end,
+        output_interval_s=every, restart_interval_s=every,
         time_step_sound=4, mp_physics=1, hybrid_opt=2, etac=.2,
         terrain_opt=1, moist=True, specified=True, spec_bdy_width=3,
         spec_zone=1, relax_zone=2)
@@ -176,9 +179,11 @@ def _parent_checkpoint(tmp_path, monkeypatch, producer, choice, *, resumed=False
         # manufactured state because this gate measures serialization and
         # inheritance, independently of forcing downloads or CUDA dynamics.
         from gpuwm.ingest import preflight
-        exp = replace(exp, domains=(replace(exp.root, run=cfg,
-                                           history_interval_s=600.),),
-                      run_seconds=600., restart_interval_s=600.)
+        step = ({"time_step": 4, "time_step_fract_num": 1, "time_step_fract_den": 2}
+                if between else {})
+        exp = replace(exp, domains=(replace(exp.root, run=cfg, **step,
+                                           history_interval_s=every),),
+                      run_seconds=end, restart_interval_s=every)
         times = (exp.start_time, exp.start_time + timedelta(seconds=600))
         catalog = SimpleNamespace(valid_times=times, excluded_valid_times=())
         monkeypatch.setattr(preflight, "build_input_catalog", lambda _: catalog)
@@ -198,6 +203,8 @@ def _parent_checkpoint(tmp_path, monkeypatch, producer, choice, *, resumed=False
                 wrfout_paths=tuple(sorted(output_dir.glob("wrfout_d01_*"))))
         else:
             summary = runtime.run_experiment(exp, data, output_dir)
+    if between:
+        return output_dir, exp, data, state, stepper
     assert summary.completed_seconds == 600.
     assert len(summary.wrfout_paths) == 2
     checkpoint = output_dir / restart.restart_filename(
@@ -277,6 +284,31 @@ def test_resumed_fixed_parent_rewrites_the_label_for_a_steep_child(
         tmp_path, monkeypatch, capsys, producer):
     _assert_downscale_inheritance(
         tmp_path, monkeypatch, capsys, producer, "omitted", "steep", resumed=True)
+
+
+@pytest.mark.parametrize("producer", ["resident", "streamed"])
+def test_a_checkpoint_between_two_seconds_is_written_and_carried_on(
+        tmp_path, monkeypatch, producer):
+    """60 s checkpoints at a 4.5 s step stopped the run at 121.5 s."""
+
+    monkeypatch.setenv("GPUWM_KEEP_CHECKPOINTS", "0")
+    output_dir, exp, data, state, stepper = _parent_checkpoint(
+        tmp_path, monkeypatch, producer, "omitted", between=True)
+    written = {restart.read_restart_header(path)["elapsed_seconds"]: path
+               for path in output_dir.glob("gpuwmrst_d01_*.npz")}
+    assert sorted(written) == [63., 121.5, 180.]
+    middle = written[121.5]
+    assert middle.name == restart.restart_filename(
+        exp.start_time + timedelta(seconds=121), "d01")
+    state.elapsed_seconds = 0.
+    state.thp.fill(17.)
+    if producer == "streamed":
+        stepper.scalars["elapsed_seconds"] = 0.
+        stepper.store["state/thp"].fill(17.)
+    summary = runtime.run_experiment(exp, data, output_dir, restart=middle)
+    assert summary.completed_seconds == 180.
+    assert len(summary.wrfout_paths) == 1
+    assert not (stepper.store["state/thp"] if producer == "streamed" else state.thp).any()
 
 
 def _assert_downscale_inheritance(

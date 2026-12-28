@@ -161,7 +161,7 @@ def region_masks(ny, nx, exclude_west, exclude_south, rim_offset,
 
 
 def score_frame(ds_parent, ds_child, args) -> dict:
-    import netCDF4  # noqa: F401  (imported by caller; kept for clarity)
+    from gpuwm.io import ncdata as netCDF4  # noqa: F401  (imported by caller; kept for clarity)
 
     ds_parent.set_auto_mask(False)
     ds_child.set_auto_mask(False)
@@ -302,7 +302,7 @@ def main(argv=None) -> int:
     ap.add_argument("--out", required=True, type=Path)
     args = ap.parse_args(argv)
 
-    import netCDF4 as nc
+    from gpuwm.io import ncdata as nc
 
     stamps = sorted(
         re.sub(rf"^wrfout_{args.child_domain}_", "", p.name)

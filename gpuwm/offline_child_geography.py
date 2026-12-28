@@ -140,6 +140,10 @@ class ChildStaticPolicy:
     highres: object = None
     source: str = "engine default"
     declared: bool = False
+    #: True where neither the config nor ``--geog-root`` names a tree: the
+    #: tiles a child lacks in the default one are fetched for it
+    #: (:func:`stage_child_geography`).  A named tree is read as it is.
+    may_fetch: bool = False
 
     @property
     def own(self) -> bool:
@@ -305,7 +309,7 @@ def load_child_static_policy(child_config_path, cfg, *,
         terrain=chosen, geog_root=root_path,
         geog_data_res=str(table.get("geog_data_res", "default")),
         smoothing=smoothing, highres=highres, source=origin,
-        declared=declared)
+        declared=declared, may_fetch=root is None)
 
 
 def child_land_cover_default(highres, cfg, *, declared: bool):
@@ -356,6 +360,7 @@ def parent_projected_grid(parent_frame):
     its terrain somewhere other than where its atmosphere is.
     """
 
+    from gpuwm.ingest import field_formula, host_arrays
     from gpuwm.offline_child import open_parent_history
     from gpuwm.static.projection import WPS_MAP_PROJ_NAMES, projection_class
 
@@ -373,8 +378,7 @@ def parent_projected_grid(parent_frame):
                 f"{missing or []} and coordinates (XLAT, XLONG) a child grid "
                 "is placed with, so the child's own geography cannot be "
                 f"built; {PARENT_TERRAIN_REMEDY}")
-        lat = np.asarray(dataset.variables["XLAT"][:], dtype=np.float64)
-        lon = np.asarray(dataset.variables["XLONG"][:], dtype=np.float64)
+        lat, lon = (host_arrays.contiguous(dataset.variables[name][:]) for name in ("XLAT", "XLONG"))
     lat = lat[0] if lat.ndim == 3 else lat
     lon = lon[0] if lon.ndim == 3 else lon
     code = int(attrs["MAP_PROJ"])
@@ -392,9 +396,9 @@ def parent_projected_grid(parent_frame):
         dy=float(attrs["DY"]), e_we=nx + 1, e_sn=ny + 1,
         moad_cen_lat=None if moad is None else float(moad))
     # Two anchors, in order.  A root domain and a WPS nest carry their own
-    # centre in CEN_LAT/CEN_LON.  A history WRF's ndown made, and so a
-    # downscaled child's (which copies them as ndown does,
-    # main/ndown_em.F:446,773), carries its PARENT's centre there; such a
+    # centre in CEN_LAT/CEN_LON, and so does a downscaled child's from 3.1.2
+    # on.  A history WRF's ndown made (main/ndown_em.F:446,773), or an earlier
+    # downscaled child's, carries its PARENT's centre there; such a
     # frame is anchored on its own first mass point instead, where the
     # coordinates it stores put it.
     anchors = (
@@ -409,9 +413,8 @@ def parent_projected_grid(parent_frame):
     for anchor, reference in anchors:
         grid = cls(**reference, **common)
         rebuilt_lat, rebuilt_lon = grid.latlon_mass()
-        lat_error = float(np.max(np.abs(rebuilt_lat - lat)))
-        lon_error = float(np.max(np.abs((rebuilt_lon - lon + 180.0) % 360.0
-                                        - 180.0)))
+        lat_error = field_formula.greatest("abs(rebuilt - lat)", rebuilt=rebuilt_lat, lat=lat)
+        lon_error = field_formula.greatest("abs((rebuilt - lon + 180.0) % 360.0 - 180.0)", rebuilt=rebuilt_lon, lon=lon)
         if max(lat_error, lon_error) <= PARENT_GEOREFERENCE_TOLERANCE_DEG:
             return grid, {"anchor": anchor, "lat_error_deg": lat_error,
                           "lon_error_deg": lon_error}
@@ -523,6 +526,75 @@ def require_geog_tree(policy: ChildStaticPolicy, grid=None, *, cfg=None) -> None
                 + ". Stage those datasets, or set topo_wind = 0 and gwd_opt = 0.")
 
 
+def child_geography_note(policy: ChildStaticPolicy, grid, cfg
+                         ) -> tuple[ChildStaticPolicy, str | None]:
+    """The policy with the tree this child will read, and what it downloads.
+
+    The plan review's question.  A tree that holds every dataset, and a tree
+    the user named, are read as they are, and the note is ``None``; a named
+    tree that lacks something is refused by :func:`require_geog_tree`.
+    Nothing is downloaded here.
+    """
+
+    selection = _selection_to_fetch(policy, grid, cfg)
+    if selection is None:
+        return policy, None
+    from gpuwm import geog_area
+    from gpuwm.geog_assets import GeogFetchError
+    try:
+        note = geog_area.child_note(policy.geog_root, selection, grid)
+    except GeogFetchError as error:
+        raise ChildGeographyError(str(error)) from error
+    return replace(policy, geog_root=Path(policy.geog_root) / geog_area.FOLDER), note
+
+
+def stage_child_geography(policy: ChildStaticPolicy, grid, cfg, *,
+                          progress=print) -> ChildStaticPolicy:
+    """Fetch the tiles this child lacks; the policy with the tree it reads.
+
+    Defect (27 Dec 2026, a downscale after a first `gpuwm go`): go fetches
+    the tiles under its own domains, and its child was refused until the
+    whole world's geography was staged.
+    """
+
+    selection = _selection_to_fetch(policy, grid, cfg)
+    if selection is None:
+        return policy
+    from gpuwm import geog_area
+    from gpuwm.geog_assets import GeogFetchError
+    try:
+        tree = geog_area.stage_for_child(policy.geog_root, selection, grid,
+                                         progress=progress)
+    except (GeogFetchError, OSError) as error:
+        # The high-resolution overlay is a second download of the same child.
+        fine = policy.highres is not None and policy.highres.applies_to(grid)
+        raise ChildGeographyError(
+            f"this child's own geography tiles could not be fetched: {error}\n"
+            f"  Without a network connection, {PARENT_TERRAIN_REMEDY}; or "
+            "name a WPS_GEOG tree on this computer with --geog-root (`gpuwm "
+            "fetch-geog` stages one where there is a connection)"
+            + (", and with --highres-cache a copy of the high-resolution "
+               "terrain cache of a computer that prepared the same area"
+               if fine else "")) from error
+    return replace(policy, geog_root=tree)
+
+
+def _selection_to_fetch(policy: ChildStaticPolicy, grid, cfg):
+    """What the child reads, or ``None`` where its tree is read as it is."""
+
+    if not policy.own:
+        return None
+    try:
+        require_geog_tree(policy, grid, cfg=cfg)
+    except ChildGeographyError:
+        if not policy.may_fetch:
+            raise
+    else:
+        return None
+    from gpuwm.static.orographic import with_terrain_drag_statics
+    return with_terrain_drag_statics(_geog_selection(policy, grid), cfg)
+
+
 def build_child_geography(parent_frame, placement, cfg, policy, *,
                           valid_time) -> ChildGeography:
     """The child's own static geography, built at its own spacing.
@@ -538,7 +610,8 @@ def build_child_geography(parent_frame, placement, cfg, policy, *,
             "build_child_geography called for a parent-terrain child")
     started = time.perf_counter()
     grid, georeference = child_projected_grid(parent_frame, placement)
-    require_geog_tree(policy, grid, cfg=cfg)
+    policy = stage_child_geography(policy, grid, cfg)
+    from gpuwm.ingest import field_formula
     from gpuwm.static.build import build_static
     from gpuwm.static.orographic import with_terrain_drag_statics
 
@@ -565,10 +638,12 @@ def build_child_geography(parent_frame, placement, cfg, policy, *,
         raise ChildGeographyError(
             f"the child's static terrain is {np.shape(fields['HGT_M'])}, "
             f"not the child grid {expected}")
+    from gpuwm.ingest import host_arrays
+
     frozen = {}
     for name, value in fields.items():
         if isinstance(value, np.ndarray):
-            value = np.array(value, copy=True)
+            value = host_arrays.duplicate(value)
             value.setflags(write=False)
         frozen[name] = value
     terrain = np.asarray(frozen["HGT_M"], dtype=np.float64)
@@ -588,8 +663,8 @@ def build_child_geography(parent_frame, placement, cfg, policy, *,
         "landuse": {key: (value if isinstance(value, (str, int)) else str(value))
                     for key, value in landuse_attrs.items()},
         "highres": highres_receipt,
-        "terrain_m": {"min": float(terrain.min()), "max": float(terrain.max()),
-                      "mean": float(terrain.mean())},
+        "terrain_m": {"min": field_formula.smallest("terrain", terrain=terrain),
+                      "max": field_formula.greatest("terrain", terrain=terrain), "mean": field_formula.mean(terrain)},
         "terrain_sha256": hashlib.sha256(
             np.ascontiguousarray(terrain).tobytes()).hexdigest(),
         "static_build_seconds": timing.get("seconds"),
@@ -627,8 +702,10 @@ def blend_child_terrain(terrain_interpolated, terrain_child, *,
 
     from gpuwm.core.nest_interp import blend_terrain
 
-    coarse = np.asarray(terrain_interpolated, dtype=np.float64)
-    fine = np.array(terrain_child, dtype=np.float64, copy=True)
+    from gpuwm.ingest import host_arrays
+
+    coarse = host_arrays.contiguous(terrain_interpolated)
+    fine = host_arrays.owned(np.asarray(terrain_child))
     if coarse.shape != fine.shape:
         raise ChildGeographyError(
             f"interpolated terrain {coarse.shape} and child terrain "
@@ -693,83 +770,27 @@ def rebalance_to_child_terrain(*, theta, mu, qv, coord, p_top: float,
     :func:`gpuwm.ingest.nest_init._adjust_and_rederive` takes for
     ``adjust_tempqv``).
     """
+    from gpuwm.ingest import host_arrays
+    from gpuwm.ingest.real import _make_real_base_uncached
 
-    from gpuwm.ingest.real import _make_real_base_serial
-
-    theta = np.asarray(theta, dtype=np.float64)
-    mu = np.asarray(mu, dtype=np.float64)
-    qv = np.asarray(qv, dtype=np.float64)
     nz = int(coord.dnw.size)
-    if theta.shape[0] != nz or qv.shape != theta.shape:
+    if np.shape(theta)[0] != nz or np.shape(qv) != np.shape(theta):
         raise ChildGeographyError(
             f"rebalance needs theta and qv on the child's {nz} levels, got "
-            f"{theta.shape} and {qv.shape}")
+            f"{np.shape(theta)} and {np.shape(qv)}")
     if nz < 2:
         raise ChildGeographyError(
             "rebalance needs at least two levels for its surface pressure")
-    fine = _make_real_base_serial(coord, terrain_child, float(p_top),
-                                  float(base_temp), int(hypsometric_opt))
-    interp = _make_real_base_serial(coord, terrain_interpolated,
-                                    float(p_top), float(base_temp),
-                                    int(hypsometric_opt))
-    shift = fine.thb - interp.thb
-    theta_new = theta + shift
-    mub = fine.mub
-    rd, p1000, t0 = c.RD, c.P0, c.T0
-    cvpm = -c.CV / c.CP
-    rvovrd = float(c.RVOVRD)
-    c1f, c2f = coord.c1f, coord.c2f
-    p = np.empty_like(theta_new)
-    alt = np.empty_like(theta_new)
 
-    def inverse_density(h):
-        return ((rd / p1000) * (theta_new[h] + t0)
-                * (1.0 + rvovrd * qv[h])
-                * pm.power((p[h] + fine.pb[h]) / p1000, cvpm))
+    def base(terrain):
+        return _make_real_base_uncached(coord, terrain, float(p_top), float(base_temp), int(hypsometric_opt),
+                                        column_workers=host_arrays._threads(None, nz * np.size(terrain)))
 
-    top = nz - 1
-    qvf1 = 0.5 * (qv[top] + qv[top])
-    qvf2 = 1.0 / (1.0 + qvf1)
-    qvf1 = qvf1 * qvf2
-    p[top] = (-0.5 * ((c1f[nz] * mu) + qvf1 * (c1f[nz] * mub + c2f[nz]))
-              / coord.rdnw[top] / qvf2)
-    alt[top] = inverse_density(top)
-    for h in range(nz - 2, -1, -1):
-        qvf1 = 0.5 * (qv[h] + qv[h + 1])
-        qvf2 = 1.0 / (1.0 + qvf1)
-        qvf1 = qvf1 * qvf2
-        p[h] = p[h + 1] - (((c1f[h + 1] * mu)
-                            + qvf1 * (c1f[h + 1] * mub + c2f[h + 1]))
-                           / qvf2 / coord.rdn[h + 1])
-        alt[h] = inverse_density(h)
-    al = alt - fine.alb
-    ph = np.zeros((nz + 1,) + theta_new.shape[1:], dtype=np.float64)
-    if int(hypsometric_opt) == 1:
-        for f in range(1, nz + 1):
-            h = f - 1
-            ph[f] = ph[f - 1] - coord.dnw[h] * (
-                ((coord.c1h[h] * mub + coord.c2h[h]) + coord.c1h[h] * mu)
-                * al[h] + (coord.c1h[h] * mu) * fine.alb[h])
-    elif int(hypsometric_opt) == 2:
-        total = np.empty_like(ph)
-        total[0] = fine.phb[0]
-        column = mub + mu
-        for f in range(1, nz + 1):
-            pfu = coord.c3f[f] * column + coord.c4f[f] + float(p_top)
-            pfd = coord.c3f[f - 1] * column + coord.c4f[f - 1] + float(p_top)
-            phm = coord.c3h[f - 1] * column + coord.c4h[f - 1] + float(p_top)
-            total[f] = total[f - 1] + alt[f - 1] * phm * pm.log(pfd / pfu)
-        ph = total - fine.phb
-    else:
-        raise ChildGeographyError(
-            f"hypsometric_opt must be 1 or 2, got {hypsometric_opt}")
-    ph0 = ph + fine.phb
-    z0 = ph0[0] / c.G
-    z1 = 0.5 * (ph0[0] + ph0[1]) / c.G
-    z2 = 0.5 * (ph0[1] + ph0[2]) / c.G
-    w1 = (z0 - z2) / (z1 - z2)
-    w2 = 1.0 - w1
-    psfc = w1 * (p[0] + fine.pb[0]) + w2 * (p[1] + fine.pb[1])
+    fine = base(terrain_child)
+    before = None if terrain_interpolated is terrain_child else base(terrain_interpolated).thb
+    theta_new, p, alt, ph, psfc, shift = host_arrays.rebalance(
+        theta, mu, qv, coord, fine, before,
+        (float(p_top), c.RD, c.P0, c.T0, -c.CV / c.CP, float(c.RVOVRD), c.G), int(hypsometric_opt))
     return RebalancedColumns(base=fine, theta=theta_new, p=p, ph=ph,
                              alt=alt, psfc=psfc, theta_shift=shift)
 
@@ -792,7 +813,7 @@ _LAPSED_FIELDS = ("TSK", "TSLB")
 
 def surface_on_child_geography(parent_frame, *, placement, geography,
                                num_soil_layers: int, valid_time,
-                               terrain_child, psfc=None):
+                               terrain_child, psfc=None, ground_water=False):
     """The child's land surface: its own land, the parent's state.
 
     The land identity is the child's own static build: ``LU_INDEX``,
@@ -810,7 +831,7 @@ def surface_on_child_geography(parent_frame, *, placement, geography,
     floor's soil is not its ridge-averaged parent cell's.
     """
 
-    from gpuwm.core.nest_interp import interp_mask_field
+    from gpuwm.ingest import host_arrays
     from gpuwm.ingest.soil import _soil_temperature_elevation_delta
     from gpuwm.offline_child import (ChildSurfaceState,
                                      OfflineChildContractError,
@@ -820,13 +841,14 @@ def surface_on_child_geography(parent_frame, *, placement, geography,
                                      ice_thickness_on_child,
                                      noah_soil_onto_ruc_levels,
                                      noah_soil_onto_ruc_receipt,
-                                     parent_soil_onto_child_levels)
+                                     parent_soil_onto_child_levels,
+                                     surface_field_on_child)
     from gpuwm.static.build import monthly_interp_to_date
 
     path = Path(parent_frame)
     statics = geography.fields
     attrs = geography.landuse_attrs
-    child_lu = np.rint(np.asarray(statics["LU_INDEX"], dtype=np.float64))
+    child_lu = host_arrays.rounded(statics["LU_INDEX"], 0.0, 1.0)
     with _ParentHistory(path) as dataset:
         missing_attrs = [name for name in _SURFACE_IDENTITY_ATTRS
                          if name not in dataset.ncattrs()]
@@ -844,15 +866,19 @@ def surface_on_child_geography(parent_frame, *, placement, geography,
             if "ISOILWATER" in dataset.ncattrs() else 14,
         }
         parent = {}
-        for name in ("LU_INDEX", "HGT", "ICETHICK") + _STATE_FIELDS_WATER_FLAG \
-                + _STATE_FIELDS_ICE_FLAG:
+        from gpuwm.offline_child import GROUND_WATER_FIELDS, _prefetch_records
+        ground = GROUND_WATER_FIELDS if ground_water else ()
+        fields = (("LU_INDEX", "HGT", "ICETHICK") + _STATE_FIELDS_WATER_FLAG
+                  + ground + _STATE_FIELDS_ICE_FLAG)
+        _prefetch_records(dataset, (*fields, "ZS"))
+        for name in fields:
             if name not in dataset.variables:
                 continue
             value = np.asarray(dataset.variables[name][:])
             dims = list(dataset.variables[name].dimensions)
             if value.ndim and value.shape[0] == 1 and dims[:1] == ["Time"]:
                 value, dims = value[0], dims[1:]
-            value = np.ascontiguousarray(value, dtype=np.float32)
+            value = host_arrays.contiguous(value, np.float32)
             _require_finite(path, name, value, dims,
                             remedy=_DAMAGED_PARENT_HISTORY)
             parent[name] = value
@@ -881,52 +907,62 @@ def surface_on_child_geography(parent_frame, *, placement, geography,
             "parent with a history selection that keeps the land-surface "
             f"inventory, or {PARENT_TERRAIN_REMEDY}")
     ratio = int(placement.parent_grid_ratio)
+    landmask = host_arrays.contiguous(statics["LANDMASK"])
+    terrestrial = host_arrays.compare(landmask, "above", 0.5)
+    ice = parent.get("SEAICE", parent.get("XICE"))
     common = dict(nri=ratio, nrj=ratio,
                   i_parent_start=int(placement.i_parent_start),
                   j_parent_start=int(placement.j_parent_start),
-                  child_landuse=child_lu, parent_landuse=parent["LU_INDEX"])
+                  child_landuse=child_lu, parent_landuse=parent["LU_INDEX"],
+                  parent_ice=ice, child_land=terrestrial,
+                  child_lake=host_arrays.without(host_arrays.compare(
+                      child_lu, "within", child_identity["ISLAKE"], child_identity["ISLAKE"]), terrestrial),
+                  identity=parent_identity)
+    # The parent file is closed. Each interpolation reads the same masks,
+    # with the ordinary per-field WRF operand order.
+    from gpuwm.ingest.cpu_backend import automatic_workers
+    from gpuwm.ingest.host_parallel import map_ordered
+
+    def transfer(name):
+        value, counts = surface_field_on_child(name, parent[name], **common)
+        return name, host_arrays.contiguous(value), dict(counts)
+
     fields: dict[str, np.ndarray] = {}
     branches: dict[str, dict] = {}
-    for name in _STATE_FIELDS_WATER_FLAG + _STATE_FIELDS_ICE_FLAG + ("HGT",):
-        if name not in parent:
-            continue
-        flag = (child_identity["ISICE"] if name in _STATE_FIELDS_ICE_FLAG
-                else child_identity["ISWATER"])
-        value, counts = interp_mask_field(parent[name], flag_category=flag,
-                                          **common)
-        fields[name] = np.asarray(value, dtype=np.float64)
-        branches[name] = dict(counts)
-    ice = parent.get("SEAICE", parent.get("XICE"))
+    names = _STATE_FIELDS_WATER_FLAG + ground + _STATE_FIELDS_ICE_FLAG + ("HGT",)
+    workers = min(4, automatic_workers()) if child_lu.size >= 65536 else 1
+    for name, value, counts in map_ordered(
+            transfer, (key for key in names if key in parent), workers=workers):
+        fields[name] = value
+        branches[name] = counts
     if ice is not None and "ICETHICK" in parent:
         fields["ICETHICK"] = ice_thickness_on_child(
-            parent["ICETHICK"], ice, lambda field: interp_mask_field(
-                field, flag_category=child_identity["ISICE"], **common)[0])
+            parent["ICETHICK"], ice, lambda field: surface_field_on_child(
+                "SEAICE", field, **common)[0])
     toposoil = fields.pop("HGT")
-    landmask = np.asarray(statics["LANDMASK"], dtype=np.float64)
-    terrestrial = landmask > 0.5
     delta = _soil_temperature_elevation_delta(
-        np.asarray(terrain_child, dtype=np.float64), toposoil, terrestrial)
+        host_arrays.contiguous(terrain_child), toposoil, terrestrial)
     for name in _LAPSED_FIELDS:
-        fields[name] = fields[name] + (delta if fields[name].ndim == 2
-                                       else delta[None])
+        fields[name] = host_arrays.add_column(fields[name], delta)
     # The 2 m seeds the first step replaces (offline_child_run.
     # _initialize_child_physics) move with the same lapse, so the analysis
     # frame does not show a canyon at its ridge-averaged parent's 2 m
     # temperature.
-    for name in ("T2", "TH2"):
+    for name in ("T2", "TH2", *(("SOILT1",) if ground else ())):
         if name in fields:
-            fields[name] = fields[name] + delta
+            fields[name] = host_arrays.add_column(fields[name], delta)
     if psfc is not None:
-        fields["PSFC"] = np.asarray(psfc, dtype=np.float64)
+        fields["PSFC"] = host_arrays.contiguous(psfc)
+    greenness = [host_arrays.scaled(value, 100.0) for value in (
+        monthly_interp_to_date(statics["GREENFRAC"], valid_time), *host_arrays.column_extremes(statics["GREENFRAC"]))]
     fields.update({
         "LU_INDEX": child_lu,
         "LANDMASK": landmask,
-        "ISLTYP": np.rint(np.asarray(statics["SCT_DOM"], dtype=np.float64)),
-        "VEGFRA": 100.0 * monthly_interp_to_date(statics["GREENFRAC"],
-                                                 valid_time),
-        "TMN": np.asarray(statics["TMN"], dtype=np.float64),
-        "SHDMIN": 100.0 * np.asarray(statics["GREENFRAC"]).min(axis=0),
-        "SHDMAX": 100.0 * np.asarray(statics["GREENFRAC"]).max(axis=0),
+        "ISLTYP": host_arrays.rounded(statics["SCT_DOM"], 0.0, 1.0),
+        "VEGFRA": greenness[0],
+        "TMN": host_arrays.contiguous(statics["TMN"]),
+        "SHDMIN": greenness[1],
+        "SHDMAX": greenness[2],
     })
     # A Noah parent under a RUC child (a refined nest-down on the HRRR-shape
     # suite): the column is rebuilt on RUC's levels from the lapsed layers
@@ -939,24 +975,25 @@ def surface_on_child_geography(parent_frame, *, placement, geography,
     if "LAI12M" in statics:
         fields["LAI"] = monthly_interp_to_date(statics["LAI12M"], valid_time)
     if "SNOALB" in statics:
-        fields["SNOALB"] = np.asarray(statics["SNOALB"], dtype=np.float64)
+        fields["SNOALB"] = host_arrays.contiguous(statics["SNOALB"])
     shape2 = tuple(child_lu.shape)
     out = {}
     for name, value in fields.items():
-        value = np.ascontiguousarray(value, dtype=np.float32)
+        value = host_arrays.contiguous(value, np.float32)
         expected = ((int(num_soil_layers),) + shape2
                     if name in ("TSLB", "SMOIS", "SH2O") else shape2)
         if tuple(value.shape) != expected:
             raise OfflineChildContractError(
                 f"own-geography child surface {name} is {value.shape}, not "
                 f"{expected}")
-        if not np.isfinite(value).all():
+        if not host_arrays.all_finite(value):
             raise OfflineChildContractError(
                 f"own-geography child surface {name} is not finite")
         out[name] = value
     identity = dict(child_identity)
     identity["ISOILWATER"] = parent_identity["ISOILWATER"]
-    lapse_cells = int(np.count_nonzero(delta))
+    moved = host_arrays.scan(delta)
+    lapse_cells = delta.size - moved.zero
     receipt = MappingProxyType({
         **({"soil_levels_rebuilt": noah_soil_onto_ruc_receipt(
             parent_zs, num_soil_layers)} if remap_soil else {}),
@@ -972,7 +1009,7 @@ def surface_on_child_geography(parent_frame, *, placement, geography,
         "soil_temperature_lapse": {
             "law": "adjust_soil_temp_new, -0.0065 K/m (module_soil_pre.F)",
             "cells": lapse_cells,
-            "max_abs_k": float(np.max(np.abs(delta))) if delta.size else 0.0,
+            "max_abs_k": max(abs(moved.least), abs(moved.greatest)) if delta.size else 0.0,
         },
         "policy": OWN_TERRAIN_POLICY,
     })

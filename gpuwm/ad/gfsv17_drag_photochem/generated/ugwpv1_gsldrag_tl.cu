@@ -23,6 +23,34 @@ typedef ad_scalar_t real;
 __device__ inline ad_t fmaxr(ad_t a, ad_t b) { return (a > b) ? a : b; }
 __device__ inline ad_t fminr(ad_t a, ad_t b) { return (a < b) ? a : b; }
 
+#ifdef AD_PURE_FP32
+template<class A> __device__ __forceinline__ A richardson_expr(A t0, A q0, A z0, A t1, A q1, A z1, A du, A dv, double g, double cp, double fv, double rcl, double dw2min) {
+    const auto rdz = g / (z1 - z0);
+    const auto dw2 = rcl * (du*du + dv*dv);
+    const auto shear = (dw2 > dw2min ? dw2 : A(dw2min)) * rdz*rdz;
+    const auto jump = t1*(1. + fv*q1) - t0*(1. + fv*q0);
+    return (2.*g / (t0+t1)) * (g/cp + rdz*jump) / shear;
+}
+__device__ __forceinline__ ad_t richardson(ad_t t0, ad_t q0, ad_t z0, ad_t t1, ad_t q1, ad_t z1, ad_t du, ad_t dv, ad_scalar_t g, ad_scalar_t cp, ad_scalar_t fv, ad_scalar_t rcl, ad_scalar_t dw2min) {
+    return ad_t(richardson_expr(ad::Dual<double>(t0), ad::Dual<double>(q0), ad::Dual<double>(z0), ad::Dual<double>(t1), ad::Dual<double>(q1), ad::Dual<double>(z1), ad::Dual<double>(du), ad::Dual<double>(dv), g, cp, fv, rcl, dw2min));
+}
+template<class A> __device__ __forceinline__ A stratification_expr(A t0, A q0, A e0, A t1, A q1, A e1, A depth, double g, double fv) {
+    const auto a = (t0/e0)*(1. + fv*q0);
+    const auto b = (t1/e1)*(1. + fv*q1);
+    return (2.*g / depth) * (b-a)/(b+a);
+}
+__device__ __forceinline__ ad_t stratification(ad_t t0, ad_t q0, ad_t e0, ad_t t1, ad_t q1, ad_t e1, ad_t depth, ad_scalar_t g, ad_scalar_t fv) {
+    return ad_t(stratification_expr(ad::Dual<double>(t0), ad::Dual<double>(q0), ad::Dual<double>(e0), ad::Dual<double>(t1), ad::Dual<double>(q1), ad::Dual<double>(e1), ad::Dual<double>(depth), g, fv));
+}
+template<class A> __device__ __forceinline__ A breaking_height_expr(A ri, A speed, A bn) {
+    const auto c = 2. + 1./sqrt(ri);
+    return speed * (2.*sqrt(c)-c) / bn;
+}
+__device__ __forceinline__ ad_t breaking_height(ad_t ri, ad_t speed, ad_t bn) {
+    return ad_t(breaking_height_expr(ad::Dual<double>(ri), ad::Dual<double>(speed), ad::Dual<double>(bn)));
+}
+#endif
+
 struct NgwConst {
     ad_t grav, rgrav, cpd, rd, fv, rdi, rcpd, gor, rcpdl, grav2cpd, omega2, pi, deg_to_rad;
     ad_t bnv2min, bnv2max, dw2min, rhp, rh4, mkzmin, mkz2min;
@@ -270,15 +298,33 @@ void gfs_drag_suite_psl_tl(
         if (do_ls_bl) {
             if (ls_taper > ((ad_t)(1.E-02))) {
                 for (int k = kts; k <= km - 1; ++k) {
+#ifndef AD_PURE_FP32
                     const ad_t ti = ((ad_t)(2.0)) / (t1[(size_t)((k) - 1) * nc + c] + t1[(size_t)((k + 1) - 1) * nc + c]);
+#endif
+#ifndef AD_PURE_FP32
                     const ad_t rdz = ((ad_t)(1.)) / ((phil[(size_t)((k + 1) - 1) * nc + c] * g_inv) - (phil[(size_t)((k) - 1) * nc + c] * g_inv));
+#endif
                     const ad_t tem1 = u1[(size_t)((k) - 1) * nc + c] - u1[(size_t)((k + 1) - 1) * nc + c];
                     const ad_t tem2 = v1[(size_t)((k) - 1) * nc + c] - v1[(size_t)((k + 1) - 1) * nc + c];
+#ifndef AD_PURE_FP32
                     const ad_t dw2 = rcl * (tem1 * tem1 + tem2 * tem2);
+#endif
+#ifndef AD_PURE_FP32
                     const ad_t shr2 = fmaxr(dw2, dw2min) * rdz * rdz;
+#endif
+#ifndef AD_PURE_FP32
                     const ad_t bvf2 = g * (g_cp + rdz * ((t1[(size_t)((k + 1) - 1) * nc + c] * (((ad_t)(1.)) + fv * q1[(size_t)((k + 1) - 1) * nc + c])) - (t1[(size_t)((k) - 1) * nc + c] * (((ad_t)(1.)) + fv * q1[(size_t)((k) - 1) * nc + c])))) * ti;
+#endif
+#ifdef AD_PURE_FP32
+                    scr[((size_t)(0) * LP + (k)) * nthr + tid] = fmaxr(richardson(t1[(size_t)((k)-1)*nc+c], q1[(size_t)((k)-1)*nc+c], phil[(size_t)((k)-1)*nc+c], t1[(size_t)((k+1)-1)*nc+c], q1[(size_t)((k+1)-1)*nc+c], phil[(size_t)((k+1)-1)*nc+c], tem1, tem2, g.v, cp.v, fv.v, rcl.v, dw2min.v), rimin);
+#else
                     scr[((size_t)(0) * LP + (k)) * nthr + tid] = fmaxr(bvf2 / shr2, rimin);
+#endif
+#ifdef AD_PURE_FP32
+                    ad_t b2 = stratification(t1[(size_t)((k)-1)*nc+c], q1[(size_t)((k)-1)*nc+c], prslk[(size_t)((k)-1)*nc+c], t1[(size_t)((k+1)-1)*nc+c], q1[(size_t)((k+1)-1)*nc+c], prslk[(size_t)((k+1)-1)*nc+c], (phil[(size_t)((k+1)-1)*nc+c] - phil[(size_t)((k)-1)*nc+c]), g.v*g.v, fv.v);
+#else
                     ad_t b2 = ((ad_t)(2.0)) * g * rdz * (((t1[(size_t)((k + 1) - 1) * nc + c] * (((ad_t)(1.)) + fv * q1[(size_t)((k + 1) - 1) * nc + c])) / prslk[(size_t)((k + 1) - 1) * nc + c]) - ((t1[(size_t)((k) - 1) * nc + c] * (((ad_t)(1.)) + fv * q1[(size_t)((k) - 1) * nc + c])) / prslk[(size_t)((k) - 1) * nc + c])) / (((t1[(size_t)((k + 1) - 1) * nc + c] * (((ad_t)(1.)) + fv * q1[(size_t)((k + 1) - 1) * nc + c])) / prslk[(size_t)((k + 1) - 1) * nc + c]) + ((t1[(size_t)((k) - 1) * nc + c] * (((ad_t)(1.)) + fv * q1[(size_t)((k) - 1) * nc + c])) / prslk[(size_t)((k) - 1) * nc + c]));
+#endif
                     scr[((size_t)(1) * LP + (k)) * nthr + tid] = fmaxr(b2, bnv2min);
                 }
                 ulow = fmaxr(sqrt(ubar * ubar + vbar * vbar), ((ad_t)(1.0)));
@@ -351,12 +397,22 @@ void gfs_drag_suite_psl_tl(
                 }
                 bool wave = false;
                 if ((xland - ((ad_t)(1.5))) <= ((ad_t)(0.)) && ((ad_t)(2.)) * varss_stoch <= hpbl[c]) {
+#ifdef AD_PURE_FP32
+                    if (br1[c] > ((ad_t)(0.)) && ((double(t1[(size_t)((kpbl2)-1)*nc+c].v) / prslk[(size_t)((kpbl2)-1)*nc+c].v) * (1. + double(fv.v) * q1[(size_t)((kpbl2)-1)*nc+c].v)) > ((double(t1[(size_t)((kts)-1)*nc+c].v) / prslk[(size_t)((kts)-1)*nc+c].v) * (1. + double(fv.v) * q1[(size_t)((kts)-1)*nc+c].v))) {
+#else
                     if (br1[c] > ((ad_t)(0.)) && ((t1[(size_t)((kpbl2) - 1) * nc + c] / prslk[(size_t)((kpbl2) - 1) * nc + c]) * (((ad_t)(1.)) + fv * q1[(size_t)((kpbl2) - 1) * nc + c])) - ((t1[(size_t)((kts) - 1) * nc + c] / prslk[(size_t)((kts) - 1) * nc + c]) * (((ad_t)(1.)) + fv * q1[(size_t)((kts) - 1) * nc + c])) > ((ad_t)(0.))) {
+#endif
                         wave = true;
                         const ad_t coefm_ss = pow(((ad_t)(1.)) + olss, oass + ((ad_t)(1.)));
                         xlinv = coefm_ss / cleff_ss;
+#ifndef AD_PURE_FP32
                         const ad_t govrth = g / (((ad_t)(0.5)) * (((t1[(size_t)((kpbl2) - 1) * nc + c] / prslk[(size_t)((kpbl2) - 1) * nc + c]) * (((ad_t)(1.)) + fv * q1[(size_t)((kpbl2) - 1) * nc + c])) + ((t1[(size_t)((kts) - 1) * nc + c] / prslk[(size_t)((kts) - 1) * nc + c]) * (((ad_t)(1.)) + fv * q1[(size_t)((kts) - 1) * nc + c]))));
+#endif
+#ifdef AD_PURE_FP32
+                        const ad_t XNBV = sqrt(stratification(t1[(size_t)((kts)-1)*nc+c], q1[(size_t)((kts)-1)*nc+c], prslk[(size_t)((kts)-1)*nc+c], t1[(size_t)((kpbl2)-1)*nc+c], q1[(size_t)((kpbl2)-1)*nc+c], prslk[(size_t)((kpbl2)-1)*nc+c], hpbl2, g.v, fv.v));
+#else
                         const ad_t XNBV = sqrt(govrth * (((t1[(size_t)((kpbl2) - 1) * nc + c] / prslk[(size_t)((kpbl2) - 1) * nc + c]) * (((ad_t)(1.)) + fv * q1[(size_t)((kpbl2) - 1) * nc + c])) - ((t1[(size_t)((kts) - 1) * nc + c] / prslk[(size_t)((kts) - 1) * nc + c]) * (((ad_t)(1.)) + fv * q1[(size_t)((kts) - 1) * nc + c]))) / hpbl2);
+#endif
                         if (fabs(XNBV / u1[(size_t)((kpbl2) - 1) * nc + c]) > xlinv) {
                             const ad_t var_temp = varss_stoch;
                             const ad_t vt2 = ((ad_t)(0.5)) * XNBV * xlinv * ((((ad_t)(2.)) * var_temp) * (((ad_t)(2.)) * var_temp)) * (rd_inv * prsl[(size_t)((kvar) - 1) * nc + c] / (t1[(size_t)((kvar) - 1) * nc + c] * (((ad_t)(1.)) + fv * q1[(size_t)((kvar) - 1) * nc + c])));
@@ -444,8 +500,14 @@ void gfs_drag_suite_psl_tl(
                             const ad_t tem = ((ad_t)(1.)) + tem2 * fro;
                             const ad_t rim = scr[((size_t)(0) * LP + (k)) * nthr + tid] * (((ad_t)(1.)) - fro) / (tem * tem);
                             if (rim <= ric) {
+#ifndef AD_PURE_FP32
                                 const ad_t temc = ((ad_t)(2.0)) + ((ad_t)(1.0)) / tem2;
+#endif
+#ifdef AD_PURE_FP32
+                                hd = breaking_height(scr[((size_t)(0) * LP + (k)) * nthr + tid], scr[((size_t)(2) * LP + (k)) * nthr + tid], brvf);
+#else
                                 hd = scr[((size_t)(2) * LP + (k)) * nthr + tid] * (((ad_t)(2.)) * sqrt(temc) - temc) / brvf;
+#endif
                                 scr[((size_t)(3) * LP + (kp1)) * nthr + tid] = tem1 * hd * hd;
                             } else {
                                 scr[((size_t)(3) * LP + (kp1)) * nthr + tid] = scr[((size_t)(3) * LP + (k)) * nthr + tid];
@@ -507,6 +569,9 @@ void gfs_drag_suite_psl_tl(
                         break;
                     }
                 }
+#ifdef AD_PURE_FP32
+                ad_t flux_sum(0.f), prev_ls_weight(0.f), prev_bl_weight(0.f);
+#endif
                 for (int k = kts; k <= km; ++k) {
                     ad_t dtfac_meso = ((ad_t)(1.0));
                     if (prsl[(size_t)((k) - 1) * nc + c] <= plolevmeso) {
@@ -523,9 +588,24 @@ void gfs_drag_suite_psl_tl(
                     const ad_t dtauyb = scr[((size_t)(6) * LP + (k)) * nthr + tid] * yn;
                     dudt[(size_t)((k) - 1) * nc + c] = dtaux + dtauxb + dudt[(size_t)((k) - 1) * nc + c];
                     dvdt[(size_t)((k) - 1) * nc + c] = dtauy + dtauyb + dvdt[(size_t)((k) - 1) * nc + c];
+#ifdef AD_PURE_FP32
+                    const ad_t cap = k >= lcap ? factop : ad_t(1.f);
+                    const ad_t ls_weight = cap * dtfac_meso;
+                    flux_sum += scr[((size_t)3 * LP + k)*nthr+tid] * (prev_ls_weight-ls_weight)
+                              + scr[((size_t)4 * LP + k)*nthr+tid] * (prev_bl_weight-cap);
+                    prev_ls_weight = ls_weight;
+                    prev_bl_weight = cap;
+                }
+                flux_sum += scr[((size_t)3*LP+km+1)*nthr+tid]*prev_ls_weight
+                          + scr[((size_t)4*LP+km+1)*nthr+tid]*prev_bl_weight;
+                const ad_t stress = csg*dtfac*ls_taper*(ad_t(1.f)-rstoch)*flux_sum;
+                dusfc_c += xn*stress;
+                dvsfc_c += yn*stress;
+#else
                     dusfc_c = dusfc_c + scr[((size_t)(5) * LP + (k)) * nthr + tid] * xn * (prsi[(size_t)((k) - 1) * nc + c] - prsi[(size_t)(((k) + 1) - 1) * nc + c]) + scr[((size_t)(6) * LP + (k)) * nthr + tid] * xn * (prsi[(size_t)((k) - 1) * nc + c] - prsi[(size_t)(((k) + 1) - 1) * nc + c]);
                     dvsfc_c = dvsfc_c + scr[((size_t)(5) * LP + (k)) * nthr + tid] * yn * (prsi[(size_t)((k) - 1) * nc + c] - prsi[(size_t)(((k) + 1) - 1) * nc + c]) + scr[((size_t)(6) * LP + (k)) * nthr + tid] * yn * (prsi[(size_t)((k) - 1) * nc + c] - prsi[(size_t)(((k) + 1) - 1) * nc + c]);
                 }
+#endif
                 dusfc_c = -(invgrcs)*dusfc_c;
                 dvsfc_c = -(invgrcs)*dvsfc_c;
                 for (int k = kts; k <= km; ++k) {
@@ -1041,6 +1121,41 @@ void gfs_ugwpv1_ngw_tl(
             dzmetm = dzmetp;
         }
         const ad_t dtdif = dtp / ((ad_t)(nstab));
+#ifdef AD_PURE_FP32
+
+#define OLD(k) scr[((size_t)(A_UOLD+comp) * LP + (k)) * nthr + tid]
+#define NEW(k) scr[((size_t)(A_UNEW+comp) * LP + (k)) * nthr + tid]
+#define ALO(k) scr[((size_t)A_ADIF * LP + (k)) * nthr + tid]
+#define AHI(k) scr[((size_t)A_CDIF * LP + (k)) * nthr + tid]
+#define TEND(k) (comp==0 ? pdudt : comp==1 ? pdvdt : pdtdt)[(size_t)((k)-1)*nc+j]
+
+#define BASE(k) input[(size_t)((k)-1)*nc+j]
+        for (int comp = 0; comp < 3; ++comp) {
+            const auto input = comp==0 ? um : comp==1 ? vm : tm;
+            const auto step = comp==2 ? dtdif * k_.iPr_ktgw : dtdif;
+            for (int k = km1; k <= levs; ++k) OLD(k) = ad_t(TEND(k)) * dtp;
+            for (int ist = 0; ist < nstab; ++ist) {
+
+        NEW(km1) = OLD(km1);
+        for (int k = ksrc; k < levs; ++k) {
+            const auto lower = (BASE(k-1) - BASE(k)) + (OLD(k-1) - OLD(k));
+            const auto upper = (BASE(k+1) - BASE(k)) + (OLD(k+1) - OLD(k));
+            NEW(k) = OLD(k) + step * (ALO(k) * lower + AHI(k) * upper);
+        }
+        NEW(levs) = NEW(levs-1) + (BASE(levs-1) - BASE(levs));
+                for (int k = ksrc; k <= levs; ++k) OLD(k) = NEW(k);
+            }
+        }
+#undef RAW
+#undef CURRENT
+#undef UPDATED
+#undef BASE
+#undef OLD
+#undef NEW
+#undef ALO
+#undef AHI
+#undef TEND
+#else
         const ad_t ze1d = ((ad_t)(1.)) / dtdif;
         for (int ist = 1; ist <= nstab; ++ist) {
             for (int k = ksrc; k <= levs - 1; ++k) {
@@ -1059,6 +1174,23 @@ void gfs_ugwpv1_ngw_tl(
             scr[((size_t)(A_VOLD) * LP + (levs)) * nthr + tid] = scr[((size_t)(A_VOLD) * LP + (levs - 1)) * nthr + tid];
             scr[((size_t)(A_TOLD) * LP + (levs)) * nthr + tid] = scr[((size_t)(A_TOLD) * LP + (levs - 1)) * nthr + tid];
         }
+#endif
+#ifdef AD_PURE_FP32
+        for (int k = ksrc; k <= levs - 1; ++k) {
+            ad_t ze2 = rdtp * scr[((size_t)(A_UOLD) * LP + (k)) * nthr + tid];
+            ad_t ze1 = rdtp * scr[((size_t)(A_VOLD) * LP + (k)) * nthr + tid];
+            pdtdt[(size_t)((k) - 1) * nc + j] = rdtp * scr[((size_t)(A_TOLD) * LP + (k)) * nthr + tid];
+            if (fabs(pdtdt[(size_t)((k) - 1) * nc + j]) >= k_.maxdtdt) pdtdt[(size_t)((k) - 1) * nc + j] = copysign(k_.maxdtdt, pdtdt[(size_t)((k) - 1) * nc + j]);
+            if (fabs(ze1) >= k_.maxdudt) ze1 = copysign(k_.maxdudt, ze1);
+            if (fabs(ze2) >= k_.maxdudt) ze2 = copysign(k_.maxdudt, ze2);
+            pdudt[(size_t)((k) - 1) * nc + j] = ze2;
+            pdvdt[(size_t)((k) - 1) * nc + j] = ze1;
+            const ad_t uz = (um[(size_t)((k + 1) - 1) * nc + j] - um[(size_t)((k - 1) - 1) * nc + j]) + (scr[((size_t)(A_UOLD) * LP + (k + 1)) * nthr + tid] - scr[((size_t)(A_UOLD) * LP + (k - 1)) * nthr + tid]);
+            const ad_t vz = (vm[(size_t)((k + 1) - 1) * nc + j] - vm[(size_t)((k - 1) - 1) * nc + j]) + (scr[((size_t)(A_VOLD) * LP + (k + 1)) * nthr + tid] - scr[((size_t)(A_VOLD) * LP + (k - 1)) * nthr + tid]);
+            const ad_t zz = ((ad_t)(1.)) / (scr[((size_t)(A_DZMET) * LP + (k + 1)) * nthr + tid] + scr[((size_t)(A_DZMET) * LP + (k)) * nthr + tid]);
+            const ad_t mf_diss_heat = k_.rcpd * scr[((size_t)(A_KVINT) * LP + (k)) * nthr + tid] * (uz * uz + vz * vz) * zz * zz;
+            pdtdt[(size_t)((k) - 1) * nc + j] = pdtdt[(size_t)((k) - 1) * nc + j] + mf_diss_heat;
+#else
         for (int k = ksrc; k <= levs - 1; ++k) {
             ad_t ze2 = rdtp * (scr[((size_t)(A_UOLD) * LP + (k)) * nthr + tid] - um[(size_t)((k) - 1) * nc + j]);
             ad_t ze1 = rdtp * (scr[((size_t)(A_VOLD) * LP + (k)) * nthr + tid] - vm[(size_t)((k) - 1) * nc + j]);
@@ -1073,6 +1205,8 @@ void gfs_ugwpv1_ngw_tl(
             const ad_t zz = ((ad_t)(1.)) / (scr[((size_t)(A_DZMET) * LP + (k + 1)) * nthr + tid] + scr[((size_t)(A_DZMET) * LP + (k)) * nthr + tid]);
             const ad_t mf_diss_heat = k_.rcpd * scr[((size_t)(A_KVINT) * LP + (k)) * nthr + tid] * (uz * uz + vz * vz) * zz * zz;
             pdtdt[(size_t)((k) - 1) * nc + j] = pdtdt[(size_t)((k) - 1) * nc + j] + mf_diss_heat;
+#endif
+
         }
     }
 

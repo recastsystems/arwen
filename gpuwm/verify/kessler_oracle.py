@@ -33,6 +33,7 @@ from pathlib import Path
 import numpy as np
 
 from gpuwm.core.fp32_ulp import fp32_ulp_distance
+from gpuwm.io import npfiles
 
 FIXTURE_DIR = (Path(__file__).resolve().parents[2] / "tests" / "data"
                / "oracles" / "kessler")
@@ -63,7 +64,7 @@ def read_inputs_bin(path) -> dict[str, np.ndarray]:
 
 def read_outputs_bin(path, nz: int, ncol: int, nstep_total: int):
     """run_kessler's output stream -> ``{field: (nstep_total, ...)}``."""
-    raw = np.fromfile(path, "<f4")
+    raw = npfiles.fromfile(path, "<f4")
     per_step = 4 * nz * ncol + 2 * ncol
     if raw.size != per_step * nstep_total:
         raise ValueError(f"{path}: {raw.size} words, expected "
@@ -81,9 +82,9 @@ def read_outputs_bin(path, nz: int, ncol: int, nstep_total: int):
 
 def load_fixture(directory=FIXTURE_DIR):
     directory = Path(directory)
-    with np.load(directory / "kessler-inputs.npz") as f:
+    with npfiles.load(directory / "kessler-inputs.npz") as f:
         inputs = {k: f[k] for k in f.files}
-    with np.load(directory / "kessler-wrf461.npz") as f:
+    with npfiles.load(directory / "kessler-wrf461.npz") as f:
         wrf = {k: f[k] for k in f.files}
     return inputs, wrf
 

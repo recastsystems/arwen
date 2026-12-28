@@ -156,6 +156,13 @@ class _HostBackend:
 
     name = "cpu-test"
     array_module = np
+    indexed_donor_interp = True
+
+    @staticmethod
+    def indexed_donor_plan(*geometry):
+        from gpuwm.ingest.cpu_backend import shared_cpu_backend
+
+        return shared_cpu_backend().indexed_donor_plan(*geometry)
 
     @staticmethod
     def float32(value):

@@ -25,10 +25,31 @@ def accepts(cfg):
             and not table.enabled_sources)
 
 
+#: Chemistry processes a resident rank runs on its own columns, folding their
+#: mass changes through its interior ledger window (:class:`RankedSmokeLedger`
+#: adds the ranks into the domain's vectors).  Each was proved split against
+#: resident, float32 state and history word for word and the float64 ledger
+#: within 2e-12: smoke's by :mod:`tilestream.ranks_smoke_gate`, the dust set's
+#: by :mod:`tilestream.ranks_chem_gate`.  A process joins when a gate proves it.
+RANKED_PROCESSES = frozenset({
+    "emission.fire", "plumerise.freitas", "wetdep.ls", "optics.gocart",
+    "mixing.vertmx",
+    "emission.dust", "settling.gocart", "drydep.gocart", "coupling.thompson",
+})
+
+
+def ranked_unqualified(cfg) -> tuple[str, ...]:
+    """The run's chemistry processes no rank gate has proved, sorted."""
+    from gpuwm.chem_table import load
+    table = load(cfg)
+    if table is None:
+        return ()
+    return tuple(sorted(set(table.processes) - RANKED_PROCESSES))
+
+
 def ranked_accepts(cfg):
-    """Column-local transported smoke, with an interior ledger on each rank."""
-    from gpuwm.chem_table import chem_names
-    return accepts(cfg) or chem_names(cfg.chem_sets) == ("smoke",)
+    """Column-local transported chemistry, with an interior ledger on each rank."""
+    return accepts(cfg) or not ranked_unqualified(cfg)
 
 
 def transport_fields(state):
@@ -156,7 +177,7 @@ class RankedSmokeLedger:
                 transfer, = window.scatter("mass")
                 y, x = transfer.tile_y, transfer.tile_x
                 tile.chem.ledger_window = (y.start, y.stop, x.start, x.stop)
-                self.buffers.append(gather.pinned_empty((len(self.names), n), "float64"))
+                self.buffers.append(gather.pinned_empty((len(self.names), n), "float64", require_pinned=True))
                 self.events.append(cp.cuda.Event(disable_timing=True))
         with cp.cuda.Device(run.devices[0]):
             from tilestream.sfire_spotting import mapped_host_array

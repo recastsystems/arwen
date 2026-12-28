@@ -360,8 +360,8 @@ def main(args):
     else:
         args.out_dir.mkdir(parents=True, exist_ok=True)
     engine = require_engine()
-    capabilities = subprocess.run([str(engine), "capabilities"], check=True,
-                                  capture_output=True, text=True)
+    from gpuwm.prep_output import run_tool
+    capabilities = run_tool([str(engine), "capabilities"], text=True)
     features = json.loads(capabilities.stdout.splitlines()[-1])
     if support and not features.get("wps_mesh_support_v1"):
         raise ValueError("source-intermediate needs the mapped engine with mesh support export")

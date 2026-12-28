@@ -2028,10 +2028,9 @@ class GfsV17HostF32:
 
     def _load_start(self, path):
         import cupy as cp
-        from netCDF4 import Dataset
-        from gpuwm.io.netcdf_serialization import netcdf4_session
+        from gpuwm.io.ncdata import Dataset
         f = self.f
-        with netcdf4_session(), Dataset(path) as d:
+        with Dataset(path) as d:
             d.set_auto_mask(False)
             idx = self.cells
             _full = (idx.size == self.nmesh and np.array_equal(idx, np.arange(self.ncol, dtype=np.int64)))
@@ -2677,10 +2676,10 @@ class GfsV17HostF32:
             "kdt": int(self.kdt),
             "radiation_ran": bool(getattr(self, "radiation_ran", False)),
             "olr": None if olr is None else np.ascontiguousarray(cp.asnumpy(olr)),
-            "surface": np.array(cp.asnumpy(self._sfc_f32.S), order="C"),
+            "surface": _brought_home(cp, self._sfc_f32.S),
             "views": views,
             "scalars": scalars,
-            "arrays": {k: np.array(cp.asnumpy(v), order="C") for k, v in arrays},     # 0-d arrays stay 0-d
+            "arrays": {k: _brought_home(cp, v) for k, v in arrays},
         })
 
     def restore_state(self, payload: dict) -> None:
@@ -2829,6 +2828,13 @@ class GfsV17HostF32:
 
 #: checkpoint payload of the binary32 pool (the binary64 host writes gpuwm.gfs_v17_host/v1)
 STATE_SCHEMA = "gpuwm.gfs_v17_host_f32/v1"
+
+
+def _brought_home(cp, values) -> np.ndarray:
+    """``values`` as a host array of its own, in C order; 0-d arrays stay 0-d.  A card's array comes home as a new host
+    array: copying that once more took 2.0 s of a 163,842-cell checkpoint."""
+    home = cp.asnumpy(values)
+    return home if home is not values and home.base is None and home.flags.c_contiguous else np.array(home, order="C")
 
 
 def _is_array(v) -> bool:

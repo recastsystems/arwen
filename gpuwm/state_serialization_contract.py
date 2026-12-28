@@ -38,6 +38,7 @@ def carried_wrf_mu_halo(state):
 
 from gpuwm.core.fast_sbm_contract import BIN_SPECIES as _FSBM_BIN_SPECIES
 from gpuwm.core.passive_tracer_contract import TRACER_NAMES
+from gpuwm.ingest import host_arrays
 
 # Registry.EM_COMMON:1672-1683 activation carriers. One declaration for
 # writer, reader, digest, and the microphysics allocation inventory.
@@ -487,7 +488,7 @@ def boundary_frame_sha256(frame) -> str:
         for side_name in _SIDES:
             _digest_array(
                 digest, f"{name}/{side_name}/value",
-                np.asarray(_host(sides[side_name]), dtype=np.float32))
+                host_arrays.contiguous(_host(sides[side_name]), np.float32))
     return digest.hexdigest()
 
 
@@ -584,7 +585,7 @@ def lateral_boundary_prefix_row(interval, *,
             # representation so an appended interval cannot replace the
             # shared restart-boundary frame while preserving the older
             # interval row.
-            start = np.asarray(_host(side.value), dtype=np.float32)
+            start = host_arrays.contiguous(_host(side.value), np.float32)
             _digest_array(
                 start_frame, f"{name}/{side_name}/value", start)
             if built is not None:
@@ -645,15 +646,26 @@ def lateral_boundary_prefix_document(*, spec_bdy_width, spec_zone,
     }
 
 
-def setup_fingerprint(state, *, error_type: type[Exception] = ValueError) -> str:
-    """Hash deterministic setup state and attached LBC forcing tables."""
+#: A setup fingerprint that names a parent strip by its records starts with
+#: this. Up to 3.1.1 it was the digest over every table made from them, and a
+#: checkpoint of such a run still holds that one.
+STRIP_RECORDS_FINGERPRINT = "strip-records-v1:"
+
+
+def setup_fingerprint(state, *, error_type: type[Exception] = ValueError,
+                      every_table: bool = False) -> str:
+    """Hash deterministic setup state and attached LBC forcing tables.
+
+    A series made from a parent strip answers with its records.
+    ``every_table`` walks its tables instead, as 3.1.1 did.
+    """
 
     digest = hashlib.sha256()
     nested = _update_setup_core(digest, state, error_type=error_type)
     if not nested:
         boundaries = getattr(state, "lateral_boundaries", None)
         intervals = getattr(boundaries, "intervals", None)
-        if hasattr(intervals, "setup_digest"):
+        if hasattr(intervals, "setup_digest") and not every_table:
             _lateral_fingerprint_header(
                 digest, spec_bdy_width=boundaries.spec_bdy_width,
                 spec_zone=boundaries.spec_zone, relax_zone=boundaries.relax_zone,
@@ -673,6 +685,39 @@ def setup_fingerprint(state, *, error_type: type[Exception] = ValueError) -> str
             return cache[key]
         _update_lateral_fingerprint(digest, state)
     return digest.hexdigest()
+
+
+def setup_fingerprint_matches(state, stored, *,
+                              error_type: type[Exception] = ValueError) -> bool:
+    """Is ``stored``, read from a checkpoint, the live state's setup?
+
+    A run on a parent strip that 3.1.1 or an older release stopped holds the
+    digest over every table. Only for such a checkpoint are all the tables
+    built, once; the ones written after it carry the records' fingerprint.
+    That one trusts the checksums in the strip's index, so the records
+    themselves are read against them here, before the run goes on.
+    """
+
+    intervals = getattr(getattr(state, "lateral_boundaries", None), "intervals", None)
+    if stored == setup_fingerprint(state, error_type=error_type):
+        every_table = False
+    elif (hasattr(intervals, "setup_digest") and isinstance(stored, str)
+          and ":" not in stored):
+        every_table = True
+    else:
+        return False
+    try:
+        if every_table:
+            from gpuwm.explain import tell
+            tell(f"gpuwm: this checkpoint is from 3.1.1 or older: all {len(intervals)} edge "
+                 "tables are built once to compare it. The next one will not need that.")
+            return stored == setup_fingerprint(
+                state, error_type=error_type, every_table=True)
+        if hasattr(intervals, "verify_records"):
+            intervals.verify_records()
+    except (OSError, ValueError) as error:
+        raise error_type(f"the boundary series cannot be read: {error}") from error
+    return True
 
 
 def legacy_derived_map_setup_fingerprint(state) -> str | None:
@@ -799,6 +844,7 @@ __all__ = [
     "STATE_SERIALIZED_ATTRS",
     "STATE_SETUP_ARRAYS",
     "STATE_SETUP_SCALARS",
+    "STRIP_RECORDS_FINGERPRINT",
     "boundary_frame_sha256",
     "built_end_frame",
     "chem_state_attrs",
@@ -806,6 +852,7 @@ __all__ = [
     "setup_core_fingerprint",
     "serialized_state_attrs",
     "setup_fingerprint",
+    "setup_fingerprint_matches",
 ]
 
 STATE_SERIALIZED_ATTRS += tuple(name for name in MORRISON_AEROSOL_RESTART_FIELDS if name not in STATE_SERIALIZED_ATTRS)

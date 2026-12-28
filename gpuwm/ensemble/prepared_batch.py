@@ -597,7 +597,7 @@ def native_memory_model_from_node(inputs, node, *, runtime_reservation, allocato
     specs = state_array_specs(cfg, shared_fields=shared) + tuple(workspace_specs(cfg))
     scratch = dict(required_scratch_slots(cfg))
     scratch.update({name: value.dtype for name, value in _native_bootstrap_scratch(state).items()})
-    registry = scratch_slot_registry(cfg)
+    registry = scratch_slot_registry(cfg, held_relaxation=True)
     if set(scratch) - registry.keys():
         raise BatchStateUnsupported("ordinary bootstrap scratch has an unclassified native allocation")
     specs += tuple(BatchArraySpec("scratch:" + name, registry[name], "member", dtype)

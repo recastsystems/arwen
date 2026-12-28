@@ -538,3 +538,118 @@ def test_a_run_that_fails_keeps_the_checkpoint_it_was_writing():
     with pytest.raises(FloatingPointError):
         integrate()
     assert done == [True]
+
+
+# -- a run that stops beside its history writers ------------------------------
+
+class _Writers:
+    """``with writers`` as a run has it: a failure cancels the frames still queued."""
+
+    def __init__(self, writer):
+        self.writer = writer
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, kind, *_):
+        if kind is not None:
+            self.writer._abort_event.set()
+        try:
+            self.writer.close()
+        except BaseException:  # noqa: BLE001 - as PerDomainWrfoutWriters does on a failure
+            assert kind is not None
+        return False
+
+
+def _stopped_run(monkeypatch, tmp_path, frame, meanwhile=lambda publisher: None):
+    """A bad step while a checkpoint waits for its history frame; what landed, and the error."""
+    import gpuwm.io.wrfout as wrfout
+    from gpuwm.prepared_single_domain_forecast import _CheckpointPublisher
+
+    monkeypatch.setattr(wrfout, "WrfoutWriter", frame)
+    writer, publisher, landed = _manual_async_writer(threading.Event()), _CheckpointPublisher(), []
+    _queue_cpu_ticket(writer, tmp_path / "f00")
+    target = writer.durability_target()
+
+    def write():
+        writer.wait_landed(target)
+        landed.append("checkpoint")
+
+    with pytest.raises(FloatingPointError, match="bad step") as error:
+        with _Writers(writer), publisher.landed_on_failure():
+            publisher.submit(write)
+            meanwhile(publisher)
+            raise FloatingPointError("bad step")
+    assert not writer._thread.is_alive()
+    return landed, publisher, error
+
+
+def test_a_bad_step_seconds_after_a_checkpoint_keeps_the_checkpoint(monkeypatch, tmp_path):
+    """The history writers were cancelled first, and the checkpoint with them."""
+    class Slow(_BlockingWriter):
+        started, finish = threading.Event(), threading.Event()
+
+    threading.Timer(0.3, Slow.finish.set).start()
+    landed, publisher, _ = _stopped_run(monkeypatch, tmp_path, Slow)
+    assert landed == ["checkpoint"]
+    publisher.wait()
+
+
+def test_a_failed_history_writer_ends_the_wait_and_the_bad_step_is_the_message(monkeypatch, tmp_path):
+    class Failing(_BlockingWriter):
+        def write_frame(self, _time_str, _fields):
+            raise OSError("disk full")
+
+    landed, publisher, _ = _stopped_run(monkeypatch, tmp_path, Failing)
+    assert landed == []
+    with pytest.raises(RuntimeError, match="disk full"):
+        publisher.wait()
+
+
+def test_an_interrupt_during_the_wait_ends_the_run_with_the_bad_step(monkeypatch, tmp_path):
+    class Stuck(_BlockingWriter):
+        started, finish = threading.Event(), threading.Event()
+
+    join = threading.Thread.join
+
+    def interrupted(thread, timeout=None):
+        if thread.name == "gpuwm-checkpoint-writer" and not Stuck.finish.is_set():
+            Stuck.finish.set()
+            raise KeyboardInterrupt
+        return join(thread, timeout)
+
+    monkeypatch.setattr(threading.Thread, "join", interrupted)
+    _stopped_run(monkeypatch, tmp_path, Stuck)
+    assert Stuck.finish.is_set()
+
+
+def test_a_run_that_ends_well_leaves_the_checkpoint_to_its_own_wait():
+    from gpuwm.prepared_single_domain_forecast import _CheckpointPublisher
+
+    publisher, release = _CheckpointPublisher(), threading.Event()
+    with publisher.landed_on_failure():
+        publisher.submit(release.wait)
+    assert publisher._thread.is_alive()
+    release.set()
+    publisher.wait()
+
+
+def test_one_domain_and_a_nest_wait_inside_their_history_writers():
+    import ast
+    from pathlib import Path
+
+    from gpuwm import prepared_domain_tree_forecast as tree
+    from gpuwm import prepared_single_domain_forecast as single
+
+    def body(module):
+        return list(ast.walk(ast.parse(Path(module.__file__).read_text(encoding="utf-8"))))
+
+    waits = [[ast.unparse(i.context_expr) for i in n.items] for n in body(single)
+             if isinstance(n, ast.With) and ast.unparse(n.items[0].context_expr) == "writers"]
+    assert waits == [["writers", "checkpoint_publisher.landed_on_failure()"]]
+    leg = next(n for n in body(tree) if isinstance(n, ast.FunctionDef) and n.name == "execute_leg")
+    last = [n for n in ast.walk(leg) if isinstance(n, ast.Try)][0].finalbody
+    assert [ast.unparse(n) for n in last] == ["checkpoint_publisher.wait()"]
+    inside = next(n for n in body(tree) if isinstance(n, ast.With)
+                  and ast.unparse(n.items[0].context_expr) == "writers")
+    assert "recovery.run(execute_leg)" in ast.unparse(inside)

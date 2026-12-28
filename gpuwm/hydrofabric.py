@@ -45,7 +45,12 @@ def _artifact(env: str, filename: str) -> Path:
 
 def prepare(config: str | Path) -> dict:
     exe = _artifact(BINARY_ENV, "rw_hydrofabric.exe" if os.name == "nt" else "rw_hydrofabric")
-    result = subprocess.run([str(exe), "prepare", str(config)], check=True, capture_output=True, text=True)
+    try:
+        result = subprocess.run([str(exe), "prepare", str(config)], check=True, capture_output=True, text=True)
+    except subprocess.CalledProcessError as error:
+        from gpuwm.prep_output import tool_reason
+        raise ValueError(tool_reason(error.stderr, "rw_hydrofabric")
+                         or "Rust hydrofabric preparation failed") from None
     return json.loads(result.stdout)
 
 

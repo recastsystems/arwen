@@ -53,7 +53,7 @@ _3D = ("QVAPOR", "W", "REFL_10CM")
 
 
 def _write_frame(path: Path, stamp: str, seed: int) -> None:
-    import netCDF4
+    from gpuwm.io import ncdata as netCDF4
     import numpy as np
 
     rng = np.random.default_rng(seed)

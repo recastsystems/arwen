@@ -39,6 +39,7 @@ import time
 import numpy as np
 
 from gpuwm.ad import gates as G
+from gpuwm.io import npfiles
 
 __all__ = ["adjoint_test", "SIZES", "DIRECTIONS", "summary_lines", "work_folder", "judge_clean", "clean_table",
            "DEFAULT_DIRECTIONS"]
@@ -1189,9 +1190,9 @@ def _g3_clean(case, n, x0, start, cfg, dnames, sizes, work, py, log, grad_cache,
             dx, dy = dxdy[d]
             tag = d.replace(":", "_")
             dp, gp = work / f"dirs_{stage}_{tag}_{n}.npz", work / f"grads_{stage}_{tag}_{n}.npz"
-            np.savez(dp, **{"dx_" + f: np.ascontiguousarray(dx[f]) for f in fields},
+            npfiles.savez(dp, **{"dx_" + f: np.ascontiguousarray(dx[f]) for f in fields},
                      **{"dy_" + f: np.ascontiguousarray(dy[f]) for f in fields})
-            np.savez(gp, **{"g_" + f: grads_by_dir[d][f] for f in fields})
+            npfiles.savez(gp, **{"g_" + f: grads_by_dir[d][f] for f in fields})
             jobs.append({"dirs": str(dp), "grads": str(gp), "out": str(work / f"fd_{stage}_{tag}_{n}.json"),
                          "masks": str(work / f"cols_{stage}_{tag}_{n}.npz")})
         man = work / f"fd_{stage}_{n}.json"
@@ -1200,7 +1201,7 @@ def _g3_clean(case, n, x0, start, cfg, dnames, sizes, work, py, log, grad_cache,
         _reference_many(py, _fd_shards(man, jobs, fd_processes(len(jobs))), log)
         res = {}
         for d, j in zip(names, jobs):
-            res[d] = (json.loads(pathlib.Path(j["out"]).read_text(encoding="utf-8")), dict(np.load(j["masks"])))
+            res[d] = (json.loads(pathlib.Path(j["out"]).read_text(encoding="utf-8")), dict(npfiles.load(j["masks"])))
         if limiter_columns and not all(r[0].get("limiter_flips_counted") for r in res.values()):
             # the reference engine cannot watch the filter (no launch observer: the 3.0.6 wheel): the limiter's
             # columns come from this tree's engine, whose forward is the reference's to the byte (G1)
@@ -1212,7 +1213,7 @@ def _g3_clean(case, n, x0, start, cfg, dnames, sizes, work, py, log, grad_cache,
             _reference_many(sys.executable, _fd_shards(lim_man, lim_jobs, fd_processes(len(lim_jobs))), log)
             for d, j in zip(names, lim_jobs):
                 q = json.loads(pathlib.Path(j["out"]).read_text(encoding="utf-8"))
-                zl = np.load(j["masks"])
+                zl = npfiles.load(j["masks"])
                 meta, z = res[d]
                 for r, rq in zip(meta["rows"], q["rows"]):
                     for tag in ("plus", "minus"):
@@ -1388,7 +1389,7 @@ def _adjoint_test(case, steps, directions, sizes, slots, reference_python, kerne
         for tag, py in refs.items():
             path = work / f"forward_{tag}_{n}.npz"
             _reference(py, ["forward", case, str(n), str(path)], log)
-            z = np.load(path)
+            z = npfiles.load(path)
             ref_fields[tag] = {f: z[f] for f in fields}
             win.setdefault("g1_reference_meta", {})[tag] = json.loads(str(z["__meta__"]))
         g1 = {}
@@ -1446,8 +1447,8 @@ def _adjoint_test(case, steps, directions, sizes, slots, reference_python, kerne
                 gd = {f: v.get() for f, v in gd.items()}
             dirs_path, grads_path, fd_path = (work / f"dirs_{dname}_{n}.npz", work / f"grads_{dname}_{n}.npz",
                                               work / f"fd_{dname}_{n}.json")
-            np.savez(dirs_path, **{"dx_" + f: dx[f] for f in fields}, **{"dy_" + f: dy[f] for f in fields})
-            np.savez(grads_path, **{"g_" + f: gd[f] for f in fields})
+            npfiles.savez(dirs_path, **{"dx_" + f: dx[f] for f in fields}, **{"dy_" + f: dy[f] for f in fields})
+            npfiles.savez(grads_path, **{"g_" + f: gd[f] for f in fields})
             py = reference_python or sys.executable
             _reference(py, ["fd", case, str(n), str(dirs_path), str(grads_path),
                             ",".join(repr(float(e)) for e in sizes), str(fd_path)], log)

@@ -689,68 +689,11 @@ def crest_band(heights: np.ndarray, crest_height: float) -> np.ndarray:
     return np.concatenate([first, under], axis=0)
 
 
-def _strongest(speed, heights, crest_height):
-    """``(speed, height)`` of the strongest wind in the crest band."""
-
-    speed = np.asarray(speed, dtype=np.float64)
-    heights = np.asarray(heights, dtype=np.float64)
-    band = crest_band(heights, crest_height)
-    masked = np.where(band & np.isfinite(speed), speed, -np.inf)
-    index = int(np.argmax(masked))
-    value = float(masked.flat[index])
-    if not math.isfinite(value):
-        return None
-    return value, float(heights.flat[index])
-
-
 def mass_heights(geopotential_full) -> np.ndarray:
     """Heights of the mass levels from full-level geopotential."""
 
     z = np.asarray(geopotential_full, dtype=np.float64) / _G
     return 0.5 * (z[:-1] + z[1:])
-
-
-def _band_heights(php, phb, crest_height):
-    """Each band level's mass-point heights, NaN where a column is past it.
-
-    Walks up one level at a time, so no 3-D height array is held, and
-    stops at the first level every column has already climbed past.
-    """
-
-    levels = []
-    previous = None
-    for k in range(int(phb.shape[0]) - 1):
-        z = 0.5 * ((np.asarray(phb[k], dtype=np.float64)
-                    + np.asarray(php[k], dtype=np.float64))
-                   + (np.asarray(phb[k + 1], dtype=np.float64)
-                      + np.asarray(php[k + 1], dtype=np.float64))) / _G
-        if previous is None:
-            inside = np.ones(z.shape, dtype=bool)
-        else:
-            inside = previous < float(crest_height)
-            if not inside.any():
-                break
-        levels.append(np.where(inside, z, np.nan))
-        previous = z
-    return levels
-
-
-def _strongest_over_levels(u, v, levels):
-    """``(speed, height)`` of the strongest wind on the band levels."""
-
-    best = None
-    for k, heights in enumerate(levels):
-        uk = np.asarray(u[k], dtype=np.float64)
-        vk = np.asarray(v[k], dtype=np.float64)
-        speed = np.hypot(0.5 * (uk[:, :-1] + uk[:, 1:]),
-                         0.5 * (vk[:-1, :] + vk[1:, :]))
-        masked = np.where(np.isfinite(heights) & np.isfinite(speed), speed,
-                          -np.inf)
-        index = int(np.argmax(masked))
-        value = float(masked.flat[index])
-        if math.isfinite(value) and (best is None or value > best[0]):
-            best = (value, float(heights.flat[index]))
-    return best
 
 
 _START_KEYS = {"u": "state/u", "v": "state/v", "php": "state/php",
@@ -761,9 +704,7 @@ _START_KEYS = {"u": "state/u", "v": "state/v", "php": "state/php",
 class StartWinds:
     """One domain's start state, read level by level when asked.
 
-    ``fields`` returns ``u``, ``v``, ``php`` or ``phb`` by name; the arrays
-    are loaded two at a time and dropped, so a large domain costs two of
-    its 3-D fields at once, not a copy of the state.
+    ``fields`` returns ``u``, ``v``, ``php`` or ``phb`` by name.
     """
 
     source: str
@@ -785,44 +726,17 @@ class StartWinds:
         return start_column_band(self, tops)
 
     def strongest(self, crest_height):
-        levels = _band_heights(self.fields("php"), self.fields("phb"),
-                               crest_height)
-        found = _strongest_over_levels(self.fields("u"), self.fields("v"),
-                                       levels)
+        from gpuwm.ingest import host_arrays
+
+        found = host_arrays.crest_band_wind(*(self.fields(name) for name in ("phb", "php", "u", "v")), _G,
+                                            crest=float(crest_height))
         return None if found is None else (found[0], found[1], "start")
 
     def jet(self):
         """The largest ``|u| + |v|`` on any level (m/s)."""
-        u, v = self.fields("u"), self.fields("v")
-        best = 0.0
-        for k in range(int(u.shape[0])):
-            uk, vk = np.abs(np.asarray(u[k])), np.abs(np.asarray(v[k]))
-            both = np.maximum(uk[:, :-1], uk[:, 1:]) + np.maximum(vk[:-1, :], vk[1:, :])
-            best = max(best, float(np.max(both, where=np.isfinite(both), initial=0.0)))
-        return best
+        from gpuwm.ingest import host_arrays
 
-
-def _face_mass(mu, low):
-    """Column mass on the faces of an x-side slab.
-
-    ``mu`` is ``(ny, w)`` over the slab's mass columns in grid order.  On
-    the low side the slab's faces are 0..w-1 and face 0 is the domain's
-    outer face; on the high side they are the last w faces and the last is
-    the outer one.  An outer face takes its boundary cell, as the coupled
-    boundary values were built.
-    """
-
-    inner = 0.5 * (mu[:, :-1] + mu[:, 1:])
-    if low:
-        return np.concatenate([mu[:, :1], inner], axis=1)
-    return np.concatenate([inner, mu[:, -1:]], axis=1)
-
-
-def _row_mass(mu):
-    """Column mass on the staggered rows across an x-side slab."""
-
-    inner = 0.5 * (mu[:-1] + mu[1:])
-    return np.concatenate([mu[:1], inner, mu[-1:]], axis=0)
+        return host_arrays.strongest_courant_wind(self.fields("u"), self.fields("v"))
 
 
 @dataclass(frozen=True)
@@ -885,12 +799,12 @@ class BoundaryWinds:
                     if {"u", "v", "mu"} <= set(interval.fields)), default=0.0)
 
     def _instant_jet(self, interval, offset):
+        from gpuwm.ingest import host_arrays
         self._refuse_another_grid(interval.fields)
         best = 0.0
         for side in ("west", "east", "south", "north"):
-            normal, along, _z, _jj, _ii = self._side_winds(interval.fields, side, offset)
-            both = np.abs(normal) + np.abs(along)
-            best = max(best, float(np.max(both, where=np.isfinite(both), initial=0.0)))
+            normal, along, _heights, _start = self._side_winds(interval.fields, side, offset)
+            best = max(best, host_arrays.side_jet(normal, along))
         return best
 
     def _refuse_another_grid(self, fields):
@@ -954,101 +868,53 @@ class BoundaryWinds:
         return boundary_column_band(self, tops)
 
     def _side(self, fields, side, offset, crest_height):
-        speed, heights, _jj, _ii = self._side_cells(fields, side, offset)
-        return _strongest(speed, heights, crest_height)
+        from gpuwm.ingest import host_arrays
 
-    def _side_cells(self, fields, side, offset):
-        """One side's slab at ``offset``: ``(speed, heights, jj, ii)``, the
-        uncoupled wind speed and mass-level heights on the slab's mass
-        cells (``(nz, rows, cells)``) and each cell's domain row and
-        column (``(rows, cells)``)."""
-        normal, along, heights, jj, ii = self._side_winds(fields, side, offset)
-        return np.hypot(normal, along), heights, jj, ii
+        normal, along, heights, _start = self._side_winds(fields, side, offset)
+        return host_arrays.side_strongest(normal, along, heights, crest_height)
 
     def _side_winds(self, fields, side, offset):
-        """:meth:`_side_cells` with the wind across and along the side in place of its speed."""
+        """One side's slab at ``offset``: ``(normal, along, heights, start)``, the
+        uncoupled wind across and along the side and the mass-level heights
+        on the slab's mass cells (``(nz, rows, cells)``: rows run along the
+        side, cells inward in grid order), and the domain's column (its row on
+        south and north) of the first cell."""
+        from gpuwm.ingest import host_arrays
         from gpuwm.ingest.lateral_bc import evaluate_boundary_side
 
         geo = self.geometry
+        across_x = side in ("west", "east")
+        low = side in ("west", "south")
+
+        def laid(array):
+            """A south or north slab as an x-side one, its two horizontal axes exchanged."""
+            return array if array is None or across_x else np.swapaxes(np.asarray(array), -1, -2)
 
         def value(name):
             part = getattr(fields[name], side)
-            array = np.asarray(evaluate_boundary_side(part, offset)[0],
-                               dtype=np.float64).reshape(part.value.shape)
+            array = evaluate_boundary_side(part, offset)[0].reshape(part.value.shape)
             if side == "east":
                 array = array[..., ::-1]
             elif side == "north":
                 array = array[..., ::-1, :]
-            return array
+            return laid(array)
 
-        across_x = side in ("west", "east")
-        low = side in ("west", "south")
-        # A south or north slab is an x-side slab with the two horizontal
-        # axes exchanged, v and u trading places, and msfv and msfu.
+        # On a south or north slab v and u trade places, and msfv and msfu.
         normal = value("u" if across_x else "v")
         along = value("v" if across_x else "u")
-        mu = value("mu")[0]
-        phi = value("phi") if "phi" in fields else None
-        mub = np.asarray(geo.mub, dtype=np.float64)
-        phb = np.asarray(geo.phb, dtype=np.float64)
-        msf_normal = geo.msfu if across_x else geo.msfv
-        msf_along = geo.msfv if across_x else geo.msfu
-        if not across_x:
-            normal = np.swapaxes(normal, -1, -2)
-            along = np.swapaxes(along, -1, -2)
-            mu = mu.T
-            phi = None if phi is None else np.swapaxes(phi, -1, -2)
-            mub = mub.T
-            phb = np.swapaxes(phb, -1, -2)
-            msf_normal = None if msf_normal is None else np.asarray(
-                msf_normal).T
-            msf_along = None if msf_along is None else np.asarray(
-                msf_along).T
-        w = mu.shape[-1]
-        columns = slice(0, w) if low else slice(mub.shape[-1] - w, None)
-        faces = (slice(0, w) if low
-                 else slice(mub.shape[-1] + 1 - w, None))
-        total = mub[:, columns] + mu
-        c1h = np.asarray(geo.c1h, dtype=np.float64)[:, None, None]
-        c2h = np.asarray(geo.c2h, dtype=np.float64)[:, None, None]
-        normal = normal / (c1h * _face_mass(total, low)[None] + c2h)
-        along = along / (c1h * _row_mass(total)[None] + c2h)
-        if msf_normal is not None:
-            normal = normal * np.asarray(msf_normal,
-                                         dtype=np.float64)[:, faces][None]
-        if msf_along is not None:
-            along = along * np.asarray(msf_along,
-                                       dtype=np.float64)[:, columns][None]
-        if phi is not None:
-            c1f = np.asarray(geo.c1f, dtype=np.float64)[:, None, None]
-            c2f = np.asarray(geo.c2f, dtype=np.float64)[:, None, None]
-            weight = c1f * total[None] + c2f
-            # The top full level carries no column mass (c1f = c2f = 0), so
-            # its coupled perturbation is zero and says nothing: the base
-            # geopotential stands there.
-            php = np.divide(phi, weight, out=np.zeros_like(phi),
-                            where=weight != 0.0)
-        else:
-            php = 0.0
-        heights = mass_heights(phb[:, :, columns] + php)
+        mub, phb = laid(geo.mub), laid(geo.phb)
+        msf_normal = laid(geo.msfu if across_x else geo.msfv)
+        msf_along = laid(geo.msfv if across_x else geo.msfu)
+        w, span = normal.shape[-1], mub.shape[-1]
+        columns = slice(0, w) if low else slice(span - w, None)
+        faces = slice(0, w) if low else slice(span + 1 - w, None)
+        winds = host_arrays.side_winds(
+            normal, along, value("mu"), value("phi") if "phi" in fields else None, mub[:, columns],
+            phb[:, :, columns], None if msf_normal is None else msf_normal[:, faces],
+            None if msf_along is None else msf_along[:, columns], (geo.c1h, geo.c2h, geo.c1f, geo.c2f), _G, low=low)
         # Mass cells with both of their faces in the slab: all but the one
         # next to the interior.
-        cells = slice(0, w - 1) if low else slice(1, w)
-        normal = 0.5 * (normal[..., :-1] + normal[..., 1:])
-        along = 0.5 * (along[..., :-1, cells] + along[..., 1:, cells])
-        # Domain indices of the cells: the slab's rows run along the side
-        # (rows of the domain on west and east, its columns on south and
-        # north), its cells inward from the domain's edge.
-        rows = np.arange(normal.shape[-2])
-        span = int(mub.shape[-1])
-        inward = (np.arange(0, w - 1) if low
-                  else np.arange(span - w + 1, span))
-        along_idx, in_idx = np.meshgrid(rows, inward, indexing="ij")
-        if across_x:
-            jj, ii = along_idx, in_idx
-        else:
-            jj, ii = in_idx, along_idx
-        return normal, along, heights[..., cells], jj, ii
+        return (*winds, 0 if low else span - w + 1)
 
 
 @dataclass(frozen=True)
@@ -2549,8 +2415,9 @@ def clock_for_wrfinput(exp, acoustic, *, restored, statics, boundaries,
 
 
 def _snapshot_wind_fields(snapshot):
-    """``(u, v, heights_m, ground_m)`` of one decoded forcing snapshot, by
-    the decoder's own canonical names.
+    """``(u, v, heights, ground)`` of one decoded forcing snapshot, by the
+    decoder's own canonical names; heights and ground (None without one) are
+    each a field and what it is divided by to give metres.
 
     Both decoders of the forcing door (:mod:`gpuwm.ingest.grib`'s GRIB1
     table and :mod:`gpuwm.ingest.regular_netcdf`'s schema) publish the
@@ -2581,14 +2448,14 @@ def _snapshot_wind_fields(snapshot):
             f"{', '.join(missing)} on its pressure levels, so the crest-level "
             "wind that caps the step over steep ground cannot be read")
     if "Z" in fields:
-        heights = np.asarray(fields["Z"], dtype=np.float64) / _G
+        heights = (fields["Z"], _G)
     else:
-        heights = np.asarray(fields["HGT"], dtype=np.float64)
+        heights = (fields["HGT"], 1.0)
     ground = None
     if "SOILGEO" in fields:
-        ground = np.asarray(fields["SOILGEO"], dtype=np.float64) / _G
+        ground = (fields["SOILGEO"], _G)
     elif "SOILHGT" in fields:
-        ground = np.asarray(fields["SOILHGT"], dtype=np.float64)
+        ground = (fields["SOILHGT"], 1.0)
     return fields["U"], fields["V"], heights, ground
 
 
@@ -2620,9 +2487,10 @@ class SnapshotWinds:
         no domain column reads a shallower band than its own top.  NaN
         where no snapshot covers a column."""
 
+        from gpuwm.ingest import host_arrays
         from gpuwm.ingest.horiz import source_coordinate_transform
 
-        tops = np.asarray(tops, dtype=np.float64)
+        tops = host_arrays.contiguous(tops)
         best = np.full(tops.shape, -np.inf)
         for snapshot in self.snapshots:
             u, v, z, soil = _snapshot_wind_fields(snapshot)
@@ -2642,32 +2510,11 @@ class SnapshotWinds:
             ix = _brackets(axis_x[cols], x, wrap=not projected)
             order = np.argsort(-np.asarray(snapshot.levels_hpa,
                                            dtype=np.float64))
-
-            def cut(field):
-                field = np.asarray(field, dtype=np.float64)
-                return field[order][:, rows][:, :, cols]
-            speed = np.hypot(cut(u), cut(v))
-            heights = cut(z)
-            if soil is not None:
-                ground = soil[rows][:, cols]
-                speed = np.where(heights >= ground[None], speed, np.nan)
-            source_top = np.full(speed.shape[1:], -np.inf)
-            for a in jy:
-                for b in ix:
-                    np.maximum.at(source_top, (a.ravel(), b.ravel()),
-                                  tops.ravel())
-            under = heights[:-1] < source_top[None]
-            band = np.concatenate(
-                [np.ones((1,) + source_top.shape, dtype=bool), under],
-                axis=0)
-            column = np.where(band & np.isfinite(speed), speed,
-                              -np.inf).max(axis=0)
-            for a in jy:
-                for b in ix:
-                    best = np.maximum(best, column[a, b])
+            host_arrays.ForcingPart(u, v, z, soil, order, rows, cols).column_band(jy, ix, tops, best)
         return np.where(np.isfinite(best), best, np.nan)
 
     def strongest(self, crest_height):
+        from gpuwm.ingest import host_arrays
         from gpuwm.ingest.horiz import source_coordinate_transform
 
         best = None
@@ -2687,16 +2534,7 @@ class SnapshotWinds:
                 continue
             order = np.argsort(-np.asarray(snapshot.levels_hpa,
                                            dtype=np.float64))
-
-            def cut(field):
-                field = np.asarray(field, dtype=np.float64)
-                return field[order][:, rows][:, :, cols]
-            speed = np.hypot(cut(u), cut(v))
-            heights = cut(z)
-            if soil is not None:
-                ground = soil[rows][:, cols]
-                speed = np.where(heights >= ground[None], speed, np.nan)
-            found = _strongest(speed, heights, crest_height)
+            found = host_arrays.ForcingPart(u, v, z, soil, order, rows, cols).strongest(crest_height)
             if found is None:
                 continue
             seconds = (snapshot.valid_time - self.start_time).total_seconds()

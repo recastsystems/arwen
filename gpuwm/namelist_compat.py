@@ -160,7 +160,8 @@ _RUNTIME_OUTPUT_KEYS = {
         "history_interval", "history_interval_s", "frames_per_outfile",
         "history_begin", "restart", "restart_interval", "io_form_history",
         "io_form_restart", "io_form_input", "io_form_boundary", "nocolons",
-        "nwp_diagnostics", "debug_level",
+        "nwp_diagnostics", "uh_layers", "enable_severe_diagnostics",
+        "severe_diagnostics_start_minutes", "debug_level",
         # CPU-WRF-runtime I/O keys: none changes what RW-WPS must
         # prepare.  io_form_auxinput2 only names the on-disk format of
         # the auxinput2 stream that fine_input_stream = 2 selects; the

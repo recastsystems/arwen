@@ -73,7 +73,7 @@ def window_from_lonlat(lat, lon, west, east, south, north):
 
 def crop(src_path, dst_path, i0, i1, j0, j1, *, grid_id: int = 2) -> Path:
     """Write the ``[j0:j1, i0:i1]`` window of ``src_path`` as its own wrfout."""
-    import netCDF4
+    from gpuwm.io import ncdata as netCDF4
 
     from gpuwm.io.wrfout import WrfoutWriter
 
@@ -153,7 +153,7 @@ def main(argv=None) -> int:
     if (args.box is None) == (args.window is None):
         raise SystemExit("give exactly one of --box or --window")
 
-    import netCDF4
+    from gpuwm.io import ncdata as netCDF4
 
     args.out.mkdir(parents=True, exist_ok=True)
     window = tuple(args.window) if args.window else None

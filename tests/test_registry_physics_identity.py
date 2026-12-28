@@ -1742,7 +1742,58 @@ def test_a_preparation_made_by_the_last_release_keeps_its_physics(profile):
     recorded["registry_physics"]["parts"] = {
         name: digest if before[name] == now[name] else before[name]
         for name, digest in parts.items() if name in before}
+    recorded["registry_physics"]["parts"]["transitions"] = (
+        _transitions_before_the_nest_edges_of_312(parts))
     assert physics_selection_differences(recorded, expected, settings=config) == []
+
+
+def _transitions_before_the_nest_edges_of_312(parts):
+    """The transitions part of a receipt for ``parts``' options before 3.1.2.
+
+    A receipt holds this part scoped to its options, so the whole registry's
+    digest is no receipt's.  Without the rows TEMPO and Thompson graupel-hail
+    brought, today's table is the one of 3.0.15 and 3.1.1 for every
+    microphysics option (their documents compared, 28 Dec 2026).
+    """
+    registry = registry_module.physics_registry()
+    for scheme in ("tempo", "thompson-graupel-hail-mp38"):
+        registry = registry_module.registry_before_nest_edges(scheme, registry)
+    options = {}
+    for name in parts:
+        kind, _, rest = name.partition(".")
+        component, separator, option = rest.partition(".options.")
+        if kind == "components" and separator:
+            options.setdefault(component, set()).add(option)
+    return registry_module.registry_physics_parts(registry, options=options)["transitions"]
+
+
+@pytest.mark.parametrize("profile,scheme", [
+    ("tempo-mynn-mynn-ruc-rte-rrtmgp-v1", "tempo"),
+    ("thompson-graupel-hail-mp38-ysu-mm5-noah-kf-rrtmg-legacy-v1",
+     "thompson-graupel-hail-mp38")])
+def test_a_preparation_from_before_a_schemes_nest_edges_still_runs(profile, scheme):
+    """TEMPO and graupel-hail took nest edges with other schemes in 3.1.2.
+
+    Breakage this prevents: every preparation 3.1.1 made with either scheme
+    differed in ``transitions`` and in the option, and was refused.
+    """
+    config = _loaded_config(single_domain_runtime_switches(profile))
+    expected = single_domain_physics_selection(config)
+    recorded = deepcopy(dict(expected))
+    parts = recorded["registry_physics"]["parts"]
+    part = f"components.microphysics.options.{scheme}"
+    before = registry_module.registry_before_nest_edges(scheme)
+    parts[part] = registry_module.registry_physics_parts(
+        before, options={"microphysics": scheme})[part]
+    parts["transitions"] = _transitions_before_the_nest_edges_of_312(parts)
+    assert parts[part] != expected["registry_physics"]["parts"][part]
+    assert physics_selection_differences(recorded, expected, settings=config) == []
+    # Anything else that moved in either part still refuses.
+    for name in (part, "transitions"):
+        other = deepcopy(recorded)
+        other["registry_physics"]["parts"][name] = "0" * 64
+        assert any(name in line for line in
+                   physics_selection_differences(other, expected, settings=config))
 
 
 def test_the_registry_parts_that_moved_since_the_last_release_are_accounted_for():
@@ -1832,7 +1883,10 @@ def test_the_registry_parts_that_moved_since_the_last_release_are_accounted_for(
         "templates.wdm6-mp16-ysu-mm5-noah-grell-freitas-rte-rrtmgp-v1",
         "templates.wdm7-mp26-ysu-mm5-noah-grell-freitas-rte-rrtmgp-v1",
         "templates.wsm6-ysu-mm5-noah-nsas-rrtmg-legacy-v1",
-        "templates.wsm6-ysu-mm5-noah-osas-rrtmg-legacy-v1"]
+        "templates.wsm6-ysu-mm5-noah-osas-rrtmg-legacy-v1",
+        # 3.1.2: the nest edges of TEMPO and Thompson graupel-hail with other
+        # schemes (compatible_previous_nest_edges).
+        "transitions"]
 
 
 def test_the_3km_suite_named_still_takes_its_earlier_filter():

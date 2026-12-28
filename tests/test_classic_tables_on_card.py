@@ -221,3 +221,30 @@ def test_the_card_s_set_has_the_activation_table_beside_it_when_the_package_hold
     assert root == physics_compat.card_thompson_table_root()
     assert (root / activation.filename).read_bytes() == data
     assert builds == ["wrf_461"] and downloads == []
+
+
+def test_an_mp28_run_after_an_mp8_run_finds_the_activation_table(fresh_machine, monkeypatch):
+    """An mp=8 run leaves the classic set alone in the card's folder. An mp=28 run or child after it reads the activation
+    table from the package, a stage puts it beside the set, and nothing is made again or downloaded."""
+    from gpuwm.core.thompson_aerosol_contract import resolve_ccn_activation_path
+    _, packaged, _, builds, downloads = fresh_machine
+    data = b"activation"
+    activation = TableAsset(AEROSOL_TABLE_ASSETS[0].filename, len(data), hashlib.sha256(data).hexdigest())
+    monkeypatch.setattr("gpuwm.core.thompson_aerosol_contract.AEROSOL_TABLE_ASSETS", (activation,))
+    monkeypatch.setattr(table_assets, "_first_use_staged_assets", lambda: {*CLASSIC_TABLE_ASSETS, activation})
+    monkeypatch.setattr(table_assets, "_table_hash", lambda path: hashlib.sha256(Path(path).read_bytes()).hexdigest())
+    (packaged / activation.filename).write_bytes(data)
+    root = Path(table_assets.require_thompson_tables())                      # mp=8
+    assert root == physics_compat.card_thompson_table_root() and not (root / activation.filename).exists()
+    # A child, and a restart's identity, resolve it without a stage before them: from the package.
+    assert resolve_ccn_activation_path(None, root) == packaged / activation.filename
+    assert resolve_ccn_activation_path() == packaged / activation.filename
+    # A run whose stage asks for it gets it beside the set, and nothing is made again or downloaded.
+    for assets in ((activation,), (*CLASSIC_TABLE_ASSETS, activation)):
+        assert Path(table_assets.require_thompson_tables(assets=assets)) == root
+    assert resolve_ccn_activation_path(None, root) == root / activation.filename
+    assert builds == ["wrf_461"] and downloads == []
+    # A folder the operator names is read alone, as before.
+    from gpuwm.core.thompson_aerosol_contract import MissingAerosolTableAsset
+    with pytest.raises(MissingAerosolTableAsset):
+        resolve_ccn_activation_path(None, packaged.parent / "named")

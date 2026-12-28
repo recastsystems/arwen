@@ -7,7 +7,7 @@ Runge-Kutta outer integration wrapping split-explicit acoustic steps
 (forward-backward horizontal, implicit vertical, recoupled to the large step), on a
 hybrid terrain-following dry-mass vertical coordinate, FP32 on CUDA
 [README.md, current release scope]. The RK stage table is a
-config-visible knob (`rk_ord`, default 3) [docs/public/CONFIGURATION.md:735].
+config-visible knob (`rk_ord`, default 3) [docs/public/CONFIGURATION.md:741].
 
 Advection is WRF's stencils. The horizontal order is WRF's: `h_sca_adv_order` for
 scalars, theta, TKE and w and `h_mom_adv_order` for u and v each take 0, 2, 3, 4,
@@ -35,7 +35,7 @@ the upwind low-order flux at every face.
 
 Lateral boundaries use specified/relaxation zones with Davies-style weighting;
 `spec_bdy_width` defaults to 5 and must be at least `spec_zone + relax_zone`
-[docs/public/CONFIGURATION.md:165]. The damping stack is described in section 1.2.
+[docs/public/CONFIGURATION.md:171]. The damping stack is described in section 1.2.
 
 Experimental, off by default: `GPUWM_ACOUSTIC_GRAPH=1` captures each RK stage's
 acoustic substeps (with their emdiv and sumflux launches) as one CUDA graph and
@@ -56,7 +56,7 @@ reference. This is recorded as a documentation gap, not a claim.
 
 `hybrid_opt` supports 0/1 (sigma, `B(eta)=eta`) and 2 (WRF cubic-B hybrid); anything
 else is refused by name. The importer and the domain wizard default to 2 with
-`etac = 0.2` [docs/public/CONFIGURATION.md:186-187; gpuwm/namelist_import.py:7160-7161;
+`etac = 0.2` [docs/public/CONFIGURATION.md:211-212; gpuwm/namelist_import.py:7160-7161;
 gpuwm/domain_wizard.py:1065]. That `etac` is the value asked for, not always the
 value run: at `hybrid_opt = 2` the cubic orders a column only while its surface
 pressure stays above a floor set by `etac` and `p_top` (46408 Pa, about 6082 m of
@@ -84,7 +84,7 @@ would (`compute_eta`, both `auto_levels_opt` values, with `max_dz`, `dzbot` and
 `dzstretch_s/u` honoured), and the importer writes them into the file it makes
 [gpuwm/ingest/eta.py]. With explicit `eta_levels` those keys are inert in WRF
 too, so they import as dropped. `p_top` defaults on import to
-the Registry's 5000 Pa [docs/public/CONFIGURATION.md:204].
+the Registry's 5000 Pa [docs/public/CONFIGURATION.md:210].
 
 Two hard properties a WRF user must plan around:
 
@@ -139,7 +139,7 @@ and the land, soil and carried physics fields WRF's Registry marks for feedback
 Execution walks parent before child on a flat integer-tick schedule so no
 floating-point clock drift can reorder coupling; child timestep derives exactly as
 `dt_child = dt_parent / parent_time_step_ratio`
-[docs/public/CONFIGURATION.md:257].
+[docs/public/CONFIGURATION.md:263].
 Parent-to-child initialization uses WRF's SINT interpolation family with
 stagger-aware geometry; lateral forcing is stored as value/tendency tables in WRF
 `bdy_interp1` form. All 128 WRF boundary tables
@@ -309,7 +309,7 @@ one line naming the ratio and the limit, and reported by the preflight checker
 `gpuwm check` (section 8.5) as what the run will do. A config that writes
 `mix_isotropic = 0` keeps it, in the danger zone
 too, and gets the advisory carrying the override state
-[docs/public/LES.md:430-442; docs/public/CONFIGURATION.md:480]. Because
+[docs/public/LES.md:430-442; docs/public/CONFIGURATION.md:486]. Because
 `mix_isotropic` is inside the restart fingerprint, a checkpoint written under the
 old anisotropic default does not bit-continue under the auto-selected isotropic
 form. A guard test fails if any shipped config arrives on the exposed path, and the

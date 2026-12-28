@@ -146,10 +146,12 @@ terrain = "own"            # or "parent"
 Flags win over the file: `--parent-terrain` runs the child on its parent's
 interpolated terrain, land use and soil (the route every child ran before
 children had their own geography), and `--geog-root DIR` names the WPS_GEOG
-tree. A child whose own geography cannot be built (no WPS_GEOG tree, or a
-parent whose stored coordinates contradict its projection) is refused before
-anything is reserved, naming `--parent-terrain`; `--dry-run` prints the same
-reason and continues so the plan can be read.
+tree. With no tree named, a child fetches the tiles under its own ground
+first, as `gpuwm go` does for its domains, and the plan says how much that is.
+A child whose own geography cannot be built (a named tree that lacks a
+dataset, or a parent whose stored coordinates contradict its projection) is
+refused before anything is reserved, naming `--parent-terrain`; `--dry-run`
+prints the same reason and continues so the plan can be read.
 
 A downscaled run is itself a parent, and its grandchild builds its own
 terrain the same way.
@@ -627,6 +629,24 @@ it became and why. Only a child that cannot exist at all (the smallest
 legal extent already reaches past the interior) is refused, with the way
 out.
 
+### A child larger than the card
+
+A child the card cannot hold whole runs in tiles, one after another, and
+the command says so in one line: how many tiles, that the steps are slower,
+and whether the fields are kept in the computer's memory or stay on the
+card. The output is the same. `--tiles off`
+refuses such a child instead, with the memory it needs and the memory that
+is free, and `--tiles on` uses tiles whatever the size.
+
+A child in tiles is first built whole: frame zero is written from it and its host store is filled from it.
+What the card cannot hold of that build goes through page-locked host
+memory, which the same kernels read and write, so the forecast is the same
+and only the start is slower. The build is given back before the first step.
+The computer then has to hold the store and that part of the build at once,
+and the plan counts both: `streaming.build_note` states the split. A child
+that does not fit is refused with the host memory, the card or the child
+size that would work.
+
 ### One price, one decision
 
 The plan review prices the child once with the itemized estimator and
@@ -641,12 +661,21 @@ block, and the child's `report.json` repeats it. With `[tiles]` set to
 `auto`, `memory.fits` is judged on the budget the streaming decision used,
 so `mode` resident comes with `fits` true and `mode` streamed with `fits`
 false: read `mode` for whether the child runs, `fits` for whether it runs
-resident. Without a `[tiles]` block the child is resident by configuration
-and `fits` reports the fit ceiling. `mode` is null only when the review
+resident. Without a `[tiles]` block a child that fits runs whole and `fits`
+reports the fit ceiling; one that does not is decided as under `auto`. `mode` is null only when the review
 holds no card to plan against; the run then decides on the card it starts
 on. A child that cannot run on the card even streamed refuses at
-plan review, and at run start before preprocessing, never after the
-archive has been interpolated. `child_outline` gives the footprint's four
+plan review, and at run start before its land data are fetched, never after
+the archive has been interpolated. `gpuwm check child.toml` gives the same answer
+from the child's file alone, for this computer or for a card named with
+`--vram-gib` or `--free-gib`: exit 0 when the child runs, 4 when the card is too
+small and 5 when the computer's memory is. The plan's `would_run` block says in words
+what the run will do with this child: `how` is `whole`, `tiles` (with their
+number in `tiles`) or `refused`, `sentence` is the line the command prints,
+and `short_of` names the card or the computer's memory. A `--dry-run` whose run
+would be refused writes the plan, with the refusal under `warnings` too, and then
+ends as the run does: with the refusal and exit code 2. A run refused before it starts leaves no `--out` behind, so
+the corrected command can name the same folder. `child_outline` gives the footprint's four
 corner `[lat, lon]` pairs read from the parent's own grid, beside
 `parent_domain` and `child_grid_id`, so a front end draws exactly what
 will run.
@@ -825,6 +854,15 @@ What is refused, before anything in the folder changes:
   physics setup before it overwrites anything;
 * a missing frame before the checkpoint, which the continued run would
   not write again;
+* a WRF-exact (`GPUWM_WRF_EXACT=1`) checkpoint of 3.1.1 or older, of a
+  child without `[tiles]` (`--devices` included) or of a tiled one that had
+  been continued before: these children start on WRF's own temperature base
+  since 3.1.2. Start the child again: the same command without `--restart`
+  and with a new `--out`. Whether a tiled child had been continued is read
+  from the `events.jsonl` beside the checkpoint. A copy outside that folder
+  does not show it and is taken: do not go on from such a copy, start that
+  child again too. Default-mode children and new checkpoints are not
+  concerned;
 * `--dry-run` with `--restart` (a review plans a new child), and a
   following child (`--follow`, a chain of separate segments), which is
   run again from its start.
@@ -835,6 +873,15 @@ checkpoint is the whole child, restored before the slabs are cut.
 A streamed child (`--tiles on` or `auto`) continues the same way: the
 restore happens before its tile store is filled, so the store starts from
 the restored state.
+
+A child on a parent strip is compared by the checksums of the strip's
+records, and every record it uses is read against its checksum before the
+run goes on. A checkpoint of 3.1.1 or older names the edge tables made from
+them instead: all of them are built once at that restart, which takes about
+0.2 s for each strip interval, and the checkpoints written after it need
+none. A strip written again by another Python release can be packed
+differently (zstd from 3.14 on, deflate before) and is then refused, though
+it holds the same values: keep the strip the child was started with.
 
 The child needs a checkpoint inside its window to be continued: it writes
 one every `restart_interval_s` of its configuration (inherited from the

@@ -959,6 +959,9 @@ tests/test_case_token_leakage.py
 # The venv-building row is network-gated and skips by default; what runs
 # here is the premise (the job's files need setuptools) and the seed
 # list.  <1 s, CPU-only.
+tests/test_child_window_inventory.py
+tests/test_child_window_ranking.py
+tests/test_child_workspace.py
 tests/test_ci_test_replay.py
 
 # Three 2.5.1 headline features whose suites were never enumerated here.
@@ -1363,6 +1366,8 @@ tests/test_ad_regen.py
 # sources, every file in kernels/reach/ is accounted for, offered means every check passed, and
 # load() refuses a refused kernel by name.
 tests/test_ad_reach.py
+# The compiler of the opt-in fast GFS v17 derivative: found, refused by name before a forward, built before a window.
+tests/test_samf_nvcc.py
 # 3.0.7: the regional adjoint (seams inert until attached, refusals by name, generated-kernel
 # source pins and wording, written-down kernel outputs).
 tests/test_ad_regional_seams.py
@@ -1543,6 +1548,7 @@ tests/test_native_supplements.py
 tests/test_kernel_frame_recordings.py
 
 # Boundary-time local-memory growth must enter runtime pricing.
+tests/test_lbc_relax_held_slots.py
 tests/test_lbc_time_frame.py
 
 # Public prepared hierarchy restart forwards exact checkpoint and forcing authority.
@@ -1562,6 +1568,7 @@ tests/test_vendored_cargo_registry.py
 tests/test_prepared_followers.py
 
 # Explicit polygons preserve coverage using the selected operations, not point-preset size.
+tests/test_point_forecast.py
 tests/test_polygon_operation_bounds.py
 
 # Existing prepared launch preserves checkpoint authority and requested operations.
@@ -1662,6 +1669,7 @@ tests/test_static_platform_ci.py
 tests/test_install_scripts.py
 
 # Concise Check output must retain the full report's budget verdict and remedy.
+tests/test_check_child_config.py
 tests/test_check_display.py
 
 # New catalogue/forcing and native lake-state routes must remain reachable
@@ -1708,6 +1716,7 @@ tests/test_resume_held_reflectivity_restart.py
 tests/test_strict_tiled_resume_mass.py
 # The tilestream lanes' post-step hook keeps WRF's dry history T under
 # use_theta_m = 1, as the resident and ranked roads (3.0.12).
+tests/test_tile_sizes_table.py
 tests/test_tiled_dry_history_t.py
 tests/test_remote_processed_v2.py
 tests/test_capability_gates.py
@@ -2198,6 +2207,7 @@ tests/test_host_libm.py
 tests/test_cold_start_cpu.py
 # Parallel setup copies must preserve float32 residuals and owned caches.
 # Prevents altered geopotential words or aliasing a cached base-state array.
+tests/test_host_memory_limit.py
 tests/test_host_setup_arrays.py
 # Native receipt hashing must preserve source bytes and field correspondence.
 # Prevents changed preparation identities, reordered receipts or unbounded copies.
@@ -2218,6 +2228,7 @@ tests/test_surface_rank_carriers.py
 
 # WPS bathymetry must retain its area mean, bounded search and land mask;
 # an old native bridge must not silently ignore the new interpolation row.
+tests/test_lake_state_stand_in.py
 tests/test_lake_static.py
 
 # Pin all WRF lake statements, layer bounds, defaults and 300-step oracle
@@ -2363,6 +2374,8 @@ tests/test_ensemble_posted_preparation.py
 tests/test_ensemble_stochastic_authority.py
 tests/test_ensemble_stochastic_config_contract.py
 tests/test_ensemble_stochastic_execution.py
+# 3.1.2: the smooth turning wind branched and filler members start with; its card tests are in test_ensemble_batch_perturbation_gpu.py.
+tests/test_ensemble_start_change.py
 tests/test_ensemble_stochastic_model.py
 tests/test_ensemble_stochastic_restart.py
 tests/test_ensemble_stochastic_seeds.py
@@ -2788,6 +2801,10 @@ tests/test_ruc_libm_words.py
 tests/test_ruc_lsmruc_hrrr_switches.py
 tests/test_ruc_oracle_harness.py
 tests/test_scalar_pblmix_wrf461_resolution.py
+tests/test_severe_history.py
+tests/test_severe_kernel.py
+tests/test_severe_memory.py
+tests/test_severe_restart.py
 tests/test_sfclay_classic_wrf461_parity.py
 tests/test_sfclayrev_wrf461_parity.py
 tests/test_single_streamed_output.py
@@ -3269,6 +3286,7 @@ tests/test_dfi_backward_advection.py
 tests/test_documented_source_spellings.py
 tests/test_domain_wizard_forcing.py
 tests/test_download_budget.py
+tests/test_downscale_chooses_tiles.py
 tests/test_downscale_cli.py
 tests/test_ensemble_family_sources.py
 tests/test_exact_written_field_inventory.py
@@ -3671,6 +3689,7 @@ tests/test_les_batch_memory.py
 # whole forecast streamed through host memory, several times slower, for a few seconds of a busy card).
 tests/test_resident_fallback.py
 tests/test_bridge_startup.py
+tests/test_offline_child_centre.py
 tests/test_offline_child_edge.py
 tests/test_offline_motion.py
 tests/test_offline_child_mosaic.py
@@ -3719,6 +3738,7 @@ tests/test_streamed_analysis_refl_melting.py
 # member-roster files, which were on no list; the GFS v17 drag derivative at the inputs the forward launched with.
 tests/test_fetch_hrrr_box_store.py
 tests/test_hrrr_start_state.py
+tests/test_downscale_memory_answer.py
 tests/test_downscale_placement.py
 tests/test_moving_nest_rain_relocation.py
 tests/test_output_identity_hardlink.py
@@ -3740,6 +3760,8 @@ tests/test_roster.py
 tests/test_roster_anomaly.py
 tests/test_roster_checks.py
 tests/test_roster_door.py
+# 3.1.2: each GEFS file behind a roster is the member, run and hour asked for.
+tests/test_roster_gefs_donor.py
 tests/test_roster_resume_in_place.py
 tests/test_roster_storm_scale.py
 tests/test_gfs_drag_trajectory.py
@@ -3800,6 +3822,7 @@ tests/test_adaptive_loader_slabs.py
 tests/test_adaptive_output_landing.py
 tests/test_adaptive_stream_control.py
 tests/test_advection_order_restart_marker.py
+tests/test_ai_start_land_at_start.py
 tests/test_aigefs_mirror_rewrites.py
 tests/test_aigefs_nomads_door.py
 tests/test_aigfs_hybrid_profile.py
@@ -4060,6 +4083,7 @@ tests/test_era5_model_level_route.py
 tests/test_eta_ladder_time_step.py
 tests/test_etanew_mp95.py
 tests/test_exact_cumulus_history.py
+tests/test_exact_theta_routes.py
 tests/test_exact_written_radiation_total.py
 tests/test_exclusive_ownership.py
 tests/test_external_door_streams.py
@@ -4101,6 +4125,7 @@ tests/test_first_products_without_history.py
 tests/test_fixed_clock_source_doors.py
 tests/test_flg_columns.py
 tests/test_fog_kfeta_admission.py
+tests/test_followed_nest_ground.py
 tests/test_forcing_member.py
 tests/test_forecast_clock_failure.py
 tests/test_forecast_console_progress.py
@@ -4322,7 +4347,9 @@ tests/test_knobs_legacy_gsd_inputs.py
 tests/test_knobs_physics.py
 tests/test_ksas_admission.py
 tests/test_lake_ice_door.py
+tests/test_lake_state_daily_copy.py
 tests/test_lake_state_door.py
+tests/test_lake_state_one_per_run.py
 tests/test_lake_state_provenance.py
 tests/test_lambert.py
 tests/test_land_state.py
@@ -4652,6 +4679,7 @@ tests/test_quicklook_disk_projection.py
 tests/test_ra_call_offset.py
 tests/test_race.py
 tests/test_radar_inloop.py
+tests/test_radar_receiver.py
 tests/test_radar_tten_grid.py
 tests/test_radiation_callable_manifest.py
 tests/test_radiation_spelling_door.py
@@ -4934,6 +4962,7 @@ tests/test_thompson_oracle_provenance.py
 tests/test_thompson_rain_ice_number.py
 tests/test_tiles_harness_carriers.py
 tests/test_tiles_io_header_provenance.py
+tests/test_tiles_over_cards.py
 tests/test_tiles_water_route.py
 tests/test_time_ledger.py
 tests/test_timeline_call_budget.py
@@ -5205,6 +5234,7 @@ tests/test_era5_continues.py
 tests/test_go_handoff.py
 tests/test_late_source_continuation.py
 tests/test_output_between_steps.py
+tests/test_fractional_step_time.py
 tests/test_storm_surface_flux.py
 tests/test_wizard_clock_and_cumulus.py
 tests/test_written_settings.py
@@ -5284,6 +5314,7 @@ tests/test_binary32_struct_routines.py
 tests/test_ad_regional_measures.py
 tests/test_data_page_agrees_with_routes.py
 tests/test_earlier_cycle.py
+tests/test_ensemble_member_cohorts.py
 tests/test_ensemble_member_count.py
 tests/test_fetch_tables_config.py
 tests/test_history_clock_stamp.py
@@ -5410,6 +5441,7 @@ tests/test_mynnsfc_part_ice_open_water.py
 tests/test_offline_child_ice_thickness.py
 tests/test_ruc_surface_moisture.py
 tests/test_sstskin_rain.py
+tests/test_tempo_fusion_heat.py
 tests/test_tempo_graupel_volume.py
 tests/test_tempo_melting_balance.py
 tests/test_thompson28_counts_its_drops.py
@@ -5419,3 +5451,86 @@ tests/test_weno_everywhere_doors.py
 tests/test_weno_scalar_wrf471_parity.py
 tests/test_lake_snow_start.py
 tests/test_kernel_companion_terms.py
+# 3.1.1 and the child build after it.
+tests/test_build_spill.py
+tests/test_compare_public_surface.py
+tests/test_names_of_3_0_19.py
+tests/test_parent_strip_fingerprint.py
+tests/test_child_checkpoint_read.py
+tests/test_child_history.py
+tests/test_child_initial_donors.py
+tests/test_child_inputs.py
+tests/test_child_optional_pins.py
+tests/test_child_output_memory.py
+tests/test_child_receipts.py
+tests/test_child_startup_refusal.py
+tests/test_child_terrain_rows.py
+tests/test_cli_downscale_startup.py
+tests/test_downscale_arwen_plus.py
+tests/test_final_receipts.py
+tests/test_fp32_source_cache.py
+tests/test_highres_nearest.py
+tests/test_history_worker_budget.py
+tests/test_mynn_member_callback.py
+tests/test_resident_scratch.py
+tests/test_rk_stage_fused.py
+tests/test_snapshot_refusal.py
+tests/test_thompson_shared_entry.py
+tests/test_tile_allocation_refusal.py
+tests/test_whole_nssl_pricing.py
+tests/test_fp32_cache_proof.py
+tests/test_moist_theta_diff_opt1.py
+
+# Child snapshots and tile handoff, physics launch contracts and release checks.
+tests/test_child_buffer.py
+tests/test_child_checkpoint_exit.py
+tests/test_child_health_scatter.py
+tests/test_child_history_ownership.py
+tests/test_child_store_checkpoint.py
+tests/test_child_store_frame.py
+tests/test_child_surface_workers.py
+tests/test_resident_radiation.py
+tests/test_ruc_snow_launch.py
+tests/test_tendency_coupling_fused.py
+tilestream/test_deferred_child_clock.py
+tilestream/test_device_retire.py
+tilestream/test_device_window.py
+tilestream/test_overlap.py
+tilestream/test_overlap_checks.py
+tilestream/test_step_scratch.py
+tilestream/test_tile_hook_contract.py
+tilestream/test_window_planning.py
+
+# The Rust programs in place of C data libraries and of field statements in
+# Python: the NetCDF and archive readers and writers against their outside
+# witnesses, and every native field function against its NumPy statement.
+tests/test_ncdata.py
+tests/test_npfiles.py
+tests/test_field_formula.py
+tests/test_child_columns_native.py
+tests/test_grid_points_native.py
+tests/test_land_start_native.py
+tests/test_nest_fields_native.py
+tests/test_real_init_native.py
+tests/test_ring_hold_native.py
+# The hydrometeor ring moved with the wind, against its NumPy statements.
+tests/test_ring_motion.py
+tests/test_soil_fields_native.py
+tests/test_soil_mesh_native.py
+tests/test_start_reads_native.py
+tests/test_state_fields_native.py
+tests/test_surface_rules_native.py
+tests/test_surface_series.py
+tests/test_surface_start_native.py
+tests/test_shin_resident_storage.py
+tests/test_shin_noah_child_price.py
+tests/test_aerosol_child_price.py
+tests/test_shin_tile_transfers.py
+tests/test_severe_start_note_child.py
+tests/test_shin_restart.py
+tests/test_shin_analysis_memory.py
+tests/test_gust_area.py
+tests/test_arwen_ordered_v5_scalars.py
+tests/test_arwen_plus_mixing_order.py
+tests/test_history_between_minutes.py
+tests/test_point_child_parts.py

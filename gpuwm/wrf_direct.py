@@ -45,7 +45,8 @@ from weakref import WeakValueDictionary
 
 import numpy as np
 
-from gpuwm.io.netcdf_serialization import netCDF4  # first use only (D-10)
+from gpuwm.io import ncdata as netCDF4
+from gpuwm.io.netcdf_serialization import old_netCDF4
 
 from gpuwm import netcdf_bridge
 from gpuwm.core import constants as _model_constants
@@ -65,6 +66,7 @@ from gpuwm.vertical_contract import (
 )
 from gpuwm.wrf_physics_inventory import (
     EXPORT_USE_THETA_M, WRFINPUT_2D_DIMS, stock_wrf_physics_inventory)
+from gpuwm.io import npfiles
 
 
 _CONTRACT_PATH = Path(__file__).with_name("wrf_direct_v461_contract.json")
@@ -861,7 +863,7 @@ class PreparedCache:
         except KeyError as exc:
             raise KeyError(f"prepared cache lacks {name!r}") from exc
         path = self.root / spec["file"]
-        value = np.load(path, mmap_mode="r", allow_pickle=False)
+        value = npfiles.load(path, mmap_mode="r", allow_pickle=False)
         if list(value.shape) != spec["shape"] or str(value.dtype) != spec["dtype"]:
             raise ValueError(f"prepared cache declaration drift for {name}")
         if path not in self._verified_files:
@@ -1398,7 +1400,7 @@ def _create_dataset(path: Path, contract: Mapping[str, object],
         dataset = ClassicTape(path, container="cdf2",
                               frozen_remedy=_FROZEN_REMEDY)
     else:
-        dataset = netCDF4.Dataset(path, "w", format=str(contract["format"]))
+        dataset = old_netCDF4.Dataset(path, "w", format=str(contract["format"]))
     try:
         for name, length in dimensions.items():
             dataset.createDimension(name, length)
@@ -2556,8 +2558,7 @@ def _open_for_validation(path: Path, engine: str):
         with netcdf_bridge.open_dataset(path) as dataset:
             yield dataset
     else:
-        from gpuwm.io.netcdf_serialization import netcdf4_session  # one thread in HDF5 at a time
-        with netcdf4_session(), netCDF4.Dataset(path) as dataset:
+        with netCDF4.Dataset(path) as dataset:
             yield dataset
 
 
@@ -2590,8 +2591,7 @@ def _nonfinite_variables(path: Path, contract: Mapping[str, object],
 
         return list(nc_writer_bridge.scan_nonfinite(path))
     nonfinite = []
-    from gpuwm.io.netcdf_serialization import netcdf4_session  # one thread in HDF5 at a time
-    with netcdf4_session(), netCDF4.Dataset(path) as dataset:
+    with netCDF4.Dataset(path) as dataset:
         for name, variable in dataset.variables.items():
             if np.dtype(variable.dtype).kind == "f":
                 if not np.isfinite(variable[:]).all():
@@ -3027,7 +3027,7 @@ def export_prepared_wrf_hierarchy(
                 updates = _hierarchy_global_updates(
                     valid_time=domain_valid_time, cfg=cfg, geometry=geometry,
                     domain=domain)
-                with np.load(artifact.static_cache, allow_pickle=False) as static:
+                with npfiles.load(artifact.static_cache, allow_pickle=False) as static:
                     fields = _wrfinput_fields(
                         cache, static, geometry, domain_valid_time, p_top=p_top,
                         mp_physics=physics_inventory.mp_physics,
@@ -3337,7 +3337,7 @@ def export_prepared_wrf(prepared_cache, static_cache, geometry_receipt,
     # containers in it is a file set nobody declared.
     engine = resolve_wrfinput_engine()
     try:
-        with np.load(static_path, allow_pickle=False) as static:
+        with npfiles.load(static_path, allow_pickle=False) as static:
             wrfinput_fields = _wrfinput_fields(
                 cache, static, geometry, valid_time, p_top=p_top,
                 mp_physics=physics_inventory.mp_physics,

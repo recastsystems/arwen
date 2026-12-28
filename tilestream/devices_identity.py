@@ -16,7 +16,8 @@ import re
 import sys
 from zipfile import BadZipFile, ZipFile
 
-from netCDF4 import Dataset
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))      # the gpuwm this tool belongs to
+from gpuwm.io.ncdata import Dataset
 import numpy as np
 
 

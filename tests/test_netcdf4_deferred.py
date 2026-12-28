@@ -109,13 +109,16 @@ print(json.dumps({"netCDF4": "netCDF4" in sys.modules,
         assert found["gil"] is False
 
 
-def test_deferred_module_imports_on_first_use():
+def test_the_old_library_is_imported_when_an_old_writer_uses_it_and_not_before():
+    pytest.importorskip("netCDF4")
     code = '''
 import json, sys
-from gpuwm.io.netcdf_serialization import netCDF4
+from gpuwm.io.netcdf_serialization import netCDF4, old_netCDF4
+from gpuwm.io import ncdata
+ours = netCDF4.Dataset is ncdata.Dataset
 before = "netCDF4" in sys.modules
-Dataset = netCDF4.Dataset
-print(json.dumps({"before": before, "after": "netCDF4" in sys.modules,
+Dataset = old_netCDF4.Dataset
+print(json.dumps({"ours": ours, "before": before, "after": "netCDF4" in sys.modules,
                   "real": Dataset is sys.modules["netCDF4"].Dataset}))
 '''
     env = {key: value for key, value in os.environ.items() if key != "PYTHON_GIL"}
@@ -125,7 +128,7 @@ print(json.dumps({"before": before, "after": "netCDF4" in sys.modules,
                                cwd=REPO, timeout=600)
     assert completed.returncode == 0, completed.stderr[-4000:]
     found = json.loads(completed.stdout.strip().splitlines()[-1])
-    assert found == {"before": False, "after": True, "real": True}
+    assert found == {"ours": True, "before": False, "after": True, "real": True}
 
 
 def test_run_stamp_reads_the_init_time_through_rust(tmp_path):
@@ -152,3 +155,18 @@ print(json.dumps({"init": None if value is None else value.isoformat(),
 ''', str(path))
     assert found["netCDF4"] is False
     assert found["init"] is not None and found["init"].startswith("2026-10-08T12:00:00")
+
+
+def test_a_command_that_names_an_old_writer_without_netcdf4_says_so_and_stops(monkeypatch, capsys):
+    """The base install brings no netCDF4: the sentence comes at the door, not at the run's first history frame."""
+    import importlib.util
+    from gpuwm import cli
+    found = importlib.util.find_spec
+    monkeypatch.setattr(importlib.util, "find_spec", lambda name, *rest: None if name == "netCDF4" else found(name, *rest))
+    monkeypatch.setenv("GPUWM_WRFOUT_WRITER", "python")
+    assert cli.main(["go", "missing.toml"]) == 2
+    said = capsys.readouterr().err
+    assert "python -m pip install netCDF4" in said and "GPUWM_WRFOUT_WRITER=python" in said and said.count("\n") == 1
+    assert cli._old_writer_without_its_package(["doctor"]) is None
+    monkeypatch.setenv("GPUWM_WRFOUT_WRITER", "rust")
+    assert cli._old_writer_without_its_package(["go"]) is None

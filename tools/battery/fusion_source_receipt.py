@@ -15,7 +15,7 @@ from pathlib import Path
 import subprocess
 
 ROOT = Path(__file__).resolve().parents[2]
-BASE = "31da186c803f4776247e36f629109785caf97fda"
+BASE = "856ba96daaab93985731c8722d2bda32e571c97d"
 SOURCES = ("gpuwm/core/acoustic.py", "gpuwm/core/dycore.py")
 GENERATOR = "tools/assembled_legacy_replay.py"
 
@@ -108,16 +108,21 @@ def main():
     folder = ROOT / "tests/data/assembled_legacy_proofs"
     extension = read(folder / "source-extension.json")
     sources = {}
+    # A loader that moved together with a source is sealed first, by loader_source_receipt.py --moved from the same
+    # six captures; the seal it replaced is then in that receipt.
+    loader = read(folder / extension["loader_slimming_replay"]["receipt"])
+    sealed = loader.get("moved_sources", {}) if (loader["base"], loader["tip"]) == (BASE, tip) else {}
     for name, transition in extension["sources"].items():
         after = source_pin(tip, name)
         if name in SOURCES:
             before = source_pin(BASE, name)
-            assert transition["after"] == before, name
-            assert before != after, name
+            prior = sealed[name]["sealed"] if name in sealed else transition["after"]
+            assert prior == before, name
             sources[name] = dict(before=before, after=after)
         else:
             assert transition["after"] == after, name
     assert set(sources) == set(SOURCES)
+    assert any(row["before"] != row["after"] for row in sources.values()), "no source moved"
     result = dict(schema="measured-fusion-source-replay-v1", base=BASE, tip=tip,
                   sources=sources, measurements=measurements, artifacts=artifacts,
                   capture_identity=identities["tip-coordinate"], source_inputs=inputs,

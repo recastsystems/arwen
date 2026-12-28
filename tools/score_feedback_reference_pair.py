@@ -69,7 +69,7 @@ def resolve_registry_key(name: str, classes: dict[str, str]) -> str:
 
 def read_frame(path: Path, names: list[str]):
     """``{name: (array, xstag, ystag)}`` for one history frame."""
-    import netCDF4
+    from gpuwm.io import ncdata as netCDF4
 
     out = {}
     with netCDF4.Dataset(path) as dataset:

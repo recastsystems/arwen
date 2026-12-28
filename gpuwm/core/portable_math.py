@@ -15,10 +15,8 @@ its vector unit or C library.  The work is split over fixed contiguous
 ranges, so the thread count never changes an element.
 
 Where that library, or a library new enough to hold the entries, is
-absent, every function here falls back to :mod:`math` one element at a
-time (the host C library, and a Python call per element) and says so once
-per process on stderr.  That fallback is a workaround: its answers are the
-host's, not the portable ones.
+absent, every function here stops and names it: the host C library's
+answers would be other numbers.
 
 float32 operands (a float32 array, alone or with a Python scalar) take the
 single-precision entries (``expf``, ``powf`` and so on); anything else is
@@ -30,9 +28,7 @@ the transcriptions that must equal a Fortran oracle's glibc calls stay in
 from __future__ import annotations
 
 import ctypes
-import math
 import os
-import sys
 import threading
 from contextlib import contextmanager
 from contextvars import ContextVar
@@ -41,15 +37,13 @@ from typing import Final
 
 import numpy as np
 
-__all__ = ["IMPLEMENTATION", "FALLBACK_IMPLEMENTATION", "implementation",
+__all__ = ["IMPLEMENTATION", "implementation",
            "worker_limit", "cpu_bridge_scope", "current_cpu_bridge_binding",
            "run_with_cpu_bridge_binding", "run_with_shared_cpu_bridge_binding", "exp", "log", "log1p", "log10", "sin", "cos",
            "tan", "arcsin", "arccos", "arctan", "arctan2", "power"]
 
 #: The implementation name a receipt records for the library route.
 IMPLEMENTATION: Final[str] = "rust-libm-0.2.16-v1"
-#: The implementation name of the element-by-element fallback.
-FALLBACK_IMPLEMENTATION: Final[str] = "python-math-host-libc"
 #: The generation of the library entries this module was written against.
 PORTABLE_MATH_VERSION: Final[int] = 1
 
@@ -68,8 +62,6 @@ _worker_limit: ContextVar[int | None] = ContextVar(
 _library = None
 _resolved = False
 _absent_reason: str | None = None
-_warned = False
-_scoped_warned = set()
 
 
 @dataclass(frozen=True)
@@ -177,7 +169,7 @@ def run_with_shared_cpu_bridge_binding(binding, function, *args, **kwargs):
 
 
 def _load():
-    """The configured library, or None with the reason kept for the warning."""
+    """The configured library, or None with the reason kept for the refusal."""
     global _library, _resolved, _absent_reason
     binding = _cpu_bridge_binding.get()
     if binding is not None:
@@ -209,33 +201,23 @@ def _load():
         return _library
 
 
+def _need():
+    """The configured library; without one the run stops here and says which part is missing."""
+    library = _load()
+    if library is None:
+        binding = _cpu_bridge_binding.get()
+        reason = _absent_reason if binding is None else binding.absent_reason
+        from gpuwm import native_package
+
+        raise RuntimeError(f"{reason}; the host preparation computes with it.  Build tools/grib1_bridge or run "
+                           f"`{native_package.stage_command('gpuwm_preprocess_cpu')}`")
+    return library
+
+
 def implementation() -> str:
     """The implementation the functions here run on in this process."""
-    return IMPLEMENTATION if _load() is not None else FALLBACK_IMPLEMENTATION
-
-
-def _warn_fallback() -> None:
-    global _warned
-    binding = _cpu_bridge_binding.get()
-    if binding is None:
-        if _warned:
-            return
-        _warned = True
-        reason = _absent_reason
-    else:
-        with _lock:
-            if binding.path in _scoped_warned:
-                return
-            _scoped_warned.add(binding.path)
-        reason = binding.absent_reason
-    from gpuwm import native_package
-
-    sys.stderr.write(
-        "[portable-math] WORKAROUND: " + str(reason) + "; the host "
-        "preparation's exp, log, pow and trigonometric functions take the "
-        "C library through math.* one element at a time, so the prepared "
-        "state's last bits follow this host.  Build tools/grib1_bridge or "
-        f"run `{native_package.stage_command('gpuwm_preprocess_cpu')}` for the portable ones.\n")
+    _need()
+    return IMPLEMENTATION
 
 
 def _positive_workers(workers) -> int:
@@ -305,74 +287,6 @@ def _finish(result: np.ndarray):
     return result[()] if result.ndim == 0 else result
 
 
-# ---- the element-by-element fallback (NumPy's answers for the edges) ----
-
-def _exp(value):
-    try:
-        return math.exp(value)
-    except OverflowError:
-        return math.inf
-
-
-def _log(value):
-    if value > 0.0:
-        return math.log(value)
-    if value == 0.0:
-        return -math.inf
-    return math.nan
-
-
-def _log10(value):
-    if value > 0.0:
-        return math.log10(value)
-    if value == 0.0:
-        return -math.inf
-    return math.nan
-
-
-def _log1p(value):
-    if value > -1.0:
-        return math.log1p(value)
-    if value == -1.0:
-        return -math.inf
-    return math.nan
-
-
-def _periodic(function):
-    def guarded(value):
-        if math.isinf(value):
-            return math.nan
-        return function(value)
-    return guarded
-
-
-def _bounded(function):
-    def guarded(value):
-        if -1.0 <= value <= 1.0:
-            return function(value)
-        return math.nan
-    return guarded
-
-
-def _pow(base, exponent):
-    try:
-        return math.pow(base, exponent)
-    except OverflowError:
-        odd = exponent.is_integer() and math.fmod(exponent, 2.0) != 0.0
-        return -math.inf if base < 0.0 and odd else math.inf
-    except ValueError:
-        return math.inf if base == 0.0 else math.nan
-
-
-_FALLBACK_UNARY = {
-    "exp": _exp, "log": _log, "log1p": _log1p, "log10": _log10,
-    "sin": _periodic(math.sin), "cos": _periodic(math.cos),
-    "tan": _periodic(math.tan), "asin": _bounded(math.asin),
-    "acos": _bounded(math.acos), "atan": math.atan,
-}
-_FALLBACK_BINARY = {"pow": _pow, "atan2": math.atan2}
-
-
 def _unary(name: str, values, out, workers):
     single = _is_single(values)
     dtype = np.float32 if single else np.float64
@@ -388,14 +302,7 @@ def _unary(name: str, values, out, workers):
             raise ValueError(
                 f"out must be a C-contiguous {np.dtype(dtype).name} array of "
                 f"shape {array.shape}")
-    library = _load()
-    if library is None:
-        _warn_fallback()
-        function = _FALLBACK_UNARY[name]
-        flat = np.fromiter((function(float(v)) for v in array.reshape(-1)),
-                           dtype=np.float64, count=array.size)
-        result[...] = flat.reshape(array.shape).astype(dtype)
-        return _finish(result)
+    library = _need()
     entry = (library.gpuwm_portable_unary_f32 if single
              else library.gpuwm_portable_unary_f64)
     code = entry(_UNARY_CODES[name], array.ctypes.data, result.ctypes.data,
@@ -422,17 +329,7 @@ def _binary(name: str, left, right, out, workers):
             raise ValueError(
                 f"out must be a C-contiguous {np.dtype(dtype).name} array of "
                 f"shape {shape}")
-    library = _load()
-    if library is None:
-        _warn_fallback()
-        function = _FALLBACK_BINARY[name]
-        x, y = np.broadcast_arrays(a, b)
-        flat = np.fromiter(
-            (function(float(u), float(v))
-             for u, v in zip(x.reshape(-1), y.reshape(-1))),
-            dtype=np.float64, count=result.size)
-        result[...] = flat.reshape(shape).astype(dtype)
-        return _finish(result)
+    library = _need()
     # A one-element operand travels once and is broadcast in the library;
     # any other broadcast is materialized here.
     operands = []

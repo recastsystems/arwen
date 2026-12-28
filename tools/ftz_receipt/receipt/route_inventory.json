@@ -10,29 +10,29 @@
     "cupy.ReductionKernel",
     "cupy.cuda.compiler.compile_using_nvrtc"
   ],
-  "site_count": 628,
+  "site_count": 646,
   "site_count_by_kind": {
-    "cupy.ElementwiseKernel": 62,
-    "cupy.RawKernel": 62,
-    "cupy.RawModule": 381,
+    "cupy.ElementwiseKernel": 64,
+    "cupy.RawKernel": 74,
+    "cupy.RawModule": 385,
     "cupy.ReductionKernel": 14,
     "cupy.cuda.compiler.compile_using_nvrtc": 109
   },
   "site_count_by_surface": {
     "other": {
-      "cupy.RawKernel": 3
+      "cupy.RawKernel": 10
     },
     "package": {
-      "cupy.ElementwiseKernel": 50,
-      "cupy.RawKernel": 13,
-      "cupy.RawModule": 176,
+      "cupy.ElementwiseKernel": 52,
+      "cupy.RawKernel": 16,
+      "cupy.RawModule": 179,
       "cupy.ReductionKernel": 10,
       "cupy.cuda.compiler.compile_using_nvrtc": 61
     },
     "tests": {
       "cupy.ElementwiseKernel": 7,
-      "cupy.RawKernel": 23,
-      "cupy.RawModule": 130,
+      "cupy.RawKernel": 25,
+      "cupy.RawModule": 131,
       "cupy.ReductionKernel": 2,
       "cupy.cuda.compiler.compile_using_nvrtc": 33
     },
@@ -340,8 +340,8 @@
       "options": null,
       "options_element_expressions": null,
       "options_are_literal": false,
-      "text": "_MODS[key] = cp.RawModule(code=surface_source(), options=opts)",
-      "call_sha256": "5221857f6e505760943d01881fde8a36eb79a164d6a1b3b607368107de6d3628"
+      "text": "_MODS[key] = cp.RawModule(code=surface_source(fast_diff=kind == \"diff\" and fast), options=opts)",
+      "call_sha256": "7e73b10aaf6efb9a4ba8e083f1109b1f11fc8ccd05c4762463c0e2136e332f8c"
     },
     {
       "site": "gpuwm/ad/gfsv17/surface.py::_module#1",
@@ -358,8 +358,8 @@
       "options": null,
       "options_element_expressions": null,
       "options_are_literal": false,
-      "text": "_MODS[key] = cp.RawModule(code=nsst_source(), options=opts)",
-      "call_sha256": "05d2c7bfea921ab65d4c6de46a41fbd7e6ae06acf931fd5a879e31fac2b0b515"
+      "text": "_MODS[key] = cp.RawModule(code=nsst_source(fast=fast), options=opts)",
+      "call_sha256": "4381d56eb14f8ca7eb2fe5bc2e42bec40de7ed8ae2790976aafc33a007e28bb4"
     },
     {
       "site": "gpuwm/ad/gfsv17/surface.py::_module#2",
@@ -376,8 +376,8 @@
       "options": null,
       "options_element_expressions": null,
       "options_are_literal": false,
-      "text": "_MODS[key] = cp.RawModule(code=sice_source(kind[5:], precision=precision), options=opts)",
-      "call_sha256": "df2c80e21a4d9c8cf4c2d83d8856a0f64f294b90f9fa9cbb316732143f8d0cf3"
+      "text": "_MODS[key] = cp.RawModule(code=sice_source(kind[5:], precision=precision, fast=fast), options=opts)",
+      "call_sha256": "e5f36592540e84a04b626a24f615af1595978d6bfcbed1f369afe254a60d9a26"
     },
     {
       "site": "gpuwm/ad/gfsv17_drag_photochem/_launch.py::module#0",
@@ -1898,6 +1898,24 @@
       "call_sha256": "23f3169ee7169eec84d377eefee9c26503f414cc2c839654745c9d16a7f5a22e"
     },
     {
+      "site": "gpuwm/core/hail_fast.py::psd_kernel#0",
+      "file": "gpuwm/core/hail_fast.py",
+      "qualname": "psd_kernel",
+      "ordinal": 0,
+      "surface": "package",
+      "constructor": "cp.RawModule",
+      "constructor_kind": "cupy.RawModule",
+      "enclosing": "psd_kernel",
+      "takes_caller_options": true,
+      "options_argument_present": true,
+      "options_expression": "options",
+      "options": null,
+      "options_element_expressions": null,
+      "options_are_literal": false,
+      "text": "module = cp.RawModule(code=source, options=options)",
+      "call_sha256": "e572c975167175735f15c5ebba8bf41df94cde42f9c2d9899c51e6eed2fc41fc"
+    },
+    {
       "site": "gpuwm/core/health_ledger.py::masked_clear#0",
       "file": "gpuwm/core/health_ledger.py",
       "qualname": "masked_clear",
@@ -2746,6 +2764,72 @@
       "call_sha256": "659729b4ac66f08fee0946a46b11751082ec8b444e37a87dfb786a2d9e656326"
     },
     {
+      "site": "gpuwm/core/mynn_pbl_gpu.py::_verdict_kernel#0",
+      "file": "gpuwm/core/mynn_pbl_gpu.py",
+      "qualname": "_verdict_kernel",
+      "ordinal": 0,
+      "surface": "package",
+      "constructor": "cp.RawKernel",
+      "constructor_kind": "cupy.RawKernel",
+      "enclosing": "_verdict_kernel",
+      "takes_caller_options": true,
+      "options_argument_present": true,
+      "options_expression": "(\"-std=c++17\",)",
+      "options": [
+        "-std=c++17"
+      ],
+      "options_element_expressions": [
+        "\"-std=c++17\""
+      ],
+      "options_are_literal": true,
+      "text": "return cp.RawKernel(r\"\"\"",
+      "call_sha256": "001e77df6d8e88502082a5b75a4eba49043968e71a17e613e8c0d76ec4756d98"
+    },
+    {
+      "site": "gpuwm/core/mynn_pbl_runtime.py::_copy_columns_kernel#0",
+      "file": "gpuwm/core/mynn_pbl_runtime.py",
+      "qualname": "_copy_columns_kernel",
+      "ordinal": 0,
+      "surface": "package",
+      "constructor": "cp.RawKernel",
+      "constructor_kind": "cupy.RawKernel",
+      "enclosing": "_copy_columns_kernel",
+      "takes_caller_options": true,
+      "options_argument_present": true,
+      "options_expression": "(\"-std=c++17\",)",
+      "options": [
+        "-std=c++17"
+      ],
+      "options_element_expressions": [
+        "\"-std=c++17\""
+      ],
+      "options_are_literal": true,
+      "text": "return cp.RawKernel(r\"\"\"",
+      "call_sha256": "49a326d55c9dd8ee50debfab2439bfb06eca55c0dbebe5368938b998dd9d430a"
+    },
+    {
+      "site": "gpuwm/core/mynn_pbl_runtime.py::_stage_kernels#0",
+      "file": "gpuwm/core/mynn_pbl_runtime.py",
+      "qualname": "_stage_kernels",
+      "ordinal": 0,
+      "surface": "package",
+      "constructor": "cp.RawModule",
+      "constructor_kind": "cupy.RawModule",
+      "enclosing": "_stage_kernels",
+      "takes_caller_options": true,
+      "options_argument_present": true,
+      "options_expression": "(\"-std=c++17\",)",
+      "options": [
+        "-std=c++17"
+      ],
+      "options_element_expressions": [
+        "\"-std=c++17\""
+      ],
+      "options_are_literal": true,
+      "text": "module = cp.RawModule(code=source, options=(\"-std=c++17\",))",
+      "call_sha256": "6e4eee9406801d06705c8670fbde0d1301384fc4ec4accadf6a137dd8d172a3e"
+    },
+    {
       "site": "gpuwm/core/mynn_w30.py::check_step#0",
       "file": "gpuwm/core/mynn_w30.py",
       "qualname": "check_step",
@@ -3028,6 +3112,24 @@
       "call_sha256": "b4cf730afab861212938a0e97bceddfef232fc19ff601739466c36fec430586b"
     },
     {
+      "site": "gpuwm/core/nssl2_fast.py::kernel#0",
+      "file": "gpuwm/core/nssl2_fast.py",
+      "qualname": "kernel",
+      "ordinal": 0,
+      "surface": "package",
+      "constructor": "cp.RawModule",
+      "constructor_kind": "cupy.RawModule",
+      "enclosing": "kernel",
+      "takes_caller_options": true,
+      "options_argument_present": true,
+      "options_expression": "options",
+      "options": null,
+      "options_element_expressions": null,
+      "options_are_literal": false,
+      "text": "module = cp.RawModule(code=source, options=options)",
+      "call_sha256": "e572c975167175735f15c5ebba8bf41df94cde42f9c2d9899c51e6eed2fc41fc"
+    },
+    {
       "site": "gpuwm/core/ntiedtke.py::NtPipeline.reduce_llo3#0",
       "file": "gpuwm/core/ntiedtke.py",
       "qualname": "NtPipeline.reduce_llo3",
@@ -3206,6 +3308,24 @@
       "options_are_literal": false,
       "text": "kernel = cp.ElementwiseKernel(",
       "call_sha256": "7c18ab56f55330542b3b9847489a9cda77b60fea0446600feec093837575f663"
+    },
+    {
+      "site": "gpuwm/core/physics.py::_moist_prep_kernel#0",
+      "file": "gpuwm/core/physics.py",
+      "qualname": "_moist_prep_kernel",
+      "ordinal": 0,
+      "surface": "package",
+      "constructor": "cp.ElementwiseKernel",
+      "constructor_kind": "cupy.ElementwiseKernel",
+      "enclosing": "_moist_prep_kernel",
+      "takes_caller_options": true,
+      "options_argument_present": false,
+      "options_expression": null,
+      "options": null,
+      "options_element_expressions": null,
+      "options_are_literal": false,
+      "text": "return cp.ElementwiseKernel(",
+      "call_sha256": "191eb8e727b1ab1b39879293ca5767ccb3ffc639400a4bd71eb4984900ff9ea5"
     },
     {
       "site": "gpuwm/core/physics.py::_phy_prep_column_kernel#0",
@@ -3732,6 +3852,24 @@
       "options_are_literal": false,
       "text": "return cp.ElementwiseKernel(",
       "call_sha256": "f15cbdaa2065fbb2ea73f0a66127c90fa9bed86c01b5b1032c53d91d80bd2911"
+    },
+    {
+      "site": "gpuwm/core/ruc_gpu.py::_ruc_u64_copy_kernel#0",
+      "file": "gpuwm/core/ruc_gpu.py",
+      "qualname": "_ruc_u64_copy_kernel",
+      "ordinal": 0,
+      "surface": "package",
+      "constructor": "cp.RawKernel",
+      "constructor_kind": "cupy.RawKernel",
+      "enclosing": "_ruc_u64_copy_kernel",
+      "takes_caller_options": true,
+      "options_argument_present": false,
+      "options_expression": null,
+      "options": null,
+      "options_element_expressions": null,
+      "options_are_literal": false,
+      "text": "_RUC_U64_COPY_KERNEL = cp.RawKernel(r\"\"\"",
+      "call_sha256": "8cb6506d8c2a33b5942cd9d8d577c1f647f02a11a2bdf76f16093bc66f2de77c"
     },
     {
       "site": "gpuwm/core/ruc_gpu.py::_validation_scan_kernel#0",
@@ -5038,6 +5176,24 @@
       "options_are_literal": false,
       "text": "module = xp.RawModule(code=code, options=KERNEL_OPTIONS)",
       "call_sha256": "f357b53676d532fa073d75055bda508914f15c489f9dcb49114e493c93c3dec4"
+    },
+    {
+      "site": "gpuwm/ensemble/stochastic.py::_times_factor#0",
+      "file": "gpuwm/ensemble/stochastic.py",
+      "qualname": "_times_factor",
+      "ordinal": 0,
+      "surface": "package",
+      "constructor": "cp.ElementwiseKernel",
+      "constructor_kind": "cupy.ElementwiseKernel",
+      "enclosing": "_times_factor",
+      "takes_caller_options": true,
+      "options_argument_present": false,
+      "options_expression": null,
+      "options": null,
+      "options_element_expressions": null,
+      "options_are_literal": false,
+      "text": "_LEVEL_FACTOR = cp.ElementwiseKernel(\"float32 v, float32 p, float32 w\", \"float32 out\",",
+      "call_sha256": "c2136768012886fb0b2c9a4a923ec838c0993f5bb35052413d9a875510d54cac"
     },
     {
       "site": "gpuwm/ensemble/surface_recipe.py::_module#0",
@@ -6680,6 +6836,42 @@
       "options_are_literal": false,
       "text": "spin = cp.RawKernel(r'''",
       "call_sha256": "3a3cfce6dab8a9c2970c96bd4596603d653d1269520c8040b0928677610c3ff6"
+    },
+    {
+      "site": "tests/test_build_spill_gpu.py::_work#0",
+      "file": "tests/test_build_spill_gpu.py",
+      "qualname": "_work",
+      "ordinal": 0,
+      "surface": "tests",
+      "constructor": "cp.RawKernel",
+      "constructor_kind": "cupy.RawKernel",
+      "enclosing": "_work",
+      "takes_caller_options": true,
+      "options_argument_present": false,
+      "options_expression": null,
+      "options": null,
+      "options_element_expressions": null,
+      "options_are_literal": false,
+      "text": "kernel = cp.RawKernel(",
+      "call_sha256": "d620643326b6b59bd0c099c47ab268e73adf6a9cb29088284c493a78e4f18d03"
+    },
+    {
+      "site": "tests/test_build_spill_gpu.py::test_a_freed_block_is_not_overwritten_under_a_queued_kernel#0",
+      "file": "tests/test_build_spill_gpu.py",
+      "qualname": "test_a_freed_block_is_not_overwritten_under_a_queued_kernel",
+      "ordinal": 0,
+      "surface": "tests",
+      "constructor": "cp.RawKernel",
+      "constructor_kind": "cupy.RawKernel",
+      "enclosing": "test_a_freed_block_is_not_overwritten_under_a_queued_kernel",
+      "takes_caller_options": true,
+      "options_argument_present": false,
+      "options_expression": null,
+      "options": null,
+      "options_element_expressions": null,
+      "options_are_literal": false,
+      "text": "slow = cp.RawKernel(",
+      "call_sha256": "324c79cfd7a3c23714067754054f321421c54fa4ef06cbc825248203f803fa1e"
     },
     {
       "site": "tests/test_chem_advect_mono_wrf471_parity.py::test_gpu_mutation_fires#0",
@@ -8636,6 +8828,24 @@
       "call_sha256": "068af8257a3f4db90ed797b09bf0dc7f5203695b67b12d796d6ffc65032aea5a"
     },
     {
+      "site": "tests/test_ordered_forecast_forms_gpu.py::test_sparse_nssl_matches_ordinary.<locals>.record#0",
+      "file": "tests/test_ordered_forecast_forms_gpu.py",
+      "qualname": "test_sparse_nssl_matches_ordinary.<locals>.record",
+      "ordinal": 0,
+      "surface": "tests",
+      "constructor": "cp.RawModule",
+      "constructor_kind": "cupy.RawModule",
+      "enclosing": "record",
+      "takes_caller_options": true,
+      "options_argument_present": true,
+      "options_expression": "module_options(unit)",
+      "options": null,
+      "options_element_expressions": null,
+      "options_are_literal": false,
+      "text": "module = cp.RawModule(code=nssl2_fast._source(unit, 1), options=module_options(unit))",
+      "call_sha256": "070a68097ee9aaf1a14f6bcef1a87f7d7241429ee720c94aa0c8364bb2227ac7"
+    },
+    {
       "site": "tests/test_physics_graph_nest_gpu.py::test_two_domains_replay_their_own_graphs_on_one_stream#0",
       "file": "tests/test_physics_graph_nest_gpu.py",
       "qualname": "test_two_domains_replay_their_own_graphs_on_one_stream",
@@ -10002,6 +10212,24 @@
       "call_sha256": "3406d8f0aeb5969ce8587f6b2e6ab1efabf26f6b165711275726f04214831cd3"
     },
     {
+      "site": "tilestream/gather.py::_DeviceWindows.__init__#0",
+      "file": "tilestream/gather.py",
+      "qualname": "_DeviceWindows.__init__",
+      "ordinal": 0,
+      "surface": "other",
+      "constructor": "cp.RawKernel",
+      "constructor_kind": "cupy.RawKernel",
+      "enclosing": "__init__",
+      "takes_caller_options": true,
+      "options_argument_present": false,
+      "options_expression": null,
+      "options": null,
+      "options_element_expressions": null,
+      "options_are_literal": false,
+      "text": "self.kernel = cp.RawKernel(_COPY_WORDS, \"tile_copy_words\")",
+      "call_sha256": "e293473539b19e28c7544f2771bdbecd769e3f35d28c2f3941f6cd9e2b7ba4e1"
+    },
+    {
       "site": "tilestream/multigpu.py::_band_copy#0",
       "file": "tilestream/multigpu.py",
       "qualname": "_band_copy",
@@ -10036,6 +10264,114 @@
       "options_are_literal": false,
       "text": "_band_copy_u32_kernel = cp.RawKernel(_BAND_COPY_U32_SOURCE, \"seam_band_copy_u32\")",
       "call_sha256": "118b131108038415617b9d162f773eeb04df53887eeeb380ac0f660a1ceeb90f"
+    },
+    {
+      "site": "tilestream/rings.py::_WordBands.__init__#0",
+      "file": "tilestream/rings.py",
+      "qualname": "_WordBands.__init__",
+      "ordinal": 0,
+      "surface": "other",
+      "constructor": "cp.RawKernel",
+      "constructor_kind": "cupy.RawKernel",
+      "enclosing": "__init__",
+      "takes_caller_options": true,
+      "options_argument_present": false,
+      "options_expression": null,
+      "options": null,
+      "options_element_expressions": null,
+      "options_are_literal": false,
+      "text": "self.kernel = cp.RawKernel(_gather._COPY_WORDS, \"tile_copy_words\")",
+      "call_sha256": "fdb47fb47f9ece04791ac27895598dc5c46b7a0739a3cc10fcc2b813de9131d9"
+    },
+    {
+      "site": "tilestream/test_deferred_flags_join4.py::_make_host_run#0",
+      "file": "tilestream/test_deferred_flags_join4.py",
+      "qualname": "_make_host_run",
+      "ordinal": 0,
+      "surface": "other",
+      "constructor": "cp.RawKernel",
+      "constructor_kind": "cupy.RawKernel",
+      "enclosing": "_make_host_run",
+      "takes_caller_options": true,
+      "options_argument_present": false,
+      "options_expression": null,
+      "options": null,
+      "options_element_expressions": null,
+      "options_are_literal": false,
+      "text": "delay_status = cp.RawKernel(r\"\"\"",
+      "call_sha256": "385684003b6cd7f7854843f8038b610942d48f1fea85c9a77f52fada9c39010a"
+    },
+    {
+      "site": "tilestream/test_gather.py::_check_delayed_ring#0",
+      "file": "tilestream/test_gather.py",
+      "qualname": "_check_delayed_ring",
+      "ordinal": 0,
+      "surface": "other",
+      "constructor": "cp.RawKernel",
+      "constructor_kind": "cupy.RawKernel",
+      "enclosing": "_check_delayed_ring",
+      "takes_caller_options": true,
+      "options_argument_present": false,
+      "options_expression": null,
+      "options": null,
+      "options_element_expressions": null,
+      "options_are_literal": false,
+      "text": "delay = cp.RawKernel(r\"\"\"",
+      "call_sha256": "fae712d3a414db7ad055b1f546f43d3bd8e2be9585d0b57769ff76a0604feda1"
+    },
+    {
+      "site": "tilestream/test_gather.py::test_ring_patch_orders_overlapping_carriers#0",
+      "file": "tilestream/test_gather.py",
+      "qualname": "test_ring_patch_orders_overlapping_carriers",
+      "ordinal": 0,
+      "surface": "other",
+      "constructor": "cp.RawKernel",
+      "constructor_kind": "cupy.RawKernel",
+      "enclosing": "test_ring_patch_orders_overlapping_carriers",
+      "takes_caller_options": true,
+      "options_argument_present": false,
+      "options_expression": null,
+      "options": null,
+      "options_element_expressions": null,
+      "options_are_literal": false,
+      "text": "delay = cp.RawKernel(r\"\"\"",
+      "call_sha256": "6c445ae12c17d35ebd78b066ed61ca2b293e5c632e90752dc6934c5ef82545e6"
+    },
+    {
+      "site": "tilestream/test_overlap_checks.py::test_delayed_tile_status_survives_buffer_reuse#0",
+      "file": "tilestream/test_overlap_checks.py",
+      "qualname": "test_delayed_tile_status_survives_buffer_reuse",
+      "ordinal": 0,
+      "surface": "other",
+      "constructor": "cp.RawKernel",
+      "constructor_kind": "cupy.RawKernel",
+      "enclosing": "test_delayed_tile_status_survives_buffer_reuse",
+      "takes_caller_options": true,
+      "options_argument_present": false,
+      "options_expression": null,
+      "options": null,
+      "options_element_expressions": null,
+      "options_are_literal": false,
+      "text": "delay = cp.RawKernel(r\"\"\"",
+      "call_sha256": "2f8e30dc8ed5d6c2f2d24e81e177ef681d7513d12f48717624dd00137c1f8ec9"
+    },
+    {
+      "site": "tilestream/test_overlap_prefetch.py::test_prefetch_delayed_transfers#0",
+      "file": "tilestream/test_overlap_prefetch.py",
+      "qualname": "test_prefetch_delayed_transfers",
+      "ordinal": 0,
+      "surface": "other",
+      "constructor": "cp.RawKernel",
+      "constructor_kind": "cupy.RawKernel",
+      "enclosing": "test_prefetch_delayed_transfers",
+      "takes_caller_options": true,
+      "options_argument_present": false,
+      "options_expression": null,
+      "options": null,
+      "options_element_expressions": null,
+      "options_are_literal": false,
+      "text": "delay = cp.RawKernel(r\"\"\"",
+      "call_sha256": "a21e96218a1a63163df69d862279f60ce3f29a19d85c34e321ae3826a88ed85c"
     },
     {
       "site": "tilestream/window_batch.py::WindowBatch.__init__#0",

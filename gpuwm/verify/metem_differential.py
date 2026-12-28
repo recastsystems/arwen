@@ -73,7 +73,7 @@ def read_metem(path) -> MetEmCase:
     SPECHUMD, and real.exe converts it to qv and then re-diagnoses RH from it
     (module_initialize_real.F:1138-1167) rather than using a supplied RH.
     """
-    import netCDF4
+    from gpuwm.io import ncdata as netCDF4
 
     ds = netCDF4.Dataset(str(path))
     try:
@@ -165,7 +165,7 @@ def read_metem(path) -> MetEmCase:
 
 def read_wrfinput_grid(path):
     """real.exe's own vertical grid and the scalars the base state was keyed on."""
-    import netCDF4
+    from gpuwm.io import ncdata as netCDF4
 
     ds = netCDF4.Dataset(str(path))
     try:
@@ -251,7 +251,7 @@ def run_differential(metem_path, wrfinput_path, *, mp_physics=None,
     thermodynamics, winds) and is recorded in the result so a reader
     cannot mistake a substituted run for a faithful one.
     """
-    import netCDF4
+    from gpuwm.io import ncdata as netCDF4
 
     case = read_metem(metem_path)
     grid = read_wrfinput_grid(wrfinput_path)

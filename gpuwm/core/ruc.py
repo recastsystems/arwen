@@ -3341,9 +3341,11 @@ def ruc_initialize_cold_start(
         )
     nzs = _resolved_soil_levels(temperature, "RUC soil arrays",
                                 tail="...")
-    if not np.all(np.isfinite(temperature)) or not np.all(np.isfinite(total_water)):
+    from gpuwm.ingest import field_formula, host_arrays
+
+    if not host_arrays.all_finite(temperature) or not host_arrays.all_finite(total_water):
         raise ValueError("RUC tslb and smois must be finite")
-    if np.any((temperature < np.float32(170.0)) | (temperature > np.float32(400.0))):
+    if host_arrays.outside(temperature, 170.0, 400.0):
         raise ValueError("RUC tslb must remain within WRF's 170..400 K preflight")
     # No range check on smois.  ruclsminit takes real.exe's words as they
     # are (an unfrozen layer gets sh2o = smois; module_sf_ruclsm.F, the
@@ -3359,22 +3361,20 @@ def ruc_initialize_cold_start(
     vegetation_type = _horizontal_integer_field(
         ivgtyp, horizontal_shape, "ivgtyp"
     )
-    ice_fraction = np.asarray(xice, dtype=np.float32)
+    ice_fraction = host_arrays.contiguous(xice, np.float32)
     if ice_fraction.shape != horizontal_shape:
         raise ValueError(
             f"xice shape {ice_fraction.shape}; expected {horizontal_shape}"
         )
-    if not np.all(np.isfinite(ice_fraction)) or np.any(
-        (ice_fraction < np.float32(0.0)) | (ice_fraction > np.float32(1.0))
-    ):
+    if host_arrays.outside(ice_fraction, 0.0, 1.0):
         raise ValueError("RUC xice must be finite and within 0..1")
 
     bundle = parameters or load_ruc_parameters()
     vegetation = bundle.vegetation_for(mminlu)
-    if np.any((soil_type < 1) | (soil_type > len(bundle.soil.rows))):
+    if field_formula.count("(kind < 1) | (kind > most)", kind=soil_type, most=len(bundle.soil.rows)):
         bad = int(soil_type[(soil_type < 1) | (soil_type > len(bundle.soil.rows))][0])
         raise ValueError(f"RUC isltyp {bad} is outside 1..{len(bundle.soil.rows)}")
-    if np.any((vegetation_type < 1) | (vegetation_type > len(vegetation.rows))):
+    if field_formula.count("(kind < 1) | (kind > most)", kind=vegetation_type, most=len(vegetation.rows)):
         bad = int(
             vegetation_type[
                 (vegetation_type < 1) | (vegetation_type > len(vegetation.rows))
@@ -3426,11 +3426,11 @@ def _cold_start_columns(t_flat, w_flat, soil_flat, vegetation_flat, ice_flat,
     """``ruclsminit`` over every column at once, the reference's bits.
 
     The same float32 operations in the same order as
-    :func:`_cold_start_columns_reference`, as whole-array NumPy operations:
-    every product, quotient, sum and difference is one correctly rounded
-    float32 operation in both, LOG is :func:`gpuwm.core.noahmp_libm.
-    logf_array` and ``**`` is :func:`gpuwm.core.noahmp_libm.powf_array`,
-    each the bits of its scalar transcription.  The ice and water columns
+    :func:`_cold_start_columns_reference`, in the preparation library
+    (tools/grib1_bridge/src/category_rules.rs): every product, quotient, sum
+    and difference is one correctly rounded float32 operation in both, and
+    LOG and ``**`` are the bits of their scalar transcriptions in
+    :mod:`gpuwm.core.noahmp_libm`.  The ice and water columns
     are answered by mask and kept out of the curve, exactly as the
     reference answers them before it ever reaches the curve: STAS-RUC's
     water category (``ISLTYP`` 14) carries ``SATPSI = 0``, so a frozen
@@ -3443,61 +3443,12 @@ def _cold_start_columns(t_flat, w_flat, soil_flat, vegetation_flat, ice_flat,
     ranked road rebuilt its slabs (``tests/test_ruc.py`` holds the bit-for-
     bit comparison of the two).
     """
-    from gpuwm.core.noahmp_libm import logf_array, powf_array
+    from gpuwm.ingest import host_arrays
 
-    one = np.float32(1.0)
-    zero = np.float32(0.0)
     soil_rows, roughness_rows = _cold_start_tables(bundle, vegetation)
-    soil_index = soil_flat.astype(np.intp) - 1
-    bb, drysmc, maxsmc, refsmc, satpsi = (
-        np.ascontiguousarray(soil_rows[soil_index, column])
-        for column in range(len(_SOIL_COLUMNS)))
-    dqm = maxsmc - drysmc
-    psis = -satpsi
-    roughness = np.ascontiguousarray(
-        roughness_rows[vegetation_flat.astype(np.intp) - 1])
-
-    ice = ice_flat > zero
-    water = (soil_flat == _WATER_SOIL) & ~ice
-
-    numerator = w_flat[0] - drysmc
-    denominator = refsmc - drysmc
-    raw_availability = numerator / denominator
-    availability = np.maximum(_MINIMUM_AVAILABILITY,
-                              np.minimum(one, raw_availability))
-    availability[ice | water] = one
-
-    tln = logf_array(t_flat / _T_FREEZE)
-    # Frozen land elements only: the reference never evaluates the curve
-    # on an ice or water column, and the water category's SATPSI is zero.
-    cold = (tln < zero) & ~(ice | water)[None, :]
-    liquid = w_flat.copy()
-    frozen = np.zeros_like(w_flat)
-    if cold.any():
-        # The curve on the frozen elements only, as the reference takes
-        # it: a warm element's base is negative, which powf answers through
-        # its per-element special path (26 s over the full HRRR lattice,
-        # measured on a rented box) to produce a value the branch then discards.
-        columns = np.nonzero(cold)[1]
-        t_cold = t_flat[cold]
-        w_cold = w_flat[cold]
-        base = _XLMELT * (t_cold - _T_FREEZE)
-        base = base / t_cold
-        base = base / _GRAVITY
-        base = base / psis[columns]
-        # Per frozen element, not per column: the water category's BB is
-        # zero too, and the reference never forms -1/BB there.
-        exponent = np.float32(-one) / bb[columns]
-        equilibrium = (dqm + drysmc)[columns] * powf_array(base, exponent)
-        equilibrium = np.maximum(zero, equilibrium)
-        equilibrium = np.minimum(equilibrium, w_cold)
-        liquid[cold] = equilibrium
-        frozen[cold] = (w_cold - equilibrium) / _RIW
-    liquid[:, ice] = zero
-    frozen[:, ice] = one
-    liquid[:, water] = one
-    frozen[:, water] = zero
-    return liquid, frozen, availability, roughness
+    return host_arrays.ruc_cold_start(
+        t_flat, w_flat, soil_flat, vegetation_flat, ice_flat, soil_rows, roughness_rows, _WATER_SOIL,
+        (_MINIMUM_AVAILABILITY, _T_FREEZE, _XLMELT, _GRAVITY, _RIW))
 
 
 def _cold_start_columns_reference(t_flat, w_flat, soil_flat, vegetation_flat,
@@ -7987,7 +7938,7 @@ def ruc_surface_temperature_step(
     assert shape is not None
     horizontal_shape = shape[1:]
     ncolumn = int(np.prod(horizontal_shape))
-    from gpuwm.core.ruc_tier import ruc_snow_form
+    from gpuwm.core.ruc_tier import ruc_snow_form, snow_books
     snow_form = ruc_snow_form(snow)
     snow_v461 = _ruc_snow_lineage_mask(snow_form, ncolumn, np)
     from gpuwm.core.ruc_spp import pattern_inputs
@@ -8115,6 +8066,9 @@ def ruc_surface_temperature_step(
     seaice_is_ice = flat["seaice"] >= np.float32(0.5)
     snow = state["snhei"] > zero
     mosaic = local["snow_mosaic"] == one
+    # The host transcription always follows the WRF lineage. A CUDA
+    # snow leaf may also account for the whole grid cell's water.
+    books = leaf["snow_soil"] is not RUC_SFCTMP_HOST_LEAVES["snow_soil"] and snow_books()
 
     # Shadow (snow-free fraction) copies -- WRF's ``*s`` locals.  Only the
     # columns the mosaic reaches are ever filled.
@@ -8326,9 +8280,9 @@ def ruc_surface_temperature_step(
     mask = _selected(snow_land, np, runs_snow_land)
     if mask.size:
         # :1907-1911
-        snfr = np.where(mosaic[mask], one, state["snowfrac"][mask]).astype(
-            np.float32
-        )
+        cover = state["snowfrac"][mask]
+        tile = mosaic[mask]
+        snfr = np.where(tile, one, cover).astype(np.float32)
         spp_arguments = _spp_arguments(mask)
         work = values["_swe"][mask] if "_swe" in values else None
         packed = leaf["snow_soil"](
@@ -8347,6 +8301,7 @@ def ruc_surface_temperature_step(
                 "snhei": state["snhei"][mask],
                 "snwe": state["snwe"][mask],
                 "snowfrac": snfr,
+                **({"_snow_cover": cover, "_snow_mosaic": tile} if books else {}),
                 "rhosn": state["rhosn"][mask],
                 "patm": flat["patm"][mask],
                 "qvatm": flat["qvatm"][mask],
@@ -8560,7 +8515,11 @@ def ruc_surface_temperature_step(
         for name in ("runoff1", "runoff2"):
             state[name][mask] = blend(shadow[name][mask], state[name][mask])
         # wrf_45 (branch :2110-2113): the melt bookkeeping is the cover's share.
-        for name in ("smelt", "snoh", "snflx", "snom"):
+        if books:
+            state["smelt"][mask] *= snowfrac
+            state["snom"][mask] = flat["snom"][mask] + (
+                state["smelt"][mask] * timestep * np.float32(1.0e3))
+        for name in (("snoh", "snflx") if books else ("smelt", "snoh", "snflx", "snom")):
             state[name][mask] = np.where(
                 snow_v461[mask],
                 state[name][mask],
@@ -8633,7 +8592,10 @@ def ruc_surface_temperature_step(
         for name in ("runoff1", "runoff2"):
             state[name][mask] = blend(shadow[name][mask], state[name][mask])
         # wrf_45 (branch :2151-2154): the melt bookkeeping is the cover's share.
-        for name in ("smelt", "snoh", "snflx", "snom"):
+        if books:
+            state["snom"][mask] = flat["snom"][mask] + (
+                state["smelt"][mask] * timestep * np.float32(1.0e3))
+        for name in (("snoh", "snflx") if books else ("smelt", "snoh", "snflx", "snom")):
             state[name][mask] = np.where(
                 snow_v461[mask],
                 state[name][mask],

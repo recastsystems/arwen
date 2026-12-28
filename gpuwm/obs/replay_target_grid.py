@@ -9,6 +9,8 @@ import hashlib
 import json
 from pathlib import Path
 
+import numpy as np
+
 from gpuwm import netcdf_bridge
 from gpuwm.io.classic_product import ClassicProduct
 from gpuwm.obs.target_grid import TargetGrid
@@ -30,6 +32,8 @@ def build(source, destination):
         keys = ('MAP_PROJ', 'TRUELAT1', 'TRUELAT2', 'STAND_LON', 'CEN_LAT', 'CEN_LON', 'DX', 'DY')
         attrs = {key: dataset.getncattr(key) for key in keys}
         values = {key: dataset.variables[key][0] for key in ('PH', 'PHB', 'HGT')}
+        recorded = [np.asarray(dataset.variables[key][0], dtype=np.float64)
+                    for key in ('XLAT', 'XLONG') if key in dataset.variables]
     ny, nx = values['HGT'].shape
     projection = projection_class(WPS_MAP_PROJ_NAMES[int(attrs['MAP_PROJ'])])(
         ref_lat=float(attrs['CEN_LAT']), ref_lon=float(attrs['CEN_LON']),
@@ -37,6 +41,16 @@ def build(source, destination):
         stand_lon=float(attrs['STAND_LON']), dx=float(attrs['DX']), dy=float(attrs['DY']),
         e_we=nx + 1, e_sn=ny + 1)
     lat, lon = projection.latlon_mass()
+    if len(recorded) == 2:
+        # The recorded coordinates may be rounded, never a cell away.  A history
+        # of WRF's ndown, or of a downscaled child from before 3.1.2, states its
+        # parent's centre, and the target would stand over that one instead.
+        north = (recorded[0] - lat) * 111.2e3
+        east = ((recorded[1] - lon + 180.0) % 360.0 - 180.0) * 111.2e3 * np.cos(np.deg2rad(lat))
+        off = float(np.max(np.hypot(north, east)))
+        if off > float(attrs['DX']):
+            raise ValueError(f'CEN_LAT/CEN_LON put the grid {off / 1000.0:.1f} km from its own XLAT/XLONG; '
+                             'the replay target would stand somewhere else than its columns')
     destination.parent.mkdir(parents=True, exist_ok=True)
     with ClassicProduct(destination) as product:
         for name, count in (('Time', 1), ('south_north', ny), ('west_east', nx),

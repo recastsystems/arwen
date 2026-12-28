@@ -272,6 +272,6 @@ def test_the_donors_humidity_is_the_gefs_members_own_below_freezing():
 ])
 def test_the_donor_asks_gefs_only_for_hours_it_publishes(first, last, leads):
     """A 1 hour ensemble asked for f007 and its members ended with HTTP 404."""
-    assert R.donor_leads(first, last) == leads
+    assert R.donor_leads(first, last, 6) == leads
     assert leads[0] <= first and leads[-1] >= last
     assert all(lead % (3 if lead <= 240 else 6) == 0 for lead in leads)

@@ -138,33 +138,42 @@ def _seed_receipt(name, count, mass, alt, volume, temp, nwfa, xland, *, build_re
                "rule": rule, "seeded_cells": count}
     if not count or not build_receipt:
         return receipt
-    rho = (np.float32(1.0) / alt).astype(np.float32)
-    per_mass = (mass * rho).astype(np.float32)
+    from gpuwm.ingest import field_formula, host_arrays
+
+    per_mass = field_formula.compute("mass * (1.0 / alt)", mass=mass, alt=alt, dtype=np.float32)
+
+    def reach(values, unit):
+        """The least and the greatest value of a field, each times ``unit`` in the field's own precision."""
+        return (field_formula.smallest("values * unit", values=values, unit=unit),
+                field_formula.greatest("values * unit", values=values, unit=unit))
+
     if cloud:
-        surface = nwfa * rho <= np.float32(0.0)
-        ocean = xland > 1.5
-        diameter = te.droplet_mean_diameter_m(per_mass, volume)
+        surface = field_formula.compute("nwfa * float32(1.0 / alt) <= 0.0", nwfa=nwfa, alt=alt)
+        ocean = field_formula.count("surface & (xland > 1.5)", surface=surface, xland=xland)
+        number, diameter = reach(volume, 1.0e-6), reach(te.droplet_mean_diameter_m(per_mass, volume), 1.0e6)
+        below = host_arrays.flagged(surface)
         receipt.update({
-            "aerosol_branch_cells": int(np.count_nonzero(~surface)),
-            "land_branch_cells": int(np.count_nonzero(surface & ~ocean)),
-            "water_branch_cells": int(np.count_nonzero(surface & ocean)),
-            "number_per_cm3_min": float(volume.min() * 1.0e-6),
-            "number_per_cm3_max": float(volume.max() * 1.0e-6),
-            "mean_diameter_um_min": float(diameter.min() * 1.0e6),
-            "mean_diameter_um_max": float(diameter.max() * 1.0e6),
+            "aerosol_branch_cells": surface.size - below,
+            "land_branch_cells": below - ocean,
+            "water_branch_cells": ocean,
+            "number_per_cm3_min": number[0],
+            "number_per_cm3_max": number[1],
+            "mean_diameter_um_min": diameter[0],
+            "mean_diameter_um_max": diameter[1],
         })
     else:
-        diameter = (te.rain_median_volume_diameter_m if name == "rain"
-                    else te.ice_mean_diameter_m)(per_mass, volume)
+        number = reach(volume, 1.0)
+        diameter = reach((te.rain_median_volume_diameter_m if name == "rain"
+                          else te.ice_mean_diameter_m)(per_mass, volume), 1.0e6)
         receipt.update({
-            "number_per_m3_min": float(volume.min()),
-            "number_per_m3_max": float(volume.max()),
-            "diameter_um_min": float(diameter.min() * 1.0e6),
-            "diameter_um_max": float(diameter.max() * 1.0e6),
+            "number_per_m3_min": number[0],
+            "number_per_m3_max": number[1],
+            "diameter_um_min": diameter[0],
+            "diameter_um_max": diameter[1],
             "diameter": "median volume diameter" if name == "rain" else "mean diameter 3/lambda",
         })
         if name == "rain":
-            receipt["supercooled_cells"] = int(np.count_nonzero(temp <= np.float32(271.15)))
+            receipt["supercooled_cells"] = field_formula.count("temp <= 271.15", temp=temp)
     return receipt
 
 

@@ -9,7 +9,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "gpuwm"
-version = "3.1.1"
+version = "3.1.2"
 description = "Native WRF preprocessing and GPU-native limited-area weather modeling"
 readme = "README.md"
 # The SPDX expression (PEP 639), not `{ file = "LICENSE" }`: the file
@@ -148,16 +148,16 @@ requires-python = ">=3.11"
 # tools/release/bump_version.py moves this pin and gpuwm_data/VERSION with
 # the content; tests/test_companion_distribution.py and
 # tests/test_release_bump_version.py fail if they ever disagree.
-dependencies = ["numpy>=2.0", "netCDF4>=1.6", "matplotlib>=3.8",
+dependencies = ["numpy>=2.0", "matplotlib>=3.8",
                 "jsonschema>=4.0", "threadpoolctl>=3.1",
                 "scipy>=1.11", "pyshp>=2.3", "cdsapi>=0.7.7", "psutil>=5.9",
-                "gpuwm-data==3.0.19", "gpuwm-kernels==3.1.0", "gpuwm-kernels-startup==3.1.0",
+                "gpuwm-data==3.0.19", "gpuwm-kernels==3.1.2", "gpuwm-kernels-startup==3.1.2",
                 # The prebuilt native programs, one wheel for each platform and
                 # one without programs for every other system, so this line needs
                 # no environment marker: with one, pip on a system the marker
                 # names and no wheel fits (musl, an old glibc) installs the last
                 # release that did not ask, in silence.
-                "gpuwm-native==3.1.0"]
+                "gpuwm-native==3.1.2"]
 keywords = ["WRF", "WPS", "GRIB", "NetCDF", "weather", "CUDA"]
 # No `License ::` classifier: PEP 639 deprecates them outright and
 # setuptools >=77 refuses to combine one with the SPDX expression above.
@@ -244,6 +244,9 @@ gpu-cu12 = ["cupy-cuda12x[ctk]>=14.0"]
 # a fresh install took nvJitLink 13.5.37 beside NVRTC 13.4.92 and the batch kernels refused the mixed compilers
 # (2.9.13 pass1fix2 R6: "no installed nvJitLink matches NVRTC").
 gpu-cu13 = ["cupy-cuda13x[ctk]>=14.0", "nvidia-cuda-nvrtc>=13.0,<13.5", "nvidia-nvjitlink>=13.0,<13.5"]
+# The experimental fast SAMF derivative compiles its cubins with nvcc.  Only the compiler: naming gpu-cu13 here put
+# cupy-cuda13x beside the cupy-cuda12x of a CUDA 12 install, two CuPys in one environment.
+fast-adjoint = ["nvidia-cuda-nvcc==13.4.92", "nvidia-nvvm==13.4.92", "nvidia-cuda-crt==13.4.92", "nvidia-cuda-runtime>=13.0,<13.5"]
 # Experimental AMD backend; ROCm 7.0 wheel, see docs/amd-backend.md.
 rocm = ['cupy-rocm-7-0==14.2.0; sys_platform == "linux" and platform_machine == "x86_64"']
 gpu = ["gpuwm[gpu-cu12]"]
@@ -350,6 +353,11 @@ geog = ["rasterio>=1.3", "pyproj>=3.6"]
 # install line that already works.
 obs = []
 dealias = []
+# The old Python NetCDF writers, reachable by name only (GPUWM_WRFOUT_WRITER=python, GPUWM_WRFINPUT_WRITER=python,
+# GPUWM_OBS_GRID_WRITER=python), and the calendars of climate models in gpuwm.io.ncdata's time helpers.  Every file a
+# run reads or writes goes through the Rust library in gpuwm-native, so a bare install carries no NetCDF or HDF5
+# C library (both came with the base install before 3.1.2).  Outside [all] because it changes no default.
+netcdf4 = ["netCDF4>=1.6", "cftime>=1.6"]
 # psutil is a base dependency, not a [dev] one (2.9.3): gpuwm/earth2_job.py
 # samples every stage's process tree with it so the run receipt records
 # single-core stalls, and before this a `pip install 'gpuwm[all-cu12]'`
@@ -372,8 +380,10 @@ dealias = []
 # used and never defined, on a GPU-only path no CPU test reaches; this
 # lint finds that class in seconds.  Pinned exactly so a ruff release
 # cannot move what the gate reports.
+# netCDF4 and cftime: outside witnesses.  The tests open our files with them, and compare our reader and
+# writer with them; nothing in the package needs them.
 dev = ["pytest>=8.0", "pytest-xdist>=3.5", "pyyaml>=6.0",
-       "setuptools>=77", "ruff==0.13.3"]
+       "setuptools>=77", "ruff==0.13.3", "netCDF4>=1.6", "cftime>=1.6"]
 # Maintainer-only, and both entries are the same shape: a tool that
 # REGENERATES something the wheel ships, reachable by nobody else.
 #

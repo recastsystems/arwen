@@ -55,7 +55,7 @@ def read_wrfinput(path: Path, frame: int = 0) -> dict:
     A flat idealized base state is time-invariant, so ``PHB``/``MUB``/
     ``T_INIT``/``PB``/``ALB`` are read from whichever file carries them.
     """
-    import netCDF4
+    from gpuwm.io import ncdata as netCDF4
 
     out = {}
     with netCDF4.Dataset(path) as ds:

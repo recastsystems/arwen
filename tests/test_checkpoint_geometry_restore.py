@@ -75,8 +75,13 @@ def test_disjoint_descendant_uses_route_checkpoint_rebuild(monkeypatch, restore)
         assert detail['transplant']['stamped_field_count'] == 0
         assert detail['reinitialization']['ground_displacement_parent_cells'] == [
             4 * int(child.cfg.parent_grid_ratio), 0]
+        # The health check finds the rim of the last step by these.
+        shift = 4 * int(child.cfg.parent_grid_ratio)
+        assert child._carried_rim == (shift, 0, 0)
+        assert grand._carried_rim == (3 * shift, 0, 0)
         return
     receipt = relocate_child(child, restoring_checkpoint=True, **args)
+    assert not hasattr(child, '_carried_rim') and not hasattr(grand, '_carried_rim')
     assert calls == ['geometry', 'physics']
     assert grand.grid == 'restored-grid'
     assert model._prepared_by_grid_id[3].static_fields is not old_static
@@ -85,6 +90,17 @@ def test_disjoint_descendant_uses_route_checkpoint_rebuild(monkeypatch, restore)
     detail = receipt['descendants'][0]['reground']
     assert detail['donor_alignment']['pass'] is None
     assert detail['transplant']['checkpoint_reconstruction']
+
+
+def test_a_nest_put_back_for_its_checkpoint_carried_no_rim():
+    from gpuwm.runtime import _relocate_restored_child
+    plane, _parent, child = _cpu_tree()
+    child.clock.spec, child.clock.tick_den = SimpleNamespace(start_ticks=0), 1
+    runner = SimpleNamespace(config=None, initializer=_initializer(plane), staging='host',
+                             static_provenance='synthetic corridor', on_child_built=None)
+    _relocate_restored_child(SimpleNamespace(), child, runner,
+                             (child.cfg.i_parent_start + 1, child.cfg.j_parent_start))
+    assert child.grid == 'new-grid' and child._carried_rim is None
 
 
 def test_checkpoint_preparer_does_not_change_live_preparer():

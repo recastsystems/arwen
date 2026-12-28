@@ -13,6 +13,7 @@ from datetime import datetime, timezone
 import email
 import fnmatch
 import hashlib
+import http.client
 import json
 import math
 import os
@@ -50,6 +51,9 @@ COMMIT = re.compile(r"[0-9a-f]{40}\Z")
 FILENAME = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]*\Z")
 PIN_MARKER = re.compile(r"<!--\s*arwen-publication-sha256:\s*([0-9a-f]{64})\s*-->")
 PROOF_SCHEMA = "gpuwm.prepared-publication-proof.v1"
+#: Files an installed run fetches from the release page by itself (gpuwm.kernel_images, gpuwm.bridge_assets). The wheels pin their size
+#: and hash, so they are read back from the address a run uses before the first distribution goes to PyPI.
+FETCHED_BY_RUNS = ("gpuwm-kernel-images-", "gpuwm-bridges-")
 
 
 class PublicationError(RuntimeError):
@@ -472,6 +476,44 @@ def verify_remote(client: GitHub, captured: dict, *, require_public: bool) -> di
     return release
 
 
+def public_bytes(url: str, expected: int) -> tuple[int, str]:
+    """Size and SHA-256 of what anybody gets from ``url``, without a token."""
+    hasher, total = hashlib.sha256(), 0
+    request = urllib.request.Request(url, headers={"Cache-Control": "no-cache", "User-Agent": "gpuwm-prepared-publisher"})
+    with urllib.request.urlopen(request, timeout=60) as response:
+        for chunk in iter(lambda: response.read(1024 * 1024), b""):
+            total += len(chunk)
+            require(total <= expected, f"{url} serves more than the {expected} bytes of the prepared file")
+            hasher.update(chunk)
+    return total, hasher.hexdigest()
+
+
+def read_back(captured: dict, *, fetch: Callable[[str, int], tuple[int, str]] = public_bytes,
+              sleep: Callable[[float], None] = time.sleep, tries: int = 10) -> list[dict]:
+    """Every file a run fetches by itself, from its public address. A new release may take a moment to be served."""
+    result = []
+    for row in captured.get("assets", []):
+        if not row["filename"].startswith(FETCHED_BY_RUNS):
+            continue
+        url = f"https://github.com/{captured['repository']}/releases/download/{captured['tag']}/{row['filename']}"
+        said = ""
+        for turn in range(tries):
+            try:
+                got = fetch(url, row["bytes"])
+            except (OSError, http.client.HTTPException) as error:  # URLError and HTTPError are OSErrors
+                said = str(error)
+            else:
+                if got == (row["bytes"], row["sha256"]):
+                    result.append({"url": url, "bytes": got[0], "sha256": got[1]})
+                    break
+                said = f"{got[0]} bytes, sha256 {got[1]}"
+            if turn + 1 < tries:
+                sleep(15)
+        else:
+            raise PublicationError(f"{url} does not serve the prepared file ({row['bytes']} bytes, sha256 {row['sha256']}): {said}")
+    return result
+
+
 def check_files(directory: Path, rows: list[dict]) -> None:
     for row in rows:
         path = directory / row["filename"]
@@ -885,7 +927,9 @@ def promote(args) -> None:
     if release["draft"]:
         client.json(f"/releases/{captured['release_id']}", data={"draft": False, "prerelease": captured["prerelease"]})
     current = verify_remote(client, captured, require_public=True)
+    fetched = read_back(captured)
     write_json(args.out, {"schema": "gpuwm.prepared-public-assets.v1", "status": "PASS", "release_id": current["id"],
+        "read_back": fetched,
         "commit": captured["commit"], "manifest_sha256": captured["manifest_sha256"], "immutable": current.get("immutable", False),
         "public_before_pypi": True})
 

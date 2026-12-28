@@ -52,9 +52,7 @@ def libraries(tmp_path, monkeypatch):
     monkeypatch.setattr(pm.ctypes, "CDLL", lambda path: records[str(path)])
     monkeypatch.setattr(pm, "_resolved", True)
     monkeypatch.setattr(pm, "_library", None)
-    monkeypatch.setattr(pm, "_absent_reason", "cached implicit fallback")
-    monkeypatch.setattr(pm, "_warned", False)
-    monkeypatch.setattr(pm, "_scoped_warned", set())
+    monkeypatch.setattr(pm, "_absent_reason", "no implicit library")
     monkeypatch.delenv(cpu_backend.CPU_BRIDGE_ENV, raising=False)
     # The preprocessing receipt's parallelism block carries
     # memory_worker_limit, a live reading of host headroom in 32 MiB steps.
@@ -66,14 +64,19 @@ def libraries(tmp_path, monkeypatch):
     return paths, resolved, records
 
 
+def _no_implicit_library():
+    with pytest.raises(RuntimeError, match="no implicit library"):
+        pm.implementation()
+
+
 def _word():
     return pm.exp(np.array([2.], dtype=np.float64)).item()
 
 
-def test_explicit_selected_library_overrides_cached_implicit_fallback_and_restores_it(libraries):
+def test_explicit_selected_library_overrides_the_implicit_one_and_restores_it(libraries):
     paths, resolved, _ = libraries
     assert pm.current_cpu_bridge_binding() is None
-    assert pm.implementation() == pm.FALLBACK_IMPLEMENTATION
+    _no_implicit_library()
     with pm.cpu_bridge_scope(paths[0]):
         assert pm.implementation() == pm.IMPLEMENTATION
         assert _word() == 75.
@@ -82,8 +85,8 @@ def test_explicit_selected_library_overrides_cached_implicit_fallback_and_restor
             assert _word() == 103.
         assert _word() == 75.
     assert pm.current_cpu_bridge_binding() is None
-    assert pm.implementation() == pm.FALLBACK_IMPLEMENTATION
-    assert pm._absent_reason == "cached implicit fallback"
+    _no_implicit_library()
+    assert pm._absent_reason == "no implicit library"
     assert set(resolved) == set(paths)
 
 
@@ -111,17 +114,15 @@ def test_concurrent_preparations_keep_their_own_selected_libraries(libraries):
     assert pm.current_cpu_bridge_binding() is None
 
 
-def test_explicit_old_library_warns_about_that_library_and_keeps_implicit_cache(libraries, capsys):
+def test_an_explicit_old_library_is_refused_by_name_and_leaves_the_implicit_one(libraries):
     paths, _, records = libraries
     records[str(paths[0])] = SimpleNamespace()
     with pm.cpu_bridge_scope(paths[0]):
-        assert pm.implementation() == pm.FALLBACK_IMPLEMENTATION
-        pm.exp(np.array([2.]))
-        pm.exp(np.array([3.]))
-    error = capsys.readouterr().err
-    assert error.count("[portable-math] WORKAROUND") == 1
-    assert str(paths[0]) in error and "predates" in error
-    assert not pm._warned and pm._absent_reason == "cached implicit fallback"
+        for call in (pm.implementation, _word):
+            with pytest.raises(RuntimeError, match="predates") as refusal:
+                call()
+            assert str(paths[0]) in str(refusal.value)
+    assert pm._absent_reason == "no implicit library"
 
 
 def test_private_column_workers_carry_only_selected_math_binding(libraries, monkeypatch):

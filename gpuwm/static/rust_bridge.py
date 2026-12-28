@@ -17,8 +17,8 @@ ABI-marker rule, no per-interpreter builds.
 Default-on contract (ArWen's fixed-means-default law): once a lane
 lands, the bare default path for its entry points is this bridge.  The
 pure-Python implementation stays importable as the parity reference
-and as an explicit fallback (``GPUWM_STATIC_PYTHON=1``), and every use
-of the fallback is a reported workaround, never silent.
+and by name (``GPUWM_STATIC_PYTHON=1``), and every such use is a
+reported workaround.  Without the library an operation stops and says so.
 """
 
 from __future__ import annotations
@@ -150,20 +150,26 @@ def source_cells(path, offset: int, levels: int, ny: int, nx: int, x, y):
 def route(operation: str):
     """This module when the Rust seam is the active default, else None.
 
-    ``None`` means the caller must run its pure-Python body -- either
-    because :data:`STATIC_PYTHON_ENV` explicitly opted out or because
-    the library is not loadable -- and the reason has been printed once
-    per operation as a WORKAROUND line.  Every default-on entry point in
-    :mod:`gpuwm.static` routes through this single decision so the env
-    flag is read at call time (parity harnesses toggle it per call).
+    ``None`` means the caller must run its pure-Python body, because
+    :data:`STATIC_PYTHON_ENV` names it; that is printed once per
+    operation as a WORKAROUND line.  A library that is missing or will
+    not load stops the operation and says so: Python never takes over by
+    itself.  Every default-on entry point in :mod:`gpuwm.static` routes
+    through this single decision so the env flag is read at call time
+    (parity harnesses toggle it per call).
     """
-    if python_fallback_requested():
-        reason = f"{STATIC_PYTHON_ENV}=1"
-    else:
+    if not python_fallback_requested():
         reason = unavailable_reason()
         if reason is None:
             return sys.modules[__name__]
-    report_workaround(operation, reason)
+        from gpuwm import native_package
+
+        raise RuntimeError(
+            f"{operation} runs in the Rust static-fields library, which cannot be used here: {reason}\n"
+            f"  remedy: {native_package.stage_command('static_fields')}\n"
+            f"  ({STATIC_PYTHON_ENV}=1 names the old Python bodies instead; they are for finding a difference, not "
+            "for a forecast)")
+    report_workaround(operation, f"{STATIC_PYTHON_ENV}=1")
     return None
 
 
@@ -507,6 +513,18 @@ def grid_translated(reference: int, di_cells: int, dj_cells: int,
                int(e_we), int(e_sn), ctypes.byref(handle)),
            "grid_translated")
     return int(handle.value)
+
+
+def grid_transform(handle: int, direction: int, first, second) -> tuple[np.ndarray, np.ndarray]:
+    """A field of points through a grid: (x, y) to (lat, lon) with ``direction`` 0, back with 1."""
+    from gpuwm.ingest import host_arrays
+
+    pair = [host_arrays.owned(value) for value in np.broadcast_arrays(first, second)]
+    library = load()
+    _check(library, library.gpuwm_static_grid_transform(
+        ctypes.c_uint64(handle), direction, *(value.ctypes.data_as(ctypes.POINTER(ctypes.c_double)) for value in pair),
+        pair[0].size), "Rust grid transform")
+    return pair[0], pair[1]
 
 
 def grid_array(handle: int, stagger: int, kind: int,

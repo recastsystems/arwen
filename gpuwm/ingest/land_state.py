@@ -70,6 +70,8 @@ from typing import Mapping
 
 import numpy as np
 
+from gpuwm.io import npfiles
+
 _TABLE = Path(__file__).resolve().parent.parent / "data" / "soil" / "land-state.v1.json"
 _SCHEMA = "gpuwm-land-state-v1"
 _LAYER_NAME = re.compile(r"^(?P<prefix>(?:[A-Z0-9]+_)?)SM(?P<top>\d{3})(?P<bottom>\d{3})$")
@@ -314,7 +316,7 @@ def _class_map(row) -> np.ndarray:
 
     name = row["file"]
     if name not in _CLASS_MAPS:
-        with np.load(_TABLE.parent / name) as data:
+        with npfiles.load(_TABLE.parent / name) as data:
             classes = np.asarray(data["soil_class"], dtype=np.uint8)
         step = float(row["spacing_deg"])
         expected = (int(round(180.0 / step)) + 1, int(round(360.0 / step)))
@@ -533,17 +535,10 @@ def _index_remap(theta, cells, source, target):
     same line, which passed the target's saturation at an index of 1.5 to 2.
     """
 
-    wp_s, fc_s, sat_s = source
-    wp_t, fc_t, dry_t, sat_t = target
-    smi = (theta - wp_s) / np.where(cells, fc_s - wp_s, 1.0)
-    raw = wp_t + smi * (fc_t - wp_t)
-    if sat_s is not None:
-        room = np.where(cells & (sat_s > fc_s), sat_s - fc_s, 1.0)
-        wetness = np.minimum((theta - fc_s) / room, 1.0)
-        raw = np.where(theta > fc_s, fc_t + wetness * (sat_t - fc_t), raw)
-    bounded = np.clip(raw, dry_t, sat_t)
-    mask = np.broadcast_to(cells, theta.shape)
-    return np.where(mask, bounded, theta), int(np.count_nonzero(mask & (bounded != raw)))
+    from gpuwm.ingest import host_arrays
+
+    moved, _, bounded = host_arrays.soil_water_remap(theta, cells, source, target, whole=False)
+    return moved, bounded
 
 
 def soil_moisture_index_remap(theta, soil_class, *, source_model: str, target_model: str,
@@ -655,6 +650,8 @@ def convert_source_soil_moisture(fields, *, sf_surface_physics, soil_type,
     started too far apart in wetness.
     """
 
+    from gpuwm.ingest import host_arrays
+
     rules = load_rules()
     target = target_soil_model(sf_surface_physics)
     source, ladder, keys = identify_source_soil(fields, soil_layer_contract)
@@ -753,12 +750,13 @@ def convert_source_soil_moisture(fields, *, sf_surface_physics, soil_type,
             kept = values[:first]
             values = values[first:]
         dtype = values.dtype if values.dtype.kind == "f" else np.float32
-        theta = np.asarray(values, dtype=np.float64)
-        cells = usable & np.isfinite(theta).all(axis=0) if theta.ndim == 3 else usable & np.isfinite(theta)
-        converted, bounded_count = _index_remap(theta, cells, (wp_s, fc_s, sat_s),
-                                                (wp_t, fc_t, dry_t, sat_t))
+        theta = np.asarray(values, dtype=dtype if dtype in (np.float32, np.float64) else np.float64)
+        stacked = theta if theta.ndim == 3 else theta[None]
+        converted, cells, bounded_count = host_arrays.soil_water_remap(
+            stacked, usable, (wp_s, fc_s, sat_s), (wp_t, fc_t, dry_t, sat_t), whole=True)
         clipped += bounded_count
-        converted = converted.astype(dtype)
+        converted = converted.reshape(theta.shape).astype(dtype, copy=False)
+        theta = theta.astype(np.float64, copy=False)
         if theta.ndim == 3:
             before += [float(theta[k][cells].mean()) for k in range(theta.shape[0])] if cells.any() else []
             after += [float(converted[k][cells].mean()) for k in range(theta.shape[0])] if cells.any() else []
@@ -887,42 +885,9 @@ def _donor_grid(projection, earth_radius_m: float):
 def _sample_land(values, donor_land, x, y, radius: int):
     """Land-only bilinear, then nearest donor land within ``radius`` cells."""
 
-    levels, ny, nx = values.shape
-    inside = (x >= 0.0) & (x <= nx - 1) & (y >= 0.0) & (y <= ny - 1)
-    i0 = np.floor(np.where(inside, x, 0.0)).astype(np.int64)
-    j0 = np.floor(np.where(inside, y, 0.0)).astype(np.int64)
-    fx = np.where(inside, x - i0, 0.0)
-    fy = np.where(inside, y - j0, 0.0)
-    total = np.zeros((levels,) + x.shape)
-    weight = np.zeros(x.shape)
-    for dj, di, w in ((0, 0, (1 - fx) * (1 - fy)), (0, 1, fx * (1 - fy)),
-                      (1, 0, (1 - fx) * fy), (1, 1, fx * fy)):
-        jj = np.clip(j0 + dj, 0, ny - 1)
-        ii = np.clip(i0 + di, 0, nx - 1)
-        ok = inside & donor_land[jj, ii] & (w > 0.0)
-        ww = np.where(ok, w, 0.0)
-        total += values[:, jj, ii] * ww
-        weight += ww
-    found = weight > 0.0
-    out = np.where(found, total / np.where(found, weight, 1.0), np.nan)
-    need = inside & ~found
-    if need.any() and radius > 0:
-        ci = np.rint(x).astype(np.int64)
-        cj = np.rint(y).astype(np.int64)
-        offsets = sorted(((dj, di) for dj in range(-radius, radius + 1)
-                          for di in range(-radius, radius + 1)),
-                         key=lambda o: o[0] * o[0] + o[1] * o[1])
-        for dj, di in offsets:
-            if not need.any():
-                break
-            jj = np.clip(cj + dj, 0, ny - 1)
-            ii = np.clip(ci + di, 0, nx - 1)
-            hit = need & donor_land[jj, ii]
-            if hit.any():
-                out[:, hit] = values[:, jj[hit], ii[hit]]
-                need &= ~hit
-                found |= hit
-    return out.astype(np.float32), found
+    from gpuwm.ingest import host_arrays
+
+    return host_arrays.sample_land(values, donor_land, x, y, int(radius))
 
 
 def _donor_soil(rules, donor, model: str, shape, start):
@@ -939,7 +904,7 @@ def _donor_soil(rules, donor, model: str, shape, start):
     row = donor.get("soil_class")
     if row is None or wrf_exact or start < _utc(datetime.fromisoformat(row["valid_from"].replace("Z", "+00:00"))):
         return None
-    with np.load(_TABLE.parent / row["file"]) as stored:
+    with npfiles.load(_TABLE.parent / row["file"]) as stored:
         soil_class = stored["soil_class"].astype(np.int64)
     if soil_class.shape != tuple(shape):
         raise ValueError(f"{row['file']} is {soil_class.shape}, the donor analysis {tuple(shape)}")

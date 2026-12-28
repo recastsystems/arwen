@@ -311,7 +311,7 @@ def verify_input_manifest(input_root: Path, manifest_path: Path
 
 def validate_authority_assets(input_root: Path) -> dict[str, object]:
     """Prove the hash-pinned CPU assets also express the requested geometry."""
-    import netCDF4
+    from gpuwm.io import ncdata as netCDF4
     import numpy as np
 
     from gpuwm.namelist_import import parse_namelist
@@ -436,7 +436,7 @@ def validate_topology(exp) -> list[dict[str, object]]:
 def repository_identity(repo: Path) -> dict[str, object]:
     def git(*args: str) -> str:
         return subprocess.run(
-            ["git", *args], cwd=repo, check=True, capture_output=True,
+            ["git", *args], cwd=repo, check=True, stdout=subprocess.PIPE,
             text=True,
         ).stdout.strip()
 
@@ -723,7 +723,7 @@ def expected_output_names(exp) -> dict[int, tuple[str, ...]]:
 
 
 def _decoded_time(variable) -> str:
-    import netCDF4
+    from gpuwm.io import ncdata as netCDF4
     import numpy as np
 
     value = netCDF4.chartostring(np.asarray(variable[:]))
@@ -735,7 +735,7 @@ def _decoded_time(variable) -> str:
 
 def verify_one_wrfout(path: Path, dc, expected_time: datetime,
                       expected_title: str) -> dict[str, object]:
-    import netCDF4
+    from gpuwm.io import ncdata as netCDF4
     import numpy as np
 
     expected_dims = {

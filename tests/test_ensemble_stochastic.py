@@ -211,6 +211,24 @@ def test_sppt_common_factor_scopes_and_spp_distinct_streams():
 
 
 @pytest.mark.gpu
+def test_sppt_fades_in_above_the_ground_and_is_bit_for_bit_the_same_aloft():
+    cp = _cupy()
+    rng = np.random.default_rng(5)
+    field = cp.asarray(rng.uniform(-1, 1, (16, 18)).astype(np.float32))
+    rates = {k: cp.asarray(rng.normal(0, 1e-3, (4, 15, 17)).astype(np.float32)) for k in ("u", "v", "theta", "qv")}
+    weights = np.array([0.0, 0.25, 1.0, 1.0], dtype=np.float32)
+    plain = apply_nonmicrophysics_sppt(field, rates, tendency_scope="nonmicrophysics")
+    faded = apply_nonmicrophysics_sppt(field, rates, tendency_scope="nonmicrophysics", level_weights=weights)
+    for name, rate in rates.items():
+        got, full = faded[name].get(), plain[name].get()
+        assert got.dtype == np.float32 and got[0].tobytes() == rate[0].get().tobytes()
+        assert np.allclose(got[1], rate[1].get() * (1 + 0.25 * field[:15, :17].get()), rtol=3e-7, atol=0)
+        assert got[2:].tobytes() == full[2:].tobytes()
+    with pytest.raises(ValueError, match="every mass level"):
+        apply_nonmicrophysics_sppt(field, rates, tendency_scope="nonmicrophysics", level_weights=weights[:3])
+
+
+@pytest.mark.gpu
 def test_hook_wrf_order_staggered_fields_held_inputs_and_restart():
     cp = _cupy()
     kwargs = dict(dx=12000, dy=9000, dt=60, member_seed=22,

@@ -14,7 +14,7 @@ import numpy as np
 
 
 def columns(path_a, path_b, dt, ncols, seed):
-    import netCDF4
+    from gpuwm.io import ncdata as netCDF4
     a = netCDF4.Dataset(path_a); b = netCDF4.Dataset(path_b)
     g = lambda d, k: np.asarray(d.variables[k][0], dtype=np.float64)
     n = b.dimensions["nCells"].size

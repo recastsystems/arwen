@@ -2980,8 +2980,9 @@
           "role": "physical_analysis_surface_data",
           "leads": [0],
           "cycle": "same",
+          "lead_origin": "window_start",
           "records": {"format": "ncep-idx", "select": [["HGT", "surface"], ["LAND", "surface"], ["TMP", "surface"], ["SPFH", "2 m above ground"], ["TSOIL", "[0-9.]+-[0-9.]+ m below ground"], ["SOILW", "[0-9.]+-[0-9.]+ m below ground"], ["WEASD", "surface"], ["SNOD", "surface"], ["ICEC|ICETK", "surface"]], "why": "the 16 records the composition binds from the donor (terrain, land mask, skin temperature, 2 m humidity, the four soil layers, snow water, snow depth, sea ice and its thickness), 7.3 MB of the 499 MB f000, by the .idx beside the object"},
-          "why": "AIGFS publishes no soil, no land mask, no orography, no skin temperature, no surface pressure and no 2 m humidity. The packaged profile aigfs-gdas-hybrid-grib2-v1 binds the land-surface canonicals to the SAME CYCLE's GFS analysis (f000, out from + 3 h 31 min, before the first AIGFS lead; the GDAS file taken until 3.0.19 posts three hours later. A same-cycle GDAS f000 given by hand with --supplement still binds) and derives surface pressure at every lead from AIGFS's own mean-sea-level pressure at the analysis terrain height; a donor from another cycle or grid refuses by name. Without the donor `gpuwm prep --source aigfs` refuses at init naming the missing surfaces."
+          "why": "AIGFS publishes no soil, no land mask, no orography, no skin temperature, no surface pressure and no 2 m humidity. The packaged profile aigfs-gdas-hybrid-grib2-v1 binds the land-surface canonicals to the SAME CYCLE's GFS valid when the run starts (f000 for a start at the cycle, out from + 3 h 31 min, before the first AIGFS lead; f012 for a start 12 h in, so a noon start does not begin with the cycle's night-time ground and 2 m humidity; the GDAS file taken until 3.0.19 posts three hours later. A same-cycle GDAS f000 given by hand with --supplement still binds) and derives surface pressure at every lead from AIGFS's own mean-sea-level pressure at the analysis terrain height; a donor from another cycle or grid refuses by name. Without the donor `gpuwm prep --source aigfs` refuses at init naming the missing surfaces."
         }
       ],
       "record_subset": {
@@ -3040,8 +3041,9 @@
           "role": "physical_analysis_surface_data",
           "leads": [0],
           "cycle": "same",
+          "lead_origin": "window_start",
           "records": {"format": "ncep-idx", "select": [["HGT", "surface"], ["LAND", "surface"], ["TMP", "surface"], ["SPFH", "2 m above ground"], ["TSOIL", "[0-9.]+-[0-9.]+ m below ground"], ["SOILW", "[0-9.]+-[0-9.]+ m below ground"], ["WEASD", "surface"], ["SNOD", "surface"], ["ICEC|ICETK", "surface"]], "why": "the 16 records the composition binds from the donor (terrain, land mask, skin temperature, 2 m humidity, the four soil layers, snow water, snow depth, sea ice and its thickness), 7.3 MB of the 499 MB f000, by the .idx beside the object"},
-          "why": "the same atmosphere-only gap AIGFS has: aigefs-member-hybrid-grib2-v1 binds the missing land-surface canonicals to the same cycle's GFS analysis (f000, out from + 3 h 31 min, before the first AIGEFS lead; the GDAS file taken until 3.0.19 posts three hours later. A same-cycle GDAS f000 given by hand with --supplement still binds) and reduces each lead's own mean-sea-level pressure to the analysis terrain height for its surface pressure."
+          "why": "the same atmosphere-only gap AIGFS has: aigefs-member-hybrid-grib2-v1 binds the missing land-surface canonicals to the same cycle's GFS valid when the run starts (f000 for a start at the cycle, out from + 3 h 31 min, before the first AIGEFS lead; the GFS lead the run starts at otherwise; the GDAS file taken until 3.0.19 posts three hours later. A same-cycle GDAS f000 given by hand with --supplement still binds) and reduces each lead's own mean-sea-level pressure to the analysis terrain height for its surface pressure."
         }
       ],
       "record_subset": {

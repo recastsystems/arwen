@@ -4039,7 +4039,7 @@ class StreamedIntervals(Sequence):
         )
         from gpuwm.ingest.prepared_cache import (
             PreparedCacheCorruptError, interval_built_end_frame,
-            read_manifest_array,
+            read_manifest_array, read_ring_motion,
         )
 
         arrays = marker["arrays"]
@@ -4076,6 +4076,9 @@ class StreamedIntervals(Sequence):
             float(marker["start_seconds"]), float(marker["end_seconds"]),
             fields), interval_built_end_frame(
                 marker, where=f"segment {k} marker"))
+        interval = read_ring_motion(
+            marker, interval, k, lambda key: key in arrays,
+            lambda key: read_manifest_array(self.cache_path, key, arrays[key]))
         if k > 0:
             _require_same_layout(self[0], interval, k)
         if self.validate is not None:

@@ -9,6 +9,9 @@ import numpy as np
 
 class SyntheticFire:
     """A tiny RAVE-schema tape, with a burning cell on each side of a seam."""
+    #: Every soil layer's volumetric water (m3 m-3) in the prepared surface.
+    soil_moisture = .25
+
     def __init__(self, directory):
         self.directory = Path(directory)
         self.path = None
@@ -55,8 +58,8 @@ class SyntheticFire:
             V10=np.zeros((cfg.ny+1, cfg.nx), np.float32)))
         surface = dict(TSK=286.*plane,
             TSLB=np.full((cfg.num_soil_layers, *plane.shape), 285., np.float32),
-            SMOIS=np.full((cfg.num_soil_layers, *plane.shape), .25, np.float32),
-            SH2O=np.full((cfg.num_soil_layers, *plane.shape), .25, np.float32),
+            SMOIS=np.full((cfg.num_soil_layers, *plane.shape), self.soil_moisture, np.float32),
+            SH2O=np.full((cfg.num_soil_layers, *plane.shape), self.soil_moisture, np.float32),
             TMN=284.*plane, SEAICE=0.*plane, XLAND=plane, LANDMASK=plane,
             SNOW=0.*plane, SNOWH=0.*plane)
         initial = SimpleNamespace(state=state, coord=coord, base=base,
@@ -82,7 +85,8 @@ class SyntheticFire:
         names = chem_state_attrs(state)
         for name in names:
             assert 'state/' + name in bundle.store, name
-        assert bundle.store['state/chemdiag_fire_ebu'].shape == (1, cfg.nz, cfg.ny, cfg.nx)
+        if 'state/chemdiag_fire_ebu' in expected:
+            assert bundle.store['state/chemdiag_fire_ebu'].shape == (1, cfg.nz, cfg.ny, cfg.nx)
         self.prepared_store = {**dict(bundle.receipt), 'chem_carriers': list(names),
             'initial_carriers_word_identical': True}
         return bundle
@@ -110,7 +114,7 @@ class SyntheticFire:
         # Write and reopen the actual default history tape, including row
         # diagnostics, integer caches and the domain-owned float64 vectors.
         import json
-        from netCDF4 import Dataset
+        from gpuwm.io.ncdata import Dataset
         from gpuwm.io.wrfout import WrfoutWriter, streamed_carrier_provenance_attrs
         attrs = streamed_carrier_provenance_attrs(streamed)
         ranked_ledger = json.loads(attrs["GPUWM_CHEM_LEDGER"])

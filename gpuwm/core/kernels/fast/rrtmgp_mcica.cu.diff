@@ -56,7 +56,7 @@
      double cdf = 0.0;
      double omb = 0.0;  // 1 - cldfra[k-1]; only read once k > 0
      for (int k = 0; k < nlay; ++k) {
-@@ -201,5 +236,98 @@
+@@ -201,5 +236,112 @@
            (cdf >= omc) ? (unsigned char)1 : (unsigned char)0;
        omb = omc;
      }
@@ -81,6 +81,10 @@
 +  const int lane = g & 31;
 +  const int warp = g >> 5;
 +
++  // Stage a standard column in the block, then write consecutive
++  // output words together. Larger masks retain the direct store.
++  __shared__ unsigned int words[512];
++  const bool stage = nlay * nwords <= 512;
 +  extern __shared__ float s_omc_bits[];
 +  __shared__ unsigned int seed[4];
 +
@@ -115,7 +119,11 @@
 +    unsigned int r3 = s3 % MCICA_P3;
 +    unsigned int r4 = s4 % MCICA_P4;
 +    const unsigned int a1 = jump_s1[g * 2] * s1 + jump_s1[g * 2 + 1];
-+    const unsigned int a2 = mcica_gf2_apply(jump_s2 + g, s2, ngpt);
++    // Use the same columns of the jump table for each set bit.
++    unsigned int a2 = 0;
++    #pragma unroll
++    for (int bit = 0; bit < 32; ++bit)
++      if ((s2 >> bit) & 1u) a2 ^= jump_s2[bit * ngpt + g];
 +    r3 = mcica_mod<MCICA_P3>((unsigned long long)r3 * jump_s3[g]);
 +    r4 = mcica_mod<MCICA_P4>((unsigned long long)r4 * jump_s4[g]);
 +    if (r3 > 1u && r4 > 1u) {
@@ -151,7 +159,13 @@
 +    }
 +    const unsigned int word = __ballot_sync(0xffffffffu, bit);
 +    if (lane == 0 && warp < nwords) {
-+      out[k * nwords + warp] = word;
++      if (stage) words[k * nwords + warp] = word;
++      else out[k * nwords + warp] = word;
 +    }
++  }
++  if (stage) {
++    __syncthreads();
++    for (int i = g; i < nlay * nwords; i += (int)blockDim.x)
++      out[i] = words[i];
    }
  }

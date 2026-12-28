@@ -105,6 +105,7 @@ _EXTRA_HEADERS: dict[str, tuple[str, ...]] = {
     "wind_fitch_480": ("glibc_flt32.cuh", "glibc_trig_flt32.cuh"),
     "wind_legacy": ("glibc_flt32.cuh", "glibc_trig_flt32.cuh"),
     "gsd_helicity": ("gsd_helicity_helpers.cuh",),
+    "severe_diagnostics": ("gsd_helicity_helpers.cuh",),
     "gsd_diagnostics": ("glibc_flt32.cuh", "glibc_flt32_extra.cuh", "glibc_flt64.cuh", "gsd_hail_bins.cuh"),
     "hail": ("hailcast_support.cuh", "hailcast_wrf.cuh", "hailcast_wrf39.cuh"),
     "thompson_column": ("glibc_flt32.cuh", "glibc_flt64.cuh",

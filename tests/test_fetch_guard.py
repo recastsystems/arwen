@@ -11,6 +11,7 @@ from __future__ import annotations
 import concurrent.futures
 import os
 from pathlib import Path, PureWindowsPath
+import re
 import subprocess
 import sys
 import textwrap
@@ -506,3 +507,55 @@ def test_quarantine_tag_selects_the_evidence_name(tmp_path):
     aside = fetch_guard.quarantine(victim, tag="inventory-change")
     assert ".inventory-change-" in aside.name
     assert not victim.exists()
+
+
+@pytest.mark.parametrize("door", ["static-source", "archive-entry"])
+def test_land_data_waits_for_a_slow_download_that_still_moves(tmp_path, monkeypatch, door):
+    """A first two-member HRRR ensemble on a slow line lost its second member.
+
+    The first member fetched the 1.11 GB land file at 2 MB/s; the second
+    gave up after a flat 600 s although bytes kept arriving.
+    """
+    from gpuwm import geog_assets
+    from gpuwm.static import external_source
+
+    monkeypatch.setenv(fetch_guard.LOCK_ROOT_ENV, str(tmp_path / "locks"))
+    monkeypatch.setenv(fetch_guard.LOCK_TIMEOUT_ENV, "3")
+    root = tmp_path / "WPS_GEOG"
+    root.mkdir()
+    holding = threading.Event()
+
+    def download():
+        with fetch_guard.hold("fetch-geog", root):
+            with (root / "land.nc.part").open("ab") as part:
+                holding.set()
+                for _ in range(14):
+                    part.write(b"x" * 64)
+                    part.flush()
+                    time.sleep(0.5)
+
+    writer = threading.Thread(target=download)
+    writer.start()
+    try:
+        assert holding.wait(10)
+        if door == "static-source":
+            monkeypatch.setattr(external_source, "_fetch_static_source_locked",
+                                lambda *_a, **_k: "staged")
+            assert external_source.fetch_static_source(
+                "hrrr-conus-v4", root, progress=lambda _line: None) == "staged"
+        else:
+            geog_assets.publish_archive_entry(root, "a.tar", {"bytes": 1})
+    finally:
+        writer.join()
+
+
+def test_every_land_data_lock_watches_the_writer():
+    """No door of the land data goes back to a flat wait."""
+    package = Path(fetch_guard.__file__).parent
+    flat = []
+    for path in package.rglob("*.py"):
+        text = path.read_text(encoding="utf-8")
+        for call in re.finditer(r'hold\(\s*"fetch-geog"', text):
+            if "holder_progress=" not in text[call.start():call.start() + 240]:
+                flat.append(path.name)
+    assert flat == []

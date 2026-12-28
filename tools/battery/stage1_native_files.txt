@@ -220,6 +220,7 @@ tests/test_offline_child_tiles.py  # needs rw_netcdf, which the Windows cpu job 
 tests/test_output_identity_recovery.py  # needs netcdf-writer and libnetcdf_writer.so, which the Windows cpu job does not build (emulated 15 Dec 2026)
 tests/test_p3_column_gate.py  # needs librw_p3.so, which the Windows cpu job does not build (emulated 15 Dec 2026)
 tests/test_parent_strip.py  # needs rw_netcdf, which the Windows cpu job does not build (emulated 15 Dec 2026)
+tests/test_parent_strip_fingerprint.py  # needs rw_netcdf, as test_parent_strip.py does
 tests/test_prep_door_refusals.py  # needs static-fields and libstatic_fields.so, which the Windows cpu job does not build (emulated 15 Dec 2026)
 tests/test_prepared_highres.py  # needs static-fields and libstatic_fields.so, which the Windows cpu job does not build (emulated 15 Dec 2026)
 tests/test_prepared_surface_restore.py  # needs libgpuwm_preprocess_cpu and libgpuwm_preprocess_cpu.so, which the Windows cpu job does not build (emulated 15 Dec 2026)
@@ -282,3 +283,8 @@ tests/test_ice_snow_start.py  # maps its start through gpuwm_preprocess_cpu, whi
 tests/test_open_water_start.py  # maps its start through gpuwm_preprocess_cpu, which the Windows cpu job does not build
 tests/test_leaf_water_start.py  # maps its start through gpuwm_preprocess_cpu, which the Windows cpu job does not build
 tests/test_aerosol_source_report.py  # prepares a real start through gpuwm_preprocess_cpu, which the Windows cpu job does not build
+
+tests/test_child_history.py  # writes and reopens real NetCDF frames with the native history writer
+tests/test_child_initial_donors.py  # reads initial donor fields from a parent through rw_netcdf
+tests/test_child_surface_workers.py  # requires the NetCDF bridge to interpolate a parent history
+tests/test_ruc_snow_launch.py  # inspects calls with the CuPy package installed, without a CUDA device

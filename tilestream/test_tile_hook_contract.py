@@ -151,7 +151,10 @@ def test_driver_call_site_passes_the_documented_four():
         f"says {len(CONTRACT)}")
     # arg 0 is the buffer (a subscript, tiles[b]); 1..3 are plain names and
     # are the ones the binder's parameter ORDER has to agree with.
-    passed = tuple(a.id for a in call.args[1:] if isinstance(a, ast.Name))
+    # A run over several cards maps its share's index to the plan's
+    # (plan_of[itile]): the plan's index of the same tile.
+    names = (a.slice if isinstance(a, ast.Subscript) else a for a in call.args[1:])
+    passed = tuple(a.id for a in names if isinstance(a, ast.Name))
     assert passed == CONTRACT[1:], (
         f"tile_hook call site passes {passed}, contract says {CONTRACT[1:]}")
 

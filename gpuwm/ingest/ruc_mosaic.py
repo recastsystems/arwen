@@ -9,6 +9,8 @@ from __future__ import annotations
 
 import numpy as np
 
+from gpuwm.ingest import host_arrays
+
 
 def ruc_mosaic_physics_inputs(cfg, static, *, landuse_attrs=None,
                               xice=None, fractional_seaice=False,
@@ -42,13 +44,13 @@ def ruc_mosaic_physics_inputs(cfg, static, *, landuse_attrs=None,
         if processed:
             result[keyword] = value
             continue
-        landmask = np.asarray(static["LANDMASK"], dtype=np.float32)
+        landmask = host_arrays.contiguous(static["LANDMASK"], np.float32)
         # A relocation hands the transplanted land state over on the card;
         # the mosaic inputs are host arrays (a rented box, 2026-10-21: the first
         # follow move of a spawned HRRR-physics nest stopped on the
         # implicit conversion).
-        ice = np.asarray(xice.get() if hasattr(xice, "__cuda_array_interface__")
-                         else xice, dtype=np.float32)
+        ice = host_arrays.contiguous(xice.get() if hasattr(xice, "__cuda_array_interface__")
+                                     else xice, np.float32)
         ice = np.broadcast_to(ice, landmask.shape)
         if name == "LANDUSEF":
             from gpuwm.core.noah_mosaic import real_exe_landusef
@@ -59,20 +61,17 @@ def ruc_mosaic_physics_inputs(cfg, static, *, landuse_attrs=None,
                 isice=int(landuse_attrs["ISICE"]),
                 fractional_seaice=bool(fractional_seaice))
         else:
-            fractions = np.array(value, dtype=np.float32, copy=True)
+            fractions = np.asarray(value)
             if fractions.ndim != 3 or fractions.shape[1:] != landmask.shape:
                 raise ValueError(
                     "SOILCTOP must be (soil_cat, ny, nx); RUC would mix "
                     "fractions from different columns")
-            seaice = ((landmask <= np.float32(.5))
-                      & (ice >= np.float32(.02 if fractional_seaice else .5)))
-            if np.any(seaice):
-                if fractions.shape[0] < 16:
-                    raise ValueError(
-                        "SOILCTOP lacks category 16 for sea ice; real.exe "
-                        "would address a missing soil category")
-                fractions[:, seaice] = np.float32(0)
-                fractions[15, seaice] = np.float32(1)
+            fractions = host_arrays.real_fractions(
+                fractions, landmask, ice, frozen=16, least=.02 if fractional_seaice else .5)
+            if fractions is None:
+                raise ValueError(
+                    "SOILCTOP lacks category 16 for sea ice; real.exe "
+                    "would address a missing soil category")
             result[keyword] = fractions
     return result
 
@@ -97,7 +96,7 @@ def px_fraction_inputs(static, *, landuse_attrs=None, processed=False):
     landusef = static["LANDUSEF"]
     if not processed:
         from gpuwm.core.noah_mosaic import real_exe_landusef
-        landmask = np.asarray(static["LANDMASK"], dtype=np.float32)
+        landmask = host_arrays.contiguous(static["LANDMASK"], np.float32)
         landusef = real_exe_landusef(
             landusef, landmask=landmask, xice=np.zeros_like(landmask),
             iswater=int(landuse_attrs["ISWATER"]),

@@ -148,16 +148,44 @@ def test_step_refreshes_density_before_first_smag_evaluation():
     # theta_m conversion of the physics rates now sit between the two; they
     # neither read Smagorinsky's K nor write the density.
     refresh = ("    if wrf_mixing_package_active(cfg) and not _wrf_reuse_diagnostics(state):\n"
-               "        update_diagnostics(state, cfg.hypsometric_opt,\n"
-               "                           muts=_wrf_muts(state))\n")
-    first_k = "    prepare_fixed_tendencies(state, cfg, physics_tendencies)\n"
+               "        _diagnose_thermal_change(state, cfg)\n")
+    # Both snapshot and ordinary steps must reach the same first K.
+    first_k = ("        if snapshot:\n"
+               "            prepare_fixed_tendencies(state, cfg, physics_tendencies, snapshot=snapshot)\n"
+               "        else:\n"
+               "            prepare_fixed_tendencies(state, cfg, physics_tendencies)\n")
     assert step_source.count(refresh) == 1 and step_source.count(first_k) == 1
     start = step_source.index(refresh) + len(refresh)
     end = step_source.index(first_k)
     assert start <= end
     between = step_source[start:end]
-    for write in ("state.alt", "smag", "update_diagnostics", "prepare_fixed"):
+    for write in ("state.alt", "smag", "update_diagnostics", "_diagnose_thermal_change", "prepare_fixed"):
         assert write not in between, write
+
+
+def test_dry_thermal_refresh_rebuilds_density_with_the_step_mass(monkeypatch):
+    """Dry initialization must never reuse the old specific volume."""
+    from gpuwm.core import dycore, state as state_mod
+    from gpuwm.config import RunConfig
+
+    cfg = RunConfig(nx=12, ny=10, nz=5, dx=1000., dy=1000., ztop=8000.,
+                    dt=1., run_seconds=10., diff_opt=2, km_opt=4, moist=False)
+    monkeypatch.setattr(state_mod, "cp", np)
+    state = state_mod.DomainState(cfg)
+    state.alt.fill(0)
+    mass = np.ones_like(state.mup)
+    calls = []
+
+    def refresh(s, opt, *, muts):
+        assert s is state and opt == cfg.hypsometric_opt and muts is mass
+        s.alt.fill(1)
+        calls.append(opt)
+
+    monkeypatch.setattr(dycore, "_wrf_muts", lambda s: mass)
+    monkeypatch.setattr(dycore, "update_diagnostics", refresh)
+    dycore._diagnose_thermal_change(state, cfg)
+    assert calls == [cfg.hypsometric_opt]
+    np.testing.assert_array_equal(state.alt, 1)
 
 
 def test_smag_memory_manifest_includes_shared_face_workspaces():

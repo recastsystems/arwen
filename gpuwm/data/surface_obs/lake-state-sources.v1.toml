@@ -4,6 +4,8 @@ schema = "gpuwm-lake-state-sources-v1"
 [[source]]
 id = "glsea"
 automatic = true
+# Its one server was down on 23 Dec 2026, and no other server carries this analysis: the row asked in its place.
+stand_in = "nos-great-lakes"
 analysis_hour = 12
 south = 38.8749871947297
 north = 50.6059751976539
@@ -17,6 +19,9 @@ latitude = "latitude"
 longitude = "longitude"
 time = "time"
 max_age_hours = 48
+# GLSEA has one public server (it was down for hours on 23 Dec 2026) and no other server carries the product. A site that
+# keeps the server's daily files names their folder in GPUWM_LAKE_STATE_COPY_ROOT: the server is asked first, twice, then
+# the newest copy up to 72 h old. Without that setting the row is asked as before.
 [[source.field]]
 name = "water_temperature"
 variable = "sst"
@@ -37,6 +42,8 @@ dataset = "GLSEA_ACSPO_GCS"
 start = "2024-01-01"
 end = "2100-01-01"
 url = "https://apps.glerl.noaa.gov/erddap/griddap/{dataset}.nc?{variable}[({time})][({south}):1:({north})][({west}):1:({east})]"
+tries_beside_copy = 2
+mirrors = [{ url = "{copy_root}/{dataset}-{ymd}.nc", max_age_hours = 72 }]
 [[source.field]]
 name = "ice_fraction"
 variable = "ice_concentration"
@@ -47,6 +54,48 @@ dataset = "GL_Ice_Concentration_GCS"
 start = "1995-01-01"
 end = "2100-01-01"
 url = "https://apps.glerl.noaa.gov/erddap/griddap/{dataset}.nc?{variable}[({time})][({south}):1:({north})][({west}):1:({east})]"
+tries_beside_copy = 2
+mirrors = [{ url = "{copy_root}/{dataset}-{ymd}.nc", max_age_hours = 72 }]
+
+# The surface water temperature of NOAA's operational Great Lakes models (National Ocean Service: LSOFS, LMHOFS, LOOFS,
+# LEOFS), hourly nowcasts on regular grids of about 0.5 to 1 km, all lakes, no cloud gaps, in NOAA's open data store.
+# A model state, not an analysis of observations: it stands in for GLSEA when GLSEA's one server does not answer.
+# Measured on GLSEA's analysis of 22 Dec 2026 (14,532 points 12 km and more from the shore), mean absolute difference:
+# these models 0.60 C, the HRRR surface 0.85 C, the GFS surface 1.30 C; the models by lake: Superior 0.62, Michigan 0.44,
+# Huron 0.66, Ontario 0.59, Erie 0.75. One day in December, no ice. The store holds the days since March 2026.
+# Files: one per lake basin, 54 to 301 MB, posted about 2.5 h after each 6-hourly cycle; n006 is valid at the cycle hour.
+[[source]]
+id = "nos-great-lakes"
+automatic = false
+analysis_hour = 0
+analysis_every_hours = 6
+south = 41.36
+north = 49.03
+west = -92.11
+east = -76.04
+licence = "US Government work; NOAA Open Data Dissemination, free use"
+licence_url = "https://registry.opendata.aws/noaa-ofs/"
+citation = "NOAA National Ocean Service, Great Lakes Operational Forecast Systems (LSOFS, LMHOFS, LOOFS, LEOFS) nowcasts"
+research_only = false
+latitude = "Latitude"
+longitude = "Longitude"
+time = "time"
+max_age_hours = 48
+level = { Depth = 0.0 }
+tiles = [
+  { dataset = "lsofs", south = 46.39, north = 49.03, west = -92.11, east = -84.34 },
+  { dataset = "lmhofs", south = 41.6, north = 46.37, west = -88.06, east = -79.7 },
+  { dataset = "loofs", south = 43.16, north = 44.24, west = -79.82, east = -76.04 },
+  { dataset = "leofs", south = 41.36, north = 42.92, west = -83.5, east = -78.84 },
+]
+[[source.field]]
+name = "water_temperature"
+variable = "temp"
+units = "Celsius"
+unit_aliases = ["degree_C"]
+scale = 1.0
+offset = 273.15
+url = "https://noaa-nos-ofs-pds.s3.amazonaws.com/{dataset}/netcdf/{year}/{month}/{day}/{dataset}.t{hour}z.{ymd}.regulargrid.n006.nc"
 
 [[source]]
 id = "era5-land"

@@ -302,6 +302,7 @@ class ThinCapture:
                 return
         import cupy as cp
         import numpy as np
+        from gpuwm.io import npfiles
         if streamed is not None:
             raise ValueError('checkpoint branch diagnostic capture needs resident fields; streamed capture is not wired')
         from gpuwm.core.refl import analysis_refl_10cm
@@ -366,7 +367,7 @@ class ThinCapture:
             row['track'] = locate_signal(arrays['refl'], 'refl', 35.,
                                          (slice(0, shape[0]), slice(0, shape[1])))
             directory.mkdir(parents=True, exist_ok=True)
-            np.savez(path, **arrays, **coords)
+            npfiles.savez(path, **arrays, **coords)
         # The previous frame has at most one small host backing per field.
         for future in self.pending:
             future.result()

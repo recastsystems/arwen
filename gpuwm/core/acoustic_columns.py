@@ -1,0 +1,394 @@
+"""Mapped regional substeps with the time-centered thermal ratio formed in the mass sweep."""
+from __future__ import annotations
+
+import numpy as np
+
+from gpuwm.core import acoustic as ac
+from gpuwm.core.arwen_plus_acoustic import _kernel, acoustic_source
+from gpuwm.core.state import DTYPE
+
+
+def _compact_columns(nz: int, ny: int, nx: int) -> bool:
+    """The whole staggered box, including the extra w level, fits signed indices."""
+    return 3 <= nz and (int(nz) + 1) * (int(ny) + 1) * (int(nx) + 1) <= 0x7fffffff
+
+
+def _replace(source: str, old: str, new: str, count: int = 1) -> str:
+    if source.count(old) != count:
+        raise RuntimeError(f"ArWen+ acoustic column source moved at {old!r}")
+    return source.replace(old, new)
+
+
+def _seed_source() -> str:
+    """Parallelize the two loops in small_step_init_column by level.
+
+    Recompute both adjacent phi differences from the immutable stage
+    fields. Reading ph_pp here would race the block writing the next
+    level. The old and new pressure seeds still share one rounded value.
+    """
+    from gpuwm.core.kernels import module_source
+    source = module_source("dycore")
+    start = source.index("void small_step_init_column(")
+    column = source[start:source.index("\n}", start) + 2]
+    column = _replace(column, "    mu_pp[c] = mupp;",
+                      "    int k = blockIdx.y;\n    if (k == 0) mu_pp[c] = mupp;")
+    column = _replace(column, "for (int k = 0; k <= nz; ++k) {", "{")
+    column = _replace(column, "for (int k = 0; k < nz; ++k) {", "if (k < nz) {")
+    column = _replace(column, "rn_sub(ph_pp[h + st], ph_pp[h])",
+                      "rn_sub(rn_sub(php0[h + st], php[h + st]), rn_sub(php0[h], php[h]))")
+    preamble = source[:source.index('extern "C" __global__')]
+    return preamble + 'extern "C" __global__\n' + column
+
+
+def level_seed_kernel():
+    return _kernel("level_seed", _seed_source, "small_step_init_column")
+
+
+def _compact_source() -> str:
+    """Move the averaged theta quotient into the mass update.
+
+    th_cur, th_new and t_c are live there.  The old separate solver loaded
+    four volumes (old and new theta, thb, thp) for that quotient.  Now it
+    reads one volume from al_pp, dead until the reverse sweep, which
+    replaces it with the diagnosed specific volume for the next substep.
+    The boundary rows skip both parts and get alpha from the frame kernel.
+    """
+    source = acoustic_source()
+    start = source.index("void advance_mu_th_msf_fast(")
+    split = source.index("void advance_w_phi_msf_fast(", start)
+    end = source.index("\n}", split) + 2
+    mu, w = source[start:split], source[split:end]
+    mu = _replace(mu, "int open_x, int open_y, int spec_zone)",
+                  "int open_x, int open_y, int spec_zone, real epssm)")
+    mu = _replace(mu, "    mu_pp[c] = arn_add(mupp_cur, arn_mul(dtau, mass_tendency));", """
+    real mu_new = arn_add(mupp_cur, arn_mul(dtau, mass_tendency));
+    mu_pp[c] = mu_new;
+    real muts = (mub2d[c] + mup[c]) + mu_new;
+    real ep1 = 1.0f + epssm;
+    real em1 = 1.0f - epssm;""")
+    mu = _replace(mu, "th_pp_old[ci] = th_cur;", "", 2)
+    mu = _replace(mu, "th_pp_old,", "theta_ave,")
+    mu = _replace(mu, "th_pp[ci] = th_cur + dtau_msf", "real th_new = th_cur + dtau_msf")
+    # Keep the original two FFMA roundings. Reusing th_new would
+    # otherwise let NVRTC contract the opposite addends in both sums.
+    mu = _replace(mu, "(msft_c * (hx + hy) + rdnw[k] * (wdtn_kp1 - wdtn_k))",
+                  "__fmaf_rn(msft_c, hx + hy, rdnw[k] * (wdtn_kp1 - wdtn_k))")
+    mu = _replace(mu, "        wdtn_k = wdtn_kp1;", """        th_pp[ci] = th_new;
+        theta_ave[ci] = (0.5f * __fmaf_rn(ep1, th_new, em1 * th_cur))
+                      / ((c1h[k] * muts + c2h[k]) * t_c);
+        wdtn_k = wdtn_kp1;""")
+    w = _replace(w, "    const real* __restrict__ th_pp_old,\n", "")
+    w = _replace(w, """real theta_dn = (0.5f * (ep1 * th_pp[c] + em1 * th_pp_old[c]))
+               / ((c1h[0] * muts + c2h[0]) * (thb[boff] + thp[c]));""",
+                 "real theta_dn = al_pp[c];")
+    w = _replace(w, """real theta_up = (0.5f * (ep1 * th_pp[h] + em1 * th_pp_old[h]))
+                   / ((c1h[k] * muts + c2h[k]) * (thb[(size_t)k * bstr + boff] + thp[h]));""",
+                 "real theta_up = al_pp[h];")
+    # The bottom of the forward sweep waits longest for back substitution.
+    # Keep its first 18 levels in 18 KiB per 128-thread block. Each lane
+    # owns one column in both arrays. The two highest phi RHS values still
+    # stay in registers, even on columns shorter than the shared prefix.
+    w = _replace(w, "    int c = blockIdx.x", """    constexpr int kept = 18;
+    __shared__ real lower_w[kept][128], lower_phi[kept][128];
+    int c = blockIdx.x""")
+    w = _replace(w, "        w_pp[h] = w_prev;", """        if (k <= kept) lower_w[k - 1][threadIdx.x] = w_prev;
+        else w_pp[h] = w_prev;""")
+    w = _replace(w, "if (k > 1) ph_pp[(size_t)(k - 1) * st + c] = rhs_lo;", """if (k > 1) {
+            if (k <= kept + 1) lower_phi[k - 2][threadIdx.x] = rhs_lo;
+            else ph_pp[(size_t)(k - 1) * st + c] = rhs_lo;
+        }""")
+    w = _replace(w, "(w_pp[f] - gam[f] * w_und_above)",
+                 "((k <= kept ? lower_w[k - 1][threadIdx.x] : w_pp[f]) - gam[f] * w_und_above)")
+    w = _replace(w, "? rhs_lo : ph_pp[f]",
+                 "? rhs_lo : (k <= kept ? lower_phi[k - 1][threadIdx.x] : ph_pp[f])")
+    # Both launches use 128 threads.  With compact indices the mass kernel
+    # can fit five such blocks in 64K registers without spilling on sm_120.
+    columns = "__launch_bounds__(128, 5)\n" + mu + w
+    preamble = source[:source.index('extern "C" __global__')]
+    return preamble + 'extern "C" __global__\n' + columns.replace("size_t", "int")
+
+
+def _stage_source() -> str:
+    # The two identical pressure seeds let us keep the previous value by
+    # alternating destinations, including in the one-cell boundary ring.
+    return _replace(_compact_source(), "p_pp_old[ci] = p_pp[ci];", "", 2)
+
+
+def _get_compact_kernel(name: str, rotate: bool):
+    if rotate:
+        return _kernel("compact_stage", _stage_source, name)
+    return _kernel("compact", _compact_source, name)
+
+
+def _retained_columns():
+    """Use stage A's rounded full theta in the stencil and the EOS.
+
+    thp is rebound to that sum, while the frame keeps its original inputs.
+    The vertical solve also has c2a[k-1] available. Form the lower
+    diagonal with the same products and division as compact_coefs.
+    """
+    text = _stage_source()
+    text = _replace(text, "thb[base3d ? (int)c : 0] + thp[c]", "thp[c]")
+    text = _replace(text, """thb[(int)(k + 1) * bstr + (base3d ? (int)c : 0)]
+                   + thp[ci + st]""", "thp[ci + st]")
+    text = _replace(text, "real tb_shared = base3d ? 0.0f : thb[bk];", "")
+    for face in ("ce", "cw", "cn", "cs"):
+        text = _replace(text, f"(base3d ? thb[bk + {face}] : tb_shared) + thp[", "thp[")
+    text = _replace(text, "thb[(int)k * bstr + boff] + thp[f]", "thp[f]")
+    text = _replace(text, "thb[boff] + thp[c]", "thp[c]")
+    text = _replace(text, "    real c2a_dn = c2a[c];", """    real cof = 0.5f * dtau * G * (1.0f + epssm);
+    cof *= cof;
+    real c2a_dn = c2a[c];""")
+    return _replace(text, "        w_prev = (w_new - a[h] * w_prev) * alpha[h];", """
+        real fac = (moist_cq ? cqw[h] * cof : cof) * rdn_k;
+        real hm = c1h[k - 1] * mut + c2h[k - 1];
+        real fm = c1f[k - 1] * mut + c2f[k - 1];
+        real ak = k == 1 ? 0.0f : -fac * rdnw[k - 1] * c2a_dn / (hm * fm);
+        w_prev = (w_new - ak * w_prev) * alpha[h];
+        c2a_dn = c2a_up;""")
+
+
+def prepare_acoustic_substep_launch(state, cfg, dtau, coefficients, *, mudf=None, emdiv_args=None,
+                                    sumflux=None, stage_substeps=None, stage_fields=None):
+    """Reuse alpha'' for the inter-kernel ratio only between the UV read and W write.
+
+    The specified frame and the upper limiter keep their existing launchers.
+    No private buffer is rebound. A diagnostic probe, observer, or alternative
+    column fusion still goes through the original launcher.
+    """
+    from gpuwm.core import acoustic_fusion as fusion, arwen_plus, dycore_fast, launch_observer
+    nz, ny, nx = cfg.nz, cfg.ny, cfg.nx
+    if (not ac.WRF_EXACT and arwen_plus.on("ARWEN_PLUS_ACOUSTIC", cfg)
+            and arwen_plus.moist_coordinates(cfg) and cfg.spec_zone == 1
+            and state.p.shape == (nz, ny, nx)
+            and emdiv_args is not None and mudf is not None and state.has_msf
+            and len(coefficients) == 8 and coefficients[7]
+            and launch_observer.OBSERVER is None and not fusion.JOIN_COLUMN
+            and ac._fusion_enabled(nz) and min(ny, nx) > 2
+            and _compact_columns(nz, ny, nx) and dycore_fast.acoustic_enabled()):
+        try:
+            return _mapped(state, cfg, dtau, coefficients, mudf, emdiv_args, stage_substeps,
+                           sumflux, stage_fields)
+        except fusion.FusionUnsupported as refusal:
+            ac._warn_separate_substep(str(refusal))
+    return ac.prepare_acoustic_substep_launch(state, cfg, dtau, coefficients, mudf=mudf,
+                                             emdiv_args=emdiv_args, sumflux=sumflux)
+
+
+def _mapped(s, cfg, dtau, coefficients, mudf, emdiv_args, stage_substeps, sumflux, stage_fields):
+    nz, ny, nx = s.p.shape
+    ac.wphi_level_tier(nz)
+    c2a, a, alpha, gam, cqu, cqv, cqw, _ = coefficients
+    ndim = ac._base3d(s)
+    dims = np.int32(nz), np.int32(ny), np.int32(nx)
+    dt = DTYPE(dtau)
+    rdx, rdy = DTYPE(1 / cfg.dx), DTYPE(1 / cfg.dy)
+    eps = DTYPE(cfg.epssm)
+    one, zero = np.int32(1), np.int32(0)
+    lid = np.int32(cfg.top_lid)
+    frame = ac._frame_ring_launch(s, cfg, dt, c2a, nz, ny, nx)
+    wind = ac.prepare_upper_wind_limiter(s, cfg, dtau)
+    mu_old = s.scratch((ny, nx), "acoustic_mu_pp_old")
+    rf = s.scratch((ny, nx), "acoustic_dmdt_rf_cache")
+    # Only the fused RK producer can promise stage A's exact seed and
+    # shared theta. Observer and partial-stage callers omit these fields.
+    whole = stage_fields is not None and stage_substeps in (1, 2, 4) and wind is None
+    total = stage_fields[1] if whole else None
+    # On the large grid, two or more repeated stencils repay one
+    # vector pass even when the RK producer exports no full theta.
+    # These mapped kernels place the centered ratio in alpha'', so
+    # th_pp_old is disjoint and unused through the whole stage.
+    form_theta = None
+    if (whole and total is None and stage_substeps >= 2 and nx * ny >= 384 * 1024
+            and s.thb.shape == s.p.shape):
+        total = s.scratch(s.p.shape, "acoustic_th_pp_old")
+        form_theta = (ac.get_kernel("bandwidth_glue", "glue_total_theta"),
+                      ((s.p.size + 511) // 512,), (128,),
+                      (s.thb, s.thp, total, np.uint64(s.p.size), np.int32(ny * nx), one))
+    theta = total if total is not None else s.thp
+    # The same named argument binding and audited emdiv/UV as acoustic.py.
+    uv = (s.u_pp, s.v_pp, s.ru_t, s.rv_t, s.p_pp, s.p_pp_old, s.ph_pp, s.php, s.phb,
+          s.alt, s.al_pp, s.pb, s.mup, s.mu_pp, s.mub2d, s.c1h, s.c2h, s.fnm, s.fnp,
+          s.rdnw, cqu, cqv, one, s.cf1, s.cf2, s.cf3, lid, rdx, rdy, dt)
+    suffix = (one, ndim, *dims, *ac._uv_emdiv_args(s, cfg, mudf))
+    mu = (s.u_pp, s.v_pp, s.u, s.v, s.mup, s.mu_pp, mu_old, s.rmu_t, mudf, one,
+          theta, s.thb, s.th_pp, s.al_pp, s.rth_t, s.ww_pp, s.p_pp, s.p_pp_old,
+          s.dnw, s.rdnw, s.fnm, s.fnp, s.c1h, s.c2h, s.mub2d, s.msft, s.msfu, s.msfv,
+          rdx, rdy, dt, ndim, *dims, one, one, one)
+    w = (s.w_pp, s.ph_pp, s.rw_t, s.rph_t, s.ww_pp, s.mu_pp, mu_old, s.th_pp, s.al_pp,
+         theta, s.thb, s.php, s.phb, s.alt, c2a, a, alpha, gam, s.mup,
+         s.u_pp, s.v_pp, s.w, s.ht, s.rdn, s.rdnw, s.fnm, s.fnp, s.c1h, s.c2h,
+         s.c1f, s.c2f, s.mub2d, cqw, one, s.msft, s.p_pp, s.al_pp,
+         s.cf1, s.cf2, s.cf3, rdx, rdy, dt, eps, DTYPE(ac.damp_magnitude(cfg, dtau)),
+         DTYPE(cfg.zdamp), one, one, one, ndim, lid, *dims)
+    joined, _, written, _ = ac._prepare_joined(
+        s, cfg, "advance_mu_th_msf", mu, "advance_w_phi_msf", w, False, None, 1,
+        (*uv, DTYPE(0), *suffix), (*uv, DTYPE(cfg.smdiv), *suffix), emdiv_args, None, False)
+    uv_kernel, uv_first, uv_later = joined
+    uv_grid, uv_block = ((nz * (ny + 1) * (nx + 1) + 255) // 256,), (256,)
+    grid, block = ((ny * nx + 127) // 128,), (128,)
+    rotate = stage_substeps is not None
+    if total is not None:
+        mu_kernel = _kernel("retained_stage", _retained_columns, "advance_mu_th_msf_fast")
+        w_kernel = _kernel("retained_stage", _retained_columns, "advance_w_phi_msf_fast")
+    else:
+        mu_kernel = _get_compact_kernel("advance_mu_th_msf_fast", rotate)
+        w_kernel = _get_compact_kernel("advance_w_phi_msf_fast", rotate)
+    first_args = (*mu[:28], rf, one, *mu[28:], eps)
+    later_args = (*mu[:28], rf, zero, *mu[28:], eps)
+    # al_pp appears once at the W launch, never through two restrict pointers.
+    w_args = w[:8] + w[9:]
+
+    # Only a complete, unobserved RK stage starts with both pressures
+    # seeded alike. Choose the first output so the final W and ring always
+    # write p_pp and leave the preceding pressure in p_pp_old. Binding the
+    # reversed arguments once also gives capture and eager the same order.
+    if rotate:
+        uv_reversed = tuple(s.p_pp_old if x is s.p_pp else s.p_pp if x is s.p_pp_old else x
+                            for x in uv_later)
+        w_reversed = tuple(s.p_pp_old if x is s.p_pp else x for x in w_args)
+        frame_reversed = ac._frame_ring_launch(s, cfg, dt, c2a, nz, ny, nx, pressure=s.p_pp_old)
+    # Each even-numbered step reads the previous undamped wind and
+    # the new wind together. The stage with one step has a zero seed.
+    # Bind before capture so a replay only sees stable kernel arguments.
+    means = {}
+    bind = getattr(uv_kernel, "with_means", None)
+    if whole and sumflux is not None and bind is not None:
+        stage, _, refs = stage_fields
+        single = stage_substeps == 1
+        if not single or stage == 0:
+            bound = bind(uv_first if single else uv_reversed, single)
+            if bound is not None:
+                winds = (*sumflux[:2], *refs[:2])
+                for index in range(0 if single else 1, stage_substeps, 2):
+                    finish = index + 1 == stage_substeps
+                    phase = (np.int32(index >= 2), DTYPE(1 / stage_substeps if finish else 0))
+                    uv_mean = (*uv_first, *winds) if single else (*uv_reversed, *winds, *phase)
+                    means[index] = (*bound, uv_mean)
+
+    write_old = False
+    index = 0
+
+    def launch(*, first):
+        nonlocal write_old, index
+        index = 0 if first else index + 1
+        if first and form_theta is not None:
+            form_theta[0](*form_theta[1:])
+        if rotate:
+            write_old = (stage_substeps % 2 == 0) if first else not write_old
+        # A later UV uses the pressure written by the preceding substep.
+        uv_args = uv_first if first else uv_later
+        if rotate and not first and not write_old:
+            uv_args = uv_reversed
+        if index in means:
+            wind_flux, face_grid, face_block, face_args = means[index]
+            wind_flux(face_grid, face_block, face_args)
+        else:
+            uv_kernel(uv_grid, uv_block, uv_args)
+        mu_kernel(grid, block, first_args if first else later_args)
+        w_kernel(grid, block, w_reversed if write_old else w_args)
+        if wind is not None:
+            wind()
+        (frame_reversed if write_old else frame)()
+
+    launch.joined = (True, False)
+    launch.joined_written = written
+    launch.absorbs = frozenset(("emdiv", "uv_sumflux") if means else ("emdiv",))
+    launch.graph_operands = (
+        uv_kernel, uv_grid, uv_block, *uv_first, *uv_later, *means.values(), form_theta,
+        grid, block, mu_kernel, *first_args, *later_args, w_kernel, *w_args,
+        *(wind.graph_operands if wind else ()), *frame.graph_operands,
+        *((stage_substeps, *uv_reversed, *w_reversed, *frame_reversed.graph_operands) if rotate else ()))
+    return launch
+
+
+def prepare_acoustic_coefficients(state, cfg, dtau, cq=None):
+    """Generate sound speed and eliminate the tridiagonal rows in the same pass."""
+    from gpuwm.core import arwen_plus, dycore_fast, launch_observer
+    if (ac.WRF_EXACT or not arwen_plus.on("ARWEN_PLUS_ACOUSTIC", cfg)
+            or not arwen_plus.moist_coordinates(cfg) or launch_observer.OBSERVER is not None
+            or not ac._fusion_enabled(cfg.nz) or not dycore_fast.acoustic_enabled()
+            or not state.has_msf or not _compact_columns(cfg.nz, cfg.ny, cfg.nx)
+            or cq is None or not cq[3]):
+        return ac.prepare_acoustic_coefficients(state, cfg, dtau, cq=cq)
+    nz, ny, nx = cfg.nz, cfg.ny, cfg.nx
+    ac.wphi_level_tier(nz)
+    full = (nz + 1, ny, nx)
+    coeff = (state.scratch((nz, ny, nx), "acoustic_c2a"),
+             state.scratch(full, "acoustic_a"),
+             state.scratch(full, "acoustic_alpha"),
+             state.scratch(full, "acoustic_gamma"))
+    args = (
+        state.p, state.alt, state.mup, *coeff, state.rdn, state.rdnw,
+        state.c1h, state.c2h, state.c1f, state.c2f, state.mub2d, cq[2], np.int32(1),
+        DTYPE(dtau), DTYPE(cfg.epssm), np.int32(cfg.top_lid),
+        np.int32(nz), np.int32(ny), np.int32(nx))
+    kernel = _kernel("one_pass_coefs_256", _coefficient_source, "compact_coefs")
+    kernel(((ny * nx + 255) // 256,), (256,), args)
+    return coeff + cq
+
+
+def _coefficient_source():
+    return acoustic_source() + _COEFFICIENTS.replace("size_t", "int")
+
+
+_COEFFICIENTS = r"""
+// One forward pass.  The preceding level's sound speed and upper
+// diagonal are in registers when eliminating the next row.
+extern "C" __global__
+void __launch_bounds__(256, 4) compact_coefs(const real* __restrict__ p, const real* __restrict__ alt,
+                const real* __restrict__ mup,
+                real* __restrict__ c2a, real* __restrict__ a,
+                real* __restrict__ alpha, real* __restrict__ gam,
+                const real* __restrict__ rdn, const real* __restrict__ rdnw,
+                const real* __restrict__ c1h, const real* __restrict__ c2h,
+                const real* __restrict__ c1f, const real* __restrict__ c2f,
+                const real* __restrict__ mub2d,
+                const real* __restrict__ cqw, int moist_cq,
+                real dtau, real epssm, int top_lid,
+                int nz, int ny, int nx)
+{
+    int c = blockIdx.x * blockDim.x + threadIdx.x;
+    if (c >= ny * nx) return;
+    size_t st = (size_t)ny * nx;
+    real mut = mub2d[c] + mup[c];
+    real cof = 0.5f * dtau * G * (1.0f + epssm);
+    cof *= cof;
+
+    real cm = GAMMA * p[c] / alt[c];
+    real gm = 0.0f;
+    real hm = c1h[0] * mut + c2h[0];
+    real fm = c1f[0] * mut + c2f[0];
+    real f = c1f[1] * mut + c2f[1];
+    c2a[c] = cm;
+    gam[c] = gm;
+    for (int k = 1; k < nz; ++k) {
+        size_t ix = (size_t)k * st + c;
+        real ck = GAMMA * p[ix] / alt[ix];
+        real h = c1h[k] * mut + c2h[k];
+        real fp = c1f[k + 1] * mut + c2f[k + 1];
+        real fac = (moist_cq ? cqw[ix] * cof : cof) * rdn[k];
+        real ak = k == 1 ? 0.0f : -fac * rdnw[k - 1] * cm / (hm * fm);
+        real b = 1.0f + fac * (rdnw[k] * ck / (h * f)
+                             + rdnw[k - 1] * cm / (hm * f));
+        real cc = -fac * rdnw[k] * ck / (h * fp);
+        real al = 1.0f / (b - ak * gm);
+        gm = cc * al;
+        c2a[ix] = ck;
+        a[ix] = ak;
+        alpha[ix] = al;
+        gam[ix] = gm;
+        cm = ck;
+        hm = h;
+        fm = f;
+        f = fp;
+    }
+    size_t top = (size_t)nz * st + c;
+    real num = 2.0f * cof * rdnw[nz - 1] * rdnw[nz - 1] * cm;
+    real at = top_lid ? 0.0f : -num / (hm * fm);
+    real b_top = 1.0f + num / (hm * f);
+    a[top] = at;
+    alpha[top] = 1.0f / (b_top - at * gm);
+    gam[top] = 0.0f;
+}
+"""

@@ -229,17 +229,41 @@ def test_clipping_at_saturation_is_reported_and_refused_only_past_the_fault_shar
                                                                                     start_time=START)
 
 
-def test_an_edge_time_takes_the_wider_cap_share_and_the_start_the_strict_one(tmp_path):
+def test_the_start_and_an_edge_time_refuse_at_the_same_share(tmp_path):
     # 16 m/s of u everywhere at 18Z (f012: twice the f006 value): capped at every point -> refused at an edge too.
     anomaly = _anomaly(tmp_path, delta={**DELTA, "UU": 8.0}, name="edge")
     edge = _met(18)
     with pytest.raises(ValueError, match="above 5.0%"):
         anomaly.apply(edge, LAT, LON, start_time=START)
     start = _anomaly(tmp_path, delta={**DELTA, "UU": 16.0}, name="start")
-    with pytest.raises(ValueError, match="above 0.5%"):
+    with pytest.raises(ValueError, match="above 5.0%"):
         start.apply(_met(), LAT, LON, start_time=START)
     document = json.loads(start.path.read_text())
-    assert document["refuse_share"] == 0.005 and document["boundary_refuse_share"] == 0.05
+    assert document["refuse_share"] == 0.05 and document["boundary_refuse_share"] == 0.05
+
+
+@pytest.mark.parametrize("sign", (1, -1))
+def test_a_member_with_rain_cooled_air_under_a_storm_starts(tmp_path, sign):
+    """THE BREAKAGE THIS PREVENTS (24 Dec 2026): 0.5 % at the start refused 31 of 100 sound GEFS members over the Plains
+    at 00 UTC in summer (22 of 30 on 14 June 2026), and the run lost its large-scale pair."""
+    path = _store(tmp_path / "donor", DELTA)
+    document = json.loads(path.read_text())
+    latitude, longitude = np.asarray(document["grid"]["latitude"]), np.asarray(document["grid"]["longitude"])
+    name = "p02/f006.npy"
+    array = np.load(tmp_path / "donor" / name)
+    cold = (np.abs(latitude - 29.0) < 0.6)[:, None] & (np.abs(longitude + 80.0) < 0.6)[None, :]
+    array[R.plane_index()["T2"]][0][cold] = array[R.plane_index()["T2"]][0][cold] - 9.0
+    np.save(tmp_path / "donor" / name, array)
+    document["files"][name] = hashlib.sha256((tmp_path / "donor" / name).read_bytes()).hexdigest()
+    path.write_text(json.dumps(document), encoding="utf-8")
+    met = _met()
+    member = MemberAnomaly(R.write_member_anomaly(path, "p02", sign, 1.0, tmp_path / "a" / "anomaly.json",
+                                                  moisture_bound="pair"))
+    out = member.apply(met, LAT, LON, start_time=START)
+    share = member.receipt["times"][-1]["fields"]["T2"]["capped_share"]
+    assert 0.005 < share < 0.05
+    change = sign * (out.fields["T2"].astype(np.float64) - met.fields["T2"])
+    assert change.min() == pytest.approx(-5.0, abs=1e-4)          # held at the 5 K bound, not refused
 
 
 def test_each_time_judges_its_moisture_on_its_own_levels_when_times_interleave(tmp_path):

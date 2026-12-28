@@ -46,6 +46,7 @@ from gpuwm.config import RunConfig, validate_run_config
 from gpuwm.core.grid import (BaseState, VerticalCoord, make_base_state,
                              make_vertical_coord)
 from gpuwm.verify import gray_zone
+from gpuwm.io import npfiles
 
 #: Surface temperature (K) and the air temperature it sits under.  The
 #: 5 K contrast is what drives the whole case.
@@ -244,7 +245,7 @@ def run(outdir=None, *, bl_pbl_physics: int = 1) -> dict[str, float]:
     if outdir is not None:
         outdir = Path(outdir)
         outdir.mkdir(parents=True, exist_ok=True)
-        np.savez(outdir / f"cbl_dry_{int(bl_pbl_physics)}.npz",
+        npfiles.savez(outdir / f"cbl_dry_{int(bl_pbl_physics)}.npz",
                  **{f"initial_{k}": v for k, v in initial.items()},
                  **{f"final_{k}": v for k, v in final.items()})
     return metrics
@@ -535,7 +536,7 @@ def partition_run(dx_m: float, seed: int, *, bl_pbl_physics: int,
         outdir.mkdir(parents=True, exist_ok=True)
         stem = (f"cbl_dry_partition_{int(dx_m)}m_seed{int(seed)}"
                 + (f"_{tag}" if tag else ""))
-        np.savez(outdir / f"{stem}.npz",
+        npfiles.savez(outdir / f"{stem}.npz",
                  z=samples[-1]["z"],
                  subgrid_fraction=np.stack(
                      [s["subgrid_fraction"] for s in samples]),

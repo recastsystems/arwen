@@ -49,6 +49,8 @@ from typing import Mapping, MutableMapping
 
 import numpy as np
 
+from gpuwm.ingest import field_formula, host_arrays
+
 #: The table's schema string; anything else is refused.
 TABLE_SCHEMA = "gpuwm-static-sources-v1"
 #: The packaged table.
@@ -612,7 +614,8 @@ def fetch_soil_cells(source_id: str, root: Path, *, progress=print) -> Path:
     root = Path(root)
     folder = root / CACHE_SUBDIR / row.id
     folder.mkdir(parents=True, exist_ok=True)
-    with fetch_guard.hold("fetch-geog", root, progress=progress):
+    with fetch_guard.hold("fetch-geog", root, progress=progress,
+                          holder_progress=fetch_guard.DirectoryProgress(root)):
         held = resolve_soil_cells(row, root)
         if held is not None:
             progress(f"fetch-geog: the soil of static source {row.id} is already staged at {held[0]}")
@@ -638,7 +641,8 @@ def fetch_static_source(source_id: str, root: Path, *, progress=print,
 
     root = Path(root)
     root.mkdir(parents=True, exist_ok=True)
-    with fetch_guard.hold("fetch-geog", root, progress=progress):
+    with fetch_guard.hold("fetch-geog", root, progress=progress,
+                          holder_progress=fetch_guard.DirectoryProgress(root)):
         return _fetch_static_source_locked(
             source_id, root, progress=progress, urlopen_fn=urlopen_fn)
 
@@ -1056,14 +1060,13 @@ def overlay_static_source(fields: MutableMapping[str, np.ndarray], grid,
     for name in ("XLAT_M", "XLONG_M"):
         values = dataset.variables[name].read_window(i0=ci0, ni=cni, j0=cj0, nj=cnj)
         lat_lon[name] = values.reshape(values.shape[-2:])
-        if not np.isfinite(lat_lon[name]).all():
+        if not host_arrays.all_finite(lat_lon[name]):
             raise StaticSourceError(
                 f"{path}: {name} holds missing or non-finite coordinates "
                 "inside the window; its grid identity cannot be checked")
     lat, lon = checked_grid.latlon_mass()
-    dlat = float(np.max(np.abs(lat_lon["XLAT_M"] - lat)))
-    dlon = float(np.max(np.abs(((lat_lon["XLONG_M"] - lon) + 180.0) % 360.0
-                               - 180.0)))
+    dlat = field_formula.greatest("abs(file - lat)", file=lat_lon["XLAT_M"], lat=lat)
+    dlon = field_formula.greatest("abs((file - lon + 180.0) % 360.0 - 180.0)", file=lat_lon["XLONG_M"], lon=lon)
     if max(dlat, dlon) > LATLON_TOLERANCE_DEG:
         raise StaticSourceError(
             f"static source {row.id!r}: over the window at ({i0}, {j0}) the "
@@ -1087,8 +1090,8 @@ def overlay_static_source(fields: MutableMapping[str, np.ndarray], grid,
             values = variable.read_window(i0=i0, ni=nx, j0=j0, nj=ny)
         if values.shape[0] == 1 and len(values.shape) >= 3:
             values = values[0]
-        values = np.ascontiguousarray(values, dtype=np.float64)
-        if not np.isfinite(values).all():
+        values = host_arrays.contiguous(values)
+        if not host_arrays.all_finite(values):
             raise StaticSourceError(
                 f"{path}: {served[name]} holds missing or non-finite values "
                 "inside the window")
@@ -1174,27 +1177,29 @@ def overlay_soil_cells(fields: MutableMapping[str, np.ndarray], grid, geog_root,
     # same one from every placement of a moving nest.
     values = rust_bridge.source_cells(
         path, offset, cells.levels, int(g["e_sn"]) - 1, int(g["e_we"]) - 1,
-        np.round(np.asarray(x) - 1.0, 6), np.round(np.asarray(y) - 1.0, 6))
+        host_arrays.rounded(x, 1.0, 1e6), host_arrays.rounded(y, 1.0, 1e6))
     rename, block, first = dict(row.rename), {}, 0
     for name, count in cells.fields:
         block[rename.get(name, name)] = values[first:first + count]
         first += count
     water = int(row.attrs_map["ISOILWATER"])
-    land = np.asarray(fields["LANDMASK"]) > 0.5
-    take = land & np.isfinite(values).all(axis=0) & (block["SCT_DOM"][0] != water)
-    changed = int(np.count_nonzero(
-        take & (np.asarray(fields["SCT_DOM"]) != block["SCT_DOM"][0])))
+    land_cells = field_formula.count("land > 0.5", land=fields["LANDMASK"])
+    missing, _ = host_arrays.column_band(values, 0.0, 0.0)
+    take = field_formula.compute("(land > 0.5) & ~missing & (soil != water)", land=fields["LANDMASK"], missing=missing,
+                                 soil=block["SCT_DOM"][0], water=water)
+    taken = host_arrays.flagged(take)
+    changed = field_formula.count("flag & (old != new)", flag=take, old=fields["SCT_DOM"], new=block["SCT_DOM"][0])
     for name, new in block.items():
         old = np.asarray(fields[name])
-        fields[name] = np.where(take, new if old.ndim == 3 else new[0], old).astype(old.dtype)
+        fields[name] = host_arrays.choose(take, new if old.ndim == 3 else new[0], old, dtype=old.dtype)
     if report is not None:
         report["static_source_soil"] = {
             "id": row.id, "status": "APPLIED", "sha256": cells.sha256,
             "path": str(path), "sampling": "nearest source cell",
-            "land_cells": int(land.sum()), "taken_cells": int(take.sum()),
+            "land_cells": land_cells, "taken_cells": taken,
             "changed_top_category": changed}
     print(f"static source {row.id}: took the soil types of the nearest source cell on "
-          f"{int(take.sum())} of {int(land.sum())} land cells ({changed} changed type)",
+          f"{taken} of {land_cells} land cells ({changed} changed type)",
           flush=True)
     return fields
 

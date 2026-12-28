@@ -228,7 +228,7 @@ def test_projected_plan_support_and_nearest_are_crop_invariant(monkeypatch):
 def test_projected_cpu_plan_preserves_fp64_donor_selection(monkeypatch):
     _check_projected_donor_selection(
         monkeypatch, lambda snapshot, lat, lon: hrrr._ProjectedCpuPlan(
-            snapshot, lat, lon, object()))
+            snapshot, lat, lon, HostBackend()))
 
 
 def _constant_earth_wind_snapshot(target: HrrrTargetDomain):
@@ -344,6 +344,14 @@ class HostBackend:
 
     name = "cpu-test"
     array_module = np
+
+    indexed_donor_interp = True
+
+    @staticmethod
+    def indexed_donor_plan(*geometry):
+        from gpuwm.ingest.cpu_backend import shared_cpu_backend
+
+        return shared_cpu_backend().indexed_donor_plan(*geometry)
 
     @staticmethod
     def float32(value):
@@ -786,6 +794,14 @@ def test_full_hrrr_host_backend_is_deterministic_and_device_free():
     class HostBackend:
         name = "cpu-test"
         array_module = np
+
+        indexed_donor_interp = True
+
+        @staticmethod
+        def indexed_donor_plan(*geometry):
+            from gpuwm.ingest.cpu_backend import shared_cpu_backend
+
+            return shared_cpu_backend().indexed_donor_plan(*geometry)
 
         @staticmethod
         def float32(value):

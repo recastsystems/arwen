@@ -5240,7 +5240,8 @@ def _prepared_launch_tiles(plan: RunPlan, exp, bundle: Mapping[str, Any]):
 
     In order: ``run_options.forecast_tiles`` (``gpuwm go --tiles``), the launch
     config's own enabled [tiles], then the table a ``--prepare-only``
-    launch recorded beside the bundle (``gpuwm.go_cli.LAUNCH_TILES_NAME``).
+    launch recorded beside the bundle (``gpuwm.go_cli.LAUNCH_TILES_NAME``),
+    then the tiles of the run a restart goes on from.
     None of them enters the bundle's identity: the runner takes the mode
     as its own ``--tiles``.  Breakage this closes: the two-step form
     (``--prepare-only``, then ``--prepared-root``) of a domain the card
@@ -5258,15 +5259,19 @@ def _prepared_launch_tiles(plan: RunPlan, exp, bundle: Mapping[str, Any]):
         {"mode": mode}, source="gpuwm go --tiles"))
     if bundle.get("layout") != "single" or mode == "off":
         return override
-    declared = getattr(exp, "tiles", None)
-    if declared is not None and declared.enabled:
+    from gpuwm.core.devices import tiles_as_written
+
+    # Beside [devices] the config's own table reads off; the one set aside is
+    # what the forecast streams over the cards with.
+    declared = None if getattr(exp, "tiles", None) is None else tiles_as_written(exp)
+    if declared is not None:
         return (declared if override is None else
                 with_vram_budget(override, declared.vram_budget_bytes))
     from gpuwm.go_cli import LAUNCH_TILES_NAME
 
     recorded = Path(bundle["document"]).parent / LAUNCH_TILES_NAME
     if not recorded.is_file():
-        return override
+        return _continued_run_tiles(plan.run_options.get("restart"), override)
     try:
         document = json.loads(recorded.read_text(encoding="utf-8"))
         options = StreamingOptions.from_mapping(document["tiles"], source=str(recorded))
@@ -5277,6 +5282,41 @@ def _prepared_launch_tiles(plan: RunPlan, exp, bundle: Mapping[str, Any]):
     print(f"go: [tiles] mode = '{options.mode}' from {recorded} (the "
           "--prepare-only launch's config); --tiles overrides it")
     return options if options.enabled else None
+
+
+def _continued_run_tiles(checkpoint, override):
+    """The [tiles] of the run that wrote ``checkpoint``, for a forecast that goes on from it.
+
+    The bundle's own config names no tiles, so a domain larger than the card
+    that ran in tiles, was stopped and is resumed, takes them from the
+    stopped run's record; a run resumed before, from the run that one went on from.
+    """
+
+    from gpuwm.core.streaming import StreamingOptions, with_vram_budget
+    from gpuwm.go_cli import _checkpoint_run_record
+
+    seen: set[str] = set()
+    while checkpoint is not None and str(checkpoint) not in seen:
+        seen.add(str(checkpoint))
+        stopped = (_checkpoint_run_record(Path(checkpoint)) or {}).get("plan") or {}
+        ran = stopped.get("run_options") or {}
+        table = ((stopped.get("configuration") or {}).get("experiment") or {}).get("tiles")
+        if ran.get("forecast_tiles"):
+            table = {"mode": ran["forecast_tiles"]}
+        elif not isinstance(table, dict) or table.get("mode", "off") == "off":
+            checkpoint = ran.get("restart")
+            continue
+        try:
+            options = StreamingOptions.from_mapping(table, source=str(checkpoint))
+        except (ValueError, TypeError):      # a record of another release: the launch's own flag decides
+            return override
+        if override is not None:
+            return with_vram_budget(override, options.vram_budget_bytes)
+        if options.enabled:
+            print(f"go: [tiles] mode = '{options.mode}', as the run this one goes on from; --tiles overrides it")
+            return options
+        return None
+    return override
 
 
 def _existing_prepared_forecast(plan: RunPlan, *, config_path: Path,
@@ -5800,9 +5840,12 @@ def _hrrr_chain(plan: RunPlan, *, config_path: Path, exp,
     #
     # Only when the mode is enabled, so an ordinary run composes the
     # argv it has always composed, token for token.
-    if exp.tiles.enabled:
+    # Beside [devices] it is the table the split set aside: without it the
+    # forecast could not stream the domain over the cards.
+    from gpuwm.core.devices import tiles_as_written
+    if (tiles := tiles_as_written(exp)) is not None:
         from gpuwm.stage_cli import streaming_flags
-        argv += streaming_flags("single", tiles=exp.tiles)
+        argv += streaming_flags("single", tiles=tiles)
     if getattr(getattr(exp, "devices", None), "enabled", False):
         from gpuwm.stage_cli import devices_flags
         argv += devices_flags("single", options=exp.devices)
@@ -6104,8 +6147,15 @@ def _hrrr_single_chain(*, prep_root: Path, preparation, forecast_dir: Path,
             "--wps-namelist", str(prep_root / WPS_NAMELIST_NAME),
             "--io-mode", "history", "--outdir", str(forecast_dir),
         ]
-        if exp.tiles.enabled:
-            argv += stage_cli.streaming_flags("single", tiles=exp.tiles)
+        # The published authority names neither [tiles] nor [devices], so both
+        # cross as flags, as on the sealed arm below.  This arm dropped the
+        # [devices] table (the forecast ran on one card) and the [tiles]
+        # table a split sets aside.
+        from gpuwm.core.devices import tiles_as_written
+        if (tiles := tiles_as_written(exp)) is not None:
+            argv += stage_cli.streaming_flags("single", tiles=tiles)
+        if getattr(getattr(exp, "devices", None), "enabled", False):
+            argv += stage_cli.devices_flags("single", options=exp.devices)
         if getattr(getattr(exp, "simulated_radar", None), "enabled", False):
             from gpuwm.simulated_radar_config import execution_flags
             argv += execution_flags(exp.simulated_radar)
@@ -7562,6 +7612,7 @@ def _staged_chain(plan: RunPlan, *, config_path: Path, exp,
             target = forecast_dir = _clear_forecast_output(
                 forecast_dir, observer=observer)
             profile = _asserted_profile(plan, config_path=config_path)
+            from gpuwm.core.devices import tiles_as_written
             command = stage_cli.sim_command(
                 bundle, experiment_config=config_path,
                 wps_namelist=namelist if bundle["layout"] == "single" else None,
@@ -7572,8 +7623,8 @@ def _staged_chain(plan: RunPlan, *, config_path: Path, exp,
                    if plan.run_options.get("devices") is not None else {}),
                 devices_options=(exp.devices if getattr(
                     getattr(exp, "devices", None), "enabled", False) else None),
-                tiles=(exp.tiles if exp.tiles.enabled
-                       and bundle["layout"] == "single" else None))
+                tiles=(tiles_as_written(exp)
+                       if bundle["layout"] == "single" else None))
             observer.arm_first_products(
                 _chain_render_plan(plan, forecast_dir=target, run_dir=run_dir))
             if beside is not None:
@@ -8729,7 +8780,8 @@ def execute_plan(plan: RunPlan, *, events: EventStream) -> int:
         # drawing programs could not make is named here and in the run folder; the forecast is complete.
         from gpuwm import products_missing
         missing = [*observer.products_missing,
-                   *[row for row in [products_missing.columns_row(observer.stop_columns(), run_dir)] if row]]
+                   *[row for row in [products_missing.columns_row(observer.stop_columns(), run_dir),
+                                     products_missing.radar_row(run_dir, config_path)] if row]]
         products_missing.write(run_dir, missing)
         if missing:
             observer.warn("products_missing", products_missing.sentence(missing), products=missing)
@@ -8797,6 +8849,10 @@ def execute_plan(plan: RunPlan, *, events: EventStream) -> int:
             behind = dict(error.details)
         error_class = type(error).__name__
         message = str(error)
+        # "stage exited 1" alone was all `gpuwm go` and the desktop showed.
+        reason = getattr(error, "stage_reason", "")
+        if reason and not interrupted:
+            message = f"{message}: {reason}"
         exit_code = (INTERRUPT_EXIT_CODE if interrupted
                      else getattr(error, "exit_code", None))
         if behind is not None:

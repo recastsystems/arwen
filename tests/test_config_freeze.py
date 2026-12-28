@@ -443,6 +443,12 @@ def test_new_fields_are_reviewed_defaults_appended_last():
         assert RunConfig.__dataclass_fields__[name].kw_only
     # 3.0.0: the 0-1/0-2/0-3 km UH maxima (feat/uh-layers), output only and
     # off by default, appended last and keyword-only.
+    assert names.pop() == "severe_diagnostics_start_minutes"
+    assert RunConfig.__dataclass_fields__["severe_diagnostics_start_minutes"].default == 15.0
+    assert RunConfig.__dataclass_fields__["severe_diagnostics_start_minutes"].kw_only
+    assert names.pop() == "enable_severe_diagnostics"
+    assert RunConfig.__dataclass_fields__["enable_severe_diagnostics"].default is False
+    assert RunConfig.__dataclass_fields__["enable_severe_diagnostics"].kw_only
     assert names.pop() == "uh_layers"
     assert RunConfig.__dataclass_fields__["uh_layers"].default == 0
     assert RunConfig.__dataclass_fields__["uh_layers"].kw_only
@@ -1066,7 +1072,8 @@ def _check_frozen_defaults(actual):
                          # WRF's cloud overlap at its Registry defaults.
                          ("cldovrlp", 2), ("idcor", 0),
                          # 3.0.0: the 0-1/0-2/0-3 km UH maxima, off.
-                         ("uh_layers", 0),
+                         ("uh_layers", 0), ("enable_severe_diagnostics", False),
+                         ("severe_diagnostics_start_minutes", 15.0),
                          # WRF v4.8.0 kim_tofd, off (port/wrf-480 L07).
                          ("kim_tofd", False), ("tofd_factor", 0.003),
                          # WRF-480 L10: the Fitch pin; inert with farms off.

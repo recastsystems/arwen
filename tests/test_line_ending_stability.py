@@ -218,7 +218,8 @@ _CRLF_DEBT = frozenset({
     # left this list at A146: its constant-divisor rewrite (a98f2482e) wrote
     # the file back LF, and restoring the CR bytes is a commit the line-ending
     # hook refuses, so the file stays normalized.
-    "gpuwm/core/landuse.py",
+    # gpuwm/core/landuse.py left this list when its field statements moved to
+    # Rust: the change wrote it back LF.
     "gpuwm/core/rrtm_taumol.py",
     # gpuwm/da/letkf.py left this list in the DA speed integration: the
     # obs-ops lane wrote it back LF (e13abf285) and the line-ending hook

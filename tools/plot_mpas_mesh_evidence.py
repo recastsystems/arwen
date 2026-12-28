@@ -33,7 +33,9 @@ matplotlib.use("Agg")
 import matplotlib.pyplot as plt          # noqa: E402
 from matplotlib.collections import PolyCollection  # noqa: E402
 import numpy as np                        # noqa: E402
-from netCDF4 import Dataset               # noqa: E402
+import sys
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))      # the gpuwm this tool belongs to
+from gpuwm.io.ncdata import Dataset
 
 EARTH_RADIUS_M = 6_371_229.0
 

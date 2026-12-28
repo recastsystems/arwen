@@ -323,3 +323,150 @@ def test_a_blown_up_child_reaches_the_reader_as_a_sentence(
     assert "gpuwm downscale: The child blew up:" in captured.err
     assert "found W non-finite at one cell, (k=2, j=11, i=9)" in captured.err
     assert "Traceback" not in captured.err
+
+
+# --- the mixing length of a child file that names none ------------------
+
+
+def _mixing_door(tmp_path, line, *, km_opt=3, ratio=12):
+    argv = _door(tmp_path, ratio=ratio)
+    path = tmp_path / "child.toml"
+    kept = [row for row in path.read_text(encoding="utf-8").splitlines()
+            if row.split(" =")[0] not in ("mix_isotropic", "km_opt", "diff_opt", "bl_pbl_physics")]
+    at = kept.index("[run]") + 1
+    kept[at:at] = [f"km_opt = {km_opt}", "diff_opt = 2", "bl_pbl_physics = 0", *([line] if line else [])]
+    path.write_text("\n".join(kept) + "\n", encoding="utf-8")
+    return argv
+
+
+@pytest.mark.parametrize("line, km_opt, value, by", [
+    ("", 3, 1, "model"), ("", 2, 1, "model"), ('mix_isotropic = "auto"', 3, 1, "model"),
+    ("mix_isotropic = 0", 3, 0, "file"), ("mix_isotropic = 1", 3, 1, "file")])
+def test_a_child_file_gets_the_mixing_length_a_forecast_file_gets(tmp_path, capsys, line, km_opt, value, by):
+    assert cli_main(_mixing_door(tmp_path, line, km_opt=km_opt)) == 0
+    captured = capsys.readouterr()
+    choice = _plan(captured.out)["mixing_length"]
+    assert (choice["mix_isotropic"], choice["chosen_by"]) == (value, by)
+    # What the model chose is said, and so is a written 0 that can amplify w.
+    assert ("SELECTS ISOTROPIC MIXING" in captured.err) is (by == "model")
+    assert ("OVERRIDE STATE: mix_isotropic = 0" in captured.err) is (line == "mix_isotropic = 0")
+
+
+@pytest.mark.parametrize("line, pbl, value, by", [
+    ("", 0, 2, "model"), ("diff_opt = 2", 0, 2, "file"), ("diff_opt = 1", 0, 1, "file"),
+    ("diff_opt = 1", 1, None, None)])
+def test_a_child_without_a_boundary_layer_scheme_names_its_mixing_operator(tmp_path, capsys, line, pbl, value, by):
+    argv = _mixing_door(tmp_path, "mix_isotropic = 1", km_opt=4 if pbl else 2)
+    path = tmp_path / "child.toml"
+    path.write_text(path.read_text(encoding="utf-8").replace("diff_opt = 2\n", line + "\n").replace(
+        "bl_pbl_physics = 0", f"bl_pbl_physics = {pbl}"), encoding="utf-8")
+    assert cli_main(argv) == 0
+    captured = capsys.readouterr()
+    assert _plan(captured.out)["mixing_operator"] == (
+        None if value is None else {"diff_opt": value, "chosen_by": by})
+    # A written 1 stays, as WRF has it, and one line says what such a run lacks.
+    said = [row for row in captured.err.splitlines() if "diff_opt = 1" in row and "warning" in row.lower()]
+    assert len(said) == (1 if value == 1 else 0)
+    if said:
+        assert "no vertical mixing" in said[0] and "surface" in said[0] and "TKE" in said[0]
+
+
+@pytest.mark.parametrize("closure, km_opt", [("smagorinsky", 3), ("tke", 2)])
+def test_les_below_m_turns_on_the_operator_its_closure_works_through(closure, km_opt):
+    """A diff_opt = 1 parent: 3-D Smagorinsky was refused, TKE ran with no turbulence energy at all."""
+    from dataclasses import asdict, replace
+
+    from gpuwm.config import validate_run_config
+    from gpuwm.downscale import child_physics_config
+
+    parent = asdict(replace(_cfg(), diff_opt=1, km_opt=4, bl_pbl_physics=1, sf_sfclay_physics=1))
+    merged, _, _ = child_physics_config(parent, child_dx_m=100.0, requested="parent",
+                                        les_below_m=250.0, les_closure=closure)
+    assert (merged["diff_opt"], merged["km_opt"], merged["bl_pbl_physics"]) == (2, km_opt, 0)
+    validate_run_config(RunConfig(**{**merged, "dx": 100.0, "dy": 100.0, "dt": 0.4}))
+    # Above the spacing the parent's own operator is handed down as before.
+    above, _, _ = child_physics_config(parent, child_dx_m=1000.0, requested="parent", les_below_m=250.0)
+    assert above["diff_opt"] == 1
+
+
+def _derived(parent, dx, **asked):
+    from gpuwm.downscale import child_physics_config
+
+    merged, _, _ = child_physics_config(parent, child_dx_m=dx, requested="parent", les_below_m=250.0)
+    return _derive_child_run_config(merged, parent={"dx": 1000.0, "dy": 1000.0}, ratio=int(1000 / dx), child_nx=100,
+                                    child_ny=100, run_seconds=600.0, output_interval_s=300.0)
+
+
+def test_an_les_child_does_not_keep_the_parents_cumulus_scheme():
+    """--physics-profile parent under a parent with Kain-Fritsch: the scheme ran on 100 m cells."""
+    parent = {**_PARENT, "cu_physics": 1}
+    from gpuwm.downscale import child_physics_config
+
+    def child(config, dx):
+        merged, _, basis = child_physics_config(config, child_dx_m=dx, requested="parent", les_below_m=250.0)
+        return merged.get("cu_physics"), basis
+
+    cumulus, basis = child(parent, 100.0)
+    assert cumulus == 0 and "cu_physics" in basis
+    # Above the LES spacing the parent's physics stays as asked.
+    assert child(parent, 500.0)[0] == 1
+    assert "cu_physics" not in child(_PARENT, 100.0)[1]
+
+
+@pytest.mark.parametrize("dx, cumulus, said", [(100.0, 1, 1), (100.0, 0, 0), (1000.0, 1, 0)])
+def test_a_written_cumulus_scheme_stays_and_is_said_at_les_spacing(tmp_path, monkeypatch, dx, cumulus, said):
+    from dataclasses import asdict, replace
+    from gpuwm import offline_child
+
+    heard = []
+    monkeypatch.setattr(offline_child, "_warn_resolution_once", lambda text, why: heard.append(text))
+    path = tmp_path / "child.toml"
+    cfg = replace(_cfg(dx=dx, bl_pbl_physics=0, km_opt=3), cu_physics=cumulus, specified=True)
+    path.write_text(_render_child_toml(asdict(cfg)), encoding="utf-8")
+    assert offline_child.resolve_child_run_config(path).cu_physics == cumulus
+    assert sum("cumulus scheme" in text for text in heard) == said
+
+
+@pytest.mark.parametrize("dx", [100.0, 500.0])
+def test_a_child_of_a_nest_with_inflow_turbulence_is_not_refused_for_it(dx):
+    """The generator works on a live nest's edge; the key came along and refused every such child."""
+    parent = {**_PARENT, "nested": True, "specified": False, "inflow_perturbation": True}
+    merged = _derived(parent, dx)
+    assert (merged["inflow_perturbation"], merged["nested"], merged["specified"]) == (False, False, True)
+
+
+def test_a_nest_the_domain_door_writes_the_closure_on_does_not_take_a_shared_diff_opt_1():
+    import tomllib
+    from gpuwm.domain_wizard import with_les_closure
+
+    text = ("[shared]\ndiff_opt = 1\nkm_opt = 4\nbl_pbl_physics = 5\n\n[[domain]]\ngrid_id = 1\nparent_id = 0\n"
+            "dx = 1000.0\nspecified = true\n\n[[domain]]\ngrid_id = 2\nparent_id = 1\nparent_grid_ratio = 5\n")
+    for closure in ("smagorinsky", "tke"):
+        root, nest = tomllib.loads(with_les_closure(text, 250.0, closure))["domain"]
+        assert nest["diff_opt"] == 2 and "diff_opt" not in root
+
+
+def test_the_mixing_length_rule_is_the_experiment_loaders(tmp_path, monkeypatch):
+    """Over the limit 1, under it WRF's 0; and the runner's door asks the same function."""
+    from gpuwm import offline_child, offline_child_run
+    from gpuwm.config import EXPLICIT_HORIZONTAL_DIFFUSION_LIMIT, anisotropic_w_mixing_ratio
+    from gpuwm.core.grid import base_layer_depths, make_vertical_coord
+
+    path = tmp_path / "child.toml"
+    path.write_text("[run]\nkm_opt = 3\n", encoding="utf-8")
+    monkeypatch.setattr(offline_child, "parent_archive_p_top", lambda frame: 5000.0)
+    ladder = tuple(float(v) for v in make_vertical_coord(49).znw)
+    for dx in (100.0, 333.0, 1000.0, 3000.0):
+        cfg = RunConfig(nx=96, ny=96, nz=49, dx=dx, dy=dx, ztop=20000.0, dt=0.4, run_seconds=600.0,
+                        moist=True, mp_physics=10, bl_pbl_physics=0, km_opt=3, eta_levels=ladder)
+        ratio = anisotropic_w_mixing_ratio(
+            km_opt=3, mix_isotropic=0, mix_upper_bound=cfg.mix_upper_bound, dx=dx, dy=dx,
+            dz_max=float(base_layer_depths(ladder, cfg.hybrid_opt, cfg.etac, 5000.0).max()))
+        settled, choice = offline_child.child_mixing_config(cfg, path, "frame")
+        assert settled.mix_isotropic == int(ratio > EXPLICIT_HORIZONTAL_DIFFUSION_LIMIT)
+        assert choice["ratio"] == pytest.approx(ratio)
+    assert settled.mix_isotropic == 0 and settled == cfg
+    # A closure the key does not act on: the same object back, and nothing to say.
+    plain = _cfg()
+    assert offline_child.child_mixing_config(plain, path, "frame") == (plain, None)
+    assert offline_child_run.child_mixing_config is offline_child.child_mixing_config

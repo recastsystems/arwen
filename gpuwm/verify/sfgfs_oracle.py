@@ -29,6 +29,7 @@ import numpy as np
 
 from gpuwm.verify import sfgfs_ref as ref
 from gpuwm.core.fp32_ulp import monotone_fp32_key
+from gpuwm.io import npfiles
 
 FIXTURE_DIR = (Path(__file__).resolve().parents[2] / "tests" / "data"
                / "oracles" / "sfgfs")
@@ -93,9 +94,9 @@ def load_sfgfs_oracle(directory: Path | None = None) -> SfgfsOracle:
     arms = {}
     for arm in "ABCD":
         names = wrapper if arm in "BC" else direct
-        arms[arm] = np.fromfile(root / f"arm{arm}.bin", dtype="<f4").reshape(
+        arms[arm] = npfiles.fromfile(root / f"arm{arm}.bin", dtype="<f4").reshape(
             nstep, len(names), ncol)
-    table = np.fromfile(root / "fpvs_table.bin", dtype="<f8")
+    table = npfiles.fromfile(root / "fpvs_table.bin", dtype="<f8")
     sweep = (root / "fpvs_sweep.bin").read_bytes()
     (n,) = struct.unpack_from("<i", sweep, 0)
     sweep_t = np.frombuffer(sweep, dtype="<f4", count=n, offset=4)

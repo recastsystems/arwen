@@ -30,7 +30,7 @@ def main():
         variables=[v["name"] for v in inventory["variables"]]
         with tempfile.TemporaryDirectory(prefix="stored-words-",dir=a.scratch) as temporary:
             subprocess.run([str(a.native),"stored-words",str(path),temporary,*variables],check=True,
-                           capture_output=True,text=True,timeout=120)
+                           stdout=subprocess.PIPE,text=True,timeout=120)
             native=json.loads((Path(temporary)/"metadata.json").read_text())
             rows={}
             for variable in native["variables"]:

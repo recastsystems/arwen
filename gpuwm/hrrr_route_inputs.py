@@ -1767,7 +1767,7 @@ ROUTE_FORECAST_TOML_FIELDS: Mapping[str, str] = MappingProxyType({
     # forecast serves the root's ring, from the bound TOML; WRF has no key
     # for it, so the pair cannot spell it.
     "lbc_hydrometeor_envelope_km": (
-        "gpuwm/ingest/lateral_bc.py ring_cell_radius, the ring hold"),
+        "gpuwm/ingest/lateral_bc.py ring_cell_radius, the ring hold, and ring_motion_off_reason"),
     # The RUC snow energy closure (experimental): read by the forecast's land
     # step and its cold start, from the bound TOML; WRF has no key for it.
     "ruc_snow_closure": (
@@ -1913,6 +1913,14 @@ ROUTE_FORECAST_TOML_FIELDS: Mapping[str, str] = MappingProxyType({
     # column) was refused at emission for a value the forecast does read.
     "seaice_prognostic": (
         "gpuwm/ocean/seaice/__init__.py, the sea ice model's initialization"),
+    # Where the lakes start from (WRF has no key for it): bound to every
+    # domain when the forecast builds its physics, from the bound TOML.
+    # Before these entries `gpuwm go CONFIG --lake-state` with a nest
+    # stopped after the root's preparation, and a TOML that stated the keys
+    # was refused at emission.
+    **dict.fromkeys(
+        ("lake_state_source", "lake_state_path", "lake_state_accept_licence"),
+        "gpuwm/ingest/lake_state.py initialize_surface, the lakes' start"),
     # THE CHEM OPERATOR'S SWITCHES (gpuwm/config.py CHEM_RUN_FIELDS).  This
     # route's emitted pair carries no &chem group (render_namelist_input
     # writes none), so the route's pair cannot spell these -- although a

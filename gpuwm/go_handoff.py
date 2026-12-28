@@ -329,7 +329,10 @@ def resume_command(args, config) -> list[str] | None:
         if (not prepared_route and _checkpoint_run_record(checkpoint) is None
                 and _run_folder_authority(run) is None):
             return None
-    case = run.parent if run_stamp.is_run_folder(run) else run
+    # The forecast of a --prepare-only preparation lies in <run folder>/forecast, the folder a stopped run names.
+    # Breakage it prevents: the rest was sent into that folder, over the checkpoint it goes on from, and refused.
+    owner = run_stamp.owning_run(run)
+    case = run if owner is None else owner.parent
     longer = _longer_hours(args, config, checkpoint)
     if longer is not None:
         return _longer_command(args, config, checkpoint, case=case, hours=longer)

@@ -78,10 +78,10 @@ def test_time_lagged_records_name_the_cycle_and_never_the_parent_kind(tmp_path):
     # One source at one cycle: nothing to tell the members apart by, so no family line ("physics" before).
     records, _ = trajectory_records([{"source": "gfs", "cycle": CYCLE.isoformat()}] * 2)
     assert stamp_attributes(tmp_path, production_metadata(records)) == (["Member 1", "Member 2"], None)
-    # Two sources and two cycles: the source and the hour.
+    # Two sources and two cycles: the source, the hour and, as one started the day before, the day.
     records, _ = trajectory_records([{"source": "gfs", "cycle": CYCLE.isoformat()},
                                      {"source": "hrrr", "cycle": (CYCLE - timedelta(hours=1)).isoformat()}])
-    assert stamp_attributes(tmp_path, production_metadata(records))[1] == ["GFS 00Z", "HRRR 23Z"]
+    assert stamp_attributes(tmp_path, production_metadata(records))[1] == ["GFS 8 Dec 00Z", "HRRR 7 Dec 23Z"]
 
 
 def test_a_roster_of_kept_ladder_members_keeps_the_order_numbers(tmp_path):

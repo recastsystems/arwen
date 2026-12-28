@@ -12,7 +12,7 @@ Windows. On Linux:
 ```bash
 python3 -m venv .venv   # on Debian and Ubuntu, first: sudo apt install python3-venv
 . .venv/bin/activate
-python -m pip install 'gpuwm[all-cu13]==3.1.1'
+python -m pip install 'gpuwm[all-cu13]==3.1.2'
 gpuwm doctor
 ```
 
@@ -22,7 +22,7 @@ On Windows, in PowerShell:
 py -m venv .venv
 Set-ExecutionPolicy -Scope Process RemoteSigned -Force   # Windows runs no scripts until told; this window only
 .\.venv\Scripts\Activate.ps1
-python -m pip install 'gpuwm[all-cu13]==3.1.1'
+python -m pip install 'gpuwm[all-cu13]==3.1.2'
 gpuwm doctor
 ```
 
@@ -31,9 +31,9 @@ Pip installs four matching companions: `gpuwm-data` (physics tables), `gpuwm-ker
 `gpuwm-kernels-startup` (prebuilt kernels) and `gpuwm-native` (the native programs), with CuPy and
 NVIDIA's CUDA libraries, which are the largest part of the download.
 
-Measured on 21 Dec 2026 for gpuwm 3.0.19 with Python 3.12: `gpuwm[all-cu13]` on Linux
-downloads 1.75 GB in 52 files and takes 3.1 GB installed (the whole environment);
-`gpuwm[all-cu12]` for Windows downloads 2.24 GB. The land data under a forecast's domains and
+Measured on 27 Dec 2026 for gpuwm 3.1.2 with Python 3.12: `gpuwm[all-cu13]` on Linux
+downloads 1.76 GB in 53 files and takes 3.1 GB installed (the whole environment);
+`gpuwm[all-cu12]` for Windows downloads 2.25 GB. The land data under a forecast's domains and
 the physics tables it reads come on top.
 
 On Windows the native programs need the Microsoft Visual C++ Redistributable for Visual Studio
@@ -142,8 +142,8 @@ a standard Python those threads take turns on the interpreter lock: four
 cards measured 289 s per forecast hour with the lock and 130 s on 3.14t.
 The `gpuwm` command line and both prepared runners re-run themselves once
 with `PYTHON_GIL=0`, so nothing is exported by hand. On a free-threaded
-`.venv` the scripts install with `--prefer-binary` (cftime 1.6.6 has no
-cp314t wheel; 1.6.5 does), and the `[render]` extra's `wrf-rust`, which
+`.venv` the scripts install with `--prefer-binary` (a dependency's newest
+release may have no cp314t wheel yet), and the `[render]` extra's `wrf-rust`, which
 publishes no cp314t wheel, builds from its sdist with the Rust toolchain
 the scripts already require, which is why the Rust check runs before the
 `.venv` step. `--python PY`/`-Python PY` (or `GPUWM_PYTHON`) picks another
@@ -554,12 +554,13 @@ observation battery and the demo gallery's basemaps.
 | `gpuwm[gpu-cu13]` | `cupy-cuda13x[ctk]` | running the model on a CUDA-13-only box |
 | `gpuwm[gpu]` | alias of `gpu-cu12` | kept so existing install lines keep working |
 | `gpuwm[render]` | `wrf-rust>=0.2.39` | `gpuwm render`'s matplotlib engine, `gpuwm enprod`, and derived quantities. The default rust engine needs none of it. The floor is 0.2.39 because that is the oldest release with wheels for every supported interpreter (cp310-cp314); no environment marker, nothing skipped |
-| `gpuwm[dev]` | `pytest`, `pyyaml`, `setuptools` | running the test battery (setuptools because the wheel-gate tests run `setup.py` with the battery's interpreter) |
+| `gpuwm[dev]` | `pytest`, `pyyaml`, `setuptools`, `netCDF4` | running the test battery (netCDF4 as an outside witness of our files, setuptools because the wheel-gate tests run `setup.py` with the battery's interpreter) |
 | `gpuwm[publish]` | `huggingface_hub` | maintainers only: publishing the WPS_GEOG mirror snapshot. Needs write credentials nobody else has, so it is deliberately outside `[all]` |
 | `gpuwm[all-cu12]` | `gpu-cu12` + `render` | one line for a CUDA 12.x forecasting box |
 | `gpuwm[all-cu13]` | `gpu-cu13` + `render` | one line for a CUDA-13-only forecasting box |
 | `gpuwm[all]` | alias of `all-cu12` | kept so existing install lines keep working |
 | `gpuwm[geog]` | `rasterio`, `pyproj` | the pure-Python **parity fallback** for the high-resolution warp (`GPUWM_STATIC_PYTHON=1`). The default engine is the Rust `static-fields` library a bare install stages, so this changes no default and unlocks no product; deliberately outside `[all]` because 118.8 MiB of GDAL stack does not belong in the recommended one-liner for a debugging aid |
+| `gpuwm[netcdf4]` | `netCDF4`, `cftime` | the old Python NetCDF writers, asked for by name (`GPUWM_WRFOUT_WRITER=python`, `GPUWM_WRFINPUT_WRITER=python`, `GPUWM_OBS_GRID_WRITER=python`). Every file is read and written by the Rust library a bare install carries, so this changes no default |
 | `gpuwm[obs]` | nothing | **empty as of 2.4.1.** scipy moved into the base install, so scoring a forecast against observations (`gpuwm.verify.obs`) works from `pip install gpuwm`; the name is kept so the old line does not fail |
 | `gpuwm[dealias]` | nothing | **empty as of 2.4.1.** scipy moved into the base install, so the `vad-region` dealiasing engine is selectable from `pip install gpuwm`; the name is kept so the old line does not fail |
 

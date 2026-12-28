@@ -19,6 +19,7 @@ import numpy as np
 
 from gpuwm.core.fp32_ulp import fp32_ulp_distance
 from gpuwm.verify.wrf471_fixtures import require_fixture_dir
+from gpuwm.io import npfiles
 
 # Test data in a source checkout, not package data (gpuwm.verify.wrf471_fixtures).
 MOMENTUM_ORACLE_DIR = Path(__file__).resolve().parents[2] / "tests" / "data" / "wrf471_bigstep"
@@ -199,7 +200,7 @@ class MomentumFixture:
 def load_momentum_fixture(case, directory=None):
     directory = require_fixture_dir(
         MOMENTUM_ORACLE_DIR if directory is None else directory, "big-step momentum")
-    with np.load(directory / f"momentum-{case}.npz", allow_pickle=False) as archive:
+    with npfiles.load(directory / f"momentum-{case}.npz", allow_pickle=False) as archive:
         inputs = {key[3:]: archive[key].copy() for key in archive.files if key.startswith("in_")}
         metadata = json.loads(str(archive["metadata"]))
         reference = {routine: {field: archive[f"{routine}_{field}"].copy() for field in ("ru_t", "rv_t", "rw_t")} for routine in (*MOMENTUM_ROUTINES, "original_pressure")}

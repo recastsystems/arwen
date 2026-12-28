@@ -785,6 +785,9 @@ def strip_registry_documentation(node: object) -> object:
             if (key == "compatible_previous_vertical_level_bounds" and isinstance(value, list)
                     and all(isinstance(previous, list) for previous in value)):
                 continue
+            if (key == "compatible_previous_nest_edges" and isinstance(value, list)
+                    and all(isinstance(previous, Mapping) for previous in value)):
+                continue
             if (key in REGISTRY_EVIDENCE_RECORDS
                     and isinstance(value, Mapping)):
                 continue
@@ -1190,6 +1193,33 @@ def registry_physics_parts(
         for name, value in registry_physics_part_sources(
             registry, options=options, profile=profile).items()
     }
+
+
+def registry_before_nest_edges(
+        option_id: str, registry: Mapping[str, object] | None = None,
+) -> Mapping[str, object] | None:
+    """The registry as it was when ``option_id`` took no nest edge with another scheme.
+
+    ``None`` for a microphysics option without ``compatible_previous_nest_edges``.
+    The option gets the consumer rows it had, loses its identity extension,
+    and no transition row names it; everything else is today's.
+    """
+
+    selected = physics_registry() if registry is None else registry
+    component = selected["components"]["microphysics"]
+    option = component["options"].get(option_id)
+    previous = option.get("compatible_previous_nest_edges") if isinstance(option, Mapping) else None
+    if not previous:
+        return None
+    before = {key: value for key, value in option.items()
+              if key != "physics_identity_extension"}
+    before["consumers"] = {**option["consumers"], **previous[0]}
+    return {
+        **selected,
+        "components": {**selected["components"], "microphysics": {
+            **component, "options": {**component["options"], option_id: before}}},
+        "transitions": _transition_identity_scope(
+            selected["transitions"], {"microphysics": {option_id: option}})}
 
 
 def registry_physics_receipt(

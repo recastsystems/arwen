@@ -161,6 +161,10 @@ MP28_ACCUMULATOR_REWORK = "lane/cut286-mp28-g3 (2.8.6)"
 # Compiler request strings: batch007-compiled-pin-preview-review.json.
 # Numerical qualification remains in the lane and integration gates.
 BASELINE_PINNED: dict[str, str] = {
+    # The simulated radar's receiver and the severe weather fields (both opt-in, 3.1.3): each entry is held
+    # against its own source compiled for the processor (tests/test_radar_receiver.py, test_severe_kernel.py).
+    "radar_receiver": "3e9bad2e3a975f6559ee0391e7db627e64beca819e3c00f73f7a933f509c72ed",
+    "severe_diagnostics": "e9f38e7dbdd7fcdd89a4f4bcdebef509520a3ff9fdc70243655f920ed3b948d7",
     # The GFS v17 group's translation units (experimental, opt-in suite gfs_v17; 3.0.8): each graded
     # against NOAA's Fortran, built unchanged, by the gfs_v17 end-to-end harness and its own tests.
     "gfs_mp_post": '1c4fca6c237414865680ebba1e369c4f07cc55ec7e70169954056babaca93cdc',

@@ -716,8 +716,14 @@ def recut_global_ring(snapshot, cut):
                 vector=name in {"U", "V", "U10", "V10"})
             for name, value in snapshot.fields.items()}
     else:
-        fields = {name: np.asarray(value)[..., take]
+        from gpuwm.ingest.host_arrays import take_columns
+
+        fields = {name: take_columns(value, take)
                   for name, value in snapshot.fields.items()}
+    from gpuwm.ingest.grib import own
+
+    # The new snapshot holds these arrays themselves, not copies of them.
+    fields = {name: own(value) if value.flags.c_contiguous else value for name, value in fields.items()}
     return replace(snapshot, latitude=latitude,
                    longitude=cut.longitude, fields=fields)
 
@@ -906,8 +912,10 @@ def parabolic_undershoot_floor(field, *, _device=False):
             return struct.unpack("<f", struct.pack("<I", bits))[0]
         minimum, maximum = unpack(lower), unpack(upper)
     else:
-        minimum = float(values.min())
-        maximum = float(values.max())
+        from gpuwm.ingest import field_formula
+
+        minimum = field_formula.smallest("values", values=values)
+        maximum = field_formula.greatest("values", values=values)
     if not (np.isfinite(minimum) and np.isfinite(maximum)):
         return None
     envelope = ((1.0 + WPS_PARABOLIC_NEGATIVE_WEIGHT) * min(minimum, 0.0)
@@ -2161,22 +2169,24 @@ def inland_water_targets(target_land, target_lake=None):
     and every cell the land use classes as lake, is inland water and takes
     :data:`INLAND_WATER_SOURCE_REACH_M`.
     """
+    from gpuwm.ingest import field_formula, host_arrays
     from gpuwm.ingest.water_temperature import _label_components, _mask_key
 
-    water = ~np.asarray(target_land, dtype=bool)
+    water = host_arrays.neither(target_land)
     key = _mask_key(water)
     inland = _INLAND_LABEL_CACHE.get(key)
     if inland is None:
-        labels, _ = _label_components(water)
+        labels, bodies = _label_components(water)
         labels = np.asarray(labels)
-        edge = np.unique(np.concatenate(
-            (labels[0], labels[-1], labels[:, 0], labels[:, -1])))
-        inland = water & ~np.isin(labels, edge[edge > 0])
+        reaches_edge = np.zeros(int(bodies) + 1, dtype=bool)
+        for side in (labels[0], labels[-1], labels[:, 0], labels[:, -1]):
+            reaches_edge[side] = True
+        inland = field_formula.compute("water & ~take(edge, labels)", water=water, edge=reaches_edge, labels=labels)
         if len(_INLAND_LABEL_CACHE) >= 4:
             _INLAND_LABEL_CACHE.pop(next(iter(_INLAND_LABEL_CACHE)))
         _INLAND_LABEL_CACHE[key] = inland
     if target_lake is not None:
-        inland = inland | (np.asarray(target_lake, dtype=bool) & water)
+        inland = host_arrays.either(inland, host_arrays.every(target_lake, water))
     return inland
 
 
@@ -2621,6 +2631,7 @@ def interpolate_era5_to_lambert(snapshot: Era5Snapshot, grid: ProjectedGrid, *,
     native fields, whose snow is placed where the route passes it and is
     WPS's average where it does not.  Every other snapshot ignores it.
     """
+    from gpuwm.ingest import field_formula, host_arrays
     from gpuwm.ingest.preprocess_backend import resolve_preprocess_backend
 
     engine = resolve_preprocess_backend(
@@ -2999,7 +3010,8 @@ def interpolate_era5_to_lambert(snapshot: Era5Snapshot, grid: ProjectedGrid, *,
                         fill_value=fill, physical_range=bounds,
                         workers=chain_workers,
                         reach=None if inland is None else inland.reach)
-                    values = np.where(targets.ravel()[None, :], values, wet[0])
+                    values = field_formula.compute("where(targets, values, wet)", targets=targets.ravel()[None, :],
+                                                   values=values, wet=wet[0])
                 if inland is not None:
                     if mode == "skin":
                         from_air = inland.unanswered(values)
@@ -3016,13 +3028,13 @@ def interpolate_era5_to_lambert(snapshot: Era5Snapshot, grid: ProjectedGrid, *,
                     if inland is not None:
                         passes["inland_air_temperature"] = int(called[2][layer])
                     if soil:
-                        answered = np.isfinite(row)
-                        starved = targets & ~answered
-                        soil_no_source_land[starved] = True
-                        moved = int(np.count_nonzero(starved))
+                        starved = field_formula.compute("targets & ~isfinite(row)", targets=targets, row=row)
+                        field_formula.compute("held | starved", held=soil_no_source_land, starved=starved,
+                                              into=soil_no_source_land)
+                        moved = host_arrays.flagged(starved)
                         passes["fill"] -= moved
                         passes["no_source_land"] = moved
-                        row = np.where(answered, row, fill)
+                        row = field_formula.compute("where(isfinite(row), row, fill)", row=row, fill=float(fill))
                     if tally is not None:
                         for key, value in passes.items():
                             tally[key] = tally.get(key, 0) + value

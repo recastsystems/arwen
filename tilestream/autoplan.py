@@ -236,6 +236,7 @@ from typing import Any, NamedTuple, Sequence
 
 from tilestream import harness as _harness
 from tilestream import spec as _spec
+from tilestream.host_limit import HALF_WALL_FRACTION
 
 GIB = 1 << 30
 MIB = 1 << 20
@@ -334,8 +335,10 @@ MAX_REDUNDANCY = 4.0
 
 #: Fraction of MemTotal that may be pinned.  ``hoststore`` measured the wall
 #: at 0.4998 x MemTotal and refuses past 0.47; this is that refusal, restated
-#: where the plan is made rather than where the allocation fails.
-PINNED_FRACTION = 0.47
+#: where the plan is made rather than where the allocation fails.  It is the
+#: share of Windows, WSL2 and of a computer described by its size alone;
+#: :meth:`Machine.detect` asks ``tilestream.host_limit`` for this one's.
+PINNED_FRACTION = HALF_WALL_FRACTION
 
 #: VRAM left unplanned, on top of :data:`VRAM_SAFETY`.  CuPy's pool fragments
 #: across a long run, cuFFT/cuBLAS workspaces appear on first use, and the
@@ -394,6 +397,19 @@ class Footprint:
     #: transient below is the RRTMGP call's, so it is not reserved then.
     rrtmgp: bool = True
     prepared_memory: object | None = None
+    #: The offline child's whole-domain build on a measured rung, the same
+    #: model ``prepared_memory`` is on an itemized one (:attr:`released_child`).
+    released_build: object | None = None
+    # The offline NSSL host route has its own measured high-water
+    # reserve on the allocation that grows with the buffer count.
+    host_window_high_water: bool = False
+
+    @property
+    def released_child(self):
+        """The model of a child's build that is given back before the tiles,
+        whichever way the tiles are priced; ``None`` on every other road."""
+        memory = self.released_build or self.prepared_memory
+        return memory if getattr(memory, "snapshot_released", False) else None
 
     def classic_call_bytes(self, window_cells: int) -> int:
         if self.classic_lw_context is None:
@@ -428,7 +444,22 @@ class Footprint:
         ``shape`` as in :meth:`buffer_bytes`.
         """
         if self.prepared_memory is not None:
-            return self.prepared_memory.vram_bytes(window_cells, nbuffers, shape)
+            model = self.prepared_memory
+            price = model.vram_bytes(window_cells, nbuffers, shape)
+            if self.host_window_high_water:
+                # 300m-storms, two 366x331 buffers: 14,633 MiB peak vs
+                # 13,462 priced. Of this, 12,412 MiB was buffer storage.
+                # Round the 9.44% miss up and take max with the build.
+                _bufs_fn = getattr(model, "buffers_bytes", None)
+                buffers = (_bufs_fn(window_cells, nbuffers, shape)
+                           if _bufs_fn is not None
+                           else nbuffers * self.buffer_bytes(window_cells, shape))
+                high = model.process_overhead_bytes + (11 * buffers + 9) // 10
+                if getattr(model, "offline_non_pool_bytes", 0):
+                    high += model.forcing_bank_bytes(
+                        *model._shape_for(window_cells, shape), nbuffers)
+                price = max(price, high)
+            return price
         raw = (CUDA_CONTEXT_BYTES + self.process_fixed_bytes + self.domain_fixed_bytes
                + nbuffers * self.buffer_bytes(window_cells))
         # The empirical rung already reserves a radiation call separately
@@ -436,7 +467,10 @@ class Footprint:
         # adding the entire classic call would charge that reserve twice.
         classic = self.classic_call_bytes(window_cells) * VRAM_SAFETY
         excess = max(0, classic - self.radiation_transient_bytes)
-        return raw * VRAM_SAFETY + excess
+        stepping = raw * VRAM_SAFETY + excess
+        if self.released_build is not None:
+            return max(stepping, self.released_build.build_card_bytes())
+        return stepping
 
     @property
     def process_overhead_bytes(self) -> float:
@@ -469,6 +503,10 @@ class Footprint:
         """
         if self.prepared_memory is not None:
             terms = dict(self.prepared_memory.terms(window_cells, nbuffers, shape))
+            if self.host_window_high_water:
+                price = self.vram_bytes(window_cells, nbuffers, shape)
+                terms["window_margin_bytes"] = price - terms["vram_bytes"]
+                terms["vram_bytes"] = price
             terms["rung"] = self.rung
             return terms
         nbuffers = int(nbuffers)
@@ -588,9 +626,33 @@ def budget_for(machine: "Machine", fp: Footprint) -> int:
     budget stays the base; only the part of the measured transient that the
     percentage has NOT already withheld comes off it.
     """
+    if fp.host_window_high_water and machine.vram_headroom == VRAM_HEADROOM:
+        # This route measures the peak, including first-use allocations,
+        # directly. Replace the generic 8% guess exactly once. Explicit
+        # limits and non-default headroom continue to bind unchanged.
+        return int(machine.vram_bytes)
     headroom = int(machine.vram_bytes * machine.vram_headroom)
     excess = max(0, fp.radiation_transient_bytes - headroom)
     return int(machine.vram_budget_bytes) - excess
+
+
+def with_build_budget(fp: Footprint, budget: int) -> Footprint:
+    """``fp`` with a child's whole-domain build held to ``budget`` on the card.
+
+    The offline child of ``gpuwm downscale`` is built whole, copied into its
+    host store and given back before any tile buffer is made.  What of that
+    build is over ``budget`` goes through pinned host memory
+    (:meth:`gpuwm.core.prepared_tile_memory.PreparedTileMemory.build_host_bytes`),
+    so no build is a floor under every tile.  Any other footprint comes back
+    as it is.
+    """
+    memory = fp.released_child
+    if memory is None:
+        return fp
+    from dataclasses import replace
+    held = memory.with_build_budget(budget)
+    return (replace(fp, prepared_memory=held) if fp.released_build is None else
+            replace(fp, released_build=held))
 
 
 class CannotPlan(RuntimeError):
@@ -1047,7 +1109,11 @@ class Machine:
     vram_headroom: float = VRAM_HEADROOM
     pinned_fraction: float = PINNED_FRACTION
     host_source: str = "explicit"
+    #: ``(pinned_fraction it was read for, words)`` from ``host_limit``.
+    host_room: tuple[float, str] | None = None
     device_profile: object | None = None
+    transfer_rates: TransferRates | None = None
+    probe_device: int | None = None
 
     @property
     def vram_budget_bytes(self) -> int:
@@ -1056,6 +1122,23 @@ class Machine:
     @property
     def host_budget_bytes(self) -> int:
         return int(self.host_bytes * self.pinned_fraction)
+
+    @property
+    def host_words(self) -> str:
+        """Where the host budget comes from, for a refusal."""
+        if self.host_room is not None and self.host_room[0] == self.pinned_fraction:
+            return self.host_room[1]
+        return (f"{self.pinned_fraction:.0%} of {self.host_bytes / GIB:.1f} GiB, "
+                f"from {self.host_source}")
+
+    def computer_for(self, pinned_bytes: float) -> int:
+        """The smallest memory of a computer like this one that holds this much:
+        of the same kind when its limit was read here, by the same share when it
+        was described by its size alone."""
+        if self.host_room is not None and self.host_room[0] == self.pinned_fraction:
+            from tilestream.host_limit import memory_for
+            return memory_for(pinned_bytes)
+        return int(float(pinned_bytes) / self.pinned_fraction)
 
     @classmethod
     def detect(cls, *, host_bytes: int | None = None, device: int = 0,
@@ -1099,6 +1182,7 @@ class Machine:
                 stack_limit)
 
         source = "explicit"
+        read_here = host_bytes is None
         if host_bytes is None:
             limit = _cgroup_memory_limit()
             meminfo = _host_memtotal()
@@ -1129,9 +1213,27 @@ class Machine:
                     "published -- pass host_bytes= explicitly rather than "
                     "letting a pinned store be sized from a guess",
                     "host")
+        fraction, room = (this_host_share(int(host_bytes)) if read_here
+                          else (PINNED_FRACTION, None))
         return cls(vram_bytes=int(free if use_free_vram else total),
                    host_bytes=int(host_bytes), name=name, host_source=source,
-                   device_profile=profile)
+                   device_profile=profile, probe_device=device,
+                   pinned_fraction=fraction, host_room=room)
+
+
+def this_host_share(total_bytes: int) -> tuple[float, tuple[float, str] | None]:
+    """``Machine``'s ``pinned_fraction`` and ``host_room`` for THIS computer:
+    ``host_limit``'s answer, the one the store asks before it allocates."""
+    from tilestream.host_limit import host_limit
+
+    try:
+        limit = host_limit()
+    except Exception:                       # noqa: BLE001 - nothing readable
+        return PINNED_FRACTION, None
+    if total_bytes <= 0 or limit.half_wall:
+        return PINNED_FRACTION, (PINNED_FRACTION, limit.words)
+    fraction = limit.budget_bytes / total_bytes
+    return fraction, (fraction, limit.words)
 
 
 def _windows_memory_status() -> tuple[int, int] | None:
@@ -1219,6 +1321,437 @@ def _memtotal_source() -> str:
 # --------------------------------------------------------------------------
 # geometry
 # --------------------------------------------------------------------------
+
+def _nssl_window_profile(cfg):
+    """Measured NSSL two-moment, MYNN and RUC configuration family."""
+    return (getattr(cfg, "mp_physics", None) == 18 and cfg.bl_pbl_physics == 5
+            and cfg.sf_sfclay_physics == 5 and cfg.sf_surface_physics == 3
+            and not cfg.cu_physics and cfg.nz <= 64)
+
+
+def _balanced_axes(n, halo, band, limit):
+    """Only public tile sizes whose count round-trips through plan_tiles."""
+    for count in range(1, min(limit, (n - 2 * halo) // band) + 1):
+        tile = -(-n // count)
+        if -(-n // tile) == count:
+            yield tile, count, _spec.balanced_window(n, count, halo)
+
+
+def _window_shapes(cfg, halo, max_redundancy):
+    """Clamped edges only. Keep the entire dependency cone at every seam.
+
+    On a balanced axis the first internal window begins at
+    floor((n - 2 * halo) / count). The same bound at the other end
+    keeps the unowned forcing band out of the step. Never shrink a halo
+    to win a memory or time comparison.
+    """
+    nx, ny = int(cfg.nx), int(cfg.ny)
+    band = max(1, edge_band(cfg))
+    # Bound the extra search. The exact ring construction is quadratic
+    # in tile count. The general host-store planner remains available
+    # when this many windows cannot hold a device or host candidate.
+    for tx, ax, wx in _balanced_axes(nx, halo, band, 32):
+        for ty, ay, wy in _balanced_axes(ny, halo, band, 32 // ax):
+            count = ax * ay
+            if count < 2:
+                continue
+            red = count * wx * wy / (nx * ny)
+            if max_redundancy is False or red <= max_redundancy:
+                yield tx, ty, ax, ay, wx, wy, halo, red
+
+
+def _nssl_compute_ms(wx, wy, nz, count, device_copy=673.):
+    # Nsight 300m-storms over 551,730 columns of 49 levels: the
+    # interval union of kernels (500.96 ms) and CUDA graphs (35.93 ms)
+    # is 531.14 ms. A portion runs in 32x8 blocks (flux_div_scalar_shfl
+    # and staggered variants) even on partial blocks. 35 scalar calls
+    # per window took 34.71 ms over 5x166x630 vs 31.46 over 6x255x331.
+    # Charge inactive lanes on this part of the step, and a fixed issue
+    # cost per window for launches and host-side checks. On 300m-storms,
+    # (659.28 ms wall - 489.4 compute - 68.45 transfers) / 6 = 16.9 ms.
+    blocks = -(-wx // 32) * -(-wy // 8)
+    columns = 0.80 * wx * wy + 0.20 * blocks * 256
+    # The 8 MiB local copy measured 673 GB/s. Use it as a bandwidth
+    # proxy for the array sweeps. Issue overhead stays on the CPU.
+    return count * (columns * nz * 531.14 / (551730 * 49) * (673. / device_copy)
+                    + 17.0)
+
+
+def _nssl_device_ms(shape, cfg, store_bytes, device_copy=673.):
+    """Work plus device gathers, scatters and old-state ring copies."""
+    tx, ty, ax, ay, wx, wy, halo, red = shape
+    # On the 3.35 GB synthetic inventory, 3x2 achieved 341 GB/s in
+    # and 252 GB/s out. Ring copies (including issue time) cost 9.55
+    # ms for 7% of that store. The two directions run on one buffer.
+    ring = (ax - 1) * halo / cfg.nx + (ay - 1) * halo / cfg.ny
+    transport = store_bytes / 1e6 * (red / 341. + 1 / 252. + ring / 25.)
+    return (_nssl_compute_ms(wx, wy, cfg.nz, ax * ay, device_copy)
+            + transport * (673. / device_copy))
+
+
+def device_window_price(fp, windows):
+    """Account for the backing arrays retained outside the work window."""
+    from tilestream import device_window
+
+    terms = device_window.price(fp, windows)
+    if not _nssl_window_profile(fp.prepared_memory.cfg):
+        return terms
+    # Before the standalone scratch reuse, five 166x630 windows measured
+    # 15,169 MiB high water on 300m-storms. The inventory predicted 13,600
+    # of which 5,429 MiB was the work window. Retain the measured miss
+    # (1,569 / 5,429 rounded up) even when scratch reuse is active. The
+    # build has a separate 5% residual (11.71 GB held vs 11.17 priced).
+    # Neither reserve is multiplied by the number of windows.
+    extra = (29 * terms["window_bytes"] + 99) // 100
+    terms["retained_margin_bytes"] = extra
+    terms["sweep_bytes"] += extra
+    terms["build_bytes"] += (terms["build_bytes"] + 19) // 20
+    terms["vram_bytes"] = max(terms["build_bytes"], terms["sweep_bytes"])
+    return terms
+
+
+def balanced_device_plan(cfg, options, machine, fp, halo):
+    """Price the cheapest shape first, then prove it fits on this card."""
+    budget = budget_for(machine, fp)
+    if not fp.prepared_memory or not fp.prepared_memory.snapshot_road:
+        return None
+    if not _nssl_window_profile(cfg):
+        from tilestream import device_window
+        plan = device_window.choose(cfg, options, machine, fp, halo)
+        return plan
+    limit = options.max_redundancy
+    if limit is None:
+        limit = MAX_REDUNDANCY
+    shapes = _window_shapes(cfg, halo, limit)
+
+    store_bytes = fp.store_bytes(cfg.nx * cfg.ny * cfg.nz)
+
+    rates = _transfer_rates(machine, cfg.nx, halo)
+
+    def score(shape):
+        return _nssl_device_ms(shape, cfg, store_bytes, rates.device_copy)
+
+    for tx, ty, ax, ay, wx, wy, h, red in sorted(shapes, key=score):
+        specs = _spec.plan_tiles(cfg.nx, cfg.ny, tx, ty, h,
+                                 False, balance_edges=True)
+        terms = device_window_price(fp, specs)
+        if terms["build_bytes"] > budget:
+            return None
+        if terms["vram_bytes"] <= budget:
+            terms["predicted_ms"] = score((tx, ty, ax, ay, wx, wy, h, red))
+            return tx, ty, ax * ay, red, budget, terms
+    return None
+
+
+@dataclass(frozen=True)
+class TransferRates:
+    """Pinned copy rates in decimal GB/s and measured simultaneous throughput."""
+
+    h2d: float
+    d2h: float
+    h2d_pitch: float
+    d2h_pitch: float
+    h2d_seam: float
+    d2h_seam: float
+    duplex: float
+    device_copy: float = 673.
+
+    def __post_init__(self):
+        import math
+        if not all(math.isfinite(v) and v > 0 for v in vars(self).values()):
+            raise ValueError("transfer rates must be finite and positive")
+
+
+@lru_cache(maxsize=8)
+def _probe_rates(device: int, nx: int, halo: int) -> TransferRates:
+    """Calibrate once per row pitch and device, with no CuPy pool growth.
+
+    Use two independent pinned stores for the duplex trial. A read and a
+    write of the same host allocation would race. No probe runs for a
+    declared machine or a resident/strict/legacy decision.
+    """
+    import ctypes
+    import statistics
+    import time
+    import cupy as cp
+
+    with cp.cuda.Device(device):
+        rt = cp.cuda.runtime
+        size = 8 * MIB
+        try:
+            src, dst = cp.cuda.PinnedMemory(size), cp.cuda.PinnedMemory(size)
+        except Exception as exc:
+            from gpuwm.io.checkpoint_staging import allocation_refused, warn_fallback
+            if not allocation_refused(exc, cp):
+                raise
+            warn_fallback("Could not lock memory for the transfer probe. "
+                          "Estimated speeds may choose slower tiles.")
+            # _transfer_rates already uses conservative rates on MemoryError.
+            raise MemoryError from exc
+        out, inp = cp.cuda.Memory(size), cp.cuda.Memory(size)
+        s, t = cp.cuda.Stream(non_blocking=True), cp.cuda.Stream(non_blocking=True)
+        ctypes.memset(src.ptr, 0, size)
+        rt.memsetAsync(inp.ptr, 0, size, t.ptr)
+        t.synchronize()
+
+        def measure(width, upload, download):
+            height = size // pitch
+            samples = []
+            for _ in range(5):
+                start = time.perf_counter_ns()
+                if upload:
+                    rt.memcpy2DAsync(out.ptr, width, src.ptr, pitch, width,
+                                     height, rt.memcpyHostToDevice, s.ptr)
+                if download:
+                    rt.memcpy2DAsync(dst.ptr, pitch, inp.ptr, width, width,
+                                     height, rt.memcpyDeviceToHost, t.ptr)
+                s.synchronize()
+                t.synchronize()
+                samples.append(time.perf_counter_ns() - start)
+            return width * height * (upload + download) / statistics.median(samples)
+
+        # The actual row pitch matters even at full width: an odd
+        # 699-float row measured 12.6 GB/s against 38.6 GB/s at 512.
+        pitch = min(size, nx * 4)
+        rates = [measure(w, up, not up) for w in
+                 (pitch, pitch // 2 // 4 * 4, min(pitch, halo * 4))
+                 for up in (True, False)]
+        times = []
+        for _ in range(5):
+            start = time.perf_counter_ns()
+            rt.memcpyAsync(out.ptr, inp.ptr, size, rt.memcpyDeviceToDevice, s.ptr)
+            s.synchronize()
+            times.append(time.perf_counter_ns() - start)
+        return TransferRates(*rates, measure(pitch, True, True),
+                             size / statistics.median(times))
+
+
+def _transfer_rates(machine, nx, halo):
+    if getattr(machine, "transfer_rates", None) is not None:
+        return machine.transfer_rates
+    if getattr(machine, "probe_device", None) is not None:
+        try:
+            return _probe_rates(machine.probe_device, nx, halo)
+        except (RuntimeError, MemoryError, OSError):
+            # Unavailable pinned memory must never make a plan optimistic.
+            pass
+    # CPU-only review. Match the 8 MiB calibration medians for whole
+    # 699-float rows and 512-float rows respectively. The live decision
+    # always uses its own pitch, independent of these estimates.
+    if nx % 4:
+        return TransferRates(11.95, 37.23, 36.81, 32.47, 5.96, 4.93, 18.01)
+    return TransferRates(38.61, 40.01, 36.58, 35.75, 7.09, 6.44, 41.37)
+
+
+def _nssl_host_ms(shape, nz, nbuffers, store_bytes, rates):
+    tx, ty, ax, ay, wx, wy, h, red = shape
+    count = ax * ay
+    compute = _nssl_compute_ms(wx, wy, nz, count, rates.device_copy)
+    # A strip reads whole rows. Pitched rectangles skip the unused part of
+    # each row. Prefetch fences the immediate neighbour, avoiding its round
+    # trip through the old-state ring (rings.build_ring_plan).
+    read = rates.h2d if ax == 1 else rates.h2d_pitch
+    write = rates.d2h if ax == 1 else rates.d2h_pitch
+    scale = store_bytes / 1e6
+    narrow = (ax - 1) * h / (ax * tx) if nbuffers == 1 else 0.
+    rows = (ay - 1) * h / (ay * ty) if nbuffers <= ax else 0.
+    load = scale * ((red + rows) / read + narrow / rates.h2d_seam)
+    unload = scale * ((1 + rows) / write + narrow / rates.d2h_seam)
+    # The first load and last unload are exposed. With two buffers the
+    # next load shares a slot with the preceding unload. A third slot
+    # only helps to the extent that the link supports duplex copies.
+    if nbuffers > 1:
+        hidden = (count - 1) / count
+        duplex = max(load, unload, (load + unload) * max(read, write) / rates.duplex)
+        if nbuffers > 2:
+            unload -= hidden * max(0., load + unload - duplex)
+        # compute-stream scalar reads leave little compute/copy overlap
+        return compute + load + unload - hidden * .05 * min(compute, load + unload)
+    return compute + load + unload
+
+
+def balanced_host_plan(cfg, options, machine, fp, halo, device_ms=None):
+    """Score the ring pipeline, then price only candidates that can win."""
+    from math import ceil
+    from tilestream.rings import build_ring_plan
+
+    model = fp.prepared_memory
+    if not model or not model.snapshot_released or options.store != "host":
+        return None
+    fp = host_snapshot_reserve(fp)
+    budget = budget_for(machine, fp)
+    # A spillable build must still fit alongside its pinned store.
+    fp = with_build_budget(fp, budget)
+    store = fp.store_bytes(cfg.nx * cfg.ny * cfg.nz)
+    if store + fp.released_child.build_host_bytes() > machine.host_budget_bytes:
+        return None
+    limit = options.max_redundancy
+    if limit is None:
+        limit = MAX_REDUNDANCY
+    rates = _transfer_rates(machine, cfg.nx, halo)
+    choices = []
+    for shape in _window_shapes(cfg, halo, limit):
+        tx, ty, ax, ay, wx, wy, h, red = shape
+        for nb in range(1, min(ax * ay, 3) + 1):
+            ms = _nssl_host_ms(shape, cfg.nz, nb, store, rates)
+            if device_ms is None or ms < device_ms:
+                choices.append((ms, nb, shape))
+    for ms, nb, (tx, ty, ax, ay, wx, wy, h, red) in sorted(choices):
+        price = ceil(fp.vram_bytes(wx * wy * cfg.nz, nb, (wx, wy)))
+        if price > budget:
+            continue
+        specs = _spec.plan_tiles(cfg.nx, cfg.ny, tx, ty, h, False,
+                                 balance_edges=True)
+        arena = build_ring_plan(specs, prefetch_depth=nb - 1)
+        ring = ceil(store * max(arena.plane_cells.values()) / (cfg.nx * cfg.ny))
+        if store + ring <= machine.host_budget_bytes:
+            return dict(tile_nx=tx, tile_ny=ty, halo=h, ntiles=ax * ay,
+                        nbuffers=nb, redundancy=red, resident_bytes=price,
+                        budget_bytes=budget, detail=dict(
+                            balanced_window=(wx, wy), host_ring_bytes=ring,
+                            host_claim_bytes=int(store) + max(
+                                ring, fp.released_child.build_host_bytes()),
+                            transfer_rates=dict(vars(rates)), predicted_ms=ms))
+    return None
+
+
+def _count_and_halo(shape):
+    _, _, ax, ay, _, _, _, redundancy = shape
+    return ax * ay, redundancy
+
+
+def with_child_window_count(fp, count):
+    """Use the same forcing cache size for planning, pins and receipts."""
+    from dataclasses import replace
+
+    model = getattr(fp, "prepared_memory", None)
+    if count is None or not getattr(model, "offline_non_pool_bytes", 0):
+        return fp
+    return replace(fp, prepared_memory=replace(model, offline_tiles=int(count)))
+
+
+def _offline_step_ms(shape, nz, nbuffers, store_bytes, *, duplex):
+    """Expected cost of a pipelined offline step, including exposed copies.
+
+    Score every shape with the same link assumptions at review and launch.
+    The cache and free-memory state of an unrelated job must not affect
+    this ranking. The allocation checks below use the actual card budget.
+    """
+    _, _, ax, ay, wx, wy, halo, red = shape
+    count = ax * ay
+    # Include halo columns in every solve. As in _nssl_compute_ms, charge
+    # partially occupied 32x8 blocks for the lane-sensitive kernels.
+    blocks = -(-wx // 32) * -(-wy // 8)
+    columns = count * (0.8 * wx * wy + 0.2 * blocks * 256)
+    # RTX 5070 Ti calibration for the mapped path. 424 ns per
+    # 49-level column and 3.25 ms per window include the step launch.
+    compute = 0.000424 * columns * (nz / 49)
+    issue = 3.25 * count
+    # Ordinary standalone MYNN skips stale or reconstructed carriers
+    # (StepInventory.sweep). The diagnostic route transfers the full
+    # inventory. Read the halos, but only commit the owned interiors.
+    # Effective fractions at 36 GB/s, calibrated on the 3x1 plain
+    # (469 ms) and 2x1 NWP (646 ms) serial sweeps. These fractions
+    # never discount the storage charged for either buffer.
+    mb = store_bytes / 1e6
+    load = mb * red * (0.53 if duplex else 1.) / 36.
+    save = mb * (0.48 if duplex else 1.) / 36.
+    if nbuffers == 1:
+        return issue + compute + load + save
+    # An exposed first gather and last scatter surround count-1 steady
+    # intervals. Only the specialized two-buffer schedule exchanges
+    # different bands in opposite directions concurrently.
+    copies = max(load, save) if duplex else load + save
+    ideal = issue + ((load + compute + save)
+                     + (count - 1) * max(compute, copies)) / count
+    # The ideal duplex pipeline hides all simultaneous traffic.
+    # Account for contention with an aggregate elapsed / ideal ratio
+    # on 699x630, 750x660 and 924x840 (1098 / 1016 ms). A separate
+    # 750x630 NWP sweep took 490 ms against 494 with serialized copies.
+    return ideal * 1.08 if duplex else ideal
+
+
+def _offline_choices(shapes, cfg, store, *, automatic):
+    """Rank automatic host windows. Preserve forced minimum-window plans."""
+    if not automatic:
+        for shape in sorted(shapes, key=_count_and_halo):
+            for nb in (2, 1):
+                yield shape, nb, None
+        return
+    from tilestream.physics_inventory import _standalone_mynn
+    duplex = cfg.mp_physics == 18 and _standalone_mynn(cfg)
+    # A second buffer permits prefetch even without duplex. Exhaust
+    # that class before the serial fallback. Full shape breaks ties.
+    for nb in (2, 1):
+        ranked = ((_offline_step_ms(shape, cfg.nz, nb, store, duplex=duplex), shape)
+                  for shape in shapes)
+        for ms, shape in sorted(ranked):
+            yield shape, nb, ms
+
+
+def offline_child_windows(cfg, options, machine, fp, halo, *, compact):
+    """Select a fitting clamped window plan for an offline child.
+
+    Balanced physical edges minimize the largest window for a given
+    pair of counts. Keep the full halo and relaxation ownership. Test
+    the actual rectangle at each candidate, never a one-row proxy.
+    """
+    from math import ceil
+    from tilestream.rings import build_ring_plan
+
+    limit = options.max_redundancy
+    shapes = tuple(_window_shapes(cfg, halo, MAX_REDUNDANCY if limit is None else limit))
+    host = host_snapshot_reserve(fp)
+    host_budget = budget_for(machine, host)
+    host = with_build_budget(host, host_budget)
+    cells = cfg.nx * cfg.ny * cfg.nz
+    store = ceil(host.store_bytes(cells))
+    spill = host.released_child.build_host_bytes()
+    can_host = (store + spill <= machine.host_budget_bytes
+                and host.released_child.build_card_floor_bytes() <= host_budget)
+    automatic = options.mode == "auto"
+    choices = _offline_choices(shapes, cfg, store, automatic=automatic) if can_host else ()
+    for shape, nb, ms in choices:
+        tx, ty, ax, ay, wx, wy, h, red = shape
+        count = ax * ay
+        actual = with_child_window_count(host, count)
+        price = ceil(actual.vram_bytes(wx * wy * cfg.nz, nb, (wx, wy)))
+        if price > host_budget:
+            continue
+        specs = _spec.plan_tiles(cfg.nx, cfg.ny, tx, ty, h, False, balance_edges=True)
+        arena = build_ring_plan(specs, prefetch_depth=nb - 1)
+        ring = ceil(store * max(arena.plane_cells.values()) / (cfg.nx * cfg.ny))
+        claim = store + max(ring, spill)
+        if claim <= machine.host_budget_bytes:
+            return None, dict(tile_nx=tx, tile_ny=ty, halo=h, ntiles=count,
+                              nbuffers=nb, redundancy=red, resident_bytes=price,
+                              budget_bytes=host_budget, detail=dict(
+                                  balanced_window=(wx, wy), host_ring_bytes=ring,
+                                  host_claim_bytes=claim,
+                                  **({"predicted_ms": ms} if ms is not None else {})))
+    if compact and automatic:
+        # The device can still hold a window when the host store or its
+        # ring will not fit. It has no host prefetch or second buffer.
+        return balanced_device_plan(cfg, options, machine, fp, halo), None
+    return None, None
+
+
+def host_snapshot_reserve(fp):
+    """Calibrate the offline host build before splitting its spill budget."""
+    from dataclasses import replace
+    from tilestream import device_window
+
+    model = fp.prepared_memory
+    if not (model and model.snapshot_released and _nssl_window_profile(model.cfg)
+            and device_window.eligible(model.cfg, model.options)):
+        return fp
+    # Real 300 m child launch high water, 11,706,575,872 B against a
+    # 11,169,365,025 B snapshot. Retain the extra 5% for the build only.
+    size = model.options.resident_snapshot_bytes
+    opts = replace(model.options, resident_snapshot_bytes=size + (size + 19) // 20)
+    return replace(fp, host_window_high_water=True,
+                   prepared_memory=replace(model, options=opts, _cache={}))
+
 
 def tile_candidates(n: int, *, max_tiles: int = 4096) -> list[int]:
     """Interior tile extents worth considering along an axis of length ``n``.
@@ -1373,6 +1906,10 @@ class Plan:
     #: caller that builds a Plan by hand still gets the old meaning.
     periodic_x: bool = True
     periodic_y: bool = True
+    #: The offline child's whole-domain build: its share in pinned host
+    #: memory, given back before the arena is made.  Zero on every other road
+    #: and for a build the card holds.
+    build_host_bytes: float = 0.0
 
     @property
     def cells(self) -> int:
@@ -1388,7 +1925,9 @@ class Plan:
 
     @property
     def host_bytes(self) -> float:
-        return self.store_bytes + self.arena_bytes
+        """The pinned peak: the store and the larger of what sits beside it,
+        the build's share first and the ring arena after it."""
+        return self.store_bytes + max(self.arena_bytes, self.build_host_bytes)
 
     @property
     def run_kwargs(self) -> dict[str, Any]:
@@ -1452,8 +1991,18 @@ class Plan:
                 f" {g(self.vram_budget_bytes)}",
                 f"  pinned host   store {g(self.store_bytes)}"
                 f" + arena {g(self.arena_bytes)}"
-                f" = {g(self.host_bytes)} of {g(self.host_budget_bytes)}",
+                f" = {g(self.store_bytes + self.arena_bytes)}"
+                f" of {g(self.host_budget_bytes)}",
             ]
+            if self.build_host_bytes:
+                child = self.footprint.released_child
+                lines.append(
+                    f"  child build   {g(child.build_bytes())} whole:"
+                    f" {g(child.build_card_bytes())} on the card and"
+                    f" {g(self.build_host_bytes)} through pinned host memory,"
+                    f" beside the store {g(self.store_bytes + self.build_host_bytes)}"
+                    f" of {g(self.host_budget_bytes)};"
+                    f" given back before the tiles")
             if prepared is not None:
                 fixed = prepared.fixed_terms()
                 lines.append(
@@ -1476,12 +2025,18 @@ def _prepared_memory_basis(fp: Footprint) -> str:
         # The offline child of `gpuwm downscale`: its whole state and physics
         # driver are built on the card first (gpuwm.core.prepared_tile_memory).
         whole = fixed["resident_snapshot_bytes"] / GIB
+        released = getattr(memory, "snapshot_released", False)
+        spilled = memory.build_host_bytes() if released else 0
         where = (
+            f"given back before the tile buffers are built (that build costs "
+            f"{memory.build_bytes() / GIB:.2f} GiB with the fill slab, the CUDA "
+            f"context and the residual allowance, and what the card cannot "
+            f"hold of it goes through host memory)" if spilled else
             f"built on the card before its store is filled and given back "
             f"before the tile buffers are built (that build costs "
             f"{memory.build_bytes() / GIB:.2f} GiB with the fill slab, the CUDA "
             f"context and the residual allowance, whatever the tiles)"
-            if getattr(memory, "snapshot_released", False) else
+            if released else
             "kept on the card beside the tile buffers")
         return (
             f"The itemized envelope of this child includes {whole:.2f} GiB for "
@@ -1573,6 +2128,7 @@ def plan(cfg, machine: Machine, *, footprint: Footprint | None = None,
     # headroom, and it is the one that decides the tile on a 16 GiB card.
     vram_budget = budget_for(machine, fp)
     host_budget = machine.host_budget_bytes
+    fp = with_build_budget(fp, vram_budget)
     # AN ALLOWANCE THE RESERVATIONS ALREADY EXCEED IS REFUSED HERE, before
     # the tile search ever sees the number.  The search itself is total: it
     # finds no window and its refusal prints the budget raw -- which on
@@ -1664,17 +2220,20 @@ def plan(cfg, machine: Machine, *, footprint: Footprint | None = None,
         raise CannotPlan(
             f"shadow mode needs two full stores, {2 * store / GIB:.2f} GiB of "
             f"pinned host RAM, and only {host_budget / GIB:.2f} GiB may be "
-            f"pinned ({PINNED_FRACTION:.0%} of "
-            f"{machine.host_bytes / GIB:.1f} GiB, from {machine.host_source})."
+            f"pinned ({machine.host_words})."
             f"  write_mode='ring' needs one store plus a few per cent.",
-            "host", dict(store_bytes=store, host_budget=host_budget))
+            "host", dict(store_bytes=store, host_need_bytes=int(2 * store),
+                         host_budget=host_budget))
+    # The store is filled while the child it is copied from is alive, so what
+    # that child holds in host memory is pinned beside the whole store.  It is
+    # given back before the ring arena is made, which is checked below.
+    build_host = check_build_host(fp, store, host_budget, machine)
     if store > host_budget:
         biggest = _largest_square_store(fp, host_budget, nz)
         raise CannotPlan(
             f"the domain store alone is {store / GIB:.2f} GiB of pinned host "
             f"RAM and only {host_budget / GIB:.2f} GiB may be pinned "
-            f"({PINNED_FRACTION:.0%} of {machine.host_bytes / GIB:.1f} GiB, "
-            f"from {machine.host_source}).  The largest square domain this "
+            f"({machine.host_words}).  The largest square domain this "
             f"machine can hold at {fp.rung} is {biggest}^2 x {nz}.",
             "host", dict(store_bytes=store, host_budget=host_budget,
                          largest_square=biggest))
@@ -1751,13 +2310,12 @@ def plan(cfg, machine: Machine, *, footprint: Footprint | None = None,
                 f"from a forced edge or no more than the halo's {halo} "
                 f"cells from it, for the {band}-cell relaxation zone)"
                 if band > 0 else "")
-        memory = fp.prepared_memory
-        build = (memory.build_bytes()
-                 if getattr(memory, "snapshot_released", False) else None)
+        child = fp.released_child
+        build = None if child is None else child.build_card_bytes()
         costs = (f"one buffer of it already costs {floor / GIB:.2f} GiB"
                  if build is None or build < floor else
-                 f"building the child whole on the card, before any tile, "
-                 f"already costs {build / GIB:.2f} GiB")
+                 f"building the child, before any tile and with all it can "
+                 f"spare in host memory, already costs {build / GIB:.2f} GiB")
         raise CannotPlan(
             f"no tile fits in {vram_budget / GIB:.2f} GiB of VRAM: the "
             f"smallest legal compute window at halo {halo}{zone} is "
@@ -1803,7 +2361,8 @@ def plan(cfg, machine: Machine, *, footprint: Footprint | None = None,
         raise CannotPlan(
             f"store {store / GIB:.2f} GiB + {write_mode} arena "
             f"{arena / GIB:.2f} GiB = {(store + arena) / GIB:.2f} GiB of "
-            f"pinned host RAM against a {host_budget / GIB:.2f} GiB budget."
+            f"pinned host RAM against a {host_budget / GIB:.2f} GiB budget "
+            f"({machine.host_words})."
             + ("  The arena is this large because the tile does not divide "
                "the domain and a ragged trailing tile is read right through."
                if best["ragged"] else ""),
@@ -1935,17 +2494,76 @@ def plan(cfg, machine: Machine, *, footprint: Footprint | None = None,
                 vram_bytes=vram, vram_budget_bytes=vram_budget,
                 store_bytes=store, arena_bytes=arena,
                 host_budget_bytes=host_budget, footprint=fp, machine=machine,
-                notes=tuple(notes), warnings=tuple(warnings))
+                notes=tuple(notes), warnings=tuple(warnings),
+                build_host_bytes=build_host)
+
+
+def check_build_host(fp: Footprint, store: float, host_budget: int,
+                     machine: Machine) -> int:
+    """A child build's share in pinned host memory, or a ``host`` refusal.
+
+    Priced beside the whole store, which is filled while the child is alive.
+    Zero for every footprint whose build the card holds.
+    """
+    memory = fp.released_child
+    if memory is None:
+        return 0
+    spilled = int(memory.build_host_bytes())
+    if spilled and store + spilled > host_budget:
+        need = store + spilled
+        raise CannotPlan(
+            f"building this child needs {need / GIB:.2f} GiB of pinned host "
+            f"RAM at once, {store / GIB:.2f} GiB for its store and "
+            f"{spilled / GIB:.2f} GiB for the part of its "
+            f"{memory.build_bytes() / GIB:.2f} GiB build that the card's "
+            f"{memory.build_card_bytes() / GIB:.2f} GiB cannot hold, and only "
+            f"{host_budget / GIB:.2f} GiB may be pinned "
+            f"({machine.host_words}).",
+            "host", dict(store_bytes=store, build_host_bytes=spilled,
+                         host_need_bytes=int(need), host_budget=host_budget,
+                         pinned_fraction=float(machine.pinned_fraction)))
+    return spilled
 
 
 def _max_window_cells(fp: Footprint, nbuffers: int, budget: int) -> int:
     """Largest compute window, in cells, that ``nbuffers`` buffers can hold."""
     if fp.prepared_memory is not None:
-        return fp.prepared_memory.max_window_cells(nbuffers, budget)
+        bound = fp.prepared_memory.max_window_cells(nbuffers, budget)
+        if not fp.host_window_high_water:
+            return bound
+        nz = fp.prepared_memory.nz
+        lo, hi = 0, bound // nz
+        while lo < hi:
+            mid = (lo + hi + 1) // 2
+            if fp.vram_bytes(mid * nz, nbuffers) <= budget:
+                lo = mid
+            else:
+                hi = mid - 1
+        return lo * nz
+    if fp.released_build is not None and fp.released_build.build_card_bytes() > budget:
+        return 0
     room = (budget / VRAM_SAFETY - CUDA_CONTEXT_BYTES
             - fp.process_fixed_bytes - fp.domain_fixed_bytes)
     room = room / nbuffers - fp.buffer_fixed_bytes
-    return int(room / fp.bytes_per_cell) if room > 0 else 0
+    cells = int(room / fp.bytes_per_cell) if room > 0 else 0
+    if fp.released_build is None or fp.classic_lw_context is None or not cells:
+        return cells
+    # The classic longwave call is priced by the window too and is not in the
+    # inversion above.  A released child has nothing else beside its tiles, so
+    # they grow until it counts: a 686x618 RRTM child was planned at 14.9 GiB
+    # in a budget of 13.6.  The price is well over what such tiles take, so no
+    # child gets a smaller window than when it was charged whole beside them.
+    nz = fp.classic_lw_context[0]
+    kept = room - fp.released_build.fixed_terms()["resident_snapshot_bytes"] / nbuffers
+    low = max(0, int(kept / fp.bytes_per_cell) // nz)
+    high = max(low, cells // nz)
+    while low < high:
+        middle = (low + high + 1) // 2
+        if fp.vram_bytes(middle * nz, nbuffers) <= budget:
+            low = middle
+        else:
+            high = middle - 1
+    return low * nz
 
 
 def _unbounded_window_cells(nx: int, ny: int, nz: int, halo: int) -> int:

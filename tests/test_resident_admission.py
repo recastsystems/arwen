@@ -424,7 +424,7 @@ def test_the_run_door_admits_state_and_physics_before_the_fetch(
 
 def test_the_downscale_door_admits_the_resident_child_before_it_interpolates(
         tmp_path, monkeypatch):
-    """The offline child with no ``[tiles]``: state and physics priced first.
+    """The offline child under ``[tiles] mode = "off"``: state and physics priced first.
 
     Red on the head: the child interpolates its parent (and then builds its
     state and physics) with nothing admitted.
@@ -439,7 +439,7 @@ def test_the_downscale_door_admits_the_resident_child_before_it_interpolates(
                         lambda *args, **kwargs: (_ for _ in ()).throw(
                             _Sentinel()))
     with pytest.raises(MemoryError, match=REFUSAL) as refused:
-        _drive_the_runner_to_its_decision(tmp_path / "off", tiles_mode=None)
+        _drive_the_runner_to_its_decision(tmp_path / "off", tiles_mode="off")
     assert "this downscaled child, held resident on the card" in str(
         refused.value)
     assert refused.value.terms["physics"] > 0

@@ -133,14 +133,13 @@ def test_older_aerosol_generation_does_not_price_unused_frozen_buffers():
 
 
 from types import SimpleNamespace
-def test_hail_offline_consumer_names_missing_transport_mapping():
+def test_hail_offline_consumer_reads_its_own_parent():
     from gpuwm.physics_registry import physics_registry
     from gpuwm.offline_child import offline_child_refusal
     row = physics_registry()['components']['microphysics']['options']['thompson-graupel-hail-mp38']['consumers']['offline_child']
-    assert row['same_scheme'] is False
-    reason = offline_child_refusal(38)
-    assert reason == row['refusal']
-    assert 'number and volume mapping' in reason
+    assert row == {'same_scheme': True, 'refusal': None}
+    assert offline_child_refusal(38) is None
+
 def test_hail_forcing_precondition_requires_requested_monthly_input(tmp_path):
     from gpuwm.config import mp28_aerosol_lateral_forcing_precondition
     cfg = SimpleNamespace(mp_physics=38, specified=True, use_rap_aero_icbc=False,

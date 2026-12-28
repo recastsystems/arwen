@@ -143,23 +143,18 @@ def test_a_built_bridge_selects_the_native_operator_without_being_asked():
     assert plan._native is not None
 
 
-def test_a_backend_without_the_entry_keeps_the_mirror_and_says_so(
-        monkeypatch, capsys):
-    monkeypatch.setattr(
-        hrrr_module, "_PROJECTED_FALLBACK_ANNOUNCED", False, raising=False)
-    records: list[dict] = []
-    explain.add_warning_observer(records.append)
-    try:
-        plan = _plan(object())
-    finally:
-        explain.remove_warning_observer(records.append)
+def test_a_backend_without_the_entry_stops_and_says_so():
+    """The NumPy mirror took over here until 27 December 2026: slow, on one core, and Python handling the data."""
+    with pytest.raises(RuntimeError, match="projected-source horizontal mapping cannot run") as refusal:
+        _plan(object())
+    assert "gpuwm_preprocess_cpu" in str(refusal.value)
+    assert "cargo build --release --locked --offline" in str(refusal.value)
+
+
+def test_the_mirror_is_reached_by_asking_for_no_backend():
+    plan = _plan(None)
     assert plan.operator == PROJECTED_OPERATOR_NUMPY
     assert plan._native is None
-    assert len(records) == 1
-    action = records[0]["action"]
-    assert "NumPy mirror" in action
-    assert "cargo build --release --locked --offline" in action
-    assert "warning:" in capsys.readouterr().err
 
 
 #: The CPU preprocessing bridge's checkout build as each shell must
@@ -175,44 +170,17 @@ CPU_BRIDGE_BUILD_FOR_SHELL = {
 
 
 @pytest.mark.parametrize("windows", (False, True))
-def test_the_fallback_sentence_spells_the_rebuild_for_the_shell(
-        monkeypatch, windows):
-    """The rebuild in this warning is one a Windows user can paste.
-
-    It printed `cd tools/grib1_bridge && cargo build ...` on every OS,
-    which Windows PowerShell 5.1 cannot parse.
-    """
+def test_the_refusal_spells_the_rebuild_for_the_shell(monkeypatch, windows):
+    """The rebuild in this refusal is one a Windows user can paste: PowerShell 5.1 cannot parse `&&`."""
 
     from gpuwm import bridges
 
     monkeypatch.setattr(bridges, "WINDOWS_SHELL", windows)
-    monkeypatch.setattr(
-        hrrr_module, "_PROJECTED_FALLBACK_ANNOUNCED", False, raising=False)
-    records: list[dict] = []
-    explain.add_warning_observer(records.append)
-    try:
+    with pytest.raises(RuntimeError) as refusal:
         _plan(object())
-    finally:
-        explain.remove_warning_observer(records.append)
-    assert len(records) == 1
-    action = records[0]["action"]
-    assert CPU_BRIDGE_BUILD_FOR_SHELL[windows] in action, action
+    assert CPU_BRIDGE_BUILD_FOR_SHELL[windows] in str(refusal.value)
     if windows:
-        assert "&&" not in action, (
-            f"Windows PowerShell 5.1 cannot parse '&&': {action}")
-
-
-def test_the_fallback_sentence_is_said_once_per_process(monkeypatch):
-    monkeypatch.setattr(
-        hrrr_module, "_PROJECTED_FALLBACK_ANNOUNCED", False, raising=False)
-    records: list[dict] = []
-    explain.add_warning_observer(records.append)
-    try:
-        for _ in range(3):
-            _plan(object())
-    finally:
-        explain.remove_warning_observer(records.append)
-    assert len(records) == 1
+        assert "&&" not in str(refusal.value)
 
 
 def test_the_mirror_stays_reachable_and_is_what_the_gate_compares():

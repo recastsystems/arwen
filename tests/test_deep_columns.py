@@ -261,6 +261,10 @@ def test_the_widened_option_is_the_old_option_with_only_its_ceiling_raised(optio
     assert bounds["maximum"] == 1024
     prior = {**option, "consumers": {**option["consumers"],
                                      "vertical_level_bounds": {**bounds, "maximum": 256}}}
+    if option_id == "thompson-graupel-hail-mp38":
+        # 3.1.2: it takes nest edges with other schemes (registry_before_nest_edges).
+        del prior["physics_identity_extension"]
+        prior["consumers"].update(option["compatible_previous_nest_edges"][0])
     if option_id == "rcon-mp29":
         # 8a077fd095 (3.0.20): the first run builds RCON's table from WRF's source, where 3.0.15 had the operator
         # supply it; the same size and SHA-256 either way (physics_compat.only_a_table_became_buildable).

@@ -47,7 +47,7 @@ def derive_trace_climatology(inputs: Path) -> dict:
     """
 
     import numpy as np
-    from netCDF4 import Dataset  # a build tool, never on the model's data path
+    from gpuwm.io.ncdata import Dataset  # a build tool, never on the model's data path
 
     from gpuwm.core.trace_gases import RFMIP_GAS_NAMES
 

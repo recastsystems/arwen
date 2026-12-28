@@ -39,7 +39,8 @@ def main(argv=None):
     binary = find_netcdf_bin()
     if binary is None:
         parser.error("AERONET verification requires the bundled rw_netcdf reader")
-    abi = subprocess.run([str(binary), "--abi"], check=True, capture_output=True, text=True, timeout=30)
+    from gpuwm.prep_output import run_tool
+    abi = run_tool([str(binary), "--abi"], text=True, timeout=30)
     if "aeronet_aod_v1" not in abi.stdout:
         parser.error("rw_netcdf needs aeronet_aod_v1; rebuild tools/rustwx package rw-netcdf")
     manifest = dict(schema="gpuwm-aeronet-aod-v1",

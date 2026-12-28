@@ -300,6 +300,32 @@ def shinhong480_flags(*, nonlocal_flux: bool = True, scu_mixing: bool = False,
             | (SH480_KE_DISSIPATION if ke_dissipation else 0))
 
 
+def resident_shinhong_storage(state, cfg):
+    """Only the offline resident driver consumes the raw outputs immediately."""
+    from gpuwm.core import arwen_plus, regional_speed
+    from gpuwm.core.rrtmgp import _RESIDENT_STEP
+
+    if (_RESIDENT_STEP.get() is not state or cfg.mp_physics != 18
+            or getattr(cfg, "physics_order", "wrf") != "wrf"
+            or not regional_speed.fast_defaults_active()
+            or regional_speed._mode_now() != "fast"
+            or regional_speed.wrf_exact_requested() or regional_speed._adjoint_attached()
+            or not arwen_plus._automatic_child(cfg)
+            or not arwen_plus.moist_part("ARWEN_PLUS_SCALARS", cfg)):
+        return None
+    slab = state._scratch.get("nssl2_driver_state")
+    if (isinstance(slab, cp.ndarray) and slab.dtype == DTYPE
+            and slab.shape == (16, *state.p.shape) and slab.flags.c_contiguous):
+        return slab
+    return None
+
+
+def _column_workspace(slab, words):
+    if slab is not None and slab[11:].size >= words:
+        return slab[11:].reshape(-1)[:words]
+    return cp.empty(words, dtype=DTYPE)
+
+
 def launch_shinhong_480(u, v, theta, qv, qc, qi, p, p_interface, exner, dz,
                         tke, *, rthraten: cp.ndarray | None = None,
                         psfc, znt, ust, hfx, qfx, wspd, br, psim, psih, xland,
@@ -308,7 +334,8 @@ def launch_shinhong_480(u, v, theta, qv, qc, qi, p, p_interface, exner, dz,
                         ke_dissipation: bool = False,
                         uoce: cp.ndarray | None = None,
                         voce: cp.ndarray | None = None,
-                        topo: tuple[cp.ndarray, cp.ndarray] | None = None):
+                        topo: tuple[cp.ndarray, cp.ndarray] | None = None,
+                        _resident_slab=None):
     """Launch WRF 4.8.0 Shin-Hong on device columns; return device outputs.
 
     The inputs are :func:`launch_shinhong`'s, plus ``rthraten`` (the
@@ -373,7 +400,12 @@ def launch_shinhong_480(u, v, theta, qv, qc, qi, p, p_interface, exner, dz,
     if not np.isfinite(dx) or dx <= 0.0:
         raise ValueError(f"Shin-Hong requires a positive finite dx, got {dx}")
 
-    out = {name: cp.empty_like(theta) for name in _SH480_3D_FLOAT_OUTPUTS}
+    # Radiation has finished on this stream. Leave its output planes
+    # 0:3 alone. Coupling consumes all six rates and copies both exchange
+    # coefficients before mixing and the next NSSL gather reuse the slab.
+    out = {name: (_resident_slab[i + 3] if _resident_slab is not None and i < 8
+                  else cp.empty_like(theta))
+           for i, name in enumerate(_SH480_3D_FLOAT_OUTPUTS)}
     for name in _SH480_2D_FLOAT_OUTPUTS:
         out[name] = cp.empty((ny, nx), dtype=DTYPE)
     out["kpbl"] = cp.empty((ny, nx), dtype=cp.int32)
@@ -384,7 +416,7 @@ def launch_shinhong_480(u, v, theta, qv, qc, qi, p, p_interface, exner, dz,
     kernel = get_kernel("shinhong_480", "shinhong480_column_topo" if topo
                         is not None else "shinhong480_column")
     tile = shinhong_tile_columns(kernel, ncol)
-    ws = cp.empty(shinhong_workspace_floats(nz, tile), dtype=DTYPE)
+    ws = _column_workspace(_resident_slab, shinhong_workspace_floats(nz, tile))
     null = np.uintp(0)
     topo_args = tuple(topo) if topo is not None else ()
     for lo in range(0, ncol, tile):

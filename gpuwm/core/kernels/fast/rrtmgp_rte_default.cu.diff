@@ -54,7 +54,7 @@
            : __fmul_rn(path, __fmaf_rn(
                  path, __fmaf_rn(path, 0.125f, -1.0f / 3.0f), 0.5f));
        const float omtr = __fsub_rn(1.0f, tr);
-@@ -871,6 +878,139 @@
+@@ -889,6 +896,139 @@
    const int top_lay = nlay - 1;
    const int sfc = 0;
    const int sfc_lay = 0;
@@ -194,7 +194,7 @@
    RTE_FLOAT4 optics[RRTMGP_MAX_LAYERS];
    float direct[RRTMGP_MAX_LAYERS + 1];
    RTE_FLOAT2 adding[RRTMGP_MAX_LAYERS + 1];
-@@ -991,6 +1131,7 @@
+@@ -1009,6 +1149,7 @@
      }
    }
  }
@@ -202,7 +202,7 @@
  
  // Fold one g-point tile into the running SW fluxes, ascending g-point order.
  extern "C" __global__ void rrtmgp_sw_flux_reduce(
-@@ -1015,3 +1156,795 @@
+@@ -1033,3 +1174,1360 @@
    flux_dn[o] = sd;
    flux_dir[o] = sr;
  }
@@ -212,7 +212,7 @@
 +// ============================================================================
 +#if defined(RRTMGP_FAST_MATH)
 +
-+#define RRF_TILE_K 8
++#define RRF_TILE_K 16
 +#define RRF_MAX_FLAV 12
 +#define RRF_MAX_MINOR 64
 +
@@ -255,7 +255,96 @@
 +  out.cmix = cm;
 +}
 +
-+// Fused v4 LW Gas Optics + Planck + No-Scatter Pair (ngpt=256)
++// Same interpolation and medium ice roughness as rrtmgp_cloud_optics.
++// One thread fills one layer/band directly in the cooperative RTE tile.
++// Longwave only needs absorption, so its asymmetry lookup is dead.
++__device__ __forceinline__ float rrf_interp_table(
++    const float* table, int size, int band, int nband, float fraction) {
++  const float lo = table[size * nband + band];
++  return lo + fraction * (table[(size + 1) * nband + band] - lo);
++}
++
++__device__ __forceinline__ float rrf_interp_ice(
++    const float* table, int size, int band, int nband, int nrgh,
++    float fraction) {
++  // The reference all-sky example selects medium ice roughness (category 2)
++  // at examples/all-sky/rrtmgp_allsky.F90:211-214.
++  const int lo_idx = (size * nband + band) * nrgh + 1;
++  const int hi_idx = ((size + 1) * nband + band) * nrgh + 1;
++  return table[lo_idx] + fraction * (table[hi_idx] - table[lo_idx]);
++}
++
++__device__ __forceinline__ void rrf_cloud_band(
++    const float* clwp, const float* ciwp, const float* reliq,
++    const float* dgice, const float* extliq, const float* ssaliq,
++    const float* asyliq, const float* extice, const float* ssaice,
++    const float* asyice, int nliq, int nice, int nrgh,
++    float liq_offset, float liq_step, float ice_offset, float ice_step,
++    int cell, int band, int nband, float& tau, float& ssa, float& asym) {
++  float ltau = 0.0f, lscatter = 0.0f, lgscatter = 0.0f;
++  float itau = 0.0f, iscatter = 0.0f, igscatter = 0.0f;
++  if (clwp[cell] > 0.0f) {
++    const float pos = (reliq[cell] - liq_offset) / liq_step;
++    const int isize = max(0, min((int)floorf(pos), nliq - 2));
++    const float fraction = pos - isize;
++    ltau = clwp[cell] * rrf_interp_table(
++        extliq, isize, band, nband, fraction);
++    lscatter = ltau * rrf_interp_table(
++        ssaliq, isize, band, nband, fraction);
++    lgscatter = lscatter * rrf_interp_table(
++        asyliq, isize, band, nband, fraction);
++  }
++  if (ciwp[cell] > 0.0f) {
++    const float pos = (dgice[cell] - ice_offset) / ice_step;
++    const int isize = max(0, min((int)floorf(pos), nice - 2));
++    const float fraction = pos - isize;
++    itau = ciwp[cell] * rrf_interp_ice(
++        extice, isize, band, nband, nrgh, fraction);
++    iscatter = itau * rrf_interp_ice(
++        ssaice, isize, band, nband, nrgh, fraction);
++    igscatter = iscatter * rrf_interp_ice(
++        asyice, isize, band, nband, nrgh, fraction);
++  }
++  const float total = ltau + itau;
++  const float scatter = lscatter + iscatter;
++  tau = total;
++  ssa = scatter / fmaxf(1.1920928955078125e-7f, total);
++  asym = (lgscatter + igscatter) / fmaxf(1.1920928955078125e-7f, scatter);
++}
++
++// The streaming solver holds the Planck and gas tiles simultaneously.
++// Keep the original overlaid storage for deeper columns and other targets.
++#if RRTMGP_MAX_LAYERS <= 128 && (__CUDA_ARCH__ == 1200 || __CUDA_ARCH__ == 890)
++__device__ __forceinline__ void rrf_cloud_band_lw(
++    const float* clwp, const float* ciwp, const float* reliq,
++    const float* dgice, const float* extliq, const float* ssaliq,
++    const float* extice, const float* ssaice,
++    int nliq, int nice, int nrgh,
++    float liq_offset, float liq_step, float ice_offset, float ice_step,
++    int cell, int band, int nband, float& tau, float& ssa) {
++  float ltau = 0.0f, lscatter = 0.0f;
++  float itau = 0.0f, iscatter = 0.0f;
++  if (clwp[cell] > 0.0f) {
++    const float pos = (reliq[cell] - liq_offset) / liq_step;
++    const int isize = max(0, min((int)floorf(pos), nliq - 2));
++    const float fraction = pos - isize;
++    ltau = clwp[cell] * rrf_interp_table(extliq, isize, band, nband, fraction);
++    lscatter = ltau * rrf_interp_table(ssaliq, isize, band, nband, fraction);
++  }
++  if (ciwp[cell] > 0.0f) {
++    const float pos = (dgice[cell] - ice_offset) / ice_step;
++    const int isize = max(0, min((int)floorf(pos), nice - 2));
++    const float fraction = pos - isize;
++    itau = ciwp[cell] * rrf_interp_ice(extice, isize, band, nband, nrgh, fraction);
++    iscatter = itau * rrf_interp_ice(ssaice, isize, band, nband, nrgh, fraction);
++  }
++  const float total = ltau + itau;
++  const float scatter = lscatter + iscatter;
++  tau = total;
++  ssa = scatter / fmaxf(1.1920928955078125e-7f, total);
++}
++
++#define RRF_TILE_K_LW 8
 +extern "C" __global__ __launch_bounds__(256, 4)
 +void rrtmgp_fused_lw_pair(
 +    const float* __restrict__ play, const float* __restrict__ plev,
@@ -277,7 +366,11 @@
 +    const int* __restrict__ minor_gpt_start_upper, const unsigned int* __restrict__ minor_packed_upper,
 +    const float* __restrict__ totplnk,
 +    const float* __restrict__ sfc_emis,
-+    const float* __restrict__ fz_cld_tau, const float* __restrict__ fz_cld_ssa,
++    const float* clwp, const float* ciwp, const float* reliq,
++    const float* dgice, const float* extliq, const float* ssaliq,
++    const float* asyliq, const float* extice, const float* ssaice,
++    const float* asyice, int nliq, int nice, int nrgh,
++    float liq_offset, float liq_step, float ice_offset, float ice_step,
 +    const unsigned int* __restrict__ fz_mask_bits,
 +    float* __restrict__ flux_up, float* __restrict__ flux_dn,
 +    float* __restrict__ clr_up, float* __restrict__ clr_dn,
@@ -303,6 +396,428 @@
 +  const int q0_lo = minor_gpt_start_lower[gpt], q1_lo = minor_gpt_start_lower[gpt + 1];
 +  const int q0_hi = minor_gpt_start_upper[gpt], q1_hi = minor_gpt_start_upper[gpt + 1];
 +
++  // Each packed minor term names a scaling slot in its high half and
++  // a coefficient in its low half. The standard bands advance by one
++  // slot and sixteen g-points. Verify both maps once per column before
++  // deriving any addresses. Irregular bands still use the full list.
++  const unsigned lo = q0_lo < q1_lo ? __ldg(&minor_packed_lower[q0_lo]) : 0;
++  const unsigned hi = q0_hi < q1_hi ? __ldg(&minor_packed_upper[q0_hi]) : 0;
++  bool contiguous = true;
++  for (int q = q0_lo + 1; q < q1_lo; ++q)
++    contiguous &= __ldg(&minor_packed_lower[q]) == lo + (q - q0_lo) * 0x10010u;
++  for (int q = q0_hi + 1; q < q1_hi; ++q)
++    contiguous &= __ldg(&minor_packed_upper[q]) == hi + (q - q0_hi) * 0x10010u;
++
++  __shared__ struct {
++    float plk_lay[RRTMGP_MAX_LAYERS][16];
++    float plk_lev[RRTMGP_MAX_LAYERS + 1][16];
++    float cld_tau_abs[RRTMGP_MAX_LAYERS][16];
++    float plk_sfc[16];
++    float red[8][RRTMGP_MAX_LAYERS + 1];
++    struct {
++      int iatm[RRF_TILE_K_LW];
++      int jt[RRF_TILE_K_LW];
++      int jp[RRF_TILE_K_LW];
++      float ftemp[RRF_TILE_K_LW];
++      float fpress[RRF_TILE_K_LW];
++      float col_dry[RRF_TILE_K_LW];
++      float p_over_t[RRF_TILE_K_LW];
++      float h2o[RRF_TILE_K_LW];
++      RrfFlavorW flv[RRF_TILE_K_LW][RRF_MAX_FLAV][2];
++      float scaling[RRF_TILE_K_LW][RRF_MAX_MINOR];
++    } p1;
++  } sm;
++
++  // Only upward-sweep coefficients outlive a gas tile.
++  float tr_a_arr[RRTMGP_MAX_LAYERS];
++  float inc_a_arr[RRTMGP_MAX_LAYERS];
++  float tr_c_arr[RRTMGP_MAX_LAYERS];
++  float inc_c_arr[RRTMGP_MAX_LAYERS];
++  unsigned long long cld_layers[(RRTMGP_MAX_LAYERS + 63) / 64] = {};
++
++  // ---- PHASE 1: Cooperative Planck + Cloud Preload ----
++  const float pk_t0 = temp_ref[0];
++  const float pk_inv_dpl = (float)(nplanck - 1) / (temp_ref[ntemp - 1] - pk_t0);
++  auto pk_interp_b = [&](float t_val, int b) -> float {
++    float loc = fminf(fmaxf(1.0f + (t_val - pk_t0) * pk_inv_dpl, 1.0f), (float)(nplanck - 1));
++    int ip = min((int)loc, nplanck - 1);
++    float fp = loc - (float)ip;
++    int idx0 = (ip - 1) * nband + b;
++    float p0 = __ldg(&totplnk[idx0]);
++    float p1 = __ldg(&totplnk[idx0 + nband]);
++    return fmaf(fp, p1 - p0, p0);
++  };
++
++  int has_cloud = 0;
++  if (lane == 0) sm.red[warp][nlay] = 0.0f;
++
++  if (gpt < nband) sm.plk_sfc[gpt] = pk_interp_b(tsfc[col], gpt);
++  for (int idx = gpt; idx < nlay * 16; idx += 256) {
++    const int k = idx >> 4;
++    const int b = idx & 15;
++    if (b < nband) {
++      sm.plk_lay[k][b] = pk_interp_b(tlay[col * nlay + k], b);
++      float tau, ssa;
++      rrf_cloud_band_lw(clwp, ciwp, reliq, dgice, extliq, ssaliq, extice, ssaice,
++                        nliq, nice, nrgh, liq_offset, liq_step, ice_offset, ice_step,
++                        col * nlay + k, b, nband, tau, ssa);
++      const float ct = tau * (1.0f - ssa);
++      sm.cld_tau_abs[k][b] = ct;
++      has_cloud |= ct > 0.0f;
++    }
++  }
++  for (int idx = gpt; idx < nlev * 16; idx += 256) {
++    const int k = idx >> 4;
++    const int b = idx & 15;
++    if (b < nband) sm.plk_lev[k][b] = pk_interp_b(tlev[col * nlev + k], b);
++  }
++  const int col_cloudy = __syncthreads_or(has_cloud);
++  const int nwords = (ngpt + 31) >> 5;
++  const unsigned int* mbits = fz_mask_bits + (size_t)col * nlay * nwords;
++  const int w_idx = gpt >> 5;
++  const unsigned int w_bit = 1u << (gpt & 31);
++
++  // ---- PHASE 2: Top-down tiled gas optics FUSED with downward sweep ----
++  float dnv = 0.0f, dnv_c = 0.0f;
++  float lev_above = 0.0f;
++  float tg_prev = 0.0f, pf_prev = 0.0f;
++  int k_prev = -1;
++
++  auto emit_lw_layer = [&](int kl_idx, float tg, float pf, float pf_below) {
++    const float hi = lev_above;
++    const float lo_v = (kl_idx > 0 ? sqrtf(pf_below * pf) : pf) * sm.plk_lev[kl_idx][band];
++    lev_above = lo_v;
++
++    // Preserve each target's original layer-source rounding.
++#if __CUDA_ARCH__ == 1200
++    const float delta_lo = __fmaf_rn(pf, sm.plk_lay[kl_idx][band], -lo_v);
++    const float delta_hi = __fmaf_rn(pf, sm.plk_lay[kl_idx][band], -hi);
++#elif __CUDA_ARCH__ == 890
++    const float level = __fmul_rn(pf, sm.plk_lay[kl_idx][band]);
++    const float delta_lo = __fsub_rn(level, lo_v);
++    const float delta_hi = __fsub_rn(level, hi);
++#else
++    const float lays = pf * sm.plk_lay[kl_idx][band];
++    const float delta_lo = lays - lo_v;
++    const float delta_hi = lays - hi;
++#endif
++    const float path_c = tg * d_diff;
++    const float tr_c = __expf(-path_c);
++    const float fact_c = (path_c > tau_thresh)
++        ? ((1.0f - tr_c) / path_c - tr_c)
++        : (path_c * fmaf(path_c, fmaf(path_c, 0.125f, -1.0f / 3.0f), 0.5f));
++    const float omtr_c = 1.0f - tr_c;
++    const float fact2_c = fact_c + fact_c;
++    const float dec_c = fmaf(lo_v, omtr_c, fact2_c * delta_lo);
++    const float inc_c = fmaf(hi, omtr_c, fact2_c * delta_hi);
++
++    float tr_a = tr_c, inc_a = inc_c, dec_a = dec_c;
++    if (col_cloudy && (mbits[kl_idx * nwords + w_idx] & w_bit)) {
++      const float ct = sm.cld_tau_abs[kl_idx][band];
++      if (ct > 0.0f) {
++        const float path_a = (tg + ct) * d_diff;
++        tr_a = __expf(-path_a);
++        const float fact_a = (path_a > tau_thresh)
++            ? ((1.0f - tr_a) / path_a - tr_a)
++            : (path_a * fmaf(path_a, fmaf(path_a, 0.125f, -1.0f / 3.0f), 0.5f));
++        const float omtr_a = 1.0f - tr_a;
++        const float fact2_a = fact_a + fact_a;
++        dec_a = fmaf(lo_v, omtr_a, fact2_a * delta_lo);
++        inc_a = fmaf(hi, omtr_a, fact2_a * delta_hi);
++        cld_layers[kl_idx >> 6] |= 1ULL << (kl_idx & 63);
++        tr_c_arr[kl_idx] = tr_c;
++        inc_c_arr[kl_idx] = inc_c;
++      }
++    }
++    tr_a_arr[kl_idx] = tr_a;
++    inc_a_arr[kl_idx] = inc_a;
++    dnv = fmaf(tr_a, dnv, dec_a);
++    dnv_c = fmaf(tr_c, dnv_c, dec_c);
++    const float wd = rrf_warp_sum(dnv);
++    if (lane == 0) sm.red[warp][kl_idx] = wd;
++  };
++
++  const int ngas1 = ngas + 1;
++  for (int k_hi = nlay; k_hi > 0; k_hi -= RRF_TILE_K_LW) {
++    const int k0 = (k_hi > RRF_TILE_K_LW) ? (k_hi - RRF_TILE_K_LW) : 0;
++    const int ntk = k_hi - k0;
++    if (gpt < ntk) {
++      const int k = k0 + gpt;
++      const int cell = col * nlay + k;
++      const float p = play[cell];
++      const float t = tlay[cell];
++      const float h2o = vmr[cell * ngas1 + idx_h2o];
++      const float fact_dry = 1.0f / (1.0f + h2o);
++      const float m_air = fmaf(0.018016f, h2o, 0.028964f) * fact_dry;
++      const float dp = fabsf(plev[col * nlev + k + 1] - plev[col * nlev + k]);
++      sm.p1.col_dry[gpt] = dp * (6.02214076e23f / (10000.0f * 9.80665f)) * fact_dry / m_air;
++      sm.p1.p_over_t[gpt] = (p * 0.01f) / t;
++      sm.p1.h2o[gpt] = h2o;
++      sm.p1.iatm[gpt] = iatm_meta[cell];
++      sm.p1.jt[gpt] = jt_meta[cell];
++      sm.p1.jp[gpt] = jp_meta[cell];
++      sm.p1.ftemp[gpt] = ftemp_meta[cell];
++      sm.p1.fpress[gpt] = fpress_meta[cell];
++    }
++    __syncthreads();
++
++    if (gpt < ntk * nflav) {
++      const int kl = gpt / nflav;
++      const int fl = gpt - kl * nflav;
++      const int cell = col * nlay + (k0 + kl);
++      const int iatm = sm.p1.iatm[kl];
++      const int jt = sm.p1.jt[kl];
++      const float ft = sm.p1.ftemp[kl];
++      const float cd = sm.p1.col_dry[kl];
++      const float* vmr_cell = vmr + cell * ngas1;
++      rrf_compute_flavor_weight(fl, iatm, jt, 1.0f - ft, cd, vmr_cell, vmr_ref,
++                                flavor, ngas, ntemp, neta, sm.p1.flv[kl][fl][0]);
++      rrf_compute_flavor_weight(fl, iatm, jt + 1, ft, cd, vmr_cell, vmr_ref,
++                                flavor, ngas, ntemp, neta, sm.p1.flv[kl][fl][1]);
++    }
++
++    for (int idx = gpt; idx < ntk * RRF_MAX_MINOR; idx += 256) {
++      const int kl = idx >> 6;
++      const int m = idx & 63;
++      const int iatm = sm.p1.iatm[kl];
++      const int nminor = (iatm == 0) ? nminor_lower : nminor_upper;
++      if (m < nminor) {
++        const int cell = col * nlay + (k0 + kl);
++        const float* vmr_cell = vmr + cell * ngas1;
++        const int* idx_m = (iatm == 0) ? idx_minor_lower : idx_minor_upper;
++        const unsigned char* dens = (iatm == 0) ? density_lower : density_upper;
++        const unsigned char* comp = (iatm == 0) ? complement_lower : complement_upper;
++        const int* idx_s = (iatm == 0) ? idx_scaling_lower : idx_scaling_upper;
++        const int im = idx_m[m];
++        const float cd = sm.p1.col_dry[kl];
++        float sc = (im == 0) ? cd : (vmr_cell[im] * cd);
++        if (dens[m]) {
++          sc *= sm.p1.p_over_t[kl];
++          const int sg = idx_s[m];
++          if (sg > 0) {
++            const float v = vmr_cell[sg] / (1.0f + sm.p1.h2o[kl]);
++            sc *= comp[m] ? (1.0f - v) : v;
++          }
++        }
++        sm.p1.scaling[kl][m] = sc;
++      }
++    }
++    __syncthreads();
++
++    #pragma unroll 1
++    for (int kl = ntk - 1; kl >= 0; --kl) {
++      const int k = k0 + kl;
++      const int iatm = sm.p1.iatm[kl];
++      const int jt = sm.p1.jt[kl];
++      const int jp = sm.p1.jp[kl];
++      const float fp = sm.p1.fpress[kl];
++      const float omfp = 1.0f - fp;
++      const int fl = (iatm == 0) ? iflav_lo : iflav_hi;
++
++      const RrfFlavorW w0 = sm.p1.flv[kl][fl][0];
++      const RrfFlavorW w1 = sm.p1.flv[kl][fl][1];
++      const float w000 = omfp * w0.fm0, w010 = omfp * w0.fm1;
++      const float w001 = fp * w0.fm0,   w011 = fp * w0.fm1;
++      const float w100 = omfp * w1.fm0, w110 = omfp * w1.fm1;
++      const float w101 = fp * w1.fm0,   w111 = fp * w1.fm1;
++
++      const int pbase = jp * stride_p + gpt;
++      const int b0 = pbase + w0.je * stride_e + jt * ngpt;
++      const float2 v000 = __ldg(&kmaj_pfrac_T[b0]);
++      const float2 v010 = __ldg(&kmaj_pfrac_T[b0 + stride_e]);
++      const float2 v001 = __ldg(&kmaj_pfrac_T[b0 + stride_p]);
++      const float2 v011 = __ldg(&kmaj_pfrac_T[b0 + stride_p + stride_e]);
++
++      const int b1 = pbase + w1.je * stride_e + (jt + 1) * ngpt;
++      const float2 v100 = __ldg(&kmaj_pfrac_T[b1]);
++      const float2 v110 = __ldg(&kmaj_pfrac_T[b1 + stride_e]);
++      const float2 v101 = __ldg(&kmaj_pfrac_T[b1 + stride_p]);
++      const float2 v111 = __ldg(&kmaj_pfrac_T[b1 + stride_p + stride_e]);
++
++      const float m0 = w000 * v000.x + w010 * v010.x + w001 * v001.x + w011 * v011.x;
++      const float m1 = w100 * v100.x + w110 * v110.x + w101 * v101.x + w111 * v111.x;
++      float tg = fmaf(w0.cmix, m0, w1.cmix * m1);
++
++      // Keep the original Planck interpolation rounding across unrolls.
++      // Round the second product before accumulating the other seven.
++      float pf = __fmaf_rn(w000, v000.y, __fmul_rn(w010, v010.y));
++      pf = __fmaf_rn(w001, v001.y, pf);
++      pf = __fmaf_rn(w011, v011.y, pf);
++      pf = __fmaf_rn(w100, v100.y, pf);
++      pf = __fmaf_rn(w110, v110.y, pf);
++      pf = __fmaf_rn(w101, v101.y, pf);
++      pf = __fmaf_rn(w111, v111.y, pf);
++
++      const int nk = (iatm == 0) ? nk_lower : nk_upper;
++      const int m_stride_e = ntemp * nk;
++      const float* kminor = (iatm == 0) ? kminor_T_lower : kminor_T_upper;
++      const unsigned int* mpack = (iatm == 0) ? minor_packed_lower : minor_packed_upper;
++      const int q0 = (iatm == 0) ? q0_lo : q0_hi;
++      const int q1 = (iatm == 0) ? q1_lo : q1_hi;
++      const int e0_off = w0.je * m_stride_e + jt * nk;
++      const int e1_off = w1.je * m_stride_e + (jt + 1) * nk;
++      const unsigned first = iatm == 0 ? lo : hi;
++      #pragma unroll 2
++      for (int j = 0; j < q1 - q0; ++j) {
++        const unsigned pk = contiguous ? first + j * 0x10010u : __ldg(&mpack[q0 + j]);
++        const int m = (int)(pk >> 16);
++        const int kk = (int)(pk & 0xFFFFu);
++        const int k0m = e0_off + kk;
++        const int k1m = e1_off + kk;
++        const float kv = w0.fm0 * __ldg(&kminor[k0m]) + w0.fm1 * __ldg(&kminor[k0m + m_stride_e])
++                       + w1.fm0 * __ldg(&kminor[k1m]) + w1.fm1 * __ldg(&kminor[k1m + m_stride_e]);
++        tg = fmaf(sm.p1.scaling[kl][m], kv, tg);
++      }
++
++      if (k_prev < 0) {
++        lev_above = pf * sm.plk_lev[nlay][band];
++      } else {
++        emit_lw_layer(k_prev, tg_prev, pf_prev, pf);
++      }
++      k_prev = k;
++      tg_prev = tg;
++      pf_prev = pf;
++    }
++    __syncthreads();
++  }
++  emit_lw_layer(0, tg_prev, pf_prev, pf_prev);
++  __syncthreads();
++
++  for (int lev = gpt; lev <= nlay; lev += 256) {
++    float tot = 0.0f;
++    #pragma unroll
++    for (int w = 0; w < 8; ++w) tot += sm.red[w][lev];
++    flux_dn[col * nlev + lev] = tot * pi;
++  }
++  __syncthreads();
++
++  const float em = sfc_emis[col * ngpt + gpt];
++  const float om_em = 1.0f - em;
++  const float em_src = em * pf_prev * sm.plk_sfc[band];
++  float upv = fmaf(om_em, dnv, em_src);
++  float upv_c = fmaf(om_em, dnv_c, em_src);
++  const float upv_c0 = upv_c;
++  {
++    const float wu0 = rrf_warp_sum(upv);
++    if (lane == 0) sm.red[warp][0] = wu0;
++  }
++  for (int k = 0; k < nlay; ++k) {
++    const float ta_k = tr_a_arr[k];
++    const float ia_k = inc_a_arr[k];
++    upv = fmaf(ta_k, upv, ia_k);
++    if (col_cloudy) {
++      if ((cld_layers[k >> 6] >> (k & 63)) & 1ULL) {
++        upv_c = fmaf(tr_c_arr[k], upv_c, inc_c_arr[k]);
++      } else {
++        upv_c = fmaf(ta_k, upv_c, ia_k);
++      }
++    }
++    const float wu = rrf_warp_sum(upv);
++    if (lane == 0) sm.red[warp][k + 1] = wu;
++  }
++  __syncthreads();
++  for (int lev = gpt; lev <= nlay; lev += 256) {
++    float tot = 0.0f;
++    #pragma unroll
++    for (int w = 0; w < 8; ++w) tot += sm.red[w][lev];
++    const float v = tot * pi;
++    flux_up[col * nlev + lev] = v;
++    if (!col_cloudy) {
++      if (lev == 0) {
++        clr_up[col * nlev + 0] = v;
++        clr_dn[col * nlev + 0] = flux_dn[col * nlev + 0];
++      } else if (lev == nlay) {
++        clr_up[col * nlev + nlay] = v;
++        clr_dn[col * nlev + nlay] = 0.0f;
++      }
++    }
++  }
++  if (col_cloudy) {
++    __syncthreads();
++    const float w1 = rrf_warp_sum(dnv_c);
++    const float w2 = rrf_warp_sum(upv_c0);
++    const float w3 = rrf_warp_sum(upv_c);
++    if (lane == 0) {
++      sm.red[warp][0] = w1;
++      sm.red[warp][1] = w2;
++      sm.red[warp][2] = w3;
++    }
++    __syncthreads();
++    if (gpt == 0) {
++      float s1 = 0.0f, s2 = 0.0f, s3 = 0.0f;
++      #pragma unroll
++      for (int w = 0; w < 8; ++w) { s1 += sm.red[w][0]; s2 += sm.red[w][1]; s3 += sm.red[w][2]; }
++      clr_dn[col * nlev + nlay] = 0.0f;
++      clr_dn[col * nlev + 0] = s1 * pi;
++      clr_up[col * nlev + 0] = s2 * pi;
++      clr_up[col * nlev + nlay] = s3 * pi;
++    }
++  }
++}
++#undef RRF_TILE_K_LW
++#else
++extern "C" __global__ __launch_bounds__(256, 3)
++void rrtmgp_fused_lw_pair(
++    const float* __restrict__ play, const float* __restrict__ plev,
++    const float* __restrict__ tlay, const float* __restrict__ tlev,
++    const float* __restrict__ tsfc, const float* __restrict__ vmr,
++    const int* __restrict__ iatm_meta, const int* __restrict__ jt_meta,
++    const int* __restrict__ jp_meta, const float* __restrict__ ftemp_meta,
++    const float* __restrict__ fpress_meta,
++    const float* __restrict__ temp_ref, const float* __restrict__ vmr_ref,
++    const int* __restrict__ flavor, const int* __restrict__ gpoint_flavor,
++    const int* __restrict__ gpoint_bands,
++    const float2* __restrict__ kmaj_pfrac_T,
++    const float* __restrict__ kminor_T_lower, const float* __restrict__ kminor_T_upper,
++    const unsigned char* __restrict__ density_lower, const unsigned char* __restrict__ density_upper,
++    const unsigned char* __restrict__ complement_lower, const unsigned char* __restrict__ complement_upper,
++    const int* __restrict__ idx_minor_lower, const int* __restrict__ idx_minor_upper,
++    const int* __restrict__ idx_scaling_lower, const int* __restrict__ idx_scaling_upper,
++    const int* __restrict__ minor_gpt_start_lower, const unsigned int* __restrict__ minor_packed_lower,
++    const int* __restrict__ minor_gpt_start_upper, const unsigned int* __restrict__ minor_packed_upper,
++    const float* __restrict__ totplnk,
++    const float* __restrict__ sfc_emis,
++    const float* clwp, const float* ciwp, const float* reliq,
++    const float* dgice, const float* extliq, const float* ssaliq,
++    const float* asyliq, const float* extice, const float* ssaice,
++    const float* asyice, int nliq, int nice, int nrgh,
++    float liq_offset, float liq_step, float ice_offset, float ice_step,
++    const unsigned int* __restrict__ fz_mask_bits,
++    float* __restrict__ flux_up, float* __restrict__ flux_dn,
++    float* __restrict__ clr_up, float* __restrict__ clr_dn,
++    int ncol, int nlay, int ngas, int nflav, int ngpt,
++    int ntemp, int npres, int neta, int nband, int nplanck,
++    int nk_lower, int nk_upper, int idx_h2o,
++    int nminor_lower, int nminor_upper) {
++  const int col = blockIdx.x;
++  const int gpt = threadIdx.x;
++  if (col >= ncol || gpt >= ngpt || nlay > RRTMGP_MAX_LAYERS) return;
++
++  const int nlev = nlay + 1;
++  const float d_diff = 1.0f / 0.6096748751f;
++  const float pi = 3.14159265358979323846f;
++  const float tau_thresh = 0.018581361f;
++  const int lane = gpt & 31;
++  const int warp = gpt >> 5;
++  const int band = gpoint_bands[gpt];
++  const int iflav_lo = gpoint_flavor[gpt];
++  const int iflav_hi = gpoint_flavor[ngpt + gpt];
++  const int stride_e = ntemp * ngpt;
++  const int stride_p = neta * stride_e;
++  const int q0_lo = minor_gpt_start_lower[gpt], q1_lo = minor_gpt_start_lower[gpt + 1];
++  const int q0_hi = minor_gpt_start_upper[gpt], q1_hi = minor_gpt_start_upper[gpt + 1];
++
++  // Each packed minor term names a scaling slot in its high half and
++  // a coefficient in its low half. The standard bands advance by one
++  // slot and sixteen g-points. Verify both maps once per column before
++  // deriving any addresses. Irregular bands still use the full list.
++  const unsigned lo = q0_lo < q1_lo ? __ldg(&minor_packed_lower[q0_lo]) : 0;
++  const unsigned hi = q0_hi < q1_hi ? __ldg(&minor_packed_upper[q0_hi]) : 0;
++  bool contiguous = true;
++  for (int q = q0_lo + 1; q < q1_lo; ++q)
++    contiguous &= __ldg(&minor_packed_lower[q]) == lo + (q - q0_lo) * 0x10010u;
++  for (int q = q0_hi + 1; q < q1_hi; ++q)
++    contiguous &= __ldg(&minor_packed_upper[q]) == hi + (q - q0_hi) * 0x10010u;
 +  __shared__ union {
 +    struct {
 +      int iatm[RRF_TILE_K];
@@ -433,8 +948,15 @@
 +      const float m1 = w100 * v100.x + w110 * v110.x + w101 * v101.x + w111 * v111.x;
 +      float tg = fmaf(w0.cmix, m0, w1.cmix * m1);
 +
-+      const float pf = w000 * v000.y + w010 * v010.y + w001 * v001.y + w011 * v011.y
-+                     + w100 * v100.y + w110 * v110.y + w101 * v101.y + w111 * v111.y;
++      // Keep the original Planck interpolation rounding across unrolls.
++      // Round the second product before accumulating the other seven.
++      float pf = __fmaf_rn(w000, v000.y, __fmul_rn(w010, v010.y));
++      pf = __fmaf_rn(w001, v001.y, pf);
++      pf = __fmaf_rn(w011, v011.y, pf);
++      pf = __fmaf_rn(w100, v100.y, pf);
++      pf = __fmaf_rn(w110, v110.y, pf);
++      pf = __fmaf_rn(w101, v101.y, pf);
++      pf = __fmaf_rn(w111, v111.y, pf);
 +
 +      // Transposed kminor_T[neta, ntemp, nk] + pre-packed (m << 16) | kk!
 +      const int nk = (iatm == 0) ? nk_lower : nk_upper;
@@ -445,8 +967,10 @@
 +      const int q1 = (iatm == 0) ? q1_lo : q1_hi;
 +      const int e0_off = w0.je * m_stride_e + jt * nk;
 +      const int e1_off = w1.je * m_stride_e + (jt + 1) * nk;
-+      for (int q = q0; q < q1; ++q) {
-+        const unsigned int pk = __ldg(&mpack[q]);
++      const unsigned first = iatm == 0 ? lo : hi;
++      #pragma unroll 2
++      for (int j = 0; j < q1 - q0; ++j) {
++        const unsigned pk = contiguous ? first + j * 0x10010u : __ldg(&mpack[q0 + j]);
 +        const int m = (int)(pk >> 16);
 +        const int kk = (int)(pk & 0xFFFFu);
 +        const int k0m = e0_off + kk;
@@ -484,8 +1008,11 @@
 +    const int b = idx & 15;
 +    if (b < nband) {
 +      sm.p2.plk_lay[k][b] = pk_interp_b(tlay[col * nlay + k], b);
-+      const int fzb = (col * nlay + k) * nband + b;
-+      const float ct = fz_cld_tau[fzb] * (1.0f - fz_cld_ssa[fzb]);
++      float tau, ssa, g;
++      rrf_cloud_band(clwp, ciwp, reliq, dgice, extliq, ssaliq, asyliq, extice, ssaice, asyice,
++                     nliq, nice, nrgh, liq_offset, liq_step, ice_offset, ice_step,
++                     col * nlay + k, b, nband, tau, ssa, g);
++      const float ct = tau * (1.0f - ssa);
 +      sm.p2.cld_tau_abs[k][b] = ct;
 +      if (ct > 0.0f) sm.p2.col_cloudy = 1;
 +    }
@@ -627,9 +1154,10 @@
 +    }
 +  }
 +}
++#endif
 +
 +// Fused v4 SW Gas Optics + Rayleigh + Two-Stream PIFM Pair (ngpt=224)
-+extern "C" __global__ __launch_bounds__(224, 5)
++extern "C" __global__ __launch_bounds__(224, 3)
 +void rrtmgp_fused_sw_pair(
 +    const float* __restrict__ play, const float* __restrict__ plev,
 +    const float* __restrict__ tlay, const float* __restrict__ vmr,
@@ -650,8 +1178,12 @@
 +    const float* __restrict__ rayleigh,
 +    const float* __restrict__ mu0, const float* __restrict__ sfc_alb_dir,
 +    const float* __restrict__ sfc_alb_dif, const float* __restrict__ inc_flux_dir,
-+    const float* __restrict__ fz_cld_tau, const float* __restrict__ fz_cld_ssa,
-+    const float* __restrict__ fz_cld_asy, const unsigned int* __restrict__ fz_mask_bits,
++    const float* clwp, const float* ciwp, const float* reliq,
++    const float* dgice, const float* extliq, const float* ssaliq,
++    const float* asyliq, const float* extice, const float* ssaice,
++    const float* asyice, int nliq, int nice, int nrgh,
++    float liq_offset, float liq_step, float ice_offset, float ice_step,
++    const unsigned int* __restrict__ fz_mask_bits,
 +    float* __restrict__ flux_up, float* __restrict__ flux_dn,
 +    float* __restrict__ flux_dir,
 +    float* __restrict__ clr_up, float* __restrict__ clr_dn,
@@ -674,6 +1206,21 @@
 +  const int q0_lo = minor_gpt_start_lower[gpt], q1_lo = minor_gpt_start_lower[gpt + 1];
 +  const int q0_hi = minor_gpt_start_upper[gpt], q1_hi = minor_gpt_start_upper[gpt + 1];
 +
++  // Each packed minor term names a scaling slot in its high half and
++  // a coefficient in its low half. The standard bands advance by one
++  // slot and sixteen g-points. Verify both maps once per column before
++  // deriving any addresses. Irregular bands still use the full list.
++  const unsigned lo = q0_lo < q1_lo ? __ldg(&minor_packed_lower[q0_lo]) : 0;
++  const unsigned hi = q0_hi < q1_hi ? __ldg(&minor_packed_upper[q0_hi]) : 0;
++  bool contiguous = true;
++  for (int q = q0_lo + 1; q < q1_lo; ++q)
++    contiguous &= __ldg(&minor_packed_lower[q]) == lo + (q - q0_lo) * 0x10010u;
++  for (int q = q0_hi + 1; q < q1_hi; ++q)
++    contiguous &= __ldg(&minor_packed_upper[q]) == hi + (q - q0_hi) * 0x10010u;
++  // The unrolled SW path increments the two indices independently.
++  // Keep the general packed lookup for tables too wide for this stride.
++  const int fallback = __syncthreads_or(!contiguous ||
++      ((lo & 0xffffu) + 5 * 16 > 0xffffu) || ((hi & 0xffffu) + 5 * 16 > 0xffffu));
 +  __shared__ union {
 +    struct {
 +      int iatm[RRF_TILE_K];
@@ -695,7 +1242,6 @@
 +      float red_up[7][RRTMGP_MAX_LAYERS + 1];
 +      float red_dn[7][RRTMGP_MAX_LAYERS + 1];
 +      float red_dir[7][RRTMGP_MAX_LAYERS + 1];
-+      int col_cloudy;
 +    } p2;
 +  } sm;
 +
@@ -772,6 +1318,8 @@
 +    }
 +    __syncthreads();
 +
++    // Keep the gas lookup loop compact while exposing independent loads.
++    #pragma unroll 4
 +    for (int kl = 0; kl < ntk; ++kl) {
 +      const int k = k0 + kl;
 +      const int iatm = sm.p1.iatm[kl];
@@ -809,7 +1357,21 @@
 +      const int q1 = (iatm == 0) ? q1_lo : q1_hi;
 +      const int e0_off = w0.je * m_stride_e + jt * nk;
 +      const int e1_off = w1.je * m_stride_e + (jt + 1) * nk;
-+      for (int q = q0; q < q1; ++q) {
++      const unsigned first = iatm == 0 ? lo : hi;
++      const int im = first >> 16;
++      const int ik = first & 0xffff;
++      const int terms = fallback ? 0 : q1 - q0;
++      #pragma unroll
++      for (int j = 0; j < 6; ++j) if (j < terms) {
++        const int m = im + j;
++        const int kk = ik + 16 * j;
++        const int k0m = e0_off + kk;
++        const int k1m = e1_off + kk;
++        const float kv = w0.fm0 * __ldg(&kminor[k0m]) + w0.fm1 * __ldg(&kminor[k0m + m_stride_e])
++                       + w1.fm0 * __ldg(&kminor[k1m]) + w1.fm1 * __ldg(&kminor[k1m + m_stride_e]);
++        tau_abs = fmaf(sm.p1.scaling[kl][m], kv, tau_abs);
++      }
++      for (int q = q0 + (fallback ? 0 : 6); q < q1; ++q) {
 +        const unsigned int pk = __ldg(&mpack[q]);
 +        const int m = (int)(pk >> 16);
 +        const int kk = (int)(pk & 0xFFFFu);
@@ -835,25 +1397,25 @@
 +  }
 +
 +  // ---- PHASE 2: Cooperative Cloud & mu0 Preload ----
-+  if (gpt == 0) sm.p2.col_cloudy = 0;
-+  __syncthreads();
++  int has_cloud = 0;
 +
 +  if (gpt < nlay) sm.p2.mu0_s[gpt] = mu0[col * nlay + gpt];
 +  for (int idx = gpt; idx < nlay * 14; idx += 224) {
 +    const int k = idx / 14;
 +    const int b = idx - k * 14;
 +    if (b < nband) {
-+      const int fzb = (col * nlay + k) * nband + b;
-+      const float ct = fz_cld_tau[fzb];
++      float tau, ssa, g;
++      rrf_cloud_band(clwp, ciwp, reliq, dgice, extliq, ssaliq, asyliq, extice, ssaice, asyice,
++                     nliq, nice, nrgh, liq_offset, liq_step, ice_offset, ice_step,
++                     col * nlay + k, b, nband, tau, ssa, g);
++      const float ct = tau;
 +      sm.p2.cld_tau[k][b] = ct;
-+      sm.p2.cld_ssa[k][b] = fz_cld_ssa[fzb];
-+      sm.p2.cld_g[k][b] = fz_cld_asy[fzb];
-+      if (ct > 0.0f) sm.p2.col_cloudy = 1;
++      sm.p2.cld_ssa[k][b] = ssa;
++      sm.p2.cld_g[k][b] = g;
++      has_cloud |= ct > 0.0f;
 +    }
 +  }
-+  __syncthreads();
-+
-+  const int col_cloudy = sm.p2.col_cloudy;
++  const int col_cloudy = __syncthreads_or(has_cloud);
 +  const float mu0_top = sm.p2.mu0_s[nlay - 1];
 +  const float mu0_sfc = sm.p2.mu0_s[0];
 +  const bool lit_sfc = (mu0_sfc > 0.0f);
@@ -861,14 +1423,27 @@
 +  const float alb_dif = sfc_alb_dif[col * ngpt + gpt];
 +  const float inc_top = (mu0_top > 0.0f) ? (inc_flux_dir[col * ngpt + gpt] * mu0_top) : 0.0f;
 +
-+  // Clear-sky boundary fluxes (ONLY if column has clouds; ZERO extra local arrays!)
-+  if (col_cloudy) {
-+    float R_a = 0.0f, T_a = 1.0f, U_a = 0.0f, D_a = 0.0f;
-+    float dc = inc_top;
-+    for (int li = nlay - 1; li >= 0; --li) {
-+      const float mu0_lay = sm.p2.mu0_s[li];
-+      float R_k, T_k, Rdir_k, Tdir_k, Tn_k;
-+      rrtmgp_sw_pair_layer(ta[li], sa[li], 0.0f, mu0_lay, R_k, T_k, Rdir_k, Tdir_k, Tn_k);
++  float R_a = 0.0f, T_a = 1.0f, U_a = 0.0f, D_a = 0.0f;
++  float dc = inc_top;
++  // All-sky downward 2-stream + direct beam reduction (ZERO barriers inside loop!)
++  const int nwords = (ngpt + 31) >> 5;
++  const unsigned int* mbits = fz_mask_bits + (size_t)col * nlay * nwords;
++  const int w_idx = gpt >> 5;
++  const unsigned int w_bit = 1u << (gpt & 31);
++
++  float inc = inc_top;
++  {
++    const float wdir = rrf_warp_sum(inc);
++    if (lane == 0) sm.p2.red_dir[warp][nlay] = wdir;
++  }
++  #pragma unroll 2
++  for (int li = nlay - 1; li >= 0; --li) {
++    float tv = ta[li];
++    float sv = sa[li];
++    const float mu0_lay = sm.p2.mu0_s[li];
++    float R_k, T_k, Rdir_k, Tdir_k, Tn_k;
++    rrtmgp_sw_pair_layer(tv, sv, 0.0f, mu0_lay, R_k, T_k, Rdir_k, Tdir_k, Tn_k);
++    if (col_cloudy) {
 +      const float sup_k = (mu0_lay > 0.0f) ? (Rdir_k * dc) : 0.0f;
 +      const float sdn_k = (mu0_lay > 0.0f) ? (Tdir_k * dc) : 0.0f;
 +      dc = Tn_k * dc;
@@ -878,6 +1453,29 @@
 +      R_a = R_k + T_k * T_k * R_a * den;
 +      T_a = T_a * T_k * den;
 +    }
++    // A clear g-point uses exactly the same layer solution in both sweeps.
++    float rd = R_k, td = T_k, rdir = Rdir_k, tdir = Tdir_k, tnos = Tn_k;
++    if (col_cloudy && (mbits[li * nwords + w_idx] & w_bit)) {
++      const float ct = sm.p2.cld_tau[li][band];
++      if (ct > 0.0f) {
++        float gv;
++        rrtmgp_sw_pair_combine(tv, sv, ct, sm.p2.cld_ssa[li][band],
++                               sm.p2.cld_g[li][band], tv, sv, gv);
++        rrtmgp_sw_pair_layer(tv, sv, gv, mu0_lay, rd, td, rdir, tdir, tnos);
++      }
++    }
++    ta[li] = rd;
++    sa[li] = td;
++    ga[li] = (mu0_lay > 0.0f) ? (tdir * inc) : 0.0f;
++    sup_src[li] = (mu0_lay > 0.0f) ? (rdir * inc) : 0.0f;
++    inc = tnos * inc;
++    const float wdir = rrf_warp_sum(inc);
++    if (lane == 0) sm.p2.red_dir[warp][li] = wdir;
++  }
++  const float dir_sfc = inc;
++
++  // red_dir already holds the direct profile. Use a spare red_up slot.
++  if (col_cloudy) {
 +    const float sup_s = lit_sfc ? (dc * alb_dir) : 0.0f;
 +    const float den_s = 1.0f / fmaxf(1.0e-30f, 1.0f - R_a * alb_dif);
 +    const float dn_sfc_dif = (D_a + R_a * sup_s) * den_s;
@@ -891,13 +1489,13 @@
 +    if (lane == 0) {
 +      sm.p2.red_up[warp][0] = w1;
 +      sm.p2.red_dn[warp][0] = w2;
-+      sm.p2.red_dir[warp][0] = w3;
++      sm.p2.red_up[warp][1] = w3;
 +    }
 +    __syncthreads();
 +    if (gpt == 0) {
 +      float s1 = 0.0f, s2 = 0.0f, s3 = 0.0f;
 +      #pragma unroll
-+      for (int w = 0; w < 7; ++w) { s1 += sm.p2.red_up[w][0]; s2 += sm.p2.red_dn[w][0]; s3 += sm.p2.red_dir[w][0]; }
++      for (int w = 0; w < 7; ++w) { s1 += sm.p2.red_up[w][0]; s2 += sm.p2.red_dn[w][0]; s3 += sm.p2.red_up[w][1]; }
 +      clr_up[col * nlev + nlay] = s1;
 +      clr_up[col * nlev + 0] = s2;
 +      clr_dn[col * nlev + 0] = s3;
@@ -905,44 +1503,10 @@
 +    __syncthreads();
 +  }
 +
-+  // All-sky downward 2-stream + direct beam reduction (ZERO barriers inside loop!)
-+  const int nwords = (ngpt + 31) >> 5;
-+  const unsigned int* mbits = fz_mask_bits + (size_t)col * nlay * nwords;
-+  const int w_idx = gpt >> 5;
-+  const unsigned int w_bit = 1u << (gpt & 31);
-+
-+  float inc = inc_top;
-+  {
-+    const float wdir = rrf_warp_sum(inc);
-+    if (lane == 0) sm.p2.red_dir[warp][nlay] = wdir;
-+  }
-+  for (int li = nlay - 1; li >= 0; --li) {
-+    float tv = ta[li];
-+    float sv = sa[li];
-+    float gv = 0.0f;
-+    if (col_cloudy && (mbits[li * nwords + w_idx] & w_bit)) {
-+      const float ct = sm.p2.cld_tau[li][band];
-+      if (ct > 0.0f) {
-+        rrtmgp_sw_pair_combine(tv, sv, ct, sm.p2.cld_ssa[li][band],
-+                               sm.p2.cld_g[li][band], tv, sv, gv);
-+      }
-+    }
-+    const float mu0_lay = sm.p2.mu0_s[li];
-+    float rd, td, rdir, tdir, tnos;
-+    rrtmgp_sw_pair_layer(tv, sv, gv, mu0_lay, rd, td, rdir, tdir, tnos);
-+    ta[li] = rd;
-+    sa[li] = td;
-+    ga[li] = (mu0_lay > 0.0f) ? (tdir * inc) : 0.0f;
-+    sup_src[li] = (mu0_lay > 0.0f) ? (rdir * inc) : 0.0f;
-+    inc = tnos * inc;
-+    const float wdir = rrf_warp_sum(inc);
-+    if (lane == 0) sm.p2.red_dir[warp][li] = wdir;
-+  }
-+  const float dir_sfc = inc;
-+
 +  // All-sky upward adding (ZERO barriers!)
 +  float cur_alb = alb_dif;
 +  float cur_src = lit_sfc ? (dir_sfc * alb_dir) : 0.0f;
++  #pragma unroll 2
 +  for (int k = 0; k < nlay; ++k) {
 +    const float sup_k = sup_src[k];
 +    alb[k] = cur_alb;
@@ -962,6 +1526,7 @@
 +
 +  // All-sky downward diffuse (ZERO barriers inside loop!)
 +  float dnv = 0.0f;
++  #pragma unroll 2
 +  for (int k = nlay - 1; k >= 0; --k) {
 +    const float dn_ = 1.0f / (1.0f - ta[k] * alb[k]);
 +    dnv = (sa[k] * dnv + ta[k] * sup_src[k] + ga[k]) * dn_;

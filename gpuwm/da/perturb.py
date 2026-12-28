@@ -2795,8 +2795,10 @@ def perturbed_lateral_boundaries(boundaries, cfg: PerturbationConfig, *,
     """
     from gpuwm.ingest.lateral_bc import (BoundaryInterval, FieldBoundary,
                                          LateralBoundaries, SideBoundary,
+                                         attach_ring_motion,
                                          evaluate_boundary_side,
-                                         extract_lateral_side)
+                                         extract_lateral_side,
+                                         interval_ring_motion)
 
     if not isinstance(cfg, PerturbationConfig):
         raise TypeError("cfg must be a PerturbationConfig")
@@ -2965,6 +2967,9 @@ def perturbed_lateral_boundaries(boundaries, cfg: PerturbationConfig, *,
             fields[table] = FieldBoundary(**sides)
         new_intervals.append(BoundaryInterval(
             interval.start_seconds, interval.end_seconds, fields))
+        motion = interval_ring_motion(interval)
+        if motion is not None and not any(table in added for table, _ in motion.knots):
+            attach_ring_motion(new_intervals[-1], motion)
     perturbed = LateralBoundaries(
         tuple(new_intervals), boundaries.spec_bdy_width,
         boundaries.spec_zone, boundaries.relax_zone,

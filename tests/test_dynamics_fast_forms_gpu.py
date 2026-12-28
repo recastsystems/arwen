@@ -37,7 +37,7 @@ STEP = [{}, dict(hill=2500.0), dict(damp_opt=0), dict(damp_opt=1), dict(damp_opt
         dict(moist_adv_opt=3), dict(moist_adv_opt=4), dict(scalar_adv_opt=3), dict(scalar_adv_opt=4),
         dict(moist_adv_opt=4, scalar_adv_opt=4, momentum_adv_opt=3), dict(moist_adv_opt=4, scalar_adv_opt=4, zadvect_implicit=1),
         dict(top_lid=True), dict(hybrid_opt=0), dict(h_sca_adv_order=3), dict(h_mom_adv_order=3), dict(h_sca_adv_order=6),
-        dict(zadvect_implicit=1), dict(use_theta_m=1), dict(diff_6th_opt=0), dict(diff_opt=1),
+        dict(zadvect_implicit=1), dict(use_theta_m=1), dict(use_theta_m=1, diff_opt=1), dict(diff_6th_opt=0), dict(diff_opt=1),
         dict(spec_zone=2, spec_bdy_width=6), dict(relax_zone=2), NESTED, PERIODIC, *STATES]
 FORMS = {"fast dycore": ("1", ()), "ArWen+": ("1", ("ADVECTION", "MIXING", "RK3_SLOW", "ACOUSTIC", "SCALARS"))}
 WATER = {"qv": 1.2e-2, "qc": 5e-4, "qr": 3e-4, "qi": 1e-4, "qs": 2e-4, "qg": 1e-4}
@@ -96,6 +96,14 @@ def forms(monkeypatch):
         monkeypatch.setattr(owner, name, lambda *a, **k: launched.add(part) or real(*a, **k))
     note(arwen_plus_acoustic, "get_acoustic_kernel", "ACOUSTIC")
     note(arwen_plus_advection, "_kernels", "ADVECTION")
+    moist_advection = arwen_plus_advection.launch_moist
+
+    def launch_moist(*args, **kwargs):          # moist theta has a module of its own, and says whether it ran
+        done = moist_advection(*args, **kwargs)
+        if done:
+            launched.add("ADVECTION")
+        return done
+    monkeypatch.setattr(arwen_plus_advection, "launch_moist", launch_moist)
     note(arwen_plus_mixing, "compute_smag_hd_fast", "MIXING")
     note(arwen_plus_rk3_slow, "_module", "RK3_SLOW")
     note(arwen_plus_rk3_slow, "launch_slow_forcing_fused", "SLOW_FORCING")
@@ -178,6 +186,9 @@ def test_the_fused_step_is_the_ordinary_step(forms, options, form):
         maps, fifth = state_maps(options), cfg.h_sca_adv_order == 5      # without maps the ordinary acoustic step stays
         expected = ({"ACOUSTIC"} if maps else set()) | ({"RK3_SLOW"} if fifth else set()) | (
             {"SLOW_FORCING"} if maps and fifth and not cfg.use_theta_m else set()) | ({"ADVECTION"} if advects else set())
+        from gpuwm.core.arwen_plus import moist_coordinates
+        if cfg.use_theta_m and not moist_coordinates(cfg):      # moist theta is taken with mixing on model levels only
+            expected = set()
         assert {part for part in launched if part.isupper()} - {"MIXING", "SCALARS"} == expected, launched
     said = _judge(ordinary, fast, nudged)
     assert not said, "; ".join(said)
@@ -205,7 +216,9 @@ def test_the_fused_mixing_is_the_ordinary_mixing(forms, options, form):
     assert len(ordinary) >= 9 and not launched
     choose(form)
     fast = held()
-    assert form != "ArWen+" or "MIXING" in launched, "the fused mixing did not run"
+    # moist theta is taken with mixing on model levels only, whose fused form is not this one
+    takes = not options.get("use_theta_m")
+    assert form != "ArWen+" or ("MIXING" in launched) == takes, "the fused mixing did not run" if takes else "it ran for moist theta"
     said = _judge(ordinary, fast, nudged)
     assert not said, "; ".join(said)
 

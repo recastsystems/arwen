@@ -33,13 +33,13 @@ A config may request a fractional-hour duration, such as `run_seconds = 600`. Th
 
 A `[tiles]` table in the configuration, or `gpuwm go CONFIG --tiles on` (or `auto`), streams every member of a time-lagged, multi-model or roster ensemble the way it streams a single run: each member's forecast is planned with the same tiles and refused where the single run would be.
 
-Forecast-source members prepare concurrently across the host's available CPUs; exact source/physics bindings share one preparation. On each card, WoFS runs as many independent member streams together as live memory admission allows, with a separate queue for each card. An explicit `max_ordinary_members_per_device` still selects a smaller concurrency limit. Checkpointed runs use the same placement, holding diagnostic submissions while each durable restart snapshot seals. Snapshots hard-link member checkpoint sets (write-once, so a seal adds no checkpoint bytes), copy other new files without changing live output metadata, then reuse unchanged sealed copies between generations.
+Forecast-source members prepare concurrently across the host's available CPUs; exact source/physics bindings share one preparation. On each card, WoFS runs as many independent member streams together as live memory admission allows, with a separate queue for each card. Members that run together are priced as members of one process: each brings its own arrays, and the kernels, the allocator margin and the product buffers count once. A roster that does not fit at once is split before it starts into the fewest equal waves that do (ten members as five and five, not six and four), and `ensemble-run.json` records the packing under `ordinary_member_cohorts`. Maps of the whole roster appear hour by hour while its last wave runs, so with one wave they start with the first forecast hour. How members are packed never changes a member's forecast, and a run may resume under another packing. An explicit `max_ordinary_members_per_device` still selects a smaller concurrency limit. Checkpointed runs use the same placement, holding diagnostic submissions while each durable restart snapshot seals. Snapshots hard-link member checkpoint sets (write-once, so a seal adds no checkpoint bytes), copy other new files without changing live output metadata, then reuse unchanged sealed copies between generations.
 
 ## Member ladder
 
 1. Use the source's own members at the requested cycle: all 31 GEFS members (control plus 30 perturbations), ten ERA5 EDA members with CDS, or the single deterministic analysis/forecast. GFS remains GFS.
 2. Use earlier covering cycles, nearest first, up to `--max-lag-hours` (12 by default). HRRR, GFS and GEFS forecasts retain the requested valid-time window, with boundary knots bracketing it. ERA5 analyses have no forecast-cycle lag rung.
-3. Fill to the requested count with seeded checkpoint branches of those source states. The initialized parent is saved and restored at model time zero, before perturbation. Parents are shared within a launch only when both the source trajectory and complete physics configuration agree; physics arms keep separate parents. Each fill member receives constant U and V offsets independently drawn in ±`--wind-amplitude` m/s (default 0.5), a surface draw, and a physics arm. These are illustrative research perturbations, with **uncalibrated spread**. No calibration refusal hides the available controls. A ladder with fill members also runs SPPT and SKEBS stochastic physics in every member, each with its own seed; `--no-sppt` and `--no-skeb` turn them off.
+3. Fill to the requested count with seeded checkpoint branches of those source states. The initialized parent is saved and restored at model time zero, before perturbation. Parents are shared within a launch only when both the source trajectory and complete physics configuration agree; physics arms keep separate parents. Each fill member receives its own start change, a surface draw, and a physics arm. The start change is a smooth turning wind without divergence, `--wind-amplitude` m/s in typical size (default 0.5), with temperature (0.17 K) and vapour (1.7 percent) in proportion and heights in balance with them; it fades to nothing over the outer five rows. These are illustrative research perturbations, with **uncalibrated spread**. No calibration refusal hides the available controls. A ladder with fill members also runs SPPT and SKEBS stochastic physics in every member, each with its own seed; `--no-sppt` and `--no-skeb` turn them off. SPPT fades toward the ground over the lowest 500 m, to nothing at the surface; `GPUWM_WRF_EXACT=1` keeps WRF's form, the same at every level.
 
 Surface fill scales soil moisture by a seeded value in [0.9, 1.1] and offsets sea-surface temperature by a seeded value in [−0.5, 0.5] K. The existing surface-state initializer applies the selected fixed values on the GPU. The control/source/lag members retain their original physics unless `--physics-arms all` is selected. Fill members rotate through these ordinary selectors:
 
@@ -78,7 +78,7 @@ There is one label format: **canonical compact JSON** with schema `gpuwm-member-
 
 Required fields are `schema`, zero-based `member`, `rung` (`source-member`, `time-lagged`, or `perturbation`), `source`, UTC `cycle` (`YYYY-MM-DDTHH`), `lag_hours`, `seed`, and `physics_arm`. Optional fields are `source_member` (the publisher's encoded selector), `physics` (ordinary run selectors), `surface` (fixed soil-moisture scale and SST offset), and `perturbation`. Missing optional fields mean that mechanism was not applied.
 
-For uniform winds, `perturbation` contains `kind: "uniform-wind"`, `amplitude_m_s`, `applied` (the branch/application point), and `spread` (the calibration statement). This door adds `branch: {"kind":"initialized-checkpoint","model_elapsed_seconds":0}` for fill members. The member receipt's `checkpoint_branches` records the actual parent file, SHA-256, restore time and reuse status. A later checkpoint branch preserves source/cycle/member/lag ancestry and records its actual application point; it must not relabel a time-zero branch as a later forecast checkpoint. The seed and amplitude identify the deterministic wind draw; initialization receipts also record the kernel hash, axis keys and application status.
+For the start change of a fill or branched member (a seeded smooth turning wind with temperature and vapour in balance), `perturbation` contains `kind: "uniform-wind"`, `amplitude_m_s`, `applied` (the branch/application point), and `spread` (the calibration statement). This door adds `branch: {"kind":"initialized-checkpoint","model_elapsed_seconds":0}` for fill members. The member receipt's `checkpoint_branches` records the actual parent file, SHA-256, restore time and reuse status. A later checkpoint branch preserves source/cycle/member/lag ancestry and records its actual application point; it must not relabel a time-zero branch as a later forecast checkpoint. The seed and amplitude identify the draw; initialization receipts also record its sizes, lengths and application status.
 
 ## Programmatic perturbation entry points
 
@@ -88,7 +88,7 @@ The existing execution APIs are separate mechanisms:
 
 | Mechanism | Entry point | Controls |
 |---|---|---|
-| Uniform U/V offsets | `gpuwm.ensemble.batch_perturbation.initialize_member_winds` | `state`, `cfg`, `member_indices`, `seeds`, `phase="after_physics_before_step"`, `amplitude` in m/s |
+| Smooth turning wind with balanced temperature and vapour | `gpuwm.ensemble.batch_perturbation.initialize_member_winds` | `state`, `cfg`, `member_indices`, `seeds`, `phase="after_physics_before_step"`, `amplitude` in m/s |
 | Soil moisture and SST | `gpuwm.ensemble.surface_recipe.apply_surface_recipe` | `state`, `value={"kind":"surface-state", ...}`, `member_id`, `seed`, optional `domain_id` |
 | SPPT, SKEBS, SPP | `gpuwm.ensemble.stochastic_model.StochasticModelProvider.from_mapping` | `sppt`, `skebs`, `spp`, optional `spp_configs` and `wrf_seed_labels` |
 
@@ -205,6 +205,18 @@ Every ensemble also draws, without being asked:
 - the chance of each reflectivity, rain and updraft-helicity event anywhere within 40 km (25 miles) of a point
   (`ens_nmep_<field>_..._r40km`): the share of members that have it at any grid point inside that circle. The rain
   amounts have them at whole hours.
+
+How the maps read:
+
+- a chance map shows each grid cell's own chance, one flat colour a class; only 0 percent is left clear, so a storm that
+  one member alone has is on it;
+- a map with nothing on it says why: no member reaches the limit, or every member does everywhere;
+- a limit is named in the unit the field's maps are drawn in; file names keep the stored number;
+- updraft helicity, hail and lightning are largest values over a time, and their titles name it ("1 h max");
+- 2 m temperature and dew point stamps take colours fitted to the members of that hour, so that the members can be told
+  apart, and the page says so; the full-size maps use the field's own colours;
+- a stamp names what tells its member apart, with the day where a start falls on another day than the valid time
+  ("Init 22 Dec 00Z").
 
 A whole hour is counted from the run's start: a run from 21:30 has these maps at 22:30, 23:30 and so on.
 

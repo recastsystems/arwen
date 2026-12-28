@@ -836,9 +836,11 @@ def prepare_era5_wrf(
     # had already been fetched.
     initial_result = None
     initial_met = None
+    from gpuwm.ingest.lateral_bc import ring_motion_plan
     forcing = StateBoundaryFrames(
         spec_bdy_width=cfg.spec_bdy_width,
-        spec_zone=cfg.spec_zone, relax_zone=cfg.relax_zone)
+        spec_zone=cfg.spec_zone, relax_zone=cfg.relax_zone,
+        motion=ring_motion_plan(cfg, times))
     # WRF's smooth_cg_topo (gpuwm.ingest.cg_topo): the root terrain is
     # blended toward ERA5's once, before the first initialization reads
     # it: the declared source-orography artifact when there is one, else
@@ -858,6 +860,10 @@ def prepare_era5_wrf(
     if getattr(exp, "nudging", None) is not None:
         from gpuwm.spectral_nudging.prepared import analysis_writer
         nudging_writer = analysis_writer(output_root, exp, times, _sha256(Path(input_manifest)))
+    from gpuwm.surface_series import series_writer
+    surface_writer = series_writer(
+        output_root, exp, times, static=static, landuse_attrs=landuse_attrs,
+        grid=grid, route="ERA5", water_overlay=water_temperature_overlay)
 
     def build_forcing_time(index):
         # One forcing time's build, unchanged.  A single domain calls it
@@ -891,6 +897,12 @@ def prepare_era5_wrf(
             cosa=static["COSALPHA"])
         if nudging_writer is not None:
             nudging_writer.write(index, initialized)
+        if surface_writer is not None and index != 0:
+            # This time's sea temperature and ice (gpuwm/surface_series.py),
+            # from the same assembly as the start's, written before the
+            # boundary interval ending on it is published.
+            surface_writer.write(index, met.fields, water_temperature=getattr(
+                met, "water_temperature", None))
         return met, initialized
 
     # START FIRST when the head can be published before the last time
@@ -985,6 +997,11 @@ def prepare_era5_wrf(
         # land_state.py: HRRR's RUC soil for a RUC run over CONUS).
         land_state=land_state_context(grid, times[0]),
         route=_WATER_ROUTE)
+    if surface_writer is not None:
+        # Record 0 is the start's own open water and ice, so the first
+        # update changes nothing; published before the head.
+        surface_writer.write(0, initial_met.fields, water_temperature=getattr(
+            initial_met, "water_temperature", None), xice=soil.xice)
     # LOUD when it happened, silent when it did not: the SMCDRY floor
     # receipt is only bound into the prepared metadata/proof when at
     # least one land cell was floored (getattr: the RUC state carries

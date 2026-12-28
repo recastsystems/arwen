@@ -25,7 +25,7 @@ PACKED = ("u", "v", "t", "q", "swh", "hlw", "prsi", "prsl", "prslk", "phii", "ph
 def mesh_labels(labels, idx, terrain, mesh_history):
     """Add latitude classes when the columns' terrain is the mesh's own (so the physics order is
     the mesh order): tropics |lat| < 20, polar_night lat < -67 (21 May), arctic lat > 67."""
-    import netCDF4
+    from gpuwm.io import ncdata as netCDF4
     d = netCDF4.Dataset(mesh_history)
     lat = np.degrees(np.asarray(d.variables["latCell"][:], np.float64))
     ter = np.asarray(d.variables["ter"][:] if "ter" in d.variables else d.variables["zgrid"][:, 0], np.float64)

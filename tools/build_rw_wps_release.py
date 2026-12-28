@@ -36,6 +36,7 @@ from gpuwm.native_wrf_distribution import (  # noqa: E402
     BRIDGE_WORKSPACES,
     BUNDLED_BRIDGES,
     CPU_BACKEND_LIBRARY,
+    NETCDF_LIBRARY,
     CUDA_KERNEL_SOURCES,
     HRRR_HELPERS,
     PYTHON_DISTRIBUTION,
@@ -264,6 +265,8 @@ _TOP_LEVEL_EXCLUDES = {
     "multi_run.py",
     "stream.py",
     "downscale.py",
+    # `gpuwm check CHILD.toml` prices a downscaled child with gpuwm.downscale; its only importer is gpuwm/cli.py, excluded above.
+    "child_check.py",
     # `gpuwm fire-danger RUN` works on a finished forecast's history and finds it with gpuwm.downscale.
     "fire_danger.py",
     "offline_child.py",
@@ -891,9 +894,13 @@ _ENSEMBLE_MODULES = {
 #: package's staging refused ("unresolved internal imports") and an
 #: installed wheel could not import the domain-artifact reader.  Module
 #: scope is contextlib and threading; netCDF4 itself loads on first use.
+#:
+#: ``ncdata``, ``npfiles`` and ``parallel_npz`` read and write every file the
+#: package opens, through the netcdf_writer library the archive carries.
 _IO_MODULES = {"__init__.py", "classic_product.py", "classic_tape.py",
                "history_selection.py", "nc_writer_bridge.py",
                "netcdf_serialization.py",
+               "ncdata.py", "npfiles.py", "parallel_npz.py",
                "wrf_output_schema.py", "sfire_schema.py",
                # Import-free WRF registry data used by input and output schemas.
                "wrf_input_history_schema.py"}
@@ -1143,6 +1150,10 @@ _OPTIONAL_STAGED_IMPORTS = {
         "--restart checkpoint is the run's input.  This package resumes no "
         "checkpoint and does not stage the restart reader, so a --cycle "
         "check here reads a prepared bundle's or declared forcing's start",
+    ("gpuwm/downscale_pricing.py", "gpuwm.resume"):
+        "verified_zero_rates reads a child's own checkpoint before it is "
+        "priced.  This package runs and resumes no child; without --restart "
+        "the function returns before the import",
     ("gpuwm/ingest/stream_resume.py", "gpuwm.io.restart"):
         "the checkpoint clock of `seal-prefix --checkpoint` "
         "(read_restart_header), imported inside main only when a forecast "
@@ -1246,6 +1257,14 @@ _OPTIONAL_STAGED_IMPORTS = {
     ("gpuwm/rustwx.py", "gpuwm.ensemble.batch_products"):
         "the neighbourhood sizes of an ensemble's processor-side reduction "
         "(reduce_ensemble_diagnostics); this wheel makes no ensemble",
+    ("gpuwm/downscale_pricing.py", "gpuwm.core.child_memory"):
+        "the card memory of a downscaled child on the fused paths, inside "
+        "estimate_child, which first imports gpuwm.core.preflight (below); "
+        "a preprocessing wheel prices no child",
+    ("gpuwm/downscale_pricing.py", "gpuwm.core.prepared_tile_memory"):
+        "the card memory of a child in prepared tiles, inside price_child, "
+        "which first imports gpuwm.core.preflight (below); a preprocessing "
+        "wheel prices no child",
     ("gpuwm/downscale_pricing.py", "gpuwm.core.preflight"):
         "the downscaled child's memory admission (estimate_experiment) "
         "inside price_child, reached only by the downscale door's plan "
@@ -1421,6 +1440,10 @@ _OPTIONAL_STAGED_IMPORTS = {
         "radiation_footprint after tilestream.autoplan. RW-WPS stages "
         "streaming.py for StreamingOptions and config validation; no "
         "standalone preprocessing path calls the forecast footprint planner",
+    ("gpuwm/io/history_layout.py", "gpuwm.core.preflight"):
+        "the shapes of a forecast's history frame, asked for by the child "
+        "planner when a child carries the severe weather fields. A "
+        "preprocessing wheel prices and runs no forecast",
     ("gpuwm/core/streaming.py", "gpuwm.state_digest"):
         "the canonical end-of-run digest taken from the STORE, imported "
         "inside StreamedDomain.canonical_digest. gpuwm/state_digest.py is on "
@@ -2001,7 +2024,7 @@ description = "Native parallel preprocessing and stock-WRF initialization"
 readme = "README.md"
 license = { file = "LICENSE" }
 requires-python = ">=3.11"
-dependencies = ["numpy>=1.26", "netCDF4>=1.6", "threadpoolctl>=3.1"]
+dependencies = ["numpy>=1.26", "threadpoolctl>=3.1"]
 keywords = ["WRF", "WPS", "GRIB", "NetCDF", "weather"]
 classifiers = ["License :: OSI Approved :: Apache Software License"]
 
@@ -2452,6 +2475,7 @@ def build_release(args: argparse.Namespace) -> dict[str, object]:
         distribution_args = argparse.Namespace(
             wheel=wheels[0],
             cpu_backend=native / CPU_BACKEND_LIBRARY,
+            netcdf_library=native / NETCDF_LIBRARY,
             output_dir=output,
             archive=archive,
             **{bridge.dest: native / bridge.name

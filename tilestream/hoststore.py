@@ -55,6 +55,7 @@ from typing import Any, Iterable, Mapping, Sequence
 import numpy as np
 
 from gpuwm.state_serialization_contract import STATE_SERIALIZED_ATTRS
+from tilestream.host_limit import HALF_WALL_FRACTION
 
 
 #: ``cudaMemoryTypeHost``.  ``cudaPointerGetAttributes`` reports this for
@@ -86,7 +87,7 @@ DEFAULT_RESERVE_BYTES = 8 << 30
 #: the same size refused the same way.  An eighth reaches the full 8 GiB at
 #: 64 GiB, so every machine that size or larger keeps today's reserve, and
 #: below it an eighth of the machine stays free beside the store while the
-#: 0.47 total-fraction gate still caps the store itself.
+#: 0.47 total-fraction gate still caps the store itself on Windows and WSL2.
 RESERVE_TOTAL_FRACTION = 0.125
 
 
@@ -125,7 +126,10 @@ PINNED_CEILING_FRACTION = 0.5
 #: request consume up to 2.05x its nominal size; :class:`PinnedBlock` removed
 #: that, so the nominal number is now the real one and the cap can sit closer
 #: to the wall.  Raise it only after re-measuring on the actual machine.
-DEFAULT_MAX_TOTAL_FRACTION = 0.47
+#:
+#: It holds where that wall stands, on Windows and WSL2.  On plain Linux the
+#: memory free now decides (:mod:`tilestream.host_limit`).
+DEFAULT_MAX_TOTAL_FRACTION = HALF_WALL_FRACTION
 
 #: Smallest transfer a bandwidth number may be reported from.  Below this the
 #: 10.9 us fixed per-transfer overhead and the measurement noise floor make
@@ -964,7 +968,7 @@ def probe_pinned_ceiling(block_bytes: int, *, limit_bytes: int = 60 * GIB,
 
 def check_allocatable(nbytes: int, *, budget_bytes: int | None = None,
                       reserve_bytes: int | None = None,
-                      max_total_fraction: float = DEFAULT_MAX_TOTAL_FRACTION,
+                      max_total_fraction: float | None = None,
                       ) -> None:
     """Raise unless ``nbytes`` of pinned RAM can be taken safely.
 
@@ -972,7 +976,11 @@ def check_allocatable(nbytes: int, *, budget_bytes: int | None = None,
 
     * the caller's explicit ``budget_bytes`` cap,
     * ``MemAvailable - reserve_bytes`` (do not drive the box into swap),
-    * ``max_total_fraction * MemTotal`` (never pin most of the machine).
+    * ``max_total_fraction * MemTotal``: None is
+      :data:`DEFAULT_MAX_TOTAL_FRACTION` on Windows and WSL2, where
+      page-locking stops at half of the memory, and no such gate on plain
+      Linux, where the memory free now is the limit.  A wall measured on this
+      computer (:data:`PINNED_CEILING_ENV`) takes the fraction's place.
 
     Both machine figures are :func:`host_memory`'s, so under a memory cgroup
     limit they are the limit's room and the limit, not the whole host's.
@@ -1012,6 +1020,20 @@ def check_allocatable(nbytes: int, *, budget_bytes: int | None = None,
             f"{int(reserve_bytes) / GIB:.2f} GiB is reserved "
             f"(usable {headroom / GIB:.2f} GiB).  Pinned pages cannot be "
             f"swapped; refusing rather than destabilising the machine.")
+    if max_total_fraction is None:
+        from tilestream.host_limit import half_wall_system
+
+        if os.environ.get(PINNED_CEILING_ENV, "").strip():
+            wall = pinned_ceiling_bytes()
+            if nbytes > wall:
+                raise HostMemoryExhausted(
+                    f"store needs {nbytes / GIB:.2f} GiB, more than the "
+                    f"{wall / GIB:.2f} GiB {PINNED_CEILING_ENV} gives as this "
+                    "computer's page-locking limit")
+            return
+        if not half_wall_system():
+            return
+        max_total_fraction = DEFAULT_MAX_TOTAL_FRACTION
     cap = int(max_total_fraction * mem["total"])
     if nbytes > cap:
         raise HostMemoryExhausted(
@@ -1059,7 +1081,7 @@ class HostDomainStore:
     def __init__(self, cfg_like, *, attrs: Sequence[str] =
                  STATE_SERIALIZED_ATTRS, budget_bytes: int | None = None,
                  reserve_bytes: int | None = None,
-                 max_total_fraction: float = DEFAULT_MAX_TOTAL_FRACTION,
+                 max_total_fraction: float | None = None,
                  manifest: Sequence[FieldSpec] | None = None,
                  allocate: bool = True, inventory_fn=None):
         self.cfg = cfg_like
@@ -1127,19 +1149,28 @@ class HostDomainStore:
                     array = alloc_pinned_array(shape, spec.dtype)
                 except Exception as exc:
                     got = sum(a.nbytes for a in self.arrays.values())
+                    from tilestream.host_limit import half_wall_system
+
+                    wall = (
+                        "Page-locking walls system-wide at "
+                        f"{PINNED_CEILING_FRACTION:.0%} of MemTotal = "
+                        f"{pinned_ceiling_bytes() / GIB:.2f} GiB here "
+                        "(MEASURED to 64 MiB, invisible to /proc/meminfo, "
+                        "and NOT sensitive to block size), so this is either "
+                        "that wall or genuine competition from another "
+                        "process holding page-locked memory."
+                        if half_wall_system() else
+                        "Another process may hold page-locked memory, or a "
+                        "limit of this computer binds (ulimit -l, a "
+                        f"container's); {PINNED_CEILING_ENV} states a "
+                        "measured one.")
                     raise PinnedAllocationFailed(
                         f"cudaHostAlloc refused {nbytes / GIB:.2f} GiB for "
                         f"{spec.name!r} after {got / GIB:.2f} GiB was "
                         f"already pinned (store wants "
                         f"{self._planned_bytes / GIB:.2f} GiB total), with "
                         f"MemAvailable at {available / GIB:.2f} GiB.  "
-                        f"Page-locking walls system-wide at "
-                        f"{PINNED_CEILING_FRACTION:.0%} of MemTotal = "
-                        f"{pinned_ceiling_bytes() / GIB:.2f} GiB here "
-                        f"(MEASURED to 64 MiB, invisible to /proc/meminfo, "
-                        f"and NOT sensitive to block size), so this is either "
-                        f"that wall or genuine competition from another "
-                        f"process holding page-locked memory.  This store's "
+                        f"{wall}  This store's "
                         f"largest block is "
                         f"{self.largest_field_bytes / GIB:.2f} GiB; see "
                         f"probe_pinned_ceiling.  No partial allocation was "

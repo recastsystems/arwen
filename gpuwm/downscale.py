@@ -48,7 +48,8 @@ from pathlib import Path
 
 import numpy as np
 
-from gpuwm.io.netcdf_serialization import netCDF4  # first use only (D-10)
+from gpuwm.ingest import field_formula, host_arrays
+from gpuwm.io import ncdata as netCDF4
 
 from gpuwm import downscale_pricing
 
@@ -67,6 +68,7 @@ from gpuwm.offline_child import (
     child_surface_requirement,
     derive_child_surface_from_parent,
     open_parent_history,
+    parent_soil_refusal,
     read_child_surface_state,
     require_offline_child_root_forcing,
     require_runnable_child_radiation_from_archive,
@@ -94,8 +96,7 @@ def _frame_spacing_m(path: Path) -> float | None:
     decoding, so it is read on netCDF4 like :func:`parent_initial_condition`.
     """
     try:
-        from gpuwm.io.netcdf_serialization import netcdf4_session  # one thread in HDF5 at a time
-        with netcdf4_session(), netCDF4.Dataset(path) as dataset:
+        with netCDF4.Dataset(path) as dataset:
             if "DX" not in dataset.ncattrs():
                 return None
             value = float(dataset.getncattr("DX"))
@@ -171,6 +172,43 @@ def _parent_history_files(directory: Path) -> list[Path]:
                   key=lambda path: path.name)
 
 
+def _whole_frames(paths: list[Path]) -> list[Path]:
+    """The frames a child can start from and be forced by.
+
+    A run with ``[output] full_history_interval_s`` writes light files between
+    its whole ones, and each names what it left out.  A light file is far
+    smaller than a whole one, so only small files are opened.
+
+    THE BREAKAGE THIS PREVENTS: the folder of such a run was refused as a
+    parent for the wind and pressure its light files do not carry.
+    """
+    from gpuwm.offline_child import _REQUIRED_DYNAMICS
+    from gpuwm.render import HISTORY_DROPPED_ATTR
+    if len(paths) < 2:
+        return paths
+    sizes = {path: path.stat().st_size for path in paths}
+
+    def light(path):
+        if 2 * sizes[path] > max(sizes.values()):
+            return False
+        try:
+            with netCDF4.Dataset(path) as dataset:
+                if HISTORY_DROPPED_ATTR not in dataset.ncattrs():
+                    return False
+                dropped = str(dataset.getncattr(HISTORY_DROPPED_ATTR)).split(",")
+        except (OSError, ValueError):
+            return False    # the parent check names a damaged file
+        return not _REQUIRED_DYNAMICS.isdisjoint(dropped)
+
+    whole = [path for path in paths if not light(path)]
+    if whole and len(whole) < len(paths):
+        from gpuwm.explain import tell
+        tell(f"gpuwm downscale: the parent has {len(whole)} whole history files and "
+             f"{len(paths) - len(whole)} light ones in between ([output] full_history_interval_s); "
+             "the child is started and forced from the whole ones")
+    return whole or paths
+
+
 def _discover_parent_series(
         raw_paths: list[Path], parent_domain: int | None) -> list[Path]:
     """Resolve a directory-or-files argument into one ordered frame list."""
@@ -199,8 +237,8 @@ def _discover_parent_series(
                 f"{raw_paths[0]} carries multiple domains: "
                 f"{_describe_domains(inventory)}; pass --parent-domain to "
                 f"choose the parent{hint}")
-        return [p for p in candidates
-                if _FRAME_RE.match(p.name).group("dom") == selected]
+        return _whole_frames([p for p in candidates
+                              if _FRAME_RE.match(p.name).group("dom") == selected])
     files = []
     for path in raw_paths:
         if not path.is_file():
@@ -234,7 +272,7 @@ def _wrap_longitude(lon):
 
     if np.isscalar(lon):
         return (float(lon) + 180.0) % 360.0 - 180.0
-    return (np.asarray(lon, dtype=np.float64) + 180.0) % 360.0 - 180.0
+    return host_arrays.wrap_longitude(lon)
 
 
 def parent_initial_condition(path: Path) -> dict[str, object]:
@@ -494,8 +532,7 @@ def _validate_child_surface_placement(surface, parent_path: Path, *,
             f"{surface.path} latitude/longitude do not match the child "
             f"placement: maximum separation {maximum_m:g} m exceeds "
             f"{tolerance_m:g} m; matching dimensions alone are insufficient")
-    from gpuwm.io.netcdf_serialization import netcdf4_session  # one thread in HDF5 at a time
-    with netcdf4_session(), netCDF4.Dataset(surface.path) as dataset:
+    with netCDF4.Dataset(surface.path) as dataset:
         for name, expected in (("DX", cfg.dx), ("DY", cfg.dy)):
             if name in dataset.ncattrs() and not math.isclose(
                     float(dataset.getncattr(name)), float(expected),
@@ -517,12 +554,9 @@ def _nearest_parent_index(lat_field, lon_field, lat: float,
     find the same cell, and a parent across the 180th meridian is measured
     across it rather than round the world.
     """
-    scale = np.cos(np.deg2rad(lat))
-    dlon = _wrap_longitude(np.asarray(lon_field, dtype=np.float64) - lon)
-    cost = ((lat_field - lat) ** 2
-            + (scale * dlon) ** 2)
-    j, i = np.unravel_index(int(np.argmin(cost)), cost.shape)
-    return int(j), int(i)
+    fields = dict(lat=lat_field, lon=lon_field, at_lat=float(lat), at_lon=float(lon), scale=float(np.cos(np.deg2rad(lat))))
+    across = "scale * ((float64(lon) - at_lon + 180.0) % 360.0 - 180.0)"
+    return field_formula.first_smallest(f"(lat - at_lat) * (lat - at_lat) + {across} * ({across})", **fields)[1]
 
 
 #: A point this close to a rounding tie, in parent cells, is taken to sit
@@ -986,6 +1020,9 @@ def _derive_child_run_config(parent_config: dict, *, parent, ratio: int,
             min(child_dx, child_dy), clock_seconds[-1] if clock_seconds else
             float(parent_config.get("output_interval_s", 0.))),
         "clock_dt": 0.0, "case": "",
+        # It works on the edge a live parent refreshes. THE BREAKAGE: handed down by a nest that runs it, the key
+        # refused every child of that nest ("requires nested=true").
+        "inflow_perturbation": False,
     })
     merged.update(child_lateral_zone(parent_config, ratio=int(ratio),
                                      child_nx=int(child_nx),
@@ -1048,9 +1085,15 @@ def child_physics_config(parent_config: dict, *, child_dx_m: float,
         merged = {**merged, **dict(les_closure_keys(name))}
         # Drag acts inside the boundary-layer scheme this closure turns off.
         merged.update({key: 0 for key in ("topo_wind", "gwd_opt") if merged.get(key)})
+        # A grid that resolves its eddies resolves its clouds.  THE BREAKAGE: with --physics-profile parent the
+        # parent's cumulus scheme ran on 100 m cells, on top of the updrafts it stands for.
+        cumulus = [key for key in ("cu_physics", "shcu_physics") if merged.get(key)]
+        merged.update(dict.fromkeys(cumulus, 0))
         basis += (f"; LES closure (PBL off, {LES_CLOSURE_WORDS[name]}): "
                   f"{float(child_dx_m):g} m is at or below "
                   f"{float(les_below_m):g} m")
+        if cumulus:
+            basis += f"; the parent's cumulus scheme is off ({', '.join(cumulus)} = 0)"
     return merged, profile, basis
 
 
@@ -1058,14 +1101,25 @@ def _on_parent_terrain(merged: dict) -> dict:
     """``merged`` for a derived child on ``--parent-terrain``: the settings that
     read the child's own ground go off, and the run says so.
 
-    The default suite's terrain drag made every such child refuse itself, and
-    its lake model stopped every one with a lake on it."""
+    The default suite's terrain drag made every such child refuse itself, its
+    lake model stopped every one with a lake on it, and a parent on the monthly
+    albedo or leaf area handed down a switch no such child could start with."""
     if merged.get("sf_lake_physics") and merged.get("use_lakedepth", 1):
         warn("--parent-terrain: the child's lakes run at "
              f"{float(merged.get('lakedepth_default', 50.0)):g} m depth",
              why="A parent's history carries no lake depth.  Omit "
                  "--parent-terrain to use the lake_depth dataset.")
         merged = {**merged, "use_lakedepth": 0}
+    if merged.get("usemonalb"):
+        warn("--parent-terrain: the child's background albedo follows its land type and the season",
+             why="A parent's history carries no monthly albedo.  Omit "
+                 "--parent-terrain to use the monthly albedo dataset.")
+        merged = {**merged, "usemonalb": False}
+    if merged.get("rdlai2d"):
+        warn("--parent-terrain: the child's leaf area follows its land type and the season",
+             why="A parent's history carries no monthly leaf area.  Omit "
+                 "--parent-terrain to use the monthly leaf area dataset.")
+        merged = {**merged, "rdlai2d": False}
     off = [key for key in ("topo_wind", "gwd_opt", "mosaic_lu", "mosaic_soil") if merged.get(key)]
     if not off:
         return merged
@@ -1137,6 +1191,12 @@ def _child_suite_config(parent_config: dict, *, child_dx_m: float,
         merged["isftcflx"] = 0
     if surface_layer not in (1, 91) and "iz0tlnd" not in switches and merged.get("iz0tlnd"):
         merged["iz0tlnd"] = 0
+    # The same for the monthly albedo and leaf area an HRRR parent runs: Noah and RUC alone read them, and a Noah-MP suite
+    # named for the child was refused for them.
+    from gpuwm.physics_source_defaults import LAND_SCOPED_RECIPE_SETTINGS
+    for key in ("rdlai2d", "usemonalb"):
+        if merged.get(key) and merged.get("sf_surface_physics") not in LAND_SCOPED_RECIPE_SETTINGS[key]:
+            merged[key] = False
     return merged, profile, basis
 
 
@@ -1454,10 +1514,10 @@ def _parent_latlon(path: Path) -> tuple[np.ndarray, np.ndarray]:
                 raise OfflineChildContractError(
                     f"{path} lacks {name}; the child outline needs the "
                     "parent latitude/longitude fields")
-            value = np.asarray(dataset.variables[name][:], dtype=np.float64)
+            value = np.asarray(dataset.variables[name][:])
             if value.ndim == 3:
                 value = value[0]
-            fields.append(value)
+            fields.append(host_arrays.contiguous(value))
     return fields[0], fields[1]
 
 
@@ -1492,6 +1552,64 @@ def _child_outline(xlat, xlong, *, placement) -> dict:
                  "(1-based parent_cells); the footprint edge lies half a "
                  "parent cell outside each point",
     }
+
+
+def what_the_run_does(cfg, pricing, machine, *, no_memory_gate: bool = False):
+    """Whole, in tiles or refused: the run's own memory answer for this child.
+
+    ``(would_run, refusal, in_tiles)``: the plan's ``would_run`` block, the
+    exception the run would stop on or ``None``, and the sentence on tiles
+    the run need not repeat.  The question is the run's
+    (:func:`gpuwm.offline_child_run.admit_child_memory`), so a dry run cannot
+    promise what the run refuses: a 750 x 660 child's plan held 34.57 GiB
+    against 15.21 GiB free, ``"warnings": []``, and exit code 0.
+    """
+    from gpuwm.core import streaming
+    from gpuwm.core.resident_admission import (ResidentMemoryRefused,
+                                               memory_gate_overridden)
+    from gpuwm.offline_child_run import admit_child_memory
+    from tilestream.hoststore import HostStoreError
+
+    name = f"d{int(cfg.grid_id):02d}"
+    decision, refusal, short_of = pricing.decision, None, None
+    told_to_start = no_memory_gate or memory_gate_overridden()
+    if decision is not None and not told_to_start:
+        try:
+            admit_child_memory(cfg, pricing, machine)
+        except HostStoreError as error:
+            refusal = OfflineChildContractError(str(error))
+            short_of = "computer memory"
+        except (ResidentMemoryRefused, OfflineChildContractError) as error:
+            refusal = error
+            short_of = ("computer memory" if getattr(
+                error.__cause__, "resource", None) == "host" else "card")
+    in_tiles = (None if decision is None else
+                streaming.tiles_in_plain_words({int(cfg.grid_id): decision}))
+    if refusal is not None:
+        how, sentence = "refused", str(refusal)
+    elif in_tiles:
+        how = "tiles"
+        sentence = in_tiles + ("" if pricing.road_note is None else
+                               " --tiles off refuses such a child instead.")
+    elif pricing.estimate is None or decision is None:
+        how, sentence = "unknown", (
+            f"what {name} needs of the card could not be worked out here; the "
+            "run finds out when it starts.")
+    else:
+        need = pricing.estimate.peak_envelope_bytes / 1024 ** 3
+        how, sentence = "whole", (
+            f"{name} runs in one piece: it needs {need:.2f} GiB of the card"
+            + ("." if machine is None else
+               f" and {machine.vram_bytes / 1024 ** 3:.2f} GiB is free."
+               + (" It starts all the same, as --no-memory-gate asks."
+                  if told_to_start and machine.vram_bytes
+                  < pricing.estimate.peak_envelope_bytes else "")))
+    return ({"how": how,
+             "tiles": (int(decision.ntiles) if how == "tiles"
+                       and decision.ntiles is not None else None),
+             "short_of": short_of,
+             "exit_code": 0 if refusal is None else 2,
+             "sentence": sentence}, refusal, in_tiles)
 
 
 def _memory_receipt(*, basis: str, vram_gib: float,
@@ -1646,7 +1764,7 @@ def _fit_child_size(parent, parent_config, *, j0: int, i0: int, ratio: int,
                     run_seconds: float, output_interval_s: float,
                     vram_gib: float, child_eta_levels=None,
                     measured_free_bytes: int | None = None,
-                    profile=None, clock_seconds=()) -> tuple:
+                    profile=None, clock_seconds=(), parent_top_pa=10000.) -> tuple:
     """Largest centered square child whose peak envelope fits the card.
 
     Returns ``(size, estimate)``: the extent AND the estimator's own
@@ -1741,7 +1859,7 @@ def _fit_child_size(parent, parent_config, *, j0: int, i0: int, ratio: int,
         run = RunConfig(**merged)
         exp = experiment_from_run_config(run, estimate_epoch)
         estimate = downscale_pricing.estimate_child(
-            exp, vram_gib=float(vram_gib), profile=profile)
+            exp, vram_gib=float(vram_gib), profile=profile, parent_top_pa=parent_top_pa)
         priced[size] = estimate
         if estimate.peak_envelope_bytes <= limit:
             any_size_fit = True
@@ -1785,14 +1903,17 @@ def _fit_child_size(parent, parent_config, *, j0: int, i0: int, ratio: int,
     return size, priced.get(size)
 
 
-def _parent_cadence_seconds(frames: list[Path]) -> float:
+def _parent_cadence_seconds(frames: list[Path],
+                            source_mp_physics: int | None = None) -> float:
     from gpuwm.offline_child import inspect_parent_history_frame
 
     if len(frames) < 2:
         raise OfflineChildContractError(
             "offline downscaling requires at least two parent frames")
-    first = inspect_parent_history_frame(frames[0])
-    second = inspect_parent_history_frame(frames[1])
+    first = inspect_parent_history_frame(
+        frames[0], source_mp_physics=source_mp_physics)
+    second = inspect_parent_history_frame(
+        frames[1], source_mp_physics=source_mp_physics)
     seconds = (second.valid_time - first.valid_time).total_seconds()
     if seconds <= 0.0:
         raise OfflineChildContractError(
@@ -1917,6 +2038,23 @@ class _OutputReservation:
         """
         self.path = None
 
+    def take_back(self, path: Path, plan_path: Path, plan: dict) -> None:
+        """The run refused before it started: :meth:`release` gives ``--out`` back.
+
+        THE POISONED RETRY, once more (28 Dec 2026): a child too big for the
+        card left ``downscale-plan.json`` behind, and the corrected command
+        was refused because the folder "already holds a child run's output".
+        The plan goes only while it is the one this command wrote; anything
+        else in there keeps the folder, as :meth:`release` keeps it.
+        """
+        try:
+            if json.loads(plan_path.read_text(encoding="utf-8")) == json.loads(
+                    json.dumps(plan)):
+                plan_path.unlink()
+        except (OSError, ValueError):
+            pass
+        self.path = path
+
     def release(self) -> None:
         if self.path is not None:
             _release_output_reservation(self.path, self.owner,
@@ -2017,7 +2155,8 @@ def downscale_main(args) -> int:
         # reader to send when Ctrl-C cannot reach it -- ends it through
         # the same path as a Ctrl-C, so the reservation below is released
         # and a child already running records its stop.
-        with stop_on_signal(), collect_warnings(warnings):
+        from gpuwm.core import arwen_plus
+        with arwen_plus.offline_child_scope(), stop_on_signal(), collect_warnings(warnings):
             if getattr(args, "follow", None) is not None:
                 if getattr(args, "restart", None) is not None:
                     # A following child is a chain of segments, each its
@@ -2030,7 +2169,9 @@ def downscale_main(args) -> int:
                 from gpuwm.moving_downscale import moving_downscale_main
 
                 return moving_downscale_main(args)
-            return _downscale_main(args, reservation, warnings)
+            from gpuwm.child_inputs import input_reads
+            with input_reads():
+                return _downscale_main(args, reservation, warnings)
     except BaseException:
         # Every exit that is not this command's own success releases the
         # directory it reserved -- refusals, Ctrl-C, and the failures the
@@ -2139,6 +2280,17 @@ def _admit_render_products(render_products, *, dry_run: bool) -> str:
     return render_products
 
 
+def hours_in_seconds(hours) -> float:
+    """``--hours`` as whole seconds, the length a person means by 0.3333.
+
+    THE BREAKAGE THIS PREVENTS (28 Dec 2026): the child's step divides its run
+    length, so 0.0166667 h, 60.00012 s, made a step of 0.00012 s and half a
+    million steps for one minute.
+    """
+    seconds = float(hours) * 3600.0
+    return float(round(seconds)) if seconds >= 59.5 else round(seconds, 1)
+
+
 def _downscale_main(args, reservation: _OutputReservation,
                     warnings: list[dict]) -> int:
     from gpuwm.go_cli import DEFAULT_RENDER_PRODUCTS
@@ -2223,15 +2375,29 @@ def _downscale_main(args, reservation: _OutputReservation,
     from gpuwm.io.restart import read_restart_header
     choice = getattr(args, "parent_strip", "auto")
     until_end = getattr(args, "until_strip_end", False)
+    if not args.dry_run and choice not in ("auto", "off", None):
+        from gpuwm.child_inputs import start_digest
+        start_digest(choice)
     single = (len(frames) == 1 and args.parent_restart is not None and choice != "off"
               and (choice != "auto" or any(frames[0].parent.glob("perimeter-*.gstrip"))))
+    # Before the frames are read: a TEMPO and a Thompson graupel-hail history
+    # hold the same names, so its first reading needs the scheme named.
+    if args.parent_restart is not None:
+        binding = bind_parent_physics_from_gpuwm_restart(args.parent_restart)
+    elif args.parent_namelist is not None:
+        binding = bind_parent_physics_from_wrf_namelist(
+            args.parent_namelist, domain_id=args.parent_namelist_domain)
+    else:
+        raise OfflineChildContractError(
+            "parent physics must be bound from companion evidence: pass "
+            "--parent-restart (gpuwm) or --parent-namelist (stock WRF)")
     parent_header = None
     exact_child_step = None
     if single:
         parent_header = read_restart_header(Path(args.parent_restart))
         cadence = float(parent_header["config"]["output_interval_s"])
     else:
-        cadence = _parent_cadence_seconds(frames)
+        cadence = _parent_cadence_seconds(frames, int(binding.mp_physics))
     # Provenance: True whenever the ceiling is the archive's own
     # cadence (by flag or by default), False for an explicit bound.
     cadence_is_parents = args.max_boundary_interval_seconds is None
@@ -2243,16 +2409,6 @@ def _downscale_main(args, reservation: _OutputReservation,
         # cadence caveat below still prints.  --accept-parent-cadence is
         # kept as an accepted no-op for existing scripts.
         max_interval = cadence
-    if args.parent_restart is not None:
-        binding = bind_parent_physics_from_gpuwm_restart(args.parent_restart)
-    elif args.parent_namelist is not None:
-        binding = bind_parent_physics_from_wrf_namelist(
-            args.parent_namelist, domain_id=args.parent_namelist_domain)
-    else:
-        raise OfflineChildContractError(
-            "parent physics must be bound from companion evidence: pass "
-            "--parent-restart (gpuwm) or --parent-namelist (stock WRF)")
-
     if single:
         contract = initial_strip_history(frames[0], binding, cadence)
     else:
@@ -2370,7 +2526,7 @@ def _downscale_main(args, reservation: _OutputReservation,
             parent_config = {**parent_config, "sf_lake_physics": 0}
         child_physics = {"physics_profile": child_profile,
                          "basis": physics_basis}
-        run_seconds = (float(args.hours) * 3600.0
+        run_seconds = (hours_in_seconds(args.hours)
                        if args.hours is not None else window_seconds)
         if single and args.hours is None:
             # The checkpoint records the planned duration even when a
@@ -2410,11 +2566,13 @@ def _downscale_main(args, reservation: _OutputReservation,
             # An explicit corner is never moved or shrunk to fit: the
             # placement below refuses it, naming the starts that fit.
         else:
+            from gpuwm.offline_child import parent_archive_p_top
             child_nx, memory_estimate = _fit_child_size(
                 parent, parent_config, j0=j0, i0=i0, ratio=ratio,
                 run_seconds=run_seconds,
                 output_interval_s=output_interval_s,
                 vram_gib=sizing.vram_gib,
+                parent_top_pa=parent_archive_p_top(frames[0]),
                 child_eta_levels=child_levels,
                 clock_seconds=child_clock_seconds,
                 **({"measured_free_bytes": sizing.free_bytes,
@@ -2568,8 +2726,11 @@ def _downscale_main(args, reservation: _OutputReservation,
     # function the runner's admission calls: a --child-levels ladder
     # beside --child-config lands in the cfg the plan is written from and
     # the price is taken on, so review and run describe one grid.
-    from gpuwm.offline_child import child_edge_config, child_lake_config
+    from gpuwm.offline_child import (
+        child_edge_config, child_lake_config, child_mixing_config, child_mixing_operator)
     cfg = resolve_child_run_config(child_config, child_levels=args.child_levels)
+    cfg, mixing_length = child_mixing_config(cfg, child_config, frames[0])
+    mixing_operator = child_mixing_operator(cfg, child_config)
     cfg = child_edge_config(cfg, child_config, contract.interval_seconds,
                             edge_hold=getattr(args, "edge_hold", None))
     cfg = child_lake_config(cfg, lake_state=getattr(args, "lake_state", None),
@@ -2590,7 +2751,8 @@ def _downscale_main(args, reservation: _OutputReservation,
     # died at the first radiative call, after the fetch, the SINT, the
     # remap and the whole preparation had been paid for.  Same function
     # the state builder calls (gpuwm.offline_child).
-    require_runnable_child_radiation_from_archive(cfg, frames[0])
+    parent_top_pa = require_runnable_child_radiation_from_archive(
+        cfg, frames[0], return_top=True)
     # THE REGIME, STATED BEFORE THE RUN.  A child below the spacing this
     # tree calls LES is a different regime from the mesoscale run its
     # configuration was written for, and until now nothing said so to the
@@ -2626,6 +2788,14 @@ def _downscale_main(args, reservation: _OutputReservation,
     # disagreement earns prints exactly once.
     tiles_options = resolve_child_streaming_options(
         child_config, getattr(args, "tiles", None))
+    # A split child holds one part on each card, so [tiles] auto is off for
+    # it here as it is in the run: the review used to accept such a child as
+    # a streamed one, and the run then refused it.
+    from gpuwm.core.devices import tiles_beside_split
+    from gpuwm.offline_child import resolve_child_device_options
+    device_options = resolve_child_device_options(
+        child_config, getattr(args, "devices", None), tiles=tiles_options)
+    tiles_options, _ = tiles_beside_split(device_options, tiles_options)
     parent_ny, parent_nx = _parent_mass_dims(frames[0])
     placement = OfflineChildPlacement(
         parent_nx=parent_nx, parent_ny=parent_ny,
@@ -2647,6 +2817,12 @@ def _downscale_main(args, reservation: _OutputReservation,
         source_mp=contract.source_mp_physics, announce=args.dry_run)
     archive_frame_count = len(frames)
     frames = _frames_for_child_window(contract, cfg.run_seconds)
+    if not args.dry_run:
+        from gpuwm.child_inputs import start_digest
+        if strip is not None and not strip.header.get("live"):
+            start_digest(strip.path)
+        for path in frames:
+            start_digest(path)
     # The child's clock, refused HERE if it is not a whole number of steps:
     # the same function the runner integrates on
     # (gpuwm.offline_child_run.child_cadence), so a hand-written
@@ -2695,6 +2871,8 @@ def _downscale_main(args, reservation: _OutputReservation,
     cfg, acoustic = adapt_child_acoustics(
         cfg, child_config_path=child_config, frame_path=frames[0],
         placement=placement)
+    from gpuwm.core import arwen_plus, regional_speed
+    arwen_plus.settle_child(cfg)
     surface_requirement = child_surface_requirement(cfg)
     surface_source = None
     surface_placement = None
@@ -2713,11 +2891,15 @@ def _downscale_main(args, reservation: _OutputReservation,
         surface_placement = _validate_child_surface_placement(
             surface, frames[0], placement=placement, cfg=cfg)
     geography_problem = None
+    geography_note = None
     if static_policy.own and surface is not None and surface.geogrid:
         print(f"gpuwm downscale: child terrain from {surface.path} (geo_em)")
     elif static_policy.own:
-        geography_problem = _own_geography_problem(
+        geography_to_fetch = static_policy
+        static_policy, geography_note, geography_problem = _own_geography_plan(
             static_policy, frames[0], placement, cfg=cfg)
+        if geography_note is not None:
+            print(f"gpuwm downscale: {geography_note}")
         if geography_problem is not None:
             if not args.dry_run:
                 raise OfflineChildContractError(geography_problem)
@@ -2725,6 +2907,9 @@ def _downscale_main(args, reservation: _OutputReservation,
                  why="--dry-run continues so the plan can be read; the run "
                      "itself refuses until the child's own geography can "
                      "be built.")
+        if not args.dry_run and static_policy.highres is not None:
+            from gpuwm.static.highres_fetch import prefetch_landcover_digests
+            prefetch_landcover_digests(static_policy.highres, cfg)
         print("gpuwm downscale: child terrain: its own static geography "
               f"at {float(cfg.dx):g} m, built from {static_policy.geog_root}"
               + (f" with {static_policy.highres.terrain_source} terrain"
@@ -2753,6 +2938,13 @@ def _downscale_main(args, reservation: _OutputReservation,
         # interpolator (gpuwm.offline_child_geography.
         # surface_on_child_geography) once the run has the blended terrain.
         surface_source = "child-own-geography"
+        soil_refusal = parent_soil_refusal(frames[0], soil_layer_count(cfg))
+        if soil_refusal is not None:
+            if not args.dry_run:
+                raise OfflineChildContractError(soil_refusal)
+            warn(soil_refusal,
+                 why="--dry-run continues so the plan can be read; the run "
+                     "itself refuses.")
         print("gpuwm downscale: child surface: its own land use and soil, "
               "with the parent's land state on them")
     elif surface_requirement is not None:
@@ -2843,6 +3035,7 @@ def _downscale_main(args, reservation: _OutputReservation,
                  "analysis than its parent was.")
 
     plan = {
+        **regional_speed.report_fields(),
         "parent_frames": [str(path) for path in frames],
         # The mode the child will actually integrate under, whether this
         # command derived the config, the caller supplied it, or --tiles
@@ -2908,24 +3101,29 @@ def _downscale_main(args, reservation: _OutputReservation,
     # preprocessing, with the figure and the way out.
     from tilestream.autoplan import CannotPlan
 
+    review_machine = downscale_pricing.declared_machine(
+        free_bytes=(None if memory_vram_gib is None else
+                    _budget_bytes(memory_vram_gib, memory_free_bytes)[0]),
+        name=(sizing.device_profile.name
+              if sizing is not None and sizing.device_profile is not None
+              and getattr(sizing.device_profile, "name", None)
+              else ("measured card" if memory_basis == "measured-local"
+                    else "declared card")),
+        device_profile=memory_profile)
     try:
         pricing = downscale_pricing.price_child(
-            cfg, tiles_options,
-            machine=downscale_pricing.declared_machine(
-                free_bytes=(None if memory_vram_gib is None else
-                            _budget_bytes(memory_vram_gib, memory_free_bytes)[0]),
-                name=(sizing.device_profile.name
-                      if sizing is not None and sizing.device_profile is not None
-                      and getattr(sizing.device_profile, "name", None)
-                      else ("measured card" if memory_basis == "measured-local"
-                            else "declared card")),
-                device_profile=memory_profile),
+            cfg, tiles_options, machine=review_machine,
             basis=("measured-local" if memory_basis == "measured-local"
                    else downscale_pricing.DECLARED_BASIS),
             # The capacity reaches the estimator on every route, exactly as the
             # fitted sizing passes it, so the number here IS the fit's number.
             vram_gib=memory_vram_gib,
-            profile=memory_profile)
+            profile=memory_profile, parent_top_pa=parent_top_pa,
+            restoring=restart is not None,
+            rejoin_rates=downscale_pricing.verified_zero_rates(
+                cfg, restart, getattr(args, "out", None)),
+            choose_road=(not device_options.enabled
+                         and not getattr(args, "no_memory_gate", False)))
     except CannotPlan as error:
         # The planner's own sentence, as this door's refusal: a child that
         # cannot run on the card even streamed is turned away here, with
@@ -2933,11 +3131,32 @@ def _downscale_main(args, reservation: _OutputReservation,
         raise OfflineChildContractError(str(error)) from error
     if memory_estimate is None:
         memory_estimate = pricing.estimate
+    if pricing.road_note is not None:
+        # The run takes the road this review took: the runner reads --tiles.
+        args.tiles = pricing.options.mode
+        plan["tiles"] = pricing.options.to_json()
+    # WHAT THE RUN WILL DO WITH THIS CHILD, in words and before anything is
+    # fetched: the plan document and the run's events hold the same facts in
+    # the planner's.
+    would_run, memory_refusal, in_tiles = what_the_run_does(
+        cfg, pricing, review_machine,
+        no_memory_gate=bool(getattr(args, "no_memory_gate", False)))
+    if memory_refusal is None or args.dry_run:
+        plan["would_run"] = would_run
+    if memory_refusal is None:
+        print(f"gpuwm downscale: {would_run['sentence']}")
+    elif not args.dry_run and memory_basis == "measured-local":
+        # The card the run starts on, read a moment ago: refused here, with
+        # nothing fetched, no plan written and --out handed back.  A card
+        # somebody only named is the run's to read.
+        raise memory_refusal
     if pricing.pricing_error is not None:
         plan["memory_note"] = (
             "this child could not be priced before the run: "
             f"{pricing.pricing_error}")
     plan["streaming"] = pricing.plan_entry()
+    if pricing.build_note is not None:
+        print(f"gpuwm downscale: {pricing.build_note}.")
     plan["schema"] = DOWNSCALE_PLAN_SCHEMA
     plan["parent_domain"] = plan_parent_domain
     plan["child_grid_id"] = int(cfg.grid_id)
@@ -3010,6 +3229,10 @@ def _downscale_main(args, reservation: _OutputReservation,
     # in front of a reader without parsing prose, and ``null`` says
     # plainly that this child is not in that regime.
     plan["les_regime"] = les_regime
+    # Which mixing length km_opt 2 or 3 runs with, and who chose it.
+    plan["mixing_length"] = mixing_length
+    # Which operator mixes a child without a boundary-layer scheme, and who chose it.
+    plan["mixing_operator"] = mixing_operator
     # What this child will be drawn as, in the plan a reviewer reads
     # before anything runs -- the same field name the run plan of a
     # forecast carries, so one reader answers "which products?" for
@@ -3017,10 +3240,23 @@ def _downscale_main(args, reservation: _OutputReservation,
     plan["render_products"] = render_products
     plan_path = downscale_plan_path(Path(args.out), dry_run=bool(args.dry_run))
     if args.dry_run:
+        if memory_refusal is not None:
+            plan["warnings"].append({
+                "action": " ".join(would_run["sentence"].split()),
+                "why": "the run is refused with exit code 2 on this card"})
         _write_downscale_plan(plan_path, plan)
         print(json.dumps({"event": "downscale_plan", **plan}, indent=2,
-                         sort_keys=True))
+                         sort_keys=True), flush=True)
+        if memory_refusal is not None:
+            # The refusal last, as the run itself ends with it: the page and
+            # the programs that start this command show its last lines.
+            raise memory_refusal
         return 0
+    if geography_note is not None:
+        # After every other answer of the review and before --out is handed
+        # to the run: a refused child has downloaded nothing, and a download
+        # that fails leaves no run folder behind.
+        _fetch_own_geography(geography_to_fetch, frames[0], placement, cfg=cfg)
 
     from gpuwm import offline_child_run
     warm_start = offline_child_run.warm_start_argument(
@@ -3056,10 +3292,12 @@ def _downscale_main(args, reservation: _OutputReservation,
         preprocess_backend=args.preprocess_backend,
         health_interval_seconds=float(args.health_interval_seconds),
         render_products=render_products,
+        moving_child=bool(getattr(args, "moving_child", False)),
         # The two sibling authoring flags travel to the engine door, which
         # resolves them against the same file with the same two functions:
         # the runner cannot reach a different answer than the review did.
         tiles=args.tiles,
+        tiles_said=in_tiles,
         # A capacity the user DECLARED (--vram-gib, or --card) is the card
         # the review priced this child on, and it bounds the run's own
         # [tiles] plan and admission the same way.  With neither given the
@@ -3088,7 +3326,9 @@ def _downscale_main(args, reservation: _OutputReservation,
     # From here the directory belongs to the run: a forecast that dies
     # mid-integration leaves frames a reader needs, and a report.json
     # whose `result` is FAIL rather than one claiming it finished.
-    # Deleting that would be destroying evidence.
+    # Deleting that would be destroying evidence.  A run that refuses before
+    # it starts leaves none of that and hands the directory back below.
+    reserved = reservation.path
     reservation.hand_off()
     # Written AFTER the hand-off and BEFORE the child launches: a reader
     # watching the new run directory finds the grid, the price and the
@@ -3101,8 +3341,13 @@ def _downscale_main(args, reservation: _OutputReservation,
     # prices the same envelope this plan printed.
     from gpuwm.core.resident_admission import memory_gate_override
 
-    with memory_gate_override(getattr(args, "no_memory_gate", False)):
-        report = offline_child_run.run(namespace)
+    try:
+        with memory_gate_override(getattr(args, "no_memory_gate", False)):
+            report = offline_child_run.run(namespace)
+    except BaseException:
+        if reserved is not None and not getattr(namespace, "run_accepted", False):
+            reservation.take_back(reserved, plan_path, plan)
+        raise
     if report["result"] != "PASS":
         return 1
     # The child's maps were asked for and not drawn: its report says FAILED
@@ -3178,24 +3423,40 @@ def _resolve_static_policy(args, child_config, cfg):
         raise OfflineChildContractError(str(error)) from error
 
 
-def _own_geography_problem(policy, parent_frame, placement, *, cfg=None) -> str | None:
-    """Why this child's own geography cannot be built, or ``None``.
+def _own_geography_plan(policy, parent_frame, placement, *, cfg=None):
+    """``(policy, note, problem)``: the tree this child's own geography is
+    read from, what is downloaded into it first (or ``None``), and why the
+    geography cannot be built (or ``None``).
 
     The two things the run would otherwise discover only at its first step:
-    a parent whose coordinates contradict its projection, and a missing
-    WPS_GEOG tree.  Both are asked of metadata and directory listings only,
-    so plan review stays fast.
+    a parent whose coordinates contradict its projection, and a named
+    WPS_GEOG tree that is not there.  Both are asked of metadata and
+    directory listings only, so plan review stays fast.
     """
     from gpuwm.offline_child_geography import (ChildGeographyError,
-                                               child_projected_grid,
-                                               require_geog_tree)
+                                               child_geography_note,
+                                               child_projected_grid)
 
     try:
         grid, _ = child_projected_grid(parent_frame, placement)
-        require_geog_tree(policy, grid, cfg=cfg)
+        return *child_geography_note(policy, grid, cfg), None
     except (ChildGeographyError, ValueError, OSError) as error:
-        return str(error)
-    return None
+        return policy, None, str(error)
+
+
+def _fetch_own_geography(policy, parent_frame, placement, *, cfg) -> None:
+    """Download the tiles :func:`_own_geography_plan` named."""
+    from gpuwm.offline_child_geography import (ChildGeographyError,
+                                               child_projected_grid,
+                                               stage_child_geography)
+
+    try:
+        grid, _ = child_projected_grid(parent_frame, placement)
+        stage_child_geography(
+            policy, grid, cfg,
+            progress=lambda line: print(f"gpuwm downscale: {line}", flush=True))
+    except ChildGeographyError as error:
+        raise OfflineChildContractError(str(error)) from error
 
 
 def _refinement_ratio(raw: str) -> int:
@@ -3317,7 +3578,7 @@ def register_cli(subparsers) -> None:
                         default=DEFAULT_LES_BELOW_M, metavar="METRES",
                         help="a --point child at or below this spacing runs "
                              "the LES closure (PBL off, a 3-D closure, "
-                             "isotropic mixing) on top of its suite "
+                             "diff_opt 2, isotropic mixing) on top of its suite "
                              f"(default {DEFAULT_LES_BELOW_M:g} m, the same "
                              "rule `gpuwm domain` writes on nests; 0 never)")
     parser.add_argument("--les-closure", choices=tuple(sorted(LES_CLOSURES)),
@@ -3375,12 +3636,13 @@ def register_cli(subparsers) -> None:
                         help="split the child across N cards on the ranked "
                              "road ([devices] count; experimental, off by "
                              "default); refused beside --tiles")
-    parser.add_argument("--tiles", choices=("on", "auto"), default=None,
-                        help="write [tiles] mode into the config --point "
-                             "derives, so the child integrates out of a "
-                             "pinned host store instead of resident "
-                             "('on' always, 'auto' when tilestream.autoplan "
-                             "says it does not fit)")
+    parser.add_argument("--tiles", choices=("off", "auto", "on"), default=None,
+                        help="run the child in tiles, one after another: "
+                             "'auto' when the card cannot hold it whole, "
+                             "'on' always, 'off' never, so a child too big "
+                             "for the card is refused with what it needs and "
+                             "what is free. Default: auto, unless the child "
+                             "config has its own [tiles] table")
     # THE tier list, not a copy of it.  This tuple used to be written
     # out by hand as ("16gb", "24gb", "32gb") while `gpuwm domain` took
     # its choices from CARD_VRAM_GIB -- so `--card 12gb`, a tier the
@@ -3439,7 +3701,8 @@ def register_cli(subparsers) -> None:
                         help="the WPS_GEOG tree the child's own static "
                              "geography is built from (default: the child "
                              "config's [static] geog_root, else the staged "
-                             "tree `gpuwm fetch-geog` installs)")
+                             "tree `gpuwm fetch-geog` installs; the tiles "
+                             "under the child that it lacks are fetched)")
     parser.add_argument("--highres-cache", type=Path, default=None,
                         help="the folder the child's high-resolution terrain "
                              "tiles and land-cover rasters are read from and "

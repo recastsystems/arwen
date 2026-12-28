@@ -59,6 +59,17 @@ def combined_rows(row, rows):
     return [rows[s] for s in row['sources']]
 
 
+def tile_rows(row):
+    """The files one row is served in, each as a row of its own; the row alone when it is served whole.
+
+    ``tiles`` lists, per file, its ``dataset`` and extent (NOAA's lake models: one file per lake basin).
+    """
+    whole = {k: v for k, v in row.items() if k != 'tiles'}
+    return [{**whole, **{k: v for k, v in tile.items() if k != 'dataset'},
+             'field': [{**f, 'dataset': tile['dataset']} for f in row['field']]}
+            for tile in row.get('tiles', ())] or [row]
+
+
 def lake_state_choices(path=TABLE):
     """What ``--lake-state`` accepts: auto, forcing, then every table row.
 
@@ -216,10 +227,20 @@ def sample_field(latitude, longitude, values, target_latitude, target_longitude,
     return out
 
 
+def _axes_of_grid(path, latitude, longitude):
+    """The two axes of a regular grid whose file stores each cell's coordinates (NOAA's lake models)."""
+    from gpuwm.ingest.field_formula import greatest
+    latitude, longitude = np.asarray(latitude, np.float64), np.asarray(longitude, np.float64)
+    if not (greatest('abs(cell - axis)', cell=latitude, axis=latitude[:, :1]) < 1e-6
+            and greatest('abs(cell - axis)', cell=longitude, axis=longitude[:1]) < 1e-6):
+        # Breakage it prevents: a curved model grid read by its first row and column puts the water elsewhere.
+        raise ValueError(f'{path}: its cells are not on a regular latitude-longitude grid')
+    return latitude[:, 0], longitude[0]
+
+
 def decode_field(path, row, field, valid_time, lat, lon):
     from gpuwm.netcdf_bridge import Dataset
-    from gpuwm.io.netcdf_serialization import netcdf4_session  # one thread in HDF5 at a time
-    with netcdf4_session(), Dataset(path) as ds:
+    with Dataset(path) as ds:
         times = tuple(utc(v) for v in ds.variables[row['time']].times())
         admitted = [(t, i) for i, t in enumerate(times) if t <= utc(valid_time)]
         if not admitted:
@@ -230,13 +251,24 @@ def decode_field(path, row, field, valid_time, lat, lon):
             raise ValueError(f'{path}: lake analysis is {age:g} h old, row limit {row["max_age_hours"]} h')
         variable = ds.variables[field['variable']]
         axes = (row['latitude'], row['longitude'])
-        expected = (row['time'], *axes)
+        coordinates = [ds.variables[name] for name in axes]
+        flat = [c.dimensions for c in coordinates]
+        # A field with levels names the one it is read at, by value: {Depth = 0.0}.
+        level = tuple(row.get('level', {}).items())
+        expected = (row['time'], *(name for name, _ in level), *(flat[0] if len(flat[0]) == 2 else axes))
         if variable.dimensions != expected:
             raise ValueError(f'{path}: {variable.name} axes {variable.dimensions} != {expected}')
         if variable.units not in (field['units'], *field.get('unit_aliases', ())):
             raise ValueError(f'{path}: {variable.name} units {variable.units!r} != {field["units"]!r}')
-        latitude, longitude = ds.variables[axes[0]][:], ds.variables[axes[1]][:]
+        latitude, longitude = coordinates[0][:], coordinates[1][:]
+        if len(flat[0]) == 2:
+            latitude, longitude = _axes_of_grid(path, latitude, longitude)
         data = variable[index]
+        for name, value in level:
+            at = np.flatnonzero(np.asarray(ds.variables[name][:], np.float64) == value)
+            if at.size != 1:
+                raise ValueError(f'{path}: {name} has no single level at {value:g}')
+            data = data[int(at[0])]
         if field.get('quality_variable'):
             # A product whose quality flag is its own variable (NOAA STAR's
             # raw ACSPO L3S): only the listed levels are values; the rest are
@@ -272,15 +304,18 @@ def analysis_stamps(row, valid_time):
     for 2026-11-11T12Z answered HTTP 404 "greater than the axis maximum"
     while 2026-11-10T12Z was served).  The row's own age limit, which
     ``decode_field`` enforces, bounds how far back a day is still usable.
-    The newest stamp is always asked, as before.
+    The newest stamp is always asked, as before.  A row analysed more than
+    once a day says how often (``analysis_every_hours``).
     """
-    valid = utc(valid_time)
+    valid, every = utc(valid_time), timedelta(hours=row.get('analysis_every_hours', 24))
     stamp = valid.replace(hour=row.get('analysis_hour', 12), minute=0, second=0, microsecond=0)
     if stamp > valid:
         stamp -= timedelta(days=1)
+    while stamp + every <= valid:
+        stamp += every
     stamps = [stamp]
-    while (valid-(stamps[-1]-timedelta(days=1))).total_seconds()/3600 <= row['max_age_hours']:
-        stamps.append(stamps[-1]-timedelta(days=1))
+    while (valid-(stamps[-1]-every)).total_seconds()/3600 <= row['max_age_hours']:
+        stamps.append(stamps[-1]-every)
     return stamps
 
 
@@ -411,8 +446,10 @@ def _fetch_with_retries(url, path, when, attempts, *, html_404_is_missing=False,
 #: What a mirror given as a table may restate for the file it serves: the
 #: row's axis names and decimals, and the field's variable, units and
 #: packing, and a quality variable whose listed values are kept.  A mirror
-#: given as a plain URL serves the primary's own form.
-ADDRESS_ROW_KEYS = ('latitude', 'longitude', 'time', 'coordinate_decimals')
+#: given as a plain URL serves the primary's own form.  ``max_age_hours``
+#: is the address's own age limit (a daily copy is there for the days its
+#: server is not).
+ADDRESS_ROW_KEYS = ('latitude', 'longitude', 'time', 'coordinate_decimals', 'max_age_hours')
 ADDRESS_FIELD_KEYS = ('variable', 'units', 'unit_aliases', 'scale', 'offset',
                       'quality_variable', 'quality_values')
 
@@ -423,6 +460,15 @@ ADDRESS_FIELD_KEYS = ('variable', 'units', 'unit_aliases', 'scale', 'offset',
 COPY_ROOT_ENV = 'GPUWM_LAKE_STATE_COPY_ROOT'
 
 
+def _reach(row, field):
+    """``row`` with the longest age limit any of the field's addresses has."""
+    return {**row, 'max_age_hours': max(a.get('max_age_hours', row['max_age_hours']) for a in addresses(field))}
+
+
+def _is_copy(address):
+    return '{copy_root}' in address['url']
+
+
 def _copy_root():
     return os.environ.get(COPY_ROOT_ENV, '').rstrip('/')
 
@@ -430,27 +476,32 @@ def _copy_root():
 def addresses(field):
     """The field's addresses in the order they are asked: its ``url``, then each mirror, as dicts.
 
-    An address on ``{copy_root}`` is left out while :data:`COPY_ROOT_ENV` is unset.
+    An address on ``{copy_root}`` is left out while :data:`COPY_ROOT_ENV` is unset.  While it is set, a field's
+    ``tries_beside_copy`` caps the tries at its own server: with a copy at hand, no start waits out the 85 s of
+    :data:`FETCH_RETRY_DELAYS`.
     """
     out = [dict(url=field['url'])] + [dict(url=m) if isinstance(m, str) else dict(m)
                                       for m in field.get('mirrors', ())]
     if not _copy_root():
         out = [a for a in out if '{copy_root}' not in a['url']]
+    elif 'tries_beside_copy' in field:
+        out[0]['tries'] = field['tries_beside_copy']
     return out
 
 
 def format_address(template, field, stamp, bounds):
-    """An address for one analysis stamp: ``{time}`` ISO, ``{ymd}``, ``{year}`` and ``{doy}``, the row's extent,
-    ``{copy_root}`` (:data:`COPY_ROOT_ENV`)."""
+    """An address for one analysis stamp: ``{time}`` ISO, ``{ymd}``, ``{year}``, ``{month}``, ``{day}``, ``{doy}`` and
+    ``{hour}``, the row's extent, ``{copy_root}`` (:data:`COPY_ROOT_ENV`)."""
     return template.format(**field, time=stamp.strftime('%Y-%m-%dT%H:%M:%SZ'), ymd=stamp.strftime('%Y%m%d'),
-                           year=stamp.strftime('%Y'), doy=stamp.strftime('%j'), copy_root=_copy_root(), **bounds)
+                           year=stamp.strftime('%Y'), doy=stamp.strftime('%j'),
+                           month=stamp.strftime('%m'), day=stamp.strftime('%d'), hour=stamp.strftime('%H'), copy_root=_copy_root(), **bounds)
 
 
 def address_form(row, field, url, valid_time, bounds):
     """``(row, field)`` as the file fetched from ``url`` must be decoded: a table mirror's restatements applied."""
     if url is None:
         return row, field
-    stamps = analysis_stamps(row, valid_time)
+    stamps = analysis_stamps(_reach(row, field), valid_time)
     for address in addresses(field):
         if any(format_address(address['url'], field, s, bounds) == url for s in stamps):
             return ({**row, **{k: address[k] for k in ADDRESS_ROW_KEYS if k in address}},
@@ -458,7 +509,89 @@ def address_form(row, field, url, valid_time, bounds):
     return row, field
 
 
+#: A folder all processes of one run share: an ensemble's members start on threads of one process, or one process per
+#: card.  With it set, the first member to ask settles which analysis a field starts from (or that none was served), and
+#: every other member of the run takes that answer.
+RUN_ENV = 'GPUWM_LAKE_STATE_RUN'
+
+
+@contextlib.contextmanager
+def one_analysis_for(folder):
+    """Every start inside, in this process and in those it opens, shares ``folder`` (:data:`RUN_ENV`); a folder that is
+    already set stays, so the runs of one roster share theirs."""
+    if os.environ.get(RUN_ENV):
+        yield
+        return
+    os.environ[RUN_ENV] = str(Path(folder).absolute())
+    try:
+        yield
+    finally:
+        os.environ.pop(RUN_ENV, None)
+
+
+@contextlib.contextmanager
+def _held(path):
+    """The lock file ``path``, held by this thread alone among all threads and processes of the machine."""
+    from gpuwm.fetch_connections import _try_lock
+    path.parent.mkdir(parents=True, exist_ok=True)
+    with open(path, 'a+b') as handle:   # closing it lets go
+        while not _try_lock(handle):
+            time.sleep(.1)
+        yield
+
+
 def acquire_field(row, field, valid_time, bounds, cache, attempts=None):
+    """The analysis file a field starts from, and its address: :func:`_newest_served`, asked once per run.
+
+    Breakage it prevents: each member of an ensemble asked for itself, so a day posted while the members started (or a
+    server that answered one and not the next) gave one ensemble two lake states, and ten members made ten downloads.
+    With :data:`RUN_ENV` set the first member's answer is written down under a lock and is every member's answer,
+    a refusal included.  A member that starts at another hour, for which that day is too old, asks for itself.  When
+    the file is no longer there (another machine goes on with the run), the same day is fetched again first.
+    """
+    attempts = [] if attempts is None else attempts
+    shared = os.environ.get(RUN_ENV, '')
+    if not shared:
+        return _newest_served(row, field, valid_time, bounds, cache, attempts)
+    days = [{format_address(a['url'], field, stamp, bounds): a for a in addresses(field)}
+            for stamp in analysis_stamps(_reach(row, field), valid_time)]
+    note = Path(shared)/(hashlib.sha256('\n'.join((field['name'], *days[0])).encode()).hexdigest()+'.json')
+    with _held(note.with_suffix('.lock')):
+        try:
+            answer = json.loads(note.read_text())
+        except (OSError, ValueError):
+            answer = {}
+        if answer.get('unavailable'):
+            attempts.extend(answer['attempts'])
+            raise LakeAnalysisUnavailable(answer['unavailable'])
+        url = answer.get('url')
+        address = next((day[url] for day in days if url in day), None)
+        if address is not None:
+            *earlier, used = answer['attempts']
+            attempts.extend(earlier)
+            path = cache / (hashlib.sha256(url.encode()).hexdigest()+'.nc')
+            if path.exists():
+                attempts.append(dict(time=used['time'], outcome='cached'))
+                return path, url
+            if _fetch_with_retries(url, path, used['time'], attempts, tries=address.get('tries'),
+                                   html_404_is_missing=bool(address.get('html_404_is_missing'))) == 'fetched':
+                return path, url
+        elif url:   # this member starts at an hour for which the settled day is too old
+            return _newest_served(row, field, valid_time, bounds, cache, attempts)
+        asked = []
+        def settle(**what):
+            attempts.extend(asked)
+            note.write_text(json.dumps(dict(what, attempts=asked), indent=1))
+        try:
+            path, url = _newest_served(row, field, valid_time, bounds, cache, asked)
+        except LakeAnalysisUnavailable as e:
+            settle(unavailable=str(e))
+            raise
+        settle(url=url)
+        return path, url
+
+
+def _newest_served(row, field, valid_time, bounds, cache, attempts):
     """Fetch the newest served analysis day inside the row's age limit.
 
     ``attempts`` (a list) receives one entry per request, so the receipt
@@ -471,29 +604,42 @@ def acquire_field(row, field, valid_time, bounds, cache, attempts=None):
     templates of the same product, tried in order); an address this machine
     cannot open a connection to is asked once.  If no address answers,
     the fetch stops at once, since an earlier day would meet the same wall,
-    and the refusal says so and names the way round it.
+    and the refusal says so and names the way round it.  An address that did
+    not answer is not asked for the days before while another one is left.
     """
-    attempts = [] if attempts is None else attempts
     label = field.get('dataset', field['name'])
     templates = [address['url'] for address in addresses(field)]
     html_missing = [bool(address.get('html_404_is_missing')) for address in addresses(field)]
     tries = [address.get('tries') for address in addresses(field)]
+    limits = [address.get('max_age_hours', row['max_age_hours']) for address in addresses(field)]
+    copies = [_is_copy(address) for address in addresses(field)]
     down = unreachable = False
-    for stamp in analysis_stamps(row, valid_time):
+    silent = set()
+    for stamp in analysis_stamps(_reach(row, field), valid_time):
+        age = (utc(valid_time)-stamp).total_seconds()/3600
+        open_ = [i for i, limit in enumerate(limits) if age <= limit]
         when = stamp.strftime('%Y-%m-%dT%H:%M:%SZ')
         urls = [format_address(t, field, stamp, bounds) for t in templates]
         paths = [cache / (hashlib.sha256(u.encode()).hexdigest()+'.nc') for u in urls]
-        cached = next(((p, u) for p, u in zip(paths, urls) if p.exists()), None)
+        cached = next(((paths[i], urls[i]) for i in open_ if paths[i].exists()), None)
         if cached is not None:
             attempts.append(dict(time=when, outcome='cached'))
             return cached
         outcomes = []
-        for url, path, html, limit in zip(urls, paths, html_missing, tries):
-            outcome = _fetch_with_retries(url, path, when, attempts, html_404_is_missing=html, tries=limit)
+        for i in open_:
+            if i in silent:
+                continue
+            before = len(attempts)
+            outcome = _fetch_with_retries(urls[i], paths[i], when, attempts, html_404_is_missing=html_missing[i], tries=tries[i])
+            if copies[i]:
+                for attempt in attempts[before:]:
+                    attempt['copy'] = True
             if outcome == 'fetched':
-                return path, url
+                return paths[i], urls[i]
             outcomes.append(outcome)
-        if 'missing' not in outcomes:
+            if outcome != 'missing' and len(urls) > 1:
+                silent.add(i)
+        if outcomes and 'missing' not in outcomes:
             down = True
             unreachable = all(o == 'unreachable' for o in outcomes)
             break
@@ -609,7 +755,8 @@ def load_state(source, valid_time, lat, lon, *, path='', accept_licence='', cach
         if _combines(asked):
             return combine_sources(source, asked, valid_time, lat, lon, lakes=lakes,
                                    accept_licence=accept_licence, cache=cache, started=started)
-        row = asked[0]
+        return _load_standing_in(asked[0], source, valid_time, lat, lon, accept_licence=accept_licence,
+                                 cache=cache, started=started)
     else:
         if source not in rows:
             raise ValueError(f'unknown lake-state source {source!r}; choices: auto, forcing, {", ".join(rows)}')
@@ -630,6 +777,58 @@ def load_state(source, valid_time, lat, lon, *, path='', accept_licence='', cach
                      cache=cache, started=started)
 
 
+def _load_standing_in(row, source, valid_time, lat, lon, **how):
+    """:func:`_load_row`, and when the row has no water temperature to give, the row it names in ``stand_in``.
+
+    Breakage it prevents: GLSEA has one server; when it was down (23 Dec 2026) every lake kept the forcing's own
+    temperature, which in a GFS start was 1.0 to 1.8 C below GLSEA's of the day before.  What the first row did serve is kept.
+    """
+    values, receipt = _load_row(row, source, valid_time, lat, lon, strict=False, **how)
+    other = source_rows().get(row.get('stand_in', ''))
+    if other is None or 'water_temperature' in values or how.get('path'):
+        return values, receipt
+    theirs, stood_in = _load_row(other, source, valid_time, lat, lon, strict=False, **{**how, 'started': None})
+    if not theirs:
+        receipt['errors'] += [f'{other["id"]}, which stands in for it: {e}' for e in stood_in['errors']]
+        return values, receipt
+    return {**theirs, **values}, dict(stood_in, records=stood_in['records']+receipt['records'],
+                                      uncovered_targets={**stood_in['uncovered_targets'], **receipt['uncovered_targets']},
+                                      stands_in_for=dict(source=row['id'], errors=receipt['errors'],
+                                                         fetch_attempts=receipt['fetch_attempts']))
+
+
+def _load_tiles(row, tiles, source, valid_time, lat, lon, *, strict, started, **how):
+    """One row served as several files: each cell takes the first file that has a value there."""
+    from gpuwm.ingest.field_formula import compute
+    from gpuwm.ingest.host_arrays import how_many
+    inside = [t for t in tiles if int(coordinate_coverage(lat, lon, t)['covered']) > 0]
+    values, receipt = {}, None
+    inside = inside or tiles[:1]
+    with ThreadPoolExecutor(max_workers=len(inside)) as executor:
+        loaded = list(executor.map(lambda tile: _load_row(tile, source, valid_time, lat, lon, strict=False, **how), inside))
+    for tile, (part, told) in zip(inside, loaded):
+        name = tile['field'][0]['dataset']
+        told['errors'] = [f'{name} {e}' for e in told['errors']]
+        told['fetch_attempts'] = {f'{name} {field}': a for field, a in told['fetch_attempts'].items()}
+        for field, data in part.items():
+            values[field] = (compute('where(isfinite(first), first, next)', first=values[field], next=data)
+                             if field in values else data)
+        if receipt is None:
+            receipt = told
+        else:
+            receipt['records'] += told['records']
+            receipt['errors'] += told['errors']
+            receipt['fetch_attempts'].update(told['fetch_attempts'])
+    cells = int(lat.size)
+    uncovered = {f: cells-how_many(v, 'finite') for f, v in values.items()}
+    receipt.update(uncovered_targets={f: n for f, n in uncovered.items() if n}, wall_seconds=time.monotonic()-started,
+                   status=('partial_forcing_fallback' if receipt['errors'] or any(uncovered.values()) else 'bound')
+                   if values else 'forcing_fallback')
+    if receipt['errors'] and (source != 'auto' if strict is None else strict):
+        raise ValueError('explicit lake-state source incomplete: '+'; '.join(receipt['errors']))
+    return values, receipt
+
+
 def _load_row(row, source, valid_time, lat, lon, *, path='', accept_licence='', cache=None, started=None,
               strict=None):
     """One row's fields at the target cells: what :func:`load_state` did for its one row, unchanged.
@@ -639,6 +838,10 @@ def _load_row(row, source, valid_time, lat, lon, *, path='', accept_licence='', 
     errors in its receipt instead, and its lakes go to the next source.
     """
     started = time.monotonic() if started is None else started
+    tiles = tile_rows(row)
+    if tiles[0] is not row and not path:
+        return _load_tiles(row, tiles, source, valid_time, lat, lon, strict=strict, started=started,
+                           accept_licence=accept_licence, cache=cache)
     if row['research_only'] and accept_licence != row['licence']:
         raise ValueError(f'lake source {row["id"]} requires lake_state_accept_licence={row["licence"]!r}; its data cannot be a default')
     if not path and any('url' not in f for f in row['field']):
@@ -669,6 +872,8 @@ def _load_row(row, source, valid_time, lat, lon, *, path='', accept_licence='', 
         form_row, form_field = address_form(row, field, url, valid_time, bounds)
         data, evidence = decode_field(p, form_row, form_field, valid_time, lat, lon)
         evidence['url'] = url
+        if _copy_root() and url is not None:
+            evidence['read_from'] = 'copy' if url.startswith(_copy_root()) else 'server'
         evidence['attempts'] = attempts
         return field['name'], data, evidence
     values, records, errors = {}, [], []
@@ -792,8 +997,8 @@ def combine_sources(requested, rows_asked, valid_time, lat, lon, *, lakes=None, 
     parts, components = [], []
     for row in rows_asked:
         try:
-            values, receipt = _load_row(row, requested, valid_time, lat, lon, path=path,
-                                        accept_licence=accept_licence, cache=cache, strict=False)
+            values, receipt = _load_standing_in(row, requested, valid_time, lat, lon, path=path,
+                                                accept_licence=accept_licence, cache=cache)
         except (OSError, ValueError, RuntimeError, KeyError) as error:
             values, receipt = {}, dict(source=row['id'], status='refused', records=[],
                                        errors=[f'{type(error).__name__}: {error}'])
@@ -823,6 +1028,16 @@ def combine_sources(requested, rows_asked, valid_time, lat, lon, *, lakes=None, 
 
 def _hour(text):
     return utc(text).strftime('%Y-%m-%dT%H:%MZ')
+
+
+def _missed(attempt, record):
+    """One request that gave nothing, in words."""
+    when = f'{attempt["time"][:16]}Z'
+    if attempt.get('copy'):
+        return f' (the copy has no {when})'
+    if record.get('valid_time') and utc(attempt['time']) == utc(record['valid_time']):
+        return f' (the server, asked for {when}: {attempt["outcome"]})'
+    return f' (the newer {when}: {attempt["outcome"]})'
 
 
 def describe(receipt):
@@ -869,26 +1084,31 @@ def describe(receipt):
     source = receipt.get('source', '?')
     bound = {}
     for record in receipt.get('records', ()):
-        bound.setdefault((record.get('valid_time'), record.get('age_hours')), []).append(record['field'])
+        bound.setdefault((record.get('valid_time'), record.get('age_hours'), record.get('read_from')), []).append(record['field'])
+    place = {'copy': ", read from this site's own daily copy", 'server': ', read from its public server'}
     used = '; '.join(
-        f'{source} {", ".join(names)} from the analysis of {_hour(when)} ({age:g} h before the start)'
-        for (when, age), names in bound.items() if when is not None)
-    missed = ''.join(dict.fromkeys(f' (the newer {a["time"][:16]}Z: {a["outcome"]})'
-                     for record in receipt.get('records', ())
-                     for a in record.get('attempts', ())[:-1]))
+        f'{source} {", ".join(dict.fromkeys(names))} from the analysis of {_hour(when)} ({age:g} h before the start){place.get(where, "")}'
+        for (when, age, where), names in bound.items() if when is not None)
+    missed = ''.join(dict.fromkeys(_missed(a, record) for record in receipt.get('records', ())
+                                   for a in record.get('attempts', ())[:-1]))
     errors = '; '.join(receipt.get('errors', ()))
+    replaced = receipt.get('stands_in_for')
+    if replaced:
+        # The advice to pass a file by hand is for a start that got nothing.
+        why = '; '.join(e.partition('. Pass the day')[0] for e in replaced['errors'])
+        missed += f', in place of {replaced["source"]}, which gave no water temperature ({why})'
     uncovered = receipt.get('uncovered_targets') or {}
     cells = receipt.get('temperature_bound_cells', receipt.get('ice_fraction_bound_cells'))
     where = f' in {cells} of {receipt.get("target_cells")} lake cells' if cells is not None else ''
     if receipt.get('ice_run_cells'):
         where += f', {receipt["ice_run_cells"]} of them run as ice'
     if status == 'bound':
-        return f'lake state: {used}{missed}{where}' + tail
+        return f'{"WARNING " if replaced else ""}lake state: {used}{missed}{where}' + tail
     if status == 'forcing_fallback':
         return f'WARNING lake state: forcing, because {source} gave nothing usable: {errors}' + tail
     # Inland lakes the analysis grid does not reach are expected and said
     # plainly; a failed field or a refused value is a WARNING.
-    parts = [f'{"WARNING " if errors else ""}lake state: {used}{missed}{where}']
+    parts = [f'{"WARNING " if errors or replaced else ""}lake state: {used}{missed}{where}']
     if errors:
         parts.append(f'forcing for the rest, because {errors}')
     if uncovered:

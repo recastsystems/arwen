@@ -475,6 +475,7 @@ def _regularized_solve(cp, a, noise, right):
 def calibrate(request, *, device=0):
     import cupy as cp
     import numpy as np
+    from gpuwm.io import npfiles
     from gpuwm import numerics
     from .runtime import read_settings, resolve_settings
     t_all = time.perf_counter()
@@ -599,7 +600,7 @@ def calibrate(request, *, device=0):
                 state["final"] = row
                 state["posterior_U_mean"] = row["U_mean"]
                 hourly = sim.get()
-                np.save(out / "final-gauge-series.npy", hourly)
+                npfiles.save(out / "final-gauge-series.npy", hourly)
             else:
                 g = _blocks(cp, sim[:, :M, :], cal, block)[:, :, cal_cols]        # (Tb, M, Gc)
                 g = g.transpose(1, 0, 2).reshape(M, -1)[:, ok]
@@ -641,7 +642,7 @@ def calibrate(request, *, device=0):
                     row["prior_sensitivity_noise_floor"] = math.sqrt(2.0 / (math.pi * M))
             if state["iteration"] == 0:
                 hourly0 = sim.get()
-                np.save(out / "prior-gauge-series.npy", hourly0)
+                npfiles.save(out / "prior-gauge-series.npy", hourly0)
             state["history"].append(row)
             state["iteration"] += 1
             it_seconds = time.perf_counter() - ti

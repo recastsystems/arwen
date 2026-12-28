@@ -3,7 +3,7 @@ import hashlib
 import json
 from pathlib import Path
 
-SOURCE_EXTENSION_SHA = '6ce4501643502e2ae28db66e98f5ffd313ef4beef89caab964a919ccbe0acd5c'
+SOURCE_EXTENSION_SHA = '5794d312e87deedf2dd29271c0a7a0b5f4c08f94f8c75f98041226ce52b3472f'
 DIFFUSION_CACHE_EXTENSION_SHA = "2fc371e924a1eec1199f9d6e511fd2ca1e6e9e6870fc8ebabfad8c97a28f8225"
 
 PROOF_SHAS = {
@@ -76,6 +76,56 @@ def sealed_source_sha256(root, name, recorded):
     return recorded["sha256"]
 
 
+def _fusion_source_replay(root, measured):
+    """Check both dispatch changes against the same six measured captures."""
+    root = Path(root)
+    seal = measured["fusion_source_replay"]
+    assert seal["receipt"] == "fusion-source-replay.json"
+    path = root / "tests/data/assembled_legacy_proofs" / seal["receipt"]
+    assert _sha(path) == seal["sha256"], "two-source replay seal"
+    replay = json.loads(path.read_text())
+    assert replay["schema"] == "measured-fusion-source-replay-v1"
+    assert replay["tip"] == measured["measured_tip"] != replay["base"]
+    assert replay["measurements"] == measured["measurements"]
+    assert replay["numerics"] == measured["numerics"] == "strict"
+    assert replay["generator"] == "tools/assembled_legacy_replay.py"
+    assert replay["recorder"] == "tools/battery/fusion_source_receipt.py"
+    for role in ("generator", "recorder"):
+        assert _sha(root / replay[role]) == replay[role + "_sha256"]
+    names = {"gpuwm/core/acoustic.py": "acoustic", "gpuwm/core/dycore.py": "coordinate"}
+    assert set(replay["sources"]) == set(names)
+    for name, family in names.items():
+        transition = replay["sources"][name]
+        assert transition["before"] == replay["source_inputs"]["base-" + family][name]
+        assert transition["after"] == replay["source_inputs"]["tip-" + family][name]
+        assert transition["after"] == measured["sources"][name]["after"]
+        source = root / name
+        assert transition["after"] == {"bytes": source.stat().st_size, "sha256": _sha(source)}
+    assert any(row["before"] != row["after"] for row in replay["sources"].values())
+    expected = {"acoustic": ("acoustic-published-default-proof.json",),
+                "coordinate": ("direct-native-proof.json",),
+                "drivers": ("horizontal-driver.json", "vertical-driver.json", "km-mutations.json")}
+    assert set(replay["artifacts"]) == {
+        f"{arm}-{family}/{artifact}" for arm in ("base", "tip")
+        for family, files in expected.items() for artifact in ("source-audit.json", *files)
+    }
+    identity = replay["capture_identity"]
+    assert identity["compute_capability"][0] >= 10
+    assert identity["strict"] is False and identity["default_diffusion"] is True
+    assert identity["default_acoustic_diffusion_route"] is False
+    for module, transition in measured["module_sources"].items():
+        assert identity["module_source_sha256"][module] == transition["after"], module
+
+
+def acoustic_prior_selector_source(current):
+    """Require the measured selector bytes and preserve every input byte."""
+    root = Path(__file__).resolve().parents[1]
+    measured = _sealed_extension(root)
+    _fusion_source_replay(root, measured)
+    assert current == (root / "gpuwm/core/acoustic.py").read_bytes()
+    return current
+
+
 def _diffusion_cache_extension(root, before, after):
     from gpuwm.core.kernels import module_options, module_source
 
@@ -135,6 +185,8 @@ def _source_extension(root, name, before, after, schema=None):
     assert transition is not None, name
     assert transition["before"] == before, name
     assert transition["after"] == after, name
+    if name in ("gpuwm/core/acoustic.py", "gpuwm/core/dycore.py"):
+        _fusion_source_replay(root, measured)
     if name == "gpuwm/core/dycore.py" and "moving_frame_source_replay" in measured:
         seal = measured["moving_frame_source_replay"]
         assert seal["receipt"] == "moving-frame-source-replay.json"
@@ -319,7 +371,12 @@ def _source_extension(root, name, before, after, schema=None):
         # base 049369044d (the tip of the previous seal) against 1e534bcd47, RTX 5090 (compute 12.0), CuPy 14.3.0, NVRTC
         # 13.4, GPUWM_NUMERICS=strict, zero differing words in all three families; dycore.py re-earned as a moved source;
         # no pin changes.  Previously 61290cab82.
-        assert replay["base"] == "049369044d1527c9bf12c9c2f403d6bf42b4ff98"
+        # Re-measured for 3.1.2 (one row of the loader's header table, severe_diagnostics; dycore.py, the joined kernels in
+        # tiles and the severe fields' accumulator): base 856ba96daa (whose loader, dycore.py and acoustic.py are the previous
+        # seal's after-pins) against 57d11aed91, RTX 5090 (compute 12.0), CuPy 14.3.0, NVRTC 13.4, GPUWM_NUMERICS=strict, zero
+        # differing words in all three families; dycore.py re-earned as a moved source here and in the two-source replay from
+        # the same six captures; no pin changes.  Previously 049369044d.
+        assert replay["base"] == "856ba96daaab93985731c8722d2bda32e571c97d"
         assert replay["measurements"] == measured["measurements"]
         assert replay["numerics"] == "strict"
         assert replay["generator"] == "tools/assembled_legacy_replay.py"

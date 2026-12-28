@@ -784,6 +784,7 @@ def _publication_context(assimilate, cycle_index, member_states, leg_root, *,
 def _verify_legacy_completed(leg, states, receipt, context):
     """Preserve an older completed analysis only against facts it recorded."""
     import numpy as np
+    from gpuwm.io import npfiles
     from gpuwm.ensemble.state_sha import checkpoint_state_sha256
     if receipt.get('status') != 'APPLIED' or receipt.get('member_count') != len(states):
         raise ValueError(f'{leg}: the older completed receipt has no complete analysis roster; restore its original receipt')
@@ -815,7 +816,7 @@ def _verify_legacy_completed(leg, states, receipt, context):
         if (checkpoint_state_sha256(analysis) != row.get('state_sha256_after')
                 or checkpoint_state_sha256(background) != row.get('state_sha256_before')):
             raise ValueError(f'{member}: analysis or background state differs from the completed receipt; restore the original bytes')
-        with np.load(background, allow_pickle=False) as before, np.load(analysis, allow_pickle=False) as after:
+        with npfiles.load(background, allow_pickle=False) as before, npfiles.load(analysis, allow_pickle=False) as after:
             keys = [key for key in before.files if not key.startswith('state/')]
             def same_metadata(key):
                 left, right = before[key], after[key]
@@ -984,6 +985,7 @@ def _enforce_positivity(background: Path, increments, *, policy):
     are loaded; a wind-only analysis reads nothing.
     """
     import numpy as np
+    from gpuwm.io import npfiles
 
     from gpuwm.da.positivity import (apply_positivity, constrained_fields,
                                      verify_non_negative)
@@ -997,7 +999,7 @@ def _enforce_positivity(background: Path, increments, *, policy):
             "note": ("no field in this increment set is bounded below; "
                      "positivity had nothing to enforce"),
         }
-    with np.load(background, allow_pickle=False) as data:
+    with npfiles.load(background, allow_pickle=False) as data:
         prior = {}
         for name in wanted:
             key = f"state/{name}"
@@ -1026,6 +1028,7 @@ def _enforce_positivity_ensemble(backgrounds, increments_by_member):
     ``{index: (increments, receipt)}``.
     """
     import numpy as np
+    from gpuwm.io import npfiles
 
     from gpuwm.da.positivity import (apply_positivity, constrained_fields,
                                      verify_non_negative)
@@ -1042,7 +1045,7 @@ def _enforce_positivity_ensemble(backgrounds, increments_by_member):
         wanted = constrained_fields(tuple(per_member[index]))
         if not wanted:
             continue
-        with np.load(backgrounds[index], allow_pickle=False) as data:
+        with npfiles.load(backgrounds[index], allow_pickle=False) as data:
             for name in wanted:
                 key = f"state/{name}"
                 if key not in data.files:

@@ -277,6 +277,7 @@ tests/test_smag3d.py
 tests/test_terrain_dynamics.py
 tests/test_small_step_lateral_wrap.py
 tests/test_mapped_mass_closure.py
+tests/test_tiles_over_cards_gpu.py
 tests/test_tke_budget.py
 tests/test_tke_km2.py
 tests/test_periodic_face_identity.py
@@ -732,6 +733,19 @@ tests/test_noahmp_compact_layout_gpu.py
 # 3.0.16: a [tiles] buffer that compacted its warm-up surface is bound on a real
 # projection (the geography walk refused every Noah-MP row of tilestream.test_gate).
 tests/test_noahmp_tiles_geography_gpu.py
+# 3.1.1 and the child build after it.
+tests/test_build_spill_gpu.py
+tests/test_names_of_3_0_19.py
+# The version after 3.1.2: a child's checkpoint and history written beside its steps, and the radiation of a resident step.
+tests/test_child_checkpoint_gpu.py
+tests/test_child_history_gpu.py
+tests/test_resident_radiation.py
+tests/test_fused_finish_layout_gpu.py
+tests/test_joined_rk_proof_gpu.py
+tests/test_moist_theta_diff_opt1.py
+tests/test_mynn_remaining_gpu.py
+tests/test_ordered_forecast_forms_gpu.py
+tests/test_rte_packed_branches_gpu.py
 
 # ---------------------------------------------------------------------------
 # The cumulus reference family occupies shard 2 at the explicit marker.
@@ -794,6 +808,7 @@ tests/test_streamed_restart_only_refusal_gpu.py
 tests/test_resume_window_fields_gpu.py
 
 # Actual driver attributes for every boundary-time entry point.
+tests/test_lbc_relax_held_slots_gpu.py
 tests/test_lbc_time_frame.py
 
 # Actual CUDA follower windows retain independent clocks across three restart storage directions.
@@ -1102,6 +1117,7 @@ tests/test_qv_relaxation_mass.py
 tests/test_wrf_edge_advection.py
 tests/test_micro_w30_switch.py
 tests/test_arwen_plus_gpu.py
+tests/test_arwen_plus_mixing_order_gpu.py
 tests/test_cam_lifecycle_gpu.py
 tests/test_cam_resonant_layer_gpu.py
 tests/test_cumulus_rain_number.py
@@ -1746,6 +1762,10 @@ tests/test_ad_tempo_twin_build_arch.py
 # The binary32 TEMPO twin's build target under NVRTC 12 on compute capability 12.x (prevents a wrong reverse); the
 # conftest marks the whole file gpu (it reaches cupy), so a CPU leg collects none of it.
 tests/test_ad_tempo325_twin_compile_target.py
+# The binary32 TEMPO twin's reverse is the transpose of its tangent on real 240 km columns.
+tests/test_ad_tempo_fast_witness_gpu.py
+# The compiler the fast GFS v17 derivative finds and starts; its last case opens CuPy.
+tests/test_samf_nvcc.py
 
 # Mixed CPU and device suites and device-only suites previously outside
 # both shards. The release device leg selects gpu without slow or network.
@@ -2014,6 +2034,10 @@ tests/test_streaming_clock_bind.py
 tests/test_streaming_neutral_geography_gpu.py
 tests/test_surface_analysis.py
 tests/test_surface_analysis_gpu.py
+tests/test_surface_series_gpu.py
+tests/test_radar_receiver_card.py
+tests/test_severe_kernel_card.py
+tests/test_ring_motion.py
 tests/test_terrain_init.py
 tests/test_thompson_adapter_composition.py
 tests/test_thompson_aerosol_libm.py
@@ -2352,6 +2376,13 @@ tests/test_ysu_workspace.py
 # tilestream/ suites with a device case (the device-file guard walks tilestream/ too since the 3.0.15 cut,
 # 12 Dec 2026; a module there with no test function is a tiles_gates.txt script gate and is not counted).
 tilestream/test_store_direct_frame.py
+tilestream/test_deferred_device_bands.py
+tilestream/test_device_forcing.py
+tilestream/test_device_inventory.py
+tilestream/test_device_window.py
+tilestream/test_host_duplex.py
+tilestream/test_overlap_checks.py
+tilestream/test_overlap_prefetch.py
 # Device-free compiler and import checks that skip without the CUDA toolkit (nvcc) or CuPy: marked gpu at the
 # 3.0.15 cut so the device shard, whose hosts carry both, selects them (no CPU leg has nvcc).
 tests/test_acoustic_nz_tiers.py
@@ -2511,6 +2542,12 @@ tests/test_ad_tempo_clear_air.py
 # Tests of the 3.0.20 repairs (faults found by the physics and dynamics checks of 21 and 22 Dec 2026).
 
 tests/test_first_forecast_of_a_process_gpu.py
+# Child snapshots and tile handoff, physics launch contracts and release checks.
+tests/test_acoustic_stage_means.py
+tests/test_child_buffer_gpu.py
+tests/test_rrtmgp_preflight_gpu.py
+tilestream/test_deferred_flags_join4.py
+
 # SHARD-2-BEGIN
 tests/test_gf_deep_cuda.py
 tests/test_gf_shallow_cuda.py

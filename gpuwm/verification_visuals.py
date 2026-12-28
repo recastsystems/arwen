@@ -339,7 +339,8 @@ def _reference_covers(arm, bbox) -> bool:
         return True
     try:
         import numpy as np
-        with np.load(arm["path"], allow_pickle=False) as data:
+        from gpuwm.io import npfiles
+        with npfiles.load(arm["path"], allow_pickle=False) as data:
             if "lat" not in data.files or "lon" not in data.files:
                 return True
             lat = np.asarray(data["lat"], dtype=float)

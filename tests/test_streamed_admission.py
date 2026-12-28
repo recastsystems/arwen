@@ -1176,9 +1176,15 @@ cadence = 3
 
 @pytest.fixture()
 def a44_worker(monkeypatch):
-    """The 30 GiB worker and its 32 GiB card, off any real hardware."""
-    from gpuwm.core import streaming
+    """The 30 GiB worker and its 32 GiB card, off any real hardware.
 
+    Of the kind that stops page-locking at half of its memory, whatever
+    computer runs this test (``tests/test_host_memory_limit.py`` has the other)."""
+    from gpuwm.core import streaming
+    from tilestream import host_limit
+
+    monkeypatch.delenv("GPUWM_PINNED_CEILING_BYTES", raising=False)
+    monkeypatch.setattr(host_limit, "half_wall_system", lambda: True)
     monkeypatch.setattr(streaming, "_host_total_bytes",
                         lambda: _A44_HOST_BYTES)
     # The worker's free RAM too: since 2.8.6 go budgets the preparation against

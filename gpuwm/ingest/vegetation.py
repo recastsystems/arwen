@@ -3,6 +3,8 @@ import sys
 
 import numpy as np
 
+from gpuwm.ingest import field_formula, host_arrays
+
 #: How far outside [0, 100] % an analyzed value may sit and still be the
 #: analysis itself.  A cycle whose fully vegetated cells publish exactly
 #: 100 % (HRRR 2025-05-19 18Z: 86 cells) interpolates to a few units in the
@@ -13,7 +15,7 @@ _ROUNDING_PERCENT = 1.0e-3
 
 def _climatology(static, valid_time):
     from gpuwm.static.build import monthly_interp_to_date
-    return 100.0 * monthly_interp_to_date(static["GREENFRAC"], valid_time)
+    return field_formula.compute("100.0 * share", share=monthly_interp_to_date(static["GREENFRAC"], valid_time))
 
 
 def initial_vegetation_fraction(met, static, valid_time):
@@ -36,25 +38,21 @@ def initial_vegetation_fraction(met, static, valid_time):
             f"analyzed VEGFRA is on a {values.shape} grid, not the mass grid "
             f"{np.shape(static['LANDMASK'])}; it would initialize a different "
             "vegetated area")
-    finite = np.isfinite(values)
-    if finite.all() and not (values < 0.0).any() and not (values > 100.0).any():
+    if host_arrays.outside(values, 0.0, 100.0) == 0:
         return field
-    with np.errstate(invalid="ignore"):
-        analyzed = (finite & (values >= -_ROUNDING_PERCENT)
-                    & (values <= 100.0 + _ROUNDING_PERCENT))
-    rounded = int(np.count_nonzero(
-        analyzed & ((values < 0.0) | (values > 100.0))))
-    replaced = int(values.size - np.count_nonzero(analyzed))
-    climatology = np.broadcast_to(_climatology(static, valid_time), values.shape)
-    repaired = np.where(analyzed, np.clip(np.where(finite, values, 0.0), 0.0, 100.0),
-                        climatology).astype(values.dtype, copy=False)
+    analyzed = field_formula.compute("(values >= low) & (values <= high)", values=values, low=-_ROUNDING_PERCENT,
+                                     high=100.0 + _ROUNDING_PERCENT)
+    rounded = field_formula.count("analyzed & ((values < 0.0) | (values > 100.0))", analyzed=analyzed, values=values)
+    replaced = values.size - host_arrays.flagged(analyzed)
+    repaired = field_formula.compute(
+        "where(analyzed, clip(where(isfinite(values), values, 0.0), 0.0, 100.0), climatology)", analyzed=analyzed,
+        values=values, climatology=_climatology(static, valid_time), dtype=values.dtype)
     parts = []
     if rounded:
         parts.append(f"{rounded} cell(s) within {_ROUNDING_PERCENT:g} % of the "
                      "0-100 % range clipped to it")
     if replaced:
-        land = np.asarray(static["LANDMASK"]) > 0.5
-        on_land = int(np.count_nonzero(~analyzed & land))
+        on_land = field_formula.count("~analyzed & (land > 0.5)", analyzed=analyzed, land=static["LANDMASK"])
         parts.append(f"{replaced} missing or out-of-range cell(s) ({on_land} on "
                      "land) take the GREENFRAC monthly climatology")
     print(f"warning: analyzed VEGFRA ({values.size} cells): " + "; ".join(parts),

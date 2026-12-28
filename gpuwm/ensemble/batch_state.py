@@ -297,7 +297,7 @@ def _validate_prepared(members, shared_fields, scratch_slots, extra_specs=()):
     # Shapes remain the existing registry's authority. Existing sequential
     # lifetime aliases are intentionally not reused across simultaneous members.
     from gpuwm.core.preflight import scratch_slot_registry
-    registry = scratch_slot_registry(cfg)
+    registry = scratch_slot_registry(cfg, held_relaxation=True)
     requested = dict(scratch_slots or {})
     for slot in scratch_sets[0]:
         requested.setdefault(slot, scratch_sets[0][slot].dtype)

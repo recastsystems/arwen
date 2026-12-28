@@ -26,6 +26,7 @@ if str(REPO) not in sys.path:
 from gpuwm import __version__  # noqa: E402
 from gpuwm.native_wrf_distribution import (  # noqa: E402
     CPU_BACKEND_LIBRARY,
+    NETCDF_LIBRARY,
     CUDA_KERNEL_SOURCES,
     HRRR_HELPERS,
     PYTHON_DISTRIBUTION,
@@ -34,6 +35,7 @@ from gpuwm.native_wrf_distribution import (  # noqa: E402
     bridge_identity,
     bridge_inputs,
     cpu_backend_identity,
+    netcdf_library_identity,
     distribution_contract,
 )
 
@@ -369,6 +371,10 @@ def build_distribution(args: argparse.Namespace) -> dict[str, object]:
     _copy_file(
         cpu_backend_source,
         staging / "libexec" / "bridges" / CPU_BACKEND_LIBRARY)
+    netcdf_source = args.netcdf_library.resolve()
+    netcdf_build_identity = netcdf_library_identity(netcdf_source)
+    netcdf_build_identity["path"] = netcdf_source.name
+    _copy_file(netcdf_source, staging / "libexec" / "bridges" / NETCDF_LIBRARY)
     installer = REPO / "tools" / "install_gpuwm_native_wrf.sh"
     launcher = REPO / "tools" / "gpuwm_native_wrf_launcher.sh"
     docs = (
@@ -419,6 +425,7 @@ def build_distribution(args: argparse.Namespace) -> dict[str, object]:
         },
         "bridge_build_identity": bridge_build_identity,
         "cpu_backend_build_identity": cpu_backend_build_identity,
+        "netcdf_library_build_identity": netcdf_build_identity,
         "contract": distribution_contract("linux-x86_64"),
         "payload": _payload_records(staging),
     }
@@ -452,6 +459,7 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--wheel", type=Path, required=True)
     add_bridge_options(parser)
     parser.add_argument("--cpu-backend", type=Path, required=True)
+    parser.add_argument("--netcdf-library", type=Path, required=True)
     parser.add_argument("--output-dir", type=Path, required=True)
     parser.add_argument("--archive", type=Path, required=True)
     args = parser.parse_args(argv)

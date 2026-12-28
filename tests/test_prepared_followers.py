@@ -137,6 +137,39 @@ def test_factory_keeps_target_windows_settings_and_preparers_separate(monkeypatc
     assert result.runners[2].initializer is not result.runners[3].initializer
 
 
+@pytest.mark.parametrize('source', ['moves', 'follow'])
+def test_a_relocation_target_that_starts_during_the_run_is_wired_at_its_birth(source, tmp_path):
+    """The build before the birth stopped every such run with ``KeyError: 2``."""
+    from gpuwm.core.relocation_runner import RelocationRunner
+    from gpuwm.experiment import ScheduledRelocationMove
+    from gpuwm.static.lambert import LambertGrid
+    exp = cohort()
+    tracker = exp.domains[1].follow.tracker
+    exp = replace(exp, domains=(exp.root, replace(exp.domains[1], follow=None)),
+                  relocation=RelocationConfig(enabled=True, grid_id=2, **(
+                      dict(moves=(ScheduledRelocationMove(120., 1, 0),)) if source == 'moves'
+                      else dict(follow=tracker, cadence_seconds=60.))))
+    grid = LambertGrid(ref_lat=35., ref_lon=-97., truelat1=30., truelat2=60.,
+                       stand_lon=-97., dx=1000., dy=1000., e_we=13, e_sn=13)
+    nodes = {1: SimpleNamespace(cfg=exp.root, grid=grid)}
+    model = SimpleNamespace(nodes_by_grid_id=nodes, node=nodes.__getitem__,
+        schedule=SimpleNamespace(period_ticks=60, clock=SimpleNamespace(tick_den=1)))
+    corridor = ChildStaticsCorridor(geometry={
+        'grid_id': 2, 'parent_grid_ratio': 3, 'child_nx': 12, 'child_ny': 12,
+        'corridor_nx': 36, 'corridor_ny': 36}, fields={}, cache_sha256='2' * 64)
+
+    def build():
+        return runtime.build_prepared_tree_relocation_runners(
+            exp, statics_corridor={2: corridor}, model=model, outdir=tmp_path)
+
+    assert build() is None
+    # What the leg walk does once the nest has its node.
+    nodes[2] = SimpleNamespace(cfg=exp.domains[1], grid=grid)
+    runner = build()
+    assert isinstance(runner, RelocationRunner)
+    assert int(runner.config.grid_id) == 2
+
+
 def test_legacy_factory_is_returned_without_collection_or_window_allocation(monkeypatch, tmp_path):
     exp = cohort()
     exp = replace(exp, domains=tuple(replace(dc, follow=None) for dc in exp.domains))

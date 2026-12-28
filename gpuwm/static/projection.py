@@ -64,6 +64,9 @@ EARTH_RADIUS_M = 6370000.0
 #: the value geogrid bakes into geo_em F/E; do not "fix" it to WRF's EOMEG.
 OMEGA_E = 7.292e-5
 
+#: From how many points on a transform is a field's, and runs in the crate.
+FIELD_POINTS = 256
+
 _RAD_PER_DEG = np.pi / 180.0
 _DEG_PER_RAD = 180.0 / np.pi
 
@@ -177,11 +180,21 @@ def _given_number(value):
 
 
 def _wrap180(dlon):
-    """Wrap a longitude difference into (-180, 180] (module_llxy cut-zone)."""
+    """Wrap a longitude difference into (-180, 180] (module_llxy cut-zone).
+
+    A few points (a corner, an anchor) are orchestration and stay here, so that a grid can be described without a program.
+    So does the reference that ``GPUWM_STATIC_PYTHON=1`` names: it answers for itself.
+    """
+    from .rust_bridge import python_fallback_requested
+
     d = np.asarray(dlon, dtype=np.float64)
-    d = np.where(d > 180.0, d - 360.0, d)
-    d = np.where(d < -180.0, d + 360.0, d)
-    return d
+    if d.size < FIELD_POINTS or python_fallback_requested():
+        d = np.where(d > 180.0, d - 360.0, d)
+        return np.where(d < -180.0, d + 360.0, d)
+    from gpuwm.ingest import field_formula
+
+    d = field_formula.compute("where(d > 180.0, d - 360.0, d)", d=d)
+    return field_formula.compute("where(d < -180.0, d + 360.0, d)", d=d)
 
 
 def _stores_geogrids_rotation() -> bool:
@@ -384,9 +397,20 @@ class ProjectedGrid:
     # the static-fields cdylib by default; the numpy bodies stay as the
     # parity reference and the explicit fallback (GPUWM_STATIC_PYTHON=1
     # or an unloadable library), reported once per operation through
-    # gpuwm.static.rust_bridge.route.  Scalar ij<->latlon transforms
-    # stay Python: they are orchestration-scale (namelist corners, nest
-    # anchors) and bit-equal to the Rust f64 path by the lane-1 ledger.
+    # gpuwm.static.rust_bridge.route.  So does an ij<->latlon transform of
+    # a field of points (:meth:`_field_transform`).  One of a few points
+    # stays Python: namelist corners and nest anchors are
+    # orchestration-scale and bit-equal to the Rust f64 path by the lane-1
+    # ledger.
+
+    def _field_transform(self, direction: int, first, second):
+        """The crate's transform of :data:`FIELD_POINTS` points or more, else None (the caller's own body)."""
+        if first.ndim == 0 or max(first.size, second.size) < FIELD_POINTS:
+            return None
+        from . import rust_bridge
+        bridge = rust_bridge.route("projection transforms")
+        return None if bridge is None else bridge.grid_transform(
+            self._rust_handle(bridge), direction, first, second)
 
     def _rust_spec(self) -> dict:
         """This grid as the crate's GridSpec JSON document (total: every
@@ -778,6 +802,9 @@ class MercatorGrid(ProjectedGrid):
         """Transcription of ijll_merc (module_llxy.F:1358), vectorized."""
         x = np.asarray(x, dtype=np.float64)
         y = np.asarray(y, dtype=np.float64)
+        routed = self._field_transform(0, x, y)
+        if routed is not None:
+            return routed
         lat = (2.0 * host_libm.arctan(host_libm.exp(
                    self.dlon * (self.rsw + y - self.known_y)))
                * _DEG_PER_RAD - 90.0)
@@ -790,6 +817,9 @@ class MercatorGrid(ProjectedGrid):
         """Transcription of llij_merc (module_llxy.F:1334), vectorized."""
         lat = np.asarray(lat, dtype=np.float64)
         lon = np.asarray(lon, dtype=np.float64)
+        routed = self._field_transform(1, lat, lon)
+        if routed is not None:
+            return routed
         deltalon = _wrap180(lon - self.ref_lon)
         i = self.known_x + (deltalon / (self.dlon * _DEG_PER_RAD))
         j = (self.known_y
@@ -842,6 +872,9 @@ class PolarStereoGrid(ProjectedGrid):
         """Transcription of ijll_ps (module_llxy.F:777), vectorized."""
         x = np.asarray(x, dtype=np.float64)
         y = np.asarray(y, dtype=np.float64)
+        routed = self._field_transform(0, x, y)
+        if routed is not None:
+            return routed
         reflon = self.stand_lon + 90.0
         scale_top = 1.0 + self.hemi * np.sin(self.truelat1 * _RAD_PER_DEG)
         xx = x - self.polei
@@ -869,6 +902,9 @@ class PolarStereoGrid(ProjectedGrid):
         """
         lat = np.asarray(lat, dtype=np.float64)
         lon = np.asarray(lon, dtype=np.float64)
+        routed = self._field_transform(1, lat, lon)
+        if routed is not None:
+            return routed
         reflon = self.stand_lon + 90.0
         scale_top = 1.0 + self.hemi * np.sin(self.truelat1 * _RAD_PER_DEG)
         ala = lat * _RAD_PER_DEG

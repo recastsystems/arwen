@@ -586,3 +586,114 @@ def test_the_default_keeps_the_boundary_layer_cloud_the_infrared_map_reads():
     assert "QC_BL" not in hs.SCHEME_INTERNAL_FIELDS and "CLDFRA_BL" not in hs.SCHEME_INTERNAL_FIELDS
     assert not set(selection.dropped(("QC_BL", "CLDFRA_BL", "T")))
     assert set(selection.dropped(("QC_BL", "EXCH_H", "T"))) == {"EXCH_H"}
+
+
+# --- a downscaled child writes light files too ---------------------------
+
+
+def _child_frames(monkeypatch, tmp_path, selection, seconds, *, start, segment=None, order=None):
+    """The variables ``_write_frame`` of a downscaled child hands to its file, per lead."""
+    from datetime import timedelta
+    from types import SimpleNamespace
+
+    import numpy as np
+
+    import gpuwm.io.wrfout as wrfout
+    import gpuwm.offline_child_run as run
+
+    seen = []
+
+    class Writer:
+        def __init__(self, path, **kwargs):
+            self.attrs = kwargs["global_attrs"]
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *exc):
+            return False
+
+        def write_frame(self, *args):
+            seen.append((set(next(a for a in args if isinstance(a, dict))), self.attrs))
+
+    grid = np.zeros((4, 4))
+    names = ("T", "U", "V", "W", "PH", "QVAPOR", "RAINNC", "T2", "UP_HELI_MAX", "REFL_10CM", "XLAT", "XLONG")
+    monkeypatch.setattr(wrfout, "WrfoutWriter", Writer)
+    monkeypatch.setattr(run, "_output_fields", lambda *a, **k: {name: grid for name in names})
+    monkeypatch.setattr(run, "soil_layer_count", lambda cfg: 4)
+    for lead in seconds:
+        run._write_frame(
+            tmp_path / "wrfout_d02", None,
+            SimpleNamespace(grid_id=2, dt=0.5, hybrid_opt=2, etac=0.2, nx=4, ny=4, nz=10, dx=100.0, dy=100.0,
+                            use_theta_m=0),
+            SimpleNamespace(valid_time=segment or start, fields={"XLAT": grid + 40.0, "XLONG": grid - 97.0}),
+            start + timedelta(seconds=lead), {},
+            SimpleNamespace(i_parent_start=7, j_parent_start=7, parent_grid_ratio=3),
+            history_selection=selection, simulation_start=start,
+            store_order=None if order is None else names)
+    return seen
+
+
+@pytest.mark.parametrize("order", [None, "store"])
+def test_a_child_writes_whole_files_at_their_interval_and_light_ones_between(monkeypatch, tmp_path, order):
+    from datetime import datetime, timedelta
+
+    start = datetime(2026, 5, 19, 21)
+    table = {"full_history_interval_s": 300, "between_history_add": ["REFL_10CM", "U", "V"]}
+    selection = hs.HistorySelection.from_mapping(table, source="child.toml")
+    seen = _child_frames(monkeypatch, tmp_path, selection, range(0, 630, 30), start=start, order=order)
+    whole = [lead for lead, (names, _) in zip(range(0, 630, 30), seen) if "W" in names]
+    assert whole == [0, 300, 600]
+    light, attrs = seen[1]
+    assert {"REFL_10CM", "U", "V", "T2", "XLAT"} <= light and not light & {"W", "PH", "QVAPOR"}
+    assert {"W", "PH", "QVAPOR"} <= set(attrs["GPUWM_HISTORY_DROPPED"].split(","))
+    assert "PH" not in seen[0][1].get("GPUWM_HISTORY_DROPPED", "")
+    # A later segment of a moving child counts from the forecast's start.
+    seen = _child_frames(monkeypatch, tmp_path, selection, (480, 510, 600), start=start,
+                         segment=start + timedelta(seconds=480), order=order)
+    assert ["W" in names for names, _ in seen] == [False, False, True]
+    # Without the key every file stays as it was.
+    plain = _child_frames(monkeypatch, tmp_path, hs.HistorySelection.from_mapping({}, source="child.toml"),
+                          (0, 30), start=start, order=order)
+    assert plain[0][0] == plain[1][0] and "W" in plain[1][0]
+
+
+def test_a_childs_disk_estimate_counts_light_files_as_light():
+    from gpuwm.disk_budget import projected_child_bytes
+    from gpuwm.io.history_layout import history_frame_bytes
+    from test_restart import _cfg
+
+    cfg = _cfg(run_seconds=600.0, output_interval_s=30.0, dt=0.5)
+    light = hs.HistorySelection.from_mapping({"full_history_interval_s": 300}, source="child.toml")
+    every = hs.HistorySelection.from_mapping({}, source="child.toml")
+    asked = dict(history_frames=21, checkpoints_written=1, keep_checkpoints=1, render_products="none")
+    some = projected_child_bytes(cfg, history_selection=light, **asked)
+    allof = projected_child_bytes(cfg, history_selection=every, **asked)
+    whole, between = history_frame_bytes(cfg, light), history_frame_bytes(cfg, light.for_lead(150))
+    assert between < whole
+    assert some["history_bytes"] == pytest.approx((3 * whole + 18 * between) * some["history_stored_fraction"], abs=1)
+    assert allof["history_bytes"] == pytest.approx(21 * whole * allof["history_stored_fraction"], abs=1)
+
+
+def test_a_folder_with_light_files_is_a_parent_by_its_whole_ones(tmp_path, capsys):
+    from datetime import datetime, timedelta
+
+    from gpuwm.downscale import _discover_parent_series
+    from gpuwm.io import ncdata as netCDF4
+    from test_offline_child import _history
+
+    start, paths = datetime(2026, 5, 19, 21), []
+    for index in range(5):
+        valid = start + timedelta(seconds=30 * index)
+        paths.append(tmp_path / f"wrfout_d02_{valid:%Y-%m-%d_%H_%M_%S}")
+        if index % 2 == 0:
+            _history(paths[-1], valid, ny=18, nx=20)
+        else:
+            with netCDF4.Dataset(paths[-1], "w") as dataset:
+                dataset.createDimension("Time", 1)
+                dataset.setncattr("GPUWM_HISTORY_DROPPED", "T,U,V,W,PH")
+    assert _discover_parent_series([tmp_path], None) == paths[::2]
+    said = capsys.readouterr()
+    assert "3 whole history files and 2 light ones" in said.out + said.err
+    # Files named one by one are taken as they are named; the check speaks.
+    assert _discover_parent_series(paths, None) == paths

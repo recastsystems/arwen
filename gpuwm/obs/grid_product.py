@@ -58,9 +58,9 @@ def open_obs_grid_product(path: Path | str, *, engine: str | None = None):
 
     selected = resolve_obs_grid_engine(engine)
     if selected == "python":
-        import netCDF4                                   # noqa: PLC0415
+        from gpuwm.io.netcdf_serialization import old_netCDF4  # noqa: PLC0415
 
-        return netCDF4.Dataset(path, "w", format="NETCDF4_CLASSIC")
+        return old_netCDF4.Dataset(path, "w", format="NETCDF4_CLASSIC")
 
     from gpuwm.io import classic_product                 # noqa: PLC0415
     from gpuwm.io import nc_writer_bridge                # noqa: PLC0415

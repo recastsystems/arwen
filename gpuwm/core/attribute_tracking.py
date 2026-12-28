@@ -51,7 +51,8 @@ def attribute_metadata(config):
 def validate_attribute_domains(domains, relocation):
     """Refuse unavailable native carriers/levels before a forecast is built."""
     by_id = {dc.grid_id: dc for dc in domains}
-    requests = [(dc, dc.follow.tracker) for dc in domains if dc.follow is not None]
+    requests = [(dc, dc.follow.tracker) for dc in domains
+                if dc.follow is not None and dc.follow.tracker is not None]
     if relocation.follow is not None and relocation.grid_id in by_id:
         requests.append((by_id[relocation.grid_id], relocation.follow))
     for mover, config in requests:

@@ -46,27 +46,20 @@ def test_full_frames_pass_unchanged(tmp_path, capsys):
     assert capsys.readouterr().err == ""
 
 
-@pytest.mark.parametrize("holder", ["gpuwm", "hex"])
-def test_the_light_frame_check_waits_for_every_netcdf_lock_in_the_process(tmp_path, monkeypatch, holder):
-    """gpuwm-hex draws each map view's column store from its own thread under its own netCDF lock; the check opened
-    the history files under no lock, so two views were inside HDF5 at once and the process died (SIGSEGV)."""
-    import sys
+def test_the_light_frame_check_runs_beside_other_readers(tmp_path):
+    """gpuwm-hex draws each map view's column store from its own thread.  With the C library two views were inside HDF5
+    at once and the process died (SIGSEGV), so the check waited for every lock in the process.  It needs none now."""
     import threading
-    import types
-    from gpuwm.io.netcdf_serialization import NETCDF4_IO_LOCK
     from gpuwm.soundings import _carries_sounding_state
 
-    hexlock = types.ModuleType("hexcore.netcdf_lock")
-    hexlock.NETCDF = threading.RLock()
-    monkeypatch.setitem(sys.modules, "hexcore.netcdf_lock", hexlock)
     path = tmp_path / "wrfout_d01_2026-05-26_12:00:00"
     _frame(path, full=True)
-    held = NETCDF4_IO_LOCK if holder == "gpuwm" else hexlock.NETCDF
     seen = []
-    with held:
-        reader = threading.Thread(target=lambda: seen.append(_carries_sounding_state(path)))
+    readers = [threading.Thread(target=lambda: seen.extend(_carries_sounding_state(path) for _ in range(50)))
+               for _ in range(8)]
+    for reader in readers:
         reader.start()
-        reader.join(0.5)
-        assert reader.is_alive() and not seen, f"the check opened the file while {holder}'s lock was held"
-    reader.join(10)
-    assert seen == [True]
+    for reader in readers:
+        reader.join(60)
+    assert seen == [True] * 400
+

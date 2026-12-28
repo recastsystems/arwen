@@ -134,7 +134,8 @@ def run(config_path):
         receipt["initial_state"]="GFS-Wave partition reconstruction";receipt["boundary"]="time-interpolated incident spectra"
         receipt["source_parameter_sha256"]=model.source_parameter_sha256
         receipt["shape_table_sha256"]=model.partition_shapes_sha256
-        receipt["git_commit"]=subprocess.run(["git","rev-parse","HEAD"],cwd=PACKAGE,check=True,capture_output=True,text=True,timeout=10).stdout.strip()
+        from gpuwm.prep_output import run_tool
+        receipt["git_commit"]=run_tool(["git","rev-parse","HEAD"],cwd=PACKAGE,text=True,timeout=10).stdout.strip()
         receipt["science"]=json.loads((PACKAGE/"source_packs.json").read_text())["choices"]
         lat=host["lat"];lon=host["lon"];wet_host=cp.asnumpy(wet)
         names=[]

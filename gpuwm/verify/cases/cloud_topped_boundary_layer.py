@@ -123,6 +123,7 @@ from gpuwm.core.grid import make_base_state, make_vertical_coord
 from gpuwm.verify.cases.convective_boundary_layer import (
     DRAG_COEFFICIENT, ENVIRONMENTAL_FIELDS, HEAT_FLUX, C_S, _vram_fields,
     partition_receipt_fields)
+from gpuwm.io import npfiles
 
 __all__ = [
     "GATES", "ENVIRONMENTAL_FIELDS", "partition_receipt_fields",
@@ -714,7 +715,7 @@ def moist_npz_arrays(samples, z_mass, z_w, *, km_opt: int) -> dict:
 def write_moist_npz(path, samples, z_mass, z_w, *, km_opt: int) -> dict:
     """Write ``<prefix>_moist_profiles.npz`` in the oracle's own layout."""
     arrays = moist_npz_arrays(samples, z_mass, z_w, km_opt=km_opt)
-    np.savez_compressed(path, **arrays)
+    npfiles.savez_compressed(path, **arrays)
     return arrays
 
 

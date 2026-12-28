@@ -137,7 +137,7 @@ def normalizing(paths) -> set[str]:
     asked = subprocess.run(
         ["git", "check-attr", "-z", "--stdin", "text"], cwd=ROOT,
         input="\x00".join(paths).encode("utf-8", "surrogateescape"),
-        capture_output=True, check=True).stdout
+        stdout=subprocess.PIPE, check=True).stdout
     fields = asked.decode("utf-8", "surrogateescape").split("\x00")
     return {fields[i] for i in range(0, len(fields) - 2, 3)
             if fields[i + 2] == "set"}

@@ -4303,9 +4303,10 @@ def test_a_tree_resumes_with_an_output_only_switch_changed(
     _bind_tree_identity(resumed)
     from gpuwm.core.model import RESTART_TOLERATED_RUN_FIELDS
     written = restart.read_restart_header(root_path)["experiment_fingerprint"]
-    if name in RESTART_TOLERATED_RUN_FIELDS:
+    if name in RESTART_TOLERATED_RUN_FIELDS or name == "severe_diagnostics_start_minutes":
         # Tolerated outright (surface_energy_diag, development branch): it
-        # never enters the identity payload, so the fingerprints agree.
+        # never enters the identity payload, so the fingerprints agree.  The
+        # start minutes say nothing while the severe fields are off, as here.
         assert resumed.experiment_fingerprint == written
     else:
         assert resumed.experiment_fingerprint != written

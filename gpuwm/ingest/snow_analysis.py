@@ -59,6 +59,8 @@ from typing import Mapping
 
 import numpy as np
 
+from gpuwm.ingest import field_formula, host_arrays
+
 _TABLE = Path(__file__).resolve().parent.parent / "data" / "snow" / "snow-analysis.v1.json"
 _SCHEMA = "gpuwm-snow-analysis-v1"
 _MONTHS = ("Jan", "Feb", "Mar", "Apr", "May", "Jun",
@@ -195,16 +197,12 @@ def read_nohrsc_member(archive: tarfile.TarFile, stem: str):
         hits = [n for n in names if Path(n).name.startswith(stem) and n.endswith(suffix)]
         if not hits:
             raise KeyError(f"{stem}{suffix} is not in the archive")
-        return gzip.decompress(archive.extractfile(hits[0]).read())
+        return archive.extractfile(hits[0]).read()
 
-    head = _header(member(".txt.gz").decode("latin-1"))
+    head = _header(gzip.decompress(member(".txt.gz")).decode("latin-1"))
     ny, nx = int(head["Number of rows"]), int(head["Number of columns"])
     if int(head["Data bytes per pixel"]) != 2:
         raise ValueError(f"{stem}: only 2-byte rasters are read")
-    raw = np.frombuffer(member(".dat.gz"), ">i2")
-    if raw.size != ny * nx:
-        raise ValueError(f"{stem}: {raw.size} pixels, header says {ny} x {nx}")
-    raw = raw.reshape(ny, nx)
     units = head["Data units"].lower()
     if not units.startswith("meters"):
         raise ValueError(f"{stem}: units {head['Data units']!r} are not metres")
@@ -212,9 +210,8 @@ def read_nohrsc_member(archive: tarfile.TarFile, stem: str):
     slope = float(head.get("Data slope", 1.0))
     intercept = float(head.get("Data intercept", 0.0))
     nodata = float(head["No data value"])
-    values = (raw.astype(np.float64) * slope + intercept) / divisor
-    values[(raw == nodata) | (raw < 0)] = np.nan
-    return values, head
+    return host_arrays.snow_raster(member(".dat.gz"), (ny, nx), slope=slope, intercept=intercept, divisor=divisor,
+                                   missing=nodata, name=stem), head
 
 
 def _cell_spacing_m(lat: np.ndarray, lon: np.ndarray) -> float:
@@ -222,10 +219,7 @@ def _cell_spacing_m(lat: np.ndarray, lon: np.ndarray) -> float:
 
     if lat.ndim != 2 or min(lat.shape) < 2:
         return 0.0
-    p1, p2 = np.radians(lat[:, :-1]), np.radians(lat[:, 1:])
-    dl = np.radians(lon[:, 1:] - lon[:, :-1])
-    cosine = np.sin(p1) * np.sin(p2) + np.cos(p1) * np.cos(p2) * np.cos(dl)
-    return float(np.median(6371000.0 * np.arccos(np.clip(cosine, -1.0, 1.0))))
+    return host_arrays.cell_spacing(lat, lon)
 
 
 def sample_footprint(values: np.ndarray, head: Mapping, lat, lon, spacing_m: float):
@@ -236,33 +230,11 @@ def sample_footprint(values: np.ndarray, head: Mapping, lat, lon, spacing_m: flo
     latitude.  Returns ``(mean (lat's shape), found mask)``.
     """
 
-    lat = np.asarray(lat, dtype=np.float64)
-    lon = ((np.asarray(lon, dtype=np.float64) + 180.0) % 360.0) - 180.0
-    x0 = float(head["Benchmark x-axis coordinate"])
-    y0 = float(head["Benchmark y-axis coordinate"])
-    rx = float(head["X-axis resolution"])
-    ry = float(head["Y-axis resolution"])
-    ny, nx = values.shape
-    col = np.rint((lon - x0) / rx).astype(np.int64)
-    row = np.rint((y0 - lat) / ry).astype(np.int64)
-    inside = (col >= 0) & (col < nx) & (row >= 0) & (row < ny)
-    py = math.radians(ry) * 6371000.0
-    px = math.radians(rx) * 6371000.0 * np.maximum(np.cos(np.radians(lat)), 0.05)
-    hy = int(spacing_m // (2.0 * py))
-    hx_cell = np.floor(spacing_m / (2.0 * px)).astype(np.int64)
-    hx = int(hx_cell.max()) if hx_cell.size else 0
-    total = np.zeros(lat.shape)
-    count = np.zeros(lat.shape)
-    for dj in range(-hy, hy + 1):
-        jj = np.clip(row + dj, 0, ny - 1)
-        for di in range(-hx, hx + 1):
-            ii = np.clip(col + di, 0, nx - 1)
-            v = values[jj, ii]
-            ok = inside & (abs(di) <= hx_cell) & np.isfinite(v)
-            total += np.where(ok, v, 0.0)
-            count += ok
-    found = count > 0
-    return np.where(found, total / np.where(found, count, 1.0), np.nan), found
+    raster = [float(head[name]) for name in ("Benchmark x-axis coordinate", "Benchmark y-axis coordinate",
+                                             "X-axis resolution", "Y-axis resolution")]
+    row, col, hx_cell = host_arrays.footprint_cells(lat, lon, raster, spacing_m)
+    hy = int(spacing_m // (2.0 * (math.radians(raster[3]) * 6371000.0)))
+    return host_arrays.footprint_mean(values, row, col, hy, hx_cell)
 
 
 def _sample(values, head, lat, lon, spacing_m):
@@ -351,7 +323,7 @@ def _carry_decode(path: Path, names):
         projection = stacked[0].projection
         if projection is None:
             raise ValueError(f"{path.name}: expected a Lambert grid")
-        return {field.key: np.array(field.array[0], dtype=np.float64) for field in stacked}, dict(projection)
+        return {field.key: host_arrays.owned(field.array[0]) for field in stacked}, dict(projection)
     finally:
         shutil.rmtree(scratch, ignore_errors=True)
 
@@ -415,52 +387,40 @@ def carry_to_start(row, analysed: datetime, start: datetime, lat, lon, water, de
             first, middle = first.result(), [item.result() for item in middle]
         if first is None or end is None:
             raise OSError("; ".join(f"{hour} {why}" for hour, why in sorted(unread.items())))
-        projection, land = first[1], first[0]["land"] > 0.5
+        projection, land = first[1], field_formula.compute("land > 0.5", land=first[0]["land"])
         series = [(analysed, first[0])] + [(hour, item[0]) for hour, item in zip(between, middle)
                                            if item is not None and hour < end_hour] + [(end_hour, end[0])]
         melted = np.zeros(land.shape)
+        spans = [(h1 - h0).total_seconds() for (h0, _), (h1, _) in zip(series, series[1:])]
+        # After the last hour there is: its warmth for the first three hours, then the mean one of the way so far.
+        rest = (start - end_hour).total_seconds() / 86400.0
         for name, rate in carry["melt_mm_per_degree_day"].items():
-            warm = [(hour, np.maximum(fields[name] - _MELTING_POINT_K, 0.0)) for hour, fields in series]
-            for (h0, w0), (h1, w1) in zip(warm, warm[1:]):
-                melted += float(rate) * (h1 - h0).total_seconds() / 86400.0 * 0.5 * (w0 + w1)
-            # After the last hour there is: its warmth for the first three hours, then the mean one of the way so far.
-            rest = (start - end_hour).total_seconds() / 86400.0
-            melted += float(rate) * min(rest, 0.125) * warm[-1][1]
-            if rest > 0.125:
-                way = sum((h1 - h0).total_seconds() * 0.5 * (w0 + w1) for (h0, w0), (h1, w1) in zip(warm, warm[1:]))
-                melted += float(rate) * (rest - 0.125) * way / (end_hour - analysed).total_seconds()
-        gained = np.maximum(end[0]["water"] - first[0]["water"], 0.0)
-        deeper = np.where(gained > 0.0, np.maximum(end[0]["depth"] - first[0]["depth"], 0.0), 0.0)
+            host_arrays.snow_melt(
+                melted, [fields[name] for _, fields in series], _MELTING_POINT_K,
+                [float(rate) * span / 86400.0 * 0.5 for span in spans], float(rate) * min(rest, 0.125),
+                [span * 0.5 for span in spans], float(rate) * (rest - 0.125) if rest > 0.125 else 0.0,
+                (end_hour - analysed).total_seconds())
+        gained, deeper = host_arrays.snow_gain(end[0]["water"], first[0]["water"], end[0]["depth"], first[0]["depth"])
         x, y = _donor_grid(projection, carry["earth_radius_m"]).latlon_to_ij(lat, lon)
         (melt, fresh, fresh_depth), found = _sample_land(
-            np.stack([melted, gained, deeper]), land, np.asarray(x) - 1.0, np.asarray(y) - 1.0,
+            host_arrays.stack([melted, gained, deeper]), land, *(field_formula.compute("at - 1.0", at=at) for at in (x, y)),
             int(carry["search_radius_cells"]))
     except Exception as error:  # a per-run fallback, loudly
         _note(f"snow: the analysis of {analysed:%Y-%m-%d %H}Z could not be carried to the start "
               f"({type(error).__name__}: {error}); it is laid down as it was {hours:.0f} h before", warning=True)
         return water, depth, {**receipt, "not_carried": f"{type(error).__name__}: {error}"}
-    old_water = np.maximum(np.nan_to_num(np.asarray(water, dtype=np.float64)), 0.0)
-    old_depth = np.maximum(np.nan_to_num(np.asarray(depth, dtype=np.float64)), 0.0)
-    melt, fresh, fresh_depth = (np.where(found, field, 0.0).astype(np.float64) for field in (melt, fresh, fresh_depth))
-    left = np.maximum(old_water - melt, 0.0)
-    new_water = left + fresh
-    new_depth = old_depth * left / np.where(old_water > 0.0, old_water, 1.0) + fresh_depth
-    changed = np.isfinite(water) & (new_water != old_water)
     light, heavy = (float(value) for value in carry["density_kg_m3"])
-    new_depth = np.where(new_depth > 0.0, np.clip(new_depth, new_water / heavy, new_water / light),
-                         new_water / _DEPTH_RULE_DIVISOR * _DEPTH_RULE_FACTOR)
-    cells = max(int(np.count_nonzero(np.isfinite(water))), 1)
+    new_water, new_depth, (cells, melting, bare, fallen_on), (gone, fallen) = host_arrays.snow_carry(
+        water, depth, melt, fresh, fresh_depth, found, (light, heavy, _DEPTH_RULE_DIVISOR, _DEPTH_RULE_FACTOR))
+    cells = max(cells, 1)
     receipt.update(
         last_hour=f"{end_hour:%Y-%m-%dT%H}Z", hours_not_read=dict(sorted(unread.items())),
-        cells_melting=int(np.count_nonzero(changed & (left < old_water))),
-        cells_melted_bare=int(np.count_nonzero(changed & (old_water > 0.0) & (new_water <= 0.0))),
-        cells_with_new_snow=int(np.count_nonzero(changed & (fresh > 0.0))),
-        mean_melted_kg_m2=round(float((old_water - left).sum()) / cells, 2),
-        mean_new_kg_m2=round(float(np.where(np.isfinite(water), fresh, 0.0).sum()) / cells, 2))
+        cells_melting=melting, cells_melted_bare=bare, cells_with_new_snow=fallen_on,
+        mean_melted_kg_m2=round(gone / cells, 2), mean_new_kg_m2=round(fallen / cells, 2))
     _note(f"snow: the analysis of {analysed:%Y-%m-%d %H}Z carried {hours:.0f} h to the start by {carry['id']}: "
           f"{receipt['mean_melted_kg_m2']} kg/m2 melted ({receipt['cells_melted_bare']} cell(s) now bare), "
           f"{receipt['mean_new_kg_m2']} kg/m2 of new snow on {receipt['cells_with_new_snow']} cell(s)")
-    return (np.where(changed, new_water, water), np.where(changed, new_depth, depth), receipt)
+    return new_water, new_depth, receipt
 
 
 def _ease_edge(row, lat, lon, covered, open_land, old, new, rim=None):
@@ -474,39 +434,17 @@ def _ease_edge(row, lat, lon, covered, open_land, old, new, rim=None):
     """
 
     reach = float((row.get("carry") or {}).get("edge_km", 0.0)) * 1000.0
-    asked = open_land & (old[0] > 0.0)
-    if reach <= 0.0 or not asked.any() or not covered.any():
+    if (reach <= 0.0 or not field_formula.count("land & (snow > 0.0)", land=open_land, snow=old[0])
+            or not host_arrays.flagged(covered)):
         return new[0], new[1], 0
-    from scipy.spatial import cKDTree
-
-    def points(where):
-        p, q = np.radians(lat[where]), np.radians(lon[where])
-        return 6371000.0 * np.stack([np.cos(p) * np.cos(q), np.cos(p) * np.sin(q), np.sin(p)], axis=-1)
 
     if rim is None:
-        from scipy.ndimage import binary_dilation
-
-        rim = covered & binary_dilation(~covered, iterations=4)
-    count = min(16, int(np.count_nonzero(rim)))
-    if count == 0:
+        rim = host_arrays.covered_rim(covered, 4)
+    if not host_arrays.flagged(rim):
         return new[0], new[1], 0
-    away, which = cKDTree(points(rim)).query(points(asked), k=count, distance_upper_bound=reach)
-    away, which = away.reshape(-1, count), which.reshape(-1, count)
-    near = np.isfinite(away)
-    share = np.clip(1.0 - away[:, 0] / reach, 0.0, 1.0)
-    out = []
-    for before, after in zip(old, new):
-        correction = np.append((after - before)[rim], 0.0)[np.where(near, which, int(np.count_nonzero(rim)))]
-        mean = correction.sum(axis=1) / np.maximum(near.sum(axis=1), 1)
-        eased = np.array(after, dtype=np.float64, copy=True)
-        eased[asked] = np.clip(before[asked] + np.where(near[:, 0], share, 0.0) * mean,
-                               0.0, float(row["carry"]["edge_most"]) * before[asked])
-        out.append(eased)
     light, heavy = (float(value) for value in row["carry"]["density_kg_m3"])
-    depth = out[1]
-    moved = asked & (out[0] != old[0])
-    depth[moved] = np.clip(depth[moved], out[0][moved] / heavy, out[0][moved] / light)
-    return out[0], depth, int(np.count_nonzero(moved))
+    return host_arrays.snow_ease_edge(lat, lon, open_land, rim, old, new, reach=reach,
+                                      most=float(row["carry"]["edge_most"]), light=light, heavy=heavy)
 
 
 def snow_on_a_mesh(lat, lon, valid_time: datetime, *, spacing_m, land, neighbours, water, depth):
@@ -520,9 +458,9 @@ def snow_on_a_mesh(lat, lon, valid_time: datetime, *, spacing_m, land, neighbour
     rules = load_rules()
     if _disabled(rules):
         return None, None, {"analysis": f"off ({rules['opt_out_env']})"}
-    lat, land = np.asarray(lat, dtype=np.float64), np.asarray(land, bool)
-    lon = ((np.asarray(lon, dtype=np.float64) + 180.0) % 360.0) - 180.0
-    old = tuple(np.asarray(value, dtype=np.float64) for value in (water, depth))
+    lat, land = host_arrays.contiguous(lat), field_formula.flags(land)
+    lon = field_formula.compute("(float64(lon) + 180.0) % 360.0 - 180.0", lon=lon)
+    old = tuple(host_arrays.contiguous(value) for value in (water, depth))
     start, reasons = _utc(valid_time), []
     for row in rules["analyses"]:
         dates = analysis_times(row, start)
@@ -531,43 +469,49 @@ def snow_on_a_mesh(lat, lon, valid_time: datetime, *, spacing_m, land, neighbour
                            f"(archive from {row['valid_from']})")
             continue
         box = row["coverage_box"]
-        cells = np.flatnonzero(land & (lat >= box["lat"][0]) & (lat <= box["lat"][1])
-                               & (lon >= box["lon"][0]) & (lon <= box["lon"][1]))
-        if not cells.size:
+        here = field_formula.compute(
+            "land & (lat >= south) & (lat <= north) & (lon >= west) & (lon <= east)", land=land, lat=lat, lon=lon,
+            south=box["lat"][0], north=box["lat"][1], west=box["lon"][0], east=box["lon"][1])
+        if not host_arrays.flagged(here):
             reasons.append(f"{row['id']}: the mesh lies outside its coverage")
             continue
-        read, tried = _read_newest(row, dates, lat[cells], lon[cells], np.asarray(spacing_m, dtype=np.float64)[cells])
+        read, tried = _read_newest(row, dates, *(
+            host_arrays.take_flagged(field, here) for field in (lat, lon, host_arrays.contiguous(spacing_m))))
         if read is None:
             reasons.append(f"{row['id']}: " + "; ".join(tried))
             _note(f"snow: analysis {row['id']} unavailable for this start ({'; '.join(tried)}); the source's snow stays",
                   warning=True)
             continue
         date, path, swe, deep, found = read
-        if not found.any():
+        if not host_arrays.flagged(found):
             reasons.append(f"{row['id']}: covers none of this mesh's land")
             continue
-        at = cells[found]
-        swe, deep, carried = carry_to_start(row, date, start, lat[at], lon[at], 1000.0 * swe[found], deep[found])
-        swe = np.maximum(np.nan_to_num(swe), 0.0)
-        deep = np.where(swe > 0.0, np.maximum(np.nan_to_num(deep), 0.0), 0.0)
-        thin = (swe > 0.0) & (deep * 1000.0 < swe)
-        deep = np.where(thin, swe / _DEPTH_RULE_DIVISOR * _DEPTH_RULE_FACTOR, deep)
-        covered = np.zeros(lat.shape, bool)
-        covered[at] = True
-        new = tuple(value.copy() for value in old)
-        new[0][at], new[1][at] = swe, deep
+        covered = host_arrays.put_flagged(np.zeros(lat.shape, bool), here, found)
+        swe, deep, carried = carry_to_start(
+            row, date, start, host_arrays.take_flagged(lat, covered), host_arrays.take_flagged(lon, covered),
+            field_formula.compute("1000.0 * swe", swe=host_arrays.take_flagged(swe, found)),
+            host_arrays.take_flagged(deep, found))
+        swe = field_formula.compute("maximum(nan_to_num(swe), 0.0)", swe=swe)
+        deep = field_formula.compute("where(swe > 0.0, maximum(nan_to_num(deep), 0.0), 0.0)", swe=swe, deep=deep)
+        thin = field_formula.compute("(swe > 0.0) & (deep * 1000.0 < swe)", swe=swe, deep=deep)
+        deep = field_formula.compute("where(thin, swe / divisor * factor, deep)", thin=thin, swe=swe, deep=deep,
+                                     divisor=_DEPTH_RULE_DIVISOR, factor=_DEPTH_RULE_FACTOR)
+        new = tuple(host_arrays.put_flagged(host_arrays.owned(value), covered, laid) for value, laid in zip(old, (swe, deep)))
         # The covered cells within four rings of one that is not, as on a grid.
-        neighbours = np.asarray(neighbours, dtype=np.int64)
-        outside = ~covered
+        outside = host_arrays.neither(covered)
         for _ in range(4):
-            outside = outside | (outside[np.maximum(neighbours, 0)] & (neighbours >= 0)).any(axis=1)
-        out_water, out_depth, eased = _ease_edge(row, lat, lon, covered, land & ~covered, old, new, rim=covered & outside)
+            before = outside
+            for beside in np.asarray(neighbours).T:
+                outside = field_formula.compute("outside | take(before, maximum(beside, 0)) & (beside >= 0)", outside=outside,
+                                                before=before, beside=beside)
+        out_water, out_depth, eased = _ease_edge(row, lat, lon, covered, host_arrays.without(land, covered), old, new,
+                                                 rim=host_arrays.every(covered, outside))
         return out_water, out_depth, {
             "analysis": row["id"], "analysis_time": f"{date:%Y-%m-%dT%H}Z", "newer_analyses_unreadable": tried,
-            "file": str(path), "land_cells_covered": int(at.size),
-            "water_mean_before_kg_m2": round(float(old[0][at].mean()), 2),
-            "water_mean_after_kg_m2": round(float(swe.mean()), 2),
-            "depth_rule_cells": int(np.count_nonzero(thin)), "carried_to_start": carried,
+            "file": str(path), "land_cells_covered": host_arrays.flagged(covered),
+            "water_mean_before_kg_m2": round(host_arrays.flagged_range(old[0], covered)[-1], 2),
+            "water_mean_after_kg_m2": round(host_arrays.flagged_range(new[0], covered)[-1], 2),
+            "depth_rule_cells": host_arrays.flagged(thin), "carried_to_start": carried,
             "cells_eased_beyond_the_edge": eased}
     return None, None, {"analysis": "none: " + "; ".join(reasons)}
 
@@ -599,8 +543,8 @@ def _land(fields, landmask, lake_mask, shape):
     from gpuwm.ingest.soil import _host
 
     source = landmask if landmask is not None else fields.get("LANDMASK", fields.get("LANDSEA"))
-    land = np.ones(shape, bool) if source is None else _host(source) >= 0.5
-    return land if lake_mask is None else land & ~_host(lake_mask).astype(bool)
+    land = np.ones(shape, bool) if source is None else field_formula.compute("land >= 0.5", land=_host(source))
+    return land if lake_mask is None else host_arrays.without(land, field_formula.flags(_host(lake_mask)))
 
 
 #: ECMWF's snow analysis takes the satellite snow map below this height only (m).  Thinner snow than this is less than a
@@ -640,37 +584,39 @@ def keep_seen_snow_on_high_ground(fields, *, context, landmask=None, lake_mask=N
     if height is None or not {"SNOW", "SNOW_EC"} & set(names):
         return fields, {"map": "not asked: no snow water or no source height in the fields"}
     lat = np.asarray(context.latitude, dtype=np.float64)
-    lon = ((np.asarray(context.longitude, dtype=np.float64) + 180.0) % 360.0) - 180.0
-    water = _host(fields["SNOW"]) if "SNOW" in fields else 1000.0 * _host(fields["SNOW_EC"])
-    asked = ((water > 0.0) & (water < _THIN_SNOW_MM) & (_host(height) >= _HIGH_GROUND_M) & (lat > 0.0)
-             & _land(fields, landmask, lake_mask, lat.shape))
+    lon = host_arrays.wrap_longitude(context.longitude)
+    water = (_host(fields["SNOW"]) if "SNOW" in fields
+             else field_formula.compute("1000.0 * water", water=_host(fields["SNOW_EC"])))
+    asked = field_formula.compute(
+        "(water > 0.0) & (water < thin) & (height >= high) & (lat > 0.0) & land", water=water, thin=_THIN_SNOW_MM,
+        height=_host(height), high=_HIGH_GROUND_M, lat=lat, land=_land(fields, landmask, lake_mask, lat.shape))
     if observed is not None:
-        asked &= ~observed
-    if not asked.any():
+        asked = host_arrays.without(asked, observed)
+    if not host_arrays.flagged(asked):
         return fields, {"map": f"not asked: no thin snow on land above {_HIGH_GROUND_M:.0f} m"}
     try:
         seen, tried = acquire_observed_lake_ice(_utc(context.valid_time).replace(tzinfo=None))
         if seen is None:
             raise OSError("; ".join(tried) or "no map for these days")
         counts, _centre, _read = sample_ims_codes(
-            seen.path, lat[asked], lon[asked],
+            seen.path, host_arrays.take_flagged(lat, asked), host_arrays.take_flagged(lon, asked),
             radius=window_radius(max(_cell_spacing_m(lat, lon), _SHARE_WIDTH_M), seen.source.pixel_m))
     except Exception as error:
         _note("snow: the daily snow map could not be read "
               f"({type(error).__name__}: {error}); ERA5's thin snow stays on high ground it may show bare", warning=True)
         return fields, {"map": f"unreadable: {type(error).__name__}: {error}"}
-    bare, snow = counts[:, 2].astype(np.float64), counts[:, 4].astype(np.float64)
-    share = np.where(bare + snow > 0, snow / np.maximum(bare + snow, 1.0), 1.0)
-    factor = np.ones(lat.shape)
-    factor[asked] = np.minimum(share / _WHOLE_FROM, 1.0)
-    lower = factor < 1.0
-    receipt = {**seen.identity(), "cells_asked": int(asked.sum()), "cells_lowered": int(lower.sum()),
-               "cells_cleared": int((factor == 0.0).sum())}
-    if not lower.any():
+    factor = host_arrays.put_flagged(np.ones(lat.shape), asked, field_formula.compute(
+        "minimum(where(bare + snow > 0, snow / maximum(bare + snow, 1.0), 1.0) / whole, 1.0)", bare=counts[:, 2],
+        snow=counts[:, 4], whole=_WHOLE_FROM))
+    lower = field_formula.compute("factor < 1.0", factor=factor)
+    receipt = {**seen.identity(), "cells_asked": host_arrays.flagged(asked), "cells_lowered": host_arrays.flagged(lower),
+               "cells_cleared": field_formula.count("factor == 0.0", factor=factor)}
+    if not receipt["cells_lowered"]:
         return fields, receipt
     out = dict(fields)
     for name in names:
-        out[name] = np.where(lower, factor * _host(fields[name]), _host(fields[name]))
+        out[name] = field_formula.compute("where(lower, factor * snow, snow)", lower=lower, factor=factor,
+                                          snow=_host(fields[name]))
     _note(f"snow: ERA5's thin snow above {_HIGH_GROUND_M:,.0f} m kept as far as {receipt['provider']} "
           f"{seen.valid_time:%Y-%m-%d} sees it: {receipt['cells_lowered']} of {receipt['cells_asked']} land cell(s) "
           f"lowered, {receipt['cells_cleared']} to none")
@@ -703,35 +649,38 @@ def clear_snow_the_map_sees_as_sea(fields, *, context, landmask=None, lake_mask=
     if not names or skin is None:
         return fields, {"map": "not asked: no snow or no skin temperature in the fields"}
     lat = np.asarray(context.latitude, dtype=np.float64)
-    lon = ((np.asarray(context.longitude, dtype=np.float64) + 180.0) % 360.0) - 180.0
+    lon = host_arrays.wrap_longitude(context.longitude)
     snowy = np.zeros(lat.shape, bool)
     for name in names:
-        snowy |= _host(fields[name]) > 0.0
-    asked = snowy & (_host(skin) > _MELTING_K) & (lat > 0.0) & _land(fields, landmask, lake_mask, lat.shape)
+        snowy = field_formula.compute("snowy | (snow > 0.0)", snowy=snowy, snow=_host(fields[name]))
+    asked = field_formula.compute(
+        "snowy & (skin > melting) & (lat > 0.0) & land", snowy=snowy, skin=_host(skin), melting=_MELTING_K, lat=lat,
+        land=_land(fields, landmask, lake_mask, lat.shape))
     if observed is not None:
-        asked &= ~observed
-    if not asked.any():
+        asked = host_arrays.without(asked, observed)
+    if not host_arrays.flagged(asked):
         return fields, {"map": "not asked: no snow on land above freezing"}
     try:
         seen, tried = acquire_observed_lake_ice(_utc(context.valid_time).replace(tzinfo=None))
         if seen is None:
             raise OSError("; ".join(tried) or "no map for these days")
         counts, _centre, _read = sample_ims_codes(
-            seen.path, lat[asked], lon[asked],
+            seen.path, host_arrays.take_flagged(lat, asked), host_arrays.take_flagged(lon, asked),
             radius=window_radius(_cell_spacing_m(lat, lon), seen.source.pixel_m))
     except Exception as error:
         _note("snow: the daily snow map could not be read "
               f"({type(error).__name__}: {error}); the source's snow stays on coast the map may see as sea", warning=True)
         return fields, {"map": f"unreadable: {type(error).__name__}: {error}"}
     # Codes: 1 open sea, 2 bare land, 3 sea ice, 4 snow on land; 0 off the map.
-    sea = np.zeros(lat.shape, bool)
-    sea[asked] = (counts[:, 1] > 0) & (counts[:, 2] == 0) & (counts[:, 3] == 0) & (counts[:, 4] == 0)
-    receipt = {**seen.identity(), "cells_asked": int(asked.sum()), "cells_cleared": int(sea.sum())}
-    if not sea.any():
+    sea = host_arrays.put_flagged(np.zeros(lat.shape, bool), asked, field_formula.compute(
+        "(sea > 0) & (bare == 0) & (ice == 0) & (snow == 0)", sea=counts[:, 1], bare=counts[:, 2], ice=counts[:, 3],
+        snow=counts[:, 4]))
+    receipt = {**seen.identity(), "cells_asked": host_arrays.flagged(asked), "cells_cleared": host_arrays.flagged(sea)}
+    if not receipt["cells_cleared"]:
         return fields, receipt
     out = dict(fields)
     for name in names:
-        out[name] = np.where(sea, 0.0, _host(fields[name]))
+        out[name] = field_formula.compute("where(sea, 0.0, snow)", sea=sea, snow=_host(fields[name]))
     _note(f"snow: {receipt['provider']} {seen.valid_time:%Y-%m-%d} sees open sea only on {receipt['cells_cleared']} of "
           f"{receipt['cells_asked']} land cell(s) with snow and a skin above freezing; the source's snow there is gone")
     return out, receipt
@@ -785,9 +734,10 @@ def _replace_with_analysis(fields, *, context, landmask=None, lake_mask=None):
             continue
         box = row["coverage_box"]
         lat = np.asarray(context.latitude, dtype=np.float64)
-        lon = ((np.asarray(context.longitude, dtype=np.float64) + 180.0) % 360.0) - 180.0
-        if not ((lat >= box["lat"][0]) & (lat <= box["lat"][1])
-                & (lon >= box["lon"][0]) & (lon <= box["lon"][1])).any():
+        lon = host_arrays.wrap_longitude(context.longitude)
+        if not field_formula.count(
+                "(lat >= south) & (lat <= north) & (lon >= west) & (lon <= east)", lat=lat, lon=lon, south=box["lat"][0],
+                north=box["lat"][1], west=box["lon"][0], east=box["lon"][1]):
             reasons.append(f"{row['id']}: the domain lies outside its coverage")
             continue
         spacing = _cell_spacing_m(lat, lon)
@@ -805,7 +755,7 @@ def _replace_with_analysis(fields, *, context, landmask=None, lake_mask=None):
             snow = _host(fields["SNOW"])
             source_field = "SNOW"
         elif "SNOW_EC" in fields:
-            snow = 1000.0 * _host(fields["SNOW_EC"])
+            snow = field_formula.compute("1000.0 * water", water=_host(fields["SNOW_EC"]))
             source_field = "SNOW_EC"
         else:
             snow = np.zeros(lat.shape)
@@ -818,26 +768,21 @@ def _replace_with_analysis(fields, *, context, landmask=None, lake_mask=None):
         else:
             # The forcing's own depth rule, applied now, so a cell the
             # analysis does not cover keeps exactly the depth it had.
-            snowh = snow / _DEPTH_RULE_DIVISOR * _DEPTH_RULE_FACTOR
+            snowh = field_formula.compute("snow / divisor * factor", snow=snow, divisor=_DEPTH_RULE_DIVISOR,
+                                          factor=_DEPTH_RULE_FACTOR)
         land = _land(fields, landmask, lake_mask, lat.shape)
-        covered = land & found
-        if not covered.any():
+        covered, uncovered = host_arrays.every(land, found), host_arrays.without(land, found)
+        if not host_arrays.flagged(covered):
             reasons.append(f"{row['id']}: covers none of this domain's land")
             continue
-        swe, depth, carried = carry_to_start(row, date, start, lat, lon, 1000.0 * swe, depth)
-        new_swe = np.maximum(np.nan_to_num(swe), 0.0)
-        new_depth = np.where(new_swe > 0.0, np.maximum(np.nan_to_num(depth), 0.0), 0.0)
+        swe, depth, carried = carry_to_start(row, date, start, lat, lon, field_formula.compute("1000.0 * swe", swe=swe), depth)
         # A footprint mean can pair snow water with too little depth (a
         # density above water); real.exe's 200 kg m-3 rule stands in there.
-        thin = (new_swe > 0.0) & (new_depth * 1000.0 < new_swe)
-        new_depth = np.where(thin, new_swe / _DEPTH_RULE_DIVISOR * _DEPTH_RULE_FACTOR,
-                             new_depth)
-        before = float(snow[covered].mean())
+        _, _, *laid, before, after, ruled, deep, density = host_arrays.analysed_snow(
+            swe, depth, covered, snow, snowh, _DEPTH_RULE_DIVISOR, _DEPTH_RULE_FACTOR)
         out = dict(fields)
         out["SNOW"], out["SNOWH"], eased = _ease_edge(
-            row, lat, lon, covered, land & ~found, (snow, snowh),
-            (np.where(covered, new_swe, snow), np.where(covered, new_depth, snowh)))
-        dense = covered & (new_depth > 0.05)
+            row, lat, lon, covered, uncovered, (snow, snowh), tuple(laid))
         receipt = {
             "analysis": row["id"],
             "analysis_time": f"{date:%Y-%m-%dT%H}Z",
@@ -845,18 +790,17 @@ def _replace_with_analysis(fields, *, context, landmask=None, lake_mask=None):
             "file": str(path),
             "replaced": source_field,
             "footprint_spacing_m": round(spacing, 1),
-            "land_cells_covered": int(np.count_nonzero(covered)),
-            "land_cells_not_covered": int(np.count_nonzero(land & ~found)),
+            "land_cells_covered": host_arrays.flagged(covered),
+            "land_cells_not_covered": host_arrays.flagged(uncovered),
             "swe_mean_before_kg_m2": round(before, 2),
-            "swe_mean_after_kg_m2": round(float(new_swe[covered].mean()), 2),
-            "density_median_kg_m3": (round(float(np.median(new_swe[dense] / new_depth[dense])), 1)
-                                     if dense.any() else None),
-            "depth_rule_cells": int(np.count_nonzero(thin & covered)),
+            "swe_mean_after_kg_m2": round(after, 2),
+            "density_median_kg_m3": round(density, 1) if deep else None,
+            "depth_rule_cells": ruled,
             "carried_to_start": carried,
             "cells_eased_beyond_the_edge": eased,
         }
         _note(f"snow: {row['id']} {date:%Y-%m-%d %H}Z on {receipt['land_cells_covered']} of "
-              f"{int(np.count_nonzero(land))} land cell(s); mean SWE {before:.1f} -> "
+              f"{host_arrays.flagged(land)} land cell(s); mean SWE {before:.1f} -> "
               f"{receipt['swe_mean_after_kg_m2']:.1f} kg/m2 (gpuwm/data/snow/snow-analysis.v1.json)")
         return out, receipt, covered
     return fields, {"analysis": "none: " + "; ".join(reasons)}, None

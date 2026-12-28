@@ -45,7 +45,6 @@ from functools import lru_cache
 import numpy as np
 
 from gpuwm.core import constants as c
-from gpuwm.core import portable_math as pm
 from gpuwm.core.kernels import _preamble
 
 _THREADS = 256
@@ -412,81 +411,23 @@ def _check_table(buf, shape, what):
     return buf
 
 
-_SINT_EP = float(np.float32(1.0e-10))
-
-
-def _numpy_sint_donor(y1, y2, a):
-    """WRF ``DONOR`` statement used by the host SINT implementation."""
-    sign = np.copysign(1.0, a)
-    return (y1 * np.maximum(0.0, sign)
-            - y2 * np.minimum(0.0, sign)) * a
-
-
-def _numpy_sint_tr4(ym1, y0, yp1, yp2, a):
-    """WRF ``TR4`` statement used by the host SINT implementation."""
-    one12 = 1.0 / 12.0
-    one24 = 1.0 / 24.0
-    return (a * one12 * (7.0 * (yp1 + y0) - (yp2 + ym1))
-            - a * a * one24 * (15.0 * (yp1 - y0) - (yp2 - ym1))
-            - a * a * a * one12 * ((yp1 + y0) - (yp2 + ym1))
-            + a * a * a * a * one24
-            * (3.0 * (yp1 - y0) - (yp2 - ym1)))
-
-
-def _numpy_sint_pass(ym2, ym1, y0, yp1, yp2, a):
-    """One WRF SINTB residual-advection pass, evaluated in FP32."""
-    fl0 = _numpy_sint_donor(ym1, y0, a)
-    fl1 = _numpy_sint_donor(y0, yp1, a)
-    w = y0 - (fl1 - fl0)
-    maximum = np.maximum(np.maximum(ym1, y0), np.maximum(yp1, w))
-    minimum = np.minimum(np.minimum(ym1, y0), np.minimum(yp1, w))
-    f0 = _numpy_sint_tr4(ym2, ym1, y0, yp1, a) - fl0
-    f1 = _numpy_sint_tr4(ym1, y0, yp1, yp2, a) - fl1
-    pp0, pn0 = np.maximum(0.0, f0), np.minimum(0.0, f0)
-    pp1, pn1 = np.maximum(0.0, f1), np.minimum(0.0, f1)
-    overshoot = (maximum - w) / (-pn1 + pp0 + _SINT_EP)
-    undershoot = (w - minimum) / (pp1 - pn0 + _SINT_EP)
-    c0 = (pp0 * np.minimum(1.0, overshoot)
-          + pn0 * np.minimum(1.0, undershoot))
-    c1 = (pp1 * np.minimum(1.0, undershoot)
-          + pn1 * np.minimum(1.0, overshoot))
-    return w - (c1 - c0)
-
-
 def _numpy_sint(cfld, reg):
-    """Production host mirror of the FP32 ``nest_sint`` CUDA kernel.
-
-    This implementation deliberately lives in the production core rather
-    than ``gpuwm.verify``: parallel CPU hierarchy finalization is a public
-    RW-WPS runtime path and must not depend on developer-only verification
-    modules omitted from the standalone distribution.
-    """
+    """The FP32 ``nest_sint`` kernel on the host: the CPU preparation
+    library's workers (tools/grib1_bridge/src/nest_fields.rs)."""
     parent = np.asarray(cfld, dtype=np.float32)
-    squeeze = parent.ndim == 2
-    if squeeze:
-        parent = parent[None]
-    if parent.ndim != 3:
+    if parent.ndim not in (2, 3):
         raise ValueError("parent field must be 2-D or 3-D")
-    _, nyp, nxp = parent.shape
+    nyp, nxp = parent.shape[-2:]
     ci = np.asarray(reg.ci, dtype=np.int64)
     cj = np.asarray(reg.cj, dtype=np.int64)
     if (ci.min() < 2 or ci.max() > nxp - 3
             or cj.min() < 2 or cj.max() > nyp - 3):
         raise ValueError("parent field too small for the +-2 SINT stencil "
                          "around the registered donor cells")
-    ax = np.asarray(reg.xig, dtype=np.float32)[
-        np.asarray(reg.ip, dtype=np.int64)][None, None, :]
-    ay = np.asarray(reg.xjg, dtype=np.float32)[
-        np.asarray(reg.jp, dtype=np.int64)][None, :, None]
-    ii = ci[None, :]
-    jj = cj[:, None]
-    rows = []
-    for joff in range(-2, 3):
-        row = [parent[:, jj + joff, ii + ioff]
-               for ioff in range(-2, 3)]
-        rows.append(_numpy_sint_pass(*row, ax))
-    result = _numpy_sint_pass(*rows, ay)
-    return result[0] if squeeze else result
+    from gpuwm.ingest import host_arrays
+    return host_arrays.sint(
+        parent, ci, np.asarray(reg.xig)[np.asarray(reg.ip, dtype=np.int64)],
+        cj, np.asarray(reg.xjg)[np.asarray(reg.jp, dtype=np.int64)])
 
 
 def window_registration(reg: NestRegistration, window):
@@ -546,7 +487,9 @@ def sint(cfld, reg: NestRegistration, *, out=None, alloc=None, window=None,
             raise ValueError("parent field does not match the registration extent")
         cropped, donor = window_registration(reg, window)
         if isinstance(cfld, np.ndarray):
-            payload = np.ascontiguousarray(cfld[(...,) + donor])
+            from gpuwm.ingest import host_arrays
+            piece = cfld[(...,) + donor]
+            payload = host_arrays.contiguous(piece, piece.dtype)
         else:
             import cupy as cp
             payload = cp.ascontiguousarray(cfld[(...,) + donor])
@@ -762,42 +705,17 @@ def blend_terrain(ter_interpolated, ter_input, *,
     if isinstance(ter_input, np.ndarray):
         if not isinstance(ter_interpolated, np.ndarray):
             raise TypeError("NumPy terrain blending requires NumPy operands")
-        coarse = np.asarray(ter_interpolated, dtype=np.float64)
-        fine = np.asarray(ter_input, dtype=np.float64)
-        if coarse.shape != fine.shape:
+        if ter_interpolated.shape != ter_input.shape:
             raise ValueError("blend operands must have identical shapes")
-        squeeze = fine.ndim == 2
-        work_f = fine[None] if squeeze else fine
-        work_c = coarse[None] if squeeze else coarse
-        _, ny, nx = work_f.shape
-        sbw, width = int(spec_bdy_width), int(blend_width)
-        ide, jde = domain_nx + 1, domain_ny + 1
-        i1 = np.arange(i0 + 1, i0 + nx + 1)[None, None, :]
-        j1 = np.arange(j0 + 1, j0 + ny + 1)[None, :, None]
-        reciprocal = 1.0 / (width + 1)
-        blended_output = work_f.copy()
-        for blend_cell in range(width, 0, -1):
-            hit = (
-                (i1 == sbw + blend_cell)
-                | (j1 == sbw + blend_cell)
-                | (i1 == ide - sbw - blend_cell)
-                | (j1 == jde - sbw - blend_cell)
-            )
-            blended = (
-                blend_cell * work_f
-                + (width + 1 - blend_cell) * work_c
-            ) * reciprocal
-            blended_output = np.where(hit, blended, blended_output)
-        specified = (
-            (i1 <= sbw) | (j1 <= sbw)
-            | (i1 >= ide - sbw) | (j1 >= jde - sbw)
-        )
-        blended_output = np.where(specified, work_c, blended_output)
-        # Stored in the target's own dtype: an FP32 state array rounds
-        # exactly as before, and a float64 target keeps the float64 blend
+        # Blended in float64 and stored in the target's own dtype: an FP32
+        # state array rounds, and a float64 target keeps the float64 blend
         # (the child base the EOS correction is built from, see
         # gpuwm.ingest.nest_init._blend_terrain_triple).
-        ter_input[...] = blended_output[0] if squeeze else blended_output
+        from gpuwm.ingest import host_arrays
+        host_arrays.blend_terrain(
+            ter_interpolated, ter_input, domain=(domain_ny, domain_nx),
+            origin=(j0, i0), spec_bdy_width=spec_bdy_width,
+            blend_width=blend_width)
         return ter_input
 
     ci3, ti3 = _as3d(ter_interpolated), _as3d(ter_input)
@@ -839,46 +757,10 @@ def adjust_tempqv(mub, save_mub, c3, c4, p_top, th, pp, qv, *,
         if not all(isinstance(value, np.ndarray)
                    for value in (mub, save_mub, c3, c4, pp, qv)):
             raise TypeError("NumPy adjust_tempqv requires NumPy operands")
-        mub64 = np.asarray(mub, dtype=np.float64)
-        saved64 = np.asarray(save_mub, dtype=np.float64)
-        c3_64 = np.asarray(c3, dtype=np.float64)[:, None, None]
-        c4_64 = np.asarray(c4, dtype=np.float64)[:, None, None]
-        th64 = np.asarray(th, dtype=np.float64)
-        pp64 = np.asarray(pp, dtype=np.float64)
-        qv64 = np.asarray(qv, dtype=np.float64)
-        rvord = c.RVOVRD
-        p_old = c4_64 + c3_64 * saved64[None] + float(p_top) + pp64
-        if use_theta_m:
-            tc = ((th64 + 300.0) * pm.power(p_old / 1.0e5, 2.0 / 7.0)
-                  / (1.0 + rvord * qv64) - 273.15)
-        else:
-            tc = ((th64 + 300.0) * pm.power(p_old / 1.0e5, 2.0 / 7.0)
-                  - 273.15)
-        es = 610.78 * pm.exp(17.0809 * tc / (234.175 + tc))
-        rh = (qv64 * p_old / (0.622 + qv64)) / es
-        p_new = c4_64 + c3_64 * mub64[None] + float(p_top) + pp64
-        if use_theta_m:
-            thloc = (th64 + 300.0) / (1.0 + rvord * qv64)
-        else:
-            thloc = th64 + 300.0
-        dth1 = (-191.86e-3 * thloc / (p_new + p_old)
-                * (p_new - p_old))
-        dth = (-191.86e-3 * (thloc + 0.5 * dth1) / (p_new + p_old)
-               * (p_new - p_old))
-        if use_theta_m == 1:
-            adjusted_th = ((thloc + dth) * (1.0 + rvord * qv64)
-                           - 300.0)
-        else:
-            adjusted_th = thloc + dth - 300.0
-        tc = ((thloc + dth) * pm.power(p_new / 1.0e5, 2.0 / 7.0)
-              - 273.15)
-        es = 610.78 * pm.exp(17.0809 * tc / (234.175 + tc))
-        vapor_pressure = rh * es
-        adjusted_qv = 0.622 * vapor_pressure / (p_new - vapor_pressure)
-        if use_theta_m == 2:
-            adjusted_th = (thloc + dth) * (1.0 + rvord * adjusted_qv) - 300.0
-        th[...] = np.asarray(adjusted_th, dtype=np.float32)
-        qv[...] = np.asarray(adjusted_qv, dtype=np.float32)
+        from gpuwm.ingest import host_arrays
+        host_arrays.adjust_tempqv(
+            mub, save_mub, c3, c4, p_top, th, pp, qv, rvord=c.RVOVRD,
+            moist=use_theta_m)
         return th, qv
 
     th3, pp3, qv3 = th, pp, qv
@@ -1245,7 +1127,8 @@ def containing_donor_index(n_child: int, ratio: int, pos: int):
 
 def interp_mask_field(cfld, *, nri, nrj, i_parent_start, j_parent_start,
                       child_landuse, parent_landuse, flag_category,
-                      child_shape=None, window=None):
+                      child_shape=None, window=None, child_land=None,
+                      parent_land=None, child_lake=None, parent_water=None):
     """WRF's masked surface/soil nest interpolator, host side.
 
     ``interp_mask_field`` (interp_fcn.F:4075-4275) -- the interpolator the
@@ -1279,6 +1162,13 @@ def interp_mask_field(cfld, *, nri, nrj, i_parent_start, j_parent_start,
     ``cfld`` is ``(..., ny_parent, nx_parent)``; leading dimensions (soil
     layers) ride through untouched, and the mask decision is per column,
     identical on every layer, as WRF's ``nk`` loop makes it.
+
+    ``child_land`` and ``parent_land`` (bool, given together) are not WRF's:
+    for the ``child_land`` columns a corner outside ``parent_land`` counts as
+    the flag category, whatever its own.  ``child_lake`` and ``parent_water``
+    (the same): a ``child_lake`` column with a corner inside ``parent_water``
+    takes the mean of those corners, or the bilinear value when all four are.
+    Every other column is as without them.
     """
     cfld = np.asarray(cfld)
     parent_lu = np.asarray(parent_landuse)
@@ -1304,6 +1194,8 @@ def interp_mask_field(cfld, *, nri, nrj, i_parent_start, j_parent_start,
         sy, sx = window
         ci, dx, cj, dy = ci[sx], dx[sx], cj[sy], dy[sy]
         child_lu = child_lu[window]
+        child_land = None if child_land is None else child_land[window]
+        child_lake = None if child_lake is None else child_lake[window]
     ny_par, nx_par = parent_lu.shape
     if ci.min() < 0 or cj.min() < 0 or ci.max() + 1 > nx_par - 1 \
             or cj.max() + 1 > ny_par - 1:
@@ -1313,61 +1205,23 @@ def interp_mask_field(cfld, *, nri, nrj, i_parent_start, j_parent_start,
             f"outside the parent extent ({ny_par}, {nx_par}); the placement "
             "is off-grid")
 
-    # WRF evaluates dx/dy and the whole 4-point form in REAL (FP32).  The
-    # offsets are exact either way (small integers over a small integer,
-    # one correctly-rounded divide), but the products are NOT, so a
-    # float32 field is interpolated in float32, in WRF's operand order.
-    work = (cfld.dtype if cfld.dtype.kind == "f" and cfld.dtype.itemsize >= 4
-            else np.dtype(np.float64))
-    one = work.type(1.0)
-    jj = cj[:, None]
-    ii = ci[None, :]
-    wx = dx.astype(work)[None, :]
-    wy = dy.astype(work)[:, None]
-
-    def corners(field):
-        return (field[..., jj, ii], field[..., jj, ii + 1],
-                field[..., jj + 1, ii], field[..., jj + 1, ii + 1])
-
-    f00, f10, f01, f11 = (part.astype(work, copy=False)
-                          for part in corners(cfld))
-    bilinear = ((one - wx) * ((one - wy) * f00 + wy * f01)
-                + wx * ((one - wy) * f10 + wy * f11))
-
-    flag = int(flag_category)
-    m00, m10, m01, m11 = (np.rint(part).astype(np.int64) == flag
-                          for part in corners(parent_lu))
-    child_is_flag = np.rint(child_lu).astype(np.int64) == flag
-
-    in_flag = m00.astype(np.int64) + m10 + m01 + m11
-    all_flag = in_flag == 4
-    all_other = in_flag == 0
-    uniform = all_flag | all_other
-    # "All four corners are the child's own class" collapses to comparing
-    # the child's class against the (single) coarse class of a uniform cell.
-    same_class = uniform & (child_is_flag == all_flag)
-    opposite_class = uniform & ~same_class
-    mixed = ~uniform
-
-    # Branch 2: mean over the corners whose class matches the child's.  A
-    # mixed cell always has at least one of each class, so the divisor is
-    # never zero -- the WRF loop relies on the same fact.
-    keep = [np.where(child_is_flag, part, ~part)
-            for part in (m00, m10, m01, m11)]
-    tally = (keep[0].astype(np.int64) + keep[1] + keep[2] + keep[3]
-             ).astype(work)
-    zero = work.type(0.0)
-    total = np.zeros(bilinear.shape, dtype=work)
-    for part, corner in zip(keep, (f00, f10, f01, f11)):
-        total = total + np.where(part, corner, zero)
-    averaged = total / np.where(tally > zero, tally, work.type(1.0))
-
-    nfld = np.where(mixed, averaged, bilinear).astype(cfld.dtype, copy=False)
+    # WRF evaluates dx/dy and the whole 4-point form in REAL (FP32), so a float32 field is interpolated in float32, in
+    # WRF's operand order; any other type in float64.
+    from gpuwm.ingest import host_arrays
+    if (child_land is not None and parent_land is None) or (child_lake is not None and parent_water is None):
+        raise ValueError("child_land needs parent_land, and child_lake needs parent_water")
+    real = cfld.dtype.kind == "f" and cfld.dtype.itemsize >= 4
+    nfld, (flagged, same, mixed, other) = host_arrays.mask_interp(
+        cfld if real else cfld.astype(np.float64), ci, dx, cj, dy, parent_lu, child_lu, int(flag_category),
+        (child_land, None if child_land is None else parent_land,
+         child_lake, None if child_lake is None else parent_water))
+    if not real:
+        nfld = nfld.astype(cfld.dtype)
     counts = {
         "cells": int(child_lu.size),
-        "child_flag_class_cells": int(np.count_nonzero(child_is_flag)),
-        "same_class_bilinear": int(np.count_nonzero(same_class)),
-        "class_matched_average": int(np.count_nonzero(mixed)),
-        "opposite_class_bilinear": int(np.count_nonzero(opposite_class)),
+        "child_flag_class_cells": flagged,
+        "same_class_bilinear": same,
+        "class_matched_average": mixed,
+        "opposite_class_bilinear": other,
     }
     return nfld, counts

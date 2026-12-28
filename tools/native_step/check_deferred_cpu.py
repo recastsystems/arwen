@@ -24,7 +24,7 @@ for site,rule in SITES.items():
   except Exception as e:expected={'type':type(e).__name__,'text':str(e)}
   bits=int(flat.view(np.uint64)[0]);rows.append({'site':site,'rule':rule,'dtype':value.dtype.str,'input_hex':value.tobytes().hex(),'binary64_bits':f'{bits:016x}','expected_failure':expected is not None,'exception':expected})
 stream=''.join(f"{r['rule']} {r['binary64_bits']}\n" for r in rows)
-cmd=[str(ROOT/'receipts/test-numeric-rules'),'--stream'];proc=subprocess.run(cmd,input=stream.encode('ascii'),capture_output=True,check=True);actual=[bool(int(x)) for x in proc.stdout.decode('ascii').split()];assert len(actual)==len(rows)  # a byte pipe (release lint T4)
+cmd=[str(ROOT/'receipts/test-numeric-rules'),'--stream'];proc=subprocess.run(cmd,input=stream.encode('ascii'),stdout=subprocess.PIPE,check=True);actual=[bool(int(x)) for x in proc.stdout.decode('ascii').split()];assert len(actual)==len(rows)  # a byte pipe (release lint T4)
 for row,got in zip(rows,actual):row['native_failure']=got;assert got==row['expected_failure'],row
 assert 'cupy' not in sys.modules,'CPU comparison initialized CuPy'
 receipt={'status':'PASS','cases':len(rows),'original_verdicts':len(SITES),'differences':0,'rows':rows,'source':PINS,'gpu_calls':0,'wall_s':time.perf_counter()-started,'command':cmd,'implementation_sha256':hashlib.sha256((ROOT/'gpuwm/native_step/recorder.c').read_bytes()).hexdigest(),'harness_sha256':hashlib.sha256(Path(__file__).read_bytes()).hexdigest()}

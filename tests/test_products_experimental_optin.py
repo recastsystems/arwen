@@ -21,6 +21,11 @@ ROOT = Path(__file__).resolve().parents[1]
 EXPERIMENTAL_ROWS = ("snow_nbm_window", "snowfall_10to1_24h", "snowfall_kuchera_24h", "snowfall_explicit_24h",
                      "snowfall_nbm_24h", "snow_liquid_accumulation", "ice_pellets_accumulation",
                      "freezing_rain_accumulation", "rain_accumulation")
+#: The maps of ``enable_severe_diagnostics`` (3.1.2): their fields stand only in the files of a run that asks for them,
+#: so any other run draws the set it drew.
+SEVERE_ROWS = ("storm_uh_2to5km", "storm_uh_0to3km", "storm_uh_2to5km_anticyclonic", "storm_uh_0to3km_anticyclonic",
+               "storm_uh_0to2km_anticyclonic", "storm_gust_10m", "storm_gust_10m_max", "lightning_potential_index",
+               "lightning_rate", "lightning_rate_max", "lightning_jump", "storm_hail_size", "storm_hail_size_max")
 #: gpuwm 3.0.14's plot recipe slugs (ae1e73b498 rustwx-models/src/lib.rs): their count and the sha256 of the sorted
 #: slugs joined by newlines.
 RECIPES_3014 = (323, "16fd9021489aff168f1dfcd0ae2889d1c279d23bbde677f479e75009007d2533")
@@ -49,7 +54,8 @@ def test_renderer_all_draws_the_3014_recipes_and_experimental_adds_exactly_the_n
     for new, old in RENAMED_SINCE_3014.items():
         assert new in slugs and old not in slugs, (new, old)
         assert f'"{old}" => "{new}".to_string(),' in models, f"{old} still asks for {new}"
-    older = sorted(RENAMED_SINCE_3014.get(slug, slug) for slug in slugs - set(EXPERIMENTAL_ROWS))
+    assert set(SEVERE_ROWS) <= slugs, "each severe weather row is a recipe"
+    older = sorted(RENAMED_SINCE_3014.get(slug, slug) for slug in slugs - set(EXPERIMENTAL_ROWS) - set(SEVERE_ROWS))
     assert (len(older), hashlib.sha256("\n".join(older).encode()).hexdigest()) == RECIPES_3014
 
 

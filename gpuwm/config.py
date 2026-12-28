@@ -2474,6 +2474,11 @@ class RunConfig:
     # UP_HELI_MAX by the nwp_diagnostics = 1 step.  Appended last,
     # keyword-only and off by default, so every earlier run is unchanged.
     uh_layers: int = _config_field(default=0, kw_only=True)
+    # Rotation, gust, lightning and hail fields computed each step
+    # (gpuwm/core/severe_diagnostics.py), and the minutes after a cold start
+    # from which their maxima count.
+    enable_severe_diagnostics: bool = _config_field(default=False, kw_only=True)
+    severe_diagnostics_start_minutes: float = _config_field(default=15.0, kw_only=True)
     # MYNN-SFC (WRF v4.8.0 phys/MYNN-SFC b66187f5), read only under
     # mynn_sfclay_variant = "mynnsfc_b66187f": the land and water roughness
     # and zt/zq forms and the shallow-water z0 blend (Registry.EM_COMMON
@@ -2569,6 +2574,10 @@ class RunConfig:
     # 0 inherits opt_run. Normalized in __post_init__ (see there).
     opt_runsrf: int = _config_field(default=0, kw_only=True)
     opt_runsub: int = _config_field(default=0, kw_only=True)
+    #: With fast numerics the wind moves the root's hydrometeor ring between
+    #: its forcing frames and nothing is capped (gpuwm.ingest.lateral_bc
+    #: .RingMotion); this key holds the rings that carry no motion, and 0
+    #: turns the motion off too.
     #: The stretch of edge, in km, whose median caps a lateral-boundary
     #: hydrometeor mass (qc qr qi qs qg, with its paired number) on the root's
     #: specified ring (gpuwm.ingest.lateral_bc.hold_hydrometeor_ring_envelope):
@@ -6116,6 +6125,8 @@ def load_config(path: str | Path, *, accept_epssm_auto: bool = False,
             'epssm automatic choices need the child configuration loader; '
             'discarding the label could skip the steep-terrain acoustic floor. '
             'Use the downscale child door or a numeric epssm value.')
+    if child_static and merged.get("mix_isotropic") == MIX_ISOTROPIC_AUTO:
+        del merged["mix_isotropic"]     # gpuwm.offline_child.child_mixing_config chooses
     if accept_epssm_auto:
         if choice == EPSSM_AUTO:
             del merged["epssm"]
@@ -8519,6 +8530,16 @@ def surface_water_flux_options(sf_sfclay_physics, mynn_sfclay_variant="wrf_461")
     return (0,)
 
 
+def _history_in_whole_steps(cfg) -> bool:
+    """Whether every history file of a fixed step falls on the end of a step."""
+    if cfg.use_adaptive_time_step or not cfg.dt > 0 or not math.isfinite(cfg.output_interval_s):
+        return False
+    from fractions import Fraction
+    steps = (Fraction(cfg.output_interval_s).limit_denominator(1_000_000)
+             / Fraction(cfg.dt).limit_denominator(1_000_000))
+    return steps >= 1 and steps.denominator == 1
+
+
 def validate_run_config(cfg: RunConfig, *, native_fire_ideal: bool = False) -> RunConfig:
     """The RunConfig invariant battery, shared by BOTH loaders.
 
@@ -10457,6 +10478,12 @@ def validate_run_config(cfg: RunConfig, *, native_fire_ideal: bool = False) -> R
     validate_level_output(cfg)
     if type(cfg.uh_layers) is not int or cfg.uh_layers not in (0, 1):
         raise ValueError("uh_layers must be 0 or 1")
+    if type(cfg.enable_severe_diagnostics) is not bool:
+        raise ValueError("enable_severe_diagnostics must be a bool")
+    start = cfg.severe_diagnostics_start_minutes
+    if type(start) not in (int, float) or not 0.0 <= start < float("inf"):
+        raise ValueError("severe_diagnostics_start_minutes must be 0 or more minutes, "
+                         f"got {start!r}")
     if cfg.uh_layers == 1 and cfg.nwp_diagnostics != 1:
         # Breakage this prevents: the maxima are folded by the step's
         # nwp_diagnostics = 1 helicity pass; without it they would be written
@@ -10470,10 +10497,18 @@ def validate_run_config(cfg: RunConfig, *, native_fire_ideal: bool = False) -> R
             f"{cfg.nwp_diagnostics}."
         )
     if cfg.nwp_diagnostics and not cfg.gsd_diagnostics:
-        if cfg.output_interval_s < 60 or cfg.output_interval_s % 60 or cfg.dt > cfg.output_interval_s:
+        # WRF counts its windows in whole minutes (idump).  This engine's own
+        # windows start on the first step after a file and end on the next
+        # file's step (nwp_diagnostics.window_weight), so outside strict mode
+        # any whole number of steps is a window: an LES nest's 15 or 30 s.
+        from gpuwm.core.nwp_diagnostics import native_window
+        minutes = cfg.output_interval_s >= 60 and not cfg.output_interval_s % 60
+        if (cfg.dt > cfg.output_interval_s
+                or not minutes and (native_window() or not _history_in_whole_steps(cfg))):
             raise ConfigurationRefused(
                 "native NWP idump requires a positive whole-minute history interval at least dt; "
-                "a zero idump would divide the native window mean by zero")
+                "a zero idump would divide the native window mean by zero.  Outside strict "
+                "numerics a history interval of a whole number of fixed steps is taken too")
     # GSD owns the fork's interval windows when both switches are selected;
     # nwp_diagnostics.active() disables the stock NWP writer in that case.
     if not math.isfinite(cfg.mp_tend_lim) or cfg.mp_tend_lim <= 0.0:

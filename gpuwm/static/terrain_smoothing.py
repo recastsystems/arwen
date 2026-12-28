@@ -652,12 +652,9 @@ def smooth_terrain_reference(extended, smoothing=WPS_DEFAULT) -> np.ndarray:
 def smooth_terrain(extended, smoothing=WPS_DEFAULT) -> np.ndarray:
     """The production entry for callers outside the Rust field build.
 
-    The default takes the legacy call unchanged; any other setting runs
-    the Rust entry point (``GPUWM_STATIC_PYTHON=1`` routes it to the
+    Every setting, WPS's own included, runs the Rust entry point (``GPUWM_STATIC_PYTHON=1`` routes it to the
     Python reference, with the route's WORKAROUND line).
     """
-    if smoothing.is_default:
-        return smooth_terrain_reference(extended, smoothing)
     from . import rust_bridge
     bridge = rust_bridge.route("terrain_smooth")
     if bridge is not None:

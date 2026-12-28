@@ -261,6 +261,10 @@ class GeogArchive:
     # (two of soilgrids' seven, 1.9 of 13.1 GB) by byte range out of the
     # same pinned archive (:func:`parse_children`).
     children_for: tuple[tuple[str, tuple[str, ...]], ...] = ()
+    # ((children, download, unpacked), ...) for the parts named above, so that
+    # a size is stated without opening the block table: gpuwm --help and
+    # gpuwm doctor come up on a machine whose Rust library is missing.
+    part_bytes: tuple[tuple[tuple[str, ...], int, int], ...] = ()
 
 
 #: The terms of the WPS_GEOG sources held out of the default set, quoted
@@ -476,7 +480,8 @@ GEOG_ARCHIVES: tuple[GeogArchive, ...] = (
         in_mandatory_bundle=False, required_by=_WRF_AND_MESH,
         # The WRF static builder reads the soil categories only: 31.7 MB of
         # the 864 MB archive, 1.9 GB of the 13.1 GB it unpacks to.
-        children_for=((GEOG_CONSUMER_WRF, ("texture_top", "texture_bot")),)),
+        children_for=((GEOG_CONSUMER_WRF, ("texture_top", "texture_bot")),),
+        part_bytes=((("texture_top", "texture_bot"), 31_688_979, 1_866_240_540),)),
     # The mesh door's native static (2.9.0 default) reads land use exactly
     # as MPAS-A v8.4.2 init_atmosphere does: MODIFIED_IGBP_MODIS_NOAH from
     # the 20-class archive WITHOUT lakes (a lake is water, category 17;
@@ -875,6 +880,9 @@ def part_sizes(dataset: str, children=None) -> tuple[int, int]:
     """``(download, unpacked)`` bytes of ``dataset``, or of only ``children`` of it."""
 
     archive = archive_for(dataset)
+    for part, download, unpacked in archive.part_bytes:
+        if children and set(children) & set(archive.index_subdirs) == set(part):
+            return download, unpacked
     members = _child_members(archive, children)
     if members is None:
         return archive.archive_bytes, archive.extracted_bytes
@@ -1830,7 +1838,7 @@ def publish_archive_entry(root: Path, filename: str, entry: dict) -> Path:
     canonical manifest here, under the geog-root lock, merges instead.
     """
 
-    with fetch_guard.hold("fetch-geog", root):
+    with fetch_guard.hold("fetch-geog", root, holder_progress=fetch_guard.DirectoryProgress(root)):
         manifest = _load_manifest(root)
         manifest["archives"][filename] = entry
         return _write_manifest(root, manifest)
@@ -2089,7 +2097,8 @@ def fetch_geog(*, root: Path, datasets: tuple[str, ...], source: str,
     """
 
     root.mkdir(parents=True, exist_ok=True)
-    with fetch_guard.hold("fetch-geog", root, progress=progress):
+    with fetch_guard.hold("fetch-geog", root, progress=progress,
+                          holder_progress=fetch_guard.DirectoryProgress(root)):
         return _fetch_geog_locked(
             root=root, datasets=datasets, source=source, bundle=bundle,
             keep_archives=keep_archives, allow_drift=allow_drift, rebuild=rebuild,
@@ -2120,6 +2129,7 @@ def repair_gmted_east_of_180(root: Path, *, progress=print) -> int:
     Returns the number of terrain pixels written (0 when already repaired, off,
     absent, or the tiles are not the layout the patch was made for)."""
     import numpy as np
+    from gpuwm.io import npfiles
 
     directory = root / GMTED_DATASET
     mark = root / GMTED_E180_MARK
@@ -2137,7 +2147,7 @@ def repair_gmted_east_of_180(root: Path, *, progress=print) -> int:
         progress(f"fetch-geog {GMTED_DATASET}: not the 43200 x 21600 layout from 0 E the east-of-180 "
                  "repair was made for; read as stored")
         return 0
-    patch = np.load(GMTED_E180_PATCH)
+    patch = npfiles.load(GMTED_E180_PATCH)
     xs, ys, hs = patch["x"].astype(np.int64), patch["y"].astype(np.int64), patch["h"].astype(np.int16)
     b = int(idx.tile_bdr or 0)
     side = (1200 + 2 * b)
@@ -2156,7 +2166,7 @@ def repair_gmted_east_of_180(root: Path, *, progress=print) -> int:
         path = directory / name
         if not path.is_file() or path.stat().st_size != side * side * 2:
             continue
-        a = np.fromfile(path, dtype).reshape(side, side)
+        a = npfiles.fromfile(path, dtype).reshape(side, side)
         sel = np.asarray(idxs)
         c = xs[sel] - (tx * 1200 + 1) + b
         r = ys[sel] - (ty * 1200 + 1) + b
@@ -2176,6 +2186,24 @@ def repair_gmted_east_of_180(root: Path, *, progress=print) -> int:
     return written
 
 
+def _repair_standing_terrain(root: Path, *, progress) -> None:
+    """The repair for terrain this call did not unpack.
+
+    A shared archive another account staged and this one may only read (its
+    modes, or a read-only mount) keeps its tiles as they are, with a line
+    that says so: the readers still read them, and the datasets this call
+    staged are whole.
+    """
+    try:
+        repair_gmted_east_of_180(root, progress=progress)
+    except OSError as error:
+        if error.errno not in (errno.EACCES, errno.EPERM, errno.EROFS):
+            raise
+        progress(f"fetch-geog {GMTED_DATASET}: the east-of-180 repair "
+                 f"is not written, because this account cannot write "
+                 f"{root}; the next fetch-geog by its owner writes it")
+
+
 def _fetch_geog_locked(*, root: Path, datasets: tuple[str, ...], source: str,
                        bundle: bool, keep_archives: bool, allow_drift: bool,
                        progress, urlopen_fn, rebuild: bool = False,
@@ -2191,18 +2219,8 @@ def _fetch_geog_locked(*, root: Path, datasets: tuple[str, ...], source: str,
         else:
             needed.append(name)
     if not needed:
-        if GMTED_DATASET in datasets:
-            try:
-                repair_gmted_east_of_180(root, progress=progress)
-            except OSError as error:
-                # A shared archive another account staged and this one
-                # may only read (its modes, or a read-only mount): the
-                # readers still read it as it is.
-                if error.errno not in (errno.EACCES, errno.EPERM, errno.EROFS):
-                    raise
-                progress(f"fetch-geog {GMTED_DATASET}: the east-of-180 repair "
-                         f"is not written, because this account cannot write "
-                         f"{root}; the next fetch-geog by its owner writes it")
+        # Asked for or not (see the end of this function): terrain that stands here without its repair gets it.
+        _repair_standing_terrain(root, progress=progress)
         progress(f"fetch-geog: all {len(datasets)} requested datasets "
                  f"already staged and valid at {root}")
         return 0
@@ -2442,10 +2460,15 @@ def _fetch_geog_locked(*, root: Path, datasets: tuple[str, ...], source: str,
     if failures:
         raise GeogFetchError(
             "post-stage validation failed:\n  " + "\n  ".join(failures))
-    if GMTED_DATASET in datasets:
-        if GMTED_DATASET in needed:
-            (root / GMTED_E180_MARK).unlink(missing_ok=True)    # freshly extracted tiles: repair them again
+    # Whether the repair is written decides (its mark), not whether terrain was among the datasets of this call.
+    # THE BREAKAGE THIS PREVENTS (3.1.0): a first download that was stopped after the terrain was unpacked, then a
+    # second one for the datasets still missing: it ended with everything valid, and the terrain east of 180 degrees
+    # stayed at 0 m on Taveuni, Lau, Tonga, the Aleutians and Chukotka.
+    if GMTED_DATASET in needed:
+        (root / GMTED_E180_MARK).unlink(missing_ok=True)    # freshly extracted tiles: repair them again
         repair_gmted_east_of_180(root, progress=progress)
+    else:
+        _repair_standing_terrain(root, progress=progress)
     progress(f"fetch-geog: {staged} dataset(s) staged; all "
              f"{len(datasets)} requested datasets valid at {root} "
              "(each carries its parsing WPS `index`); `gpuwm doctor` "

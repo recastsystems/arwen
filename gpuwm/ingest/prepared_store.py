@@ -613,8 +613,9 @@ class _CopyingCacheReader(_ReadOnlyCacheReader):
     """Preserve normal prepared-reader copy semantics without a second hash."""
 
     def read_array(self, key):
+        from gpuwm.ingest import host_arrays
         mapped = self._payload.verified_array(key)
-        result = np.array(mapped, copy=True, order="K")
+        result = host_arrays.duplicate(mapped)
         self._payload._check_unchanged(key)
         return result
 

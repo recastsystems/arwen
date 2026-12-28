@@ -345,7 +345,9 @@ def collect(packet, runs, observations, scorer, scoreboard, output, *, timezone_
     abi = subprocess.run([str(binaries["rw_scoreboard"]), "--abi"], capture_output=True,
                          text=True, env=env, timeout=60, check=False)
     if abi.returncode or "scoreboard-v2" not in abi.stdout:
-        raise ValueError("the scoreboard executable does not implement the frozen v2 surface method")
+        from gpuwm.prep_output import why_it_stopped
+        raise ValueError("the scoreboard executable does not implement the frozen v2 surface method."
+                         + why_it_stopped(abi, scoreboard))
     identities["rw_scoreboard"]["abi"] = abi.stdout.strip()
     files, audits = [], []
     try:

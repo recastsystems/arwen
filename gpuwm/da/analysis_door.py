@@ -320,22 +320,24 @@ def split_increment(increment: Mapping[str, Any], *, mode: str, fields: str, bac
 
 def _write_split(path: Path, at_once: Mapping[str, Any], spread: Mapping[str, Any]) -> str:
     import numpy as np
+    from gpuwm.io import npfiles
 
     arrays = {f"at_once/{name}": np.asarray(value, dtype=np.float64) for name, value in at_once.items()}
     arrays.update({f"spread/{name}": np.asarray(value, dtype=np.float64) for name, value in spread.items()})
     partial = path.with_name(path.name + ".partial.npz")
-    np.savez(partial, **arrays)
+    npfiles.savez(partial, **arrays)
     partial.replace(path)
     return _sha(path)
 
 
 def read_split(path: Path, sha256: str) -> tuple[dict, dict]:
     import numpy as np
+    from gpuwm.io import npfiles
 
     if _sha(path) != sha256:
         raise _refuse(f"{path} changed after the door wrote it; the forcing would not be the plan's")
     at_once, spread = {}, {}
-    with np.load(path) as data:
+    with npfiles.load(path) as data:
         for key in data.files:
             part, name = key.split("/", 1)
             (at_once if part == "at_once" else spread)[name] = np.asarray(data[key], dtype=np.float64)
@@ -1459,9 +1461,8 @@ __all__ = ["AnalysisDoorRefusal", "AnalysisInitialization", "add_analysis_argume
 NAMED_GAP_MODES = {
     "split": ("--iau-mode split adds a fraction after each model step, and the domain-tree "
               "executor this door runs on has no after-step hook, so the fractions would never be "
-              "added (named gap G12, closes when the tree "
-              "executor carries an after-step hook with a resume-exact receipt)"),
+              "added"),
     "4d": ("--iau-mode 4d forces one increment per analysis slot over a window centred on the "
            "analysis time; a v1 bundle carries one increment and the run would have to start "
-           "half a window before the valid time (named gap G11; closes with slot records in increment.nc and a start at t - W/2)"),
+           "half a window before the valid time"),
 }

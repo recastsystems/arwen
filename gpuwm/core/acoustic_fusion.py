@@ -408,9 +408,180 @@ def _module(source: str):
     return module
 
 
+# Positive specified zones have no wrap faces. Damping and the pressure
+# gradient use the same mask, so the damped wind stays in its owning
+# thread. arn_* still separates the five rounded damping operations from
+# the momentum step, which uses the original pgrad_face and contraction.
+_MAPPED_UV_BODY = r"""
+{
+    int i = blockIdx.x * blockDim.x + threadIdx.x;
+{coordinates}
+    if (i > nx) return;
+    int nxf = nx + 1;
+    int st = ny * nx;
+    int c = j * nx + i;
+    int ui = j * nxf + i;
+    int uix = k * (ny * nxf) + ui;
+    int vix = k * ((ny + 1) * nx) + c;
+
+    if (j < ny) {
+        if (j >= spec_zone && j < ny - spec_zone && i >= spec_zone && i <= nx - spec_zone) {
+            real gx = arn_div(arn_mul(xscale, arn_sub(mudf[c], mudf[c - 1])), msfu[ui]);
+            real prev = arn_add(u_pp[uix], arn_mul(c1h[k], gx));
+            real pg = pgrad_face(c, c - 1, k, nz, st, rdx, ph_pp, php, phb, alt, al_pp, pb,
+                                 p_pp, p_pp_old, smdiv, mup, mu_pp, mub2d, c1h, c2h,
+                                 fnm, fnp, rdnw, cf1, cf2, cf3, base3d, top_lid);
+            u_pp[uix] = prev + dtau * (ru_t[uix] - cqu[uix] * pg);
+        } else {
+            u_pp[uix] = arn_add(u_pp[uix], arn_mul(dtau, ru_t[uix]));
+        }
+    }
+    if (i < nx) {
+        if (i >= spec_zone && i < nx - spec_zone && j >= spec_zone && j <= ny - spec_zone) {
+            real gy = arn_div(arn_mul(yscale, arn_sub(mudf[c], mudf[c - nx])), msfv[c]);
+            real prev = arn_add(v_pp[vix], arn_mul(c1h[k], gy));
+            real pg = pgrad_face(c, c - nx, k, nz, st, rdy, ph_pp, php, phb, alt, al_pp, pb,
+                                 p_pp, p_pp_old, smdiv, mup, mu_pp, mub2d, c1h, c2h,
+                                 fnm, fnp, rdnw, cf1, cf2, cf3, base3d, top_lid);
+            v_pp[vix] = prev + dtau * (rv_t[vix] - cqv[vix] * pg);
+        } else {
+            v_pp[vix] = arn_add(v_pp[vix], arn_mul(dtau, rv_t[vix]));
+        }
+    }
+}
+"""
+
+
+
+# A complete RK stage can consume increments in pairs. The previous
+# substep's raw wind is still in the face when the new damping starts.
+# Keep it separate from prev (which already includes emdiv).
+def _paired_winds(prefix, body):
+    decl = prefix.rstrip()
+    if not decl.endswith(")"):
+        raise FusionUnsupported("mapped UV signature moved")
+    decl = decl[:-1] + """,
+        real* __restrict__ sum_u, real* __restrict__ sum_v,
+        const real* __restrict__ ref_u, const real* __restrict__ ref_v,
+        int previous_pair, real inv_nsub)
+"""
+    for axis, bounds in (("u", "j < ny"), ("v", "i < nx")):
+        begin = body.index(f"    if ({bounds}) {{")
+        end = body.index("\n    }", begin)
+        dest = f"{axis}_pp[{axis}ix]"
+        block = body[begin:end]
+        if block.count(dest) != 4 or block.count(dest + " =") != 2:
+            raise FusionUnsupported("mapped UV stores changed")
+        block = block.replace(dest + " =", "updated =").replace(dest, "previous")
+        block = block.replace(" {\n", f" {{\n        real previous = {dest}, updated;\n", 1)
+        # Keep the left-to-right order of copy, accumulate and finish,
+        # including the vector kernel's final contracted scale and add.
+        block += f"""
+        {dest} = updated;
+        real total = previous_pair ? __fadd_rn(sum_{axis}[{axis}ix], previous) : previous;
+        total = __fadd_rn(total, updated);
+        if (inv_nsub > 0.f) total = __fmaf_rn(total, inv_nsub, ref_{axis}[{axis}ix]);
+        sum_{axis}[{axis}ix] = total;"""
+        body = body[:begin] + block + body[end:]
+    return decl + body
+
+
+# The first pressure gradient can propagate non-finite values even
+# with zero perturbations (including overflow from finite inputs).
+# Keep the mapped arithmetic and fuse only the final reference add.
+_FIRST_WINDS = _MAPPED_UV_BODY.rsplit("}", 1)[0] + r"""
+    if (j < ny) sum_u[uix] = u_pp[uix] + ref_u[uix];
+    if (i < nx) sum_v[vix] = v_pp[vix] + ref_v[vix];
+}
+"""
+
+
+@cuda_cache(maxsize=None)
+def _mean_uv_kernel(prefix, first, paired_rows):
+    if first:
+        text = prefix.rstrip()[:-1] + """,
+        real* __restrict__ sum_u, real* __restrict__ sum_v,
+        const real* __restrict__ ref_u, const real* __restrict__ ref_v)
+""" + _FIRST_WINDS.replace("{coordinates}", _UV_ROWS)
+    else:
+        body = _MAPPED_UV_BODY.replace("{coordinates}", _UV_PAIRS if paired_rows else _UV_ROWS)
+        text = _paired_winds(prefix, body)
+    return _module(text).get_function(UV_ENTRY)
+
+
+_UV_ROWS = "    int j = blockIdx.y;\n    int k = blockIdx.z;"
+_UV_PAIRS = "int j = blockIdx.z * blockDim.y + threadIdx.y, k = blockIdx.y; if (j>ny) return;"
+
+
+@cuda_cache(maxsize=None)
+def _mapped_uv(source):
+    """One row per grid y and level per z. The same binding feeds both kernels.
+
+    Cache the dispatcher per device like the modules. A captured graph is
+    keyed on this object and the entire original argument tuple, including
+    all selection flags and the three sizes.
+    """
+    start = source.index("void " + UV_ENTRY + "(")
+    brace = source.index("{", start)
+    params = source[start:brace].split("(", 1)[1].rsplit(")", 1)[0]
+    pos = {arg.split()[-1]: i for i, arg in enumerate(params.split(","))}
+    def mapped(coordinates):
+        body = _MAPPED_UV_BODY.replace("{coordinates}", coordinates)
+        return _module(source[:brace] + body).get_function(UV_ENTRY)
+
+    fast = mapped(_UV_ROWS)
+    # A large horizontal sweep evicts the previous levels of p, p_old
+    # and the three geopotential fields before the next level reads them.
+    # Group neighbouring rows and visit their vertical neighbours first.
+    row_pair = mapped(_UV_PAIRS)
+    ordinary = _module(source).get_function(UV_ENTRY)
+
+    def layout(args):
+        nz, ny, nx = int(args[pos["nz"]]), int(args[pos["ny"]]), int(args[pos["nx"]])
+        zone = int(args[pos["spec_zone"]])
+        if (args[pos["specified"]] and args[pos["has_msf"]] and args[pos["moist_cq"]]
+                and not args[pos["save_mu"]] and zone > 0 and zone == args[pos["emdiv_spec_zone"]]
+                and ny < 65535 and nz <= 65535
+                and (nz + 1) * (ny + 1) * (nx + 1) <= 0x7fffffff):
+            return nz, ny, nx
+        return None
+
+    def launch(grid, block, args):
+        shape = layout(args)
+        if shape is None:
+            ordinary(grid, block, args)
+            return
+        nz, ny, nx = shape
+        # About 32 planes of stencil operands reach 48 MiB here.
+        if nx * ny >= 384 * 1024:
+            row_pair(((nx + 64) // 64, nz, (ny + 2) // 2), (64, 2), args)
+        else:
+            fast(((nx + 128) // 128, ny + 1, nz), (128,), args)
+
+    def with_means(args, first):
+        shape = layout(args)
+        if shape is None:
+            return None
+        nz, ny, nx = shape
+        pairs = not first and nx * ny >= 384 * 1024
+        kernel = _mean_uv_kernel(source[:brace], first, pairs)
+        if pairs:
+            return kernel, ((nx + 64) // 64, nz, (ny + 2) // 2), (64, 2)
+        return kernel, ((nx + 128) // 128, ny + 1, nz), (128,)
+
+    launch.with_means = with_means
+    return launch
+
+
 def kernel(source: str, entry: str):
-    from gpuwm.core.launch_observer import observed
-    return observed(_module(source).get_function(entry), "gpuwm.core.acoustic_fusion", entry)
+    from gpuwm.core import arwen_plus, dycore_fast, launch_observer
+    if (entry == UV_ENTRY and launch_observer.OBSERVER is None
+            and arwen_plus._word(arwen_plus.ENV) is not False
+            and arwen_plus._word('ARWEN_PLUS_ACOUSTIC') is not False
+            and dycore_fast.acoustic_enabled()):
+        return _mapped_uv(source)
+    return launch_observer.observed(_module(source).get_function(entry),
+                                     "gpuwm.core.acoustic_fusion", entry)
 
 
 def bind(names, *named: tuple) -> tuple:

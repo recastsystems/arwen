@@ -1718,14 +1718,17 @@ def unused_milbrandt_restart_radius(cfg, source, raw):
     return not any(legacy_scheme_has_req(9, int(cfg.use_mp_re)))
 
 
-def apply_warm_start_physics(state, driver, restored, cfg) -> OverlayReport:
+def apply_warm_start_physics(state, driver, restored, cfg, *,
+                             eos_checks: bool = True) -> OverlayReport:
     """Fill every cross-step carrier of ``state``/``driver`` from the restart.
 
     Walks the checkpoint manifest (:func:`gpuwm.io.restart.state_manifest`,
     the scratch manifest and the driver manifest) -- the exact set a gpuwm
     checkpoint must carry for a resume to be exact -- and fills each member
     from its WRF variable, or records the reason none is needed.  A member
-    with neither refuses the start by name.
+    with neither refuses the start by name.  ``eos_checks=False`` leaves the
+    EOS checks to the caller, which takes them once over a domain built slab
+    by slab (:func:`record_eos_checks`).
     """
     from gpuwm.io import restart as restart_io
 
@@ -2085,7 +2088,8 @@ def apply_warm_start_physics(state, driver, restored, cfg) -> OverlayReport:
     if cfg.lightning_option:
         from gpuwm.core.lightning import invalidate_host_clock
         invalidate_host_clock(state)
-    _record_eos_checks(state, raw, report)
+    if eos_checks:
+        _record_eos_checks(state, raw, report)
     return report
 
 
@@ -2202,16 +2206,23 @@ def _warm_start_driver_counters(driver, restored, cfg, report) -> None:
 
 def _record_eos_checks(state, raw, report) -> None:
     """How far gpuwm's EOS of the restored prognostics sits from WRF's P/AL."""
-    import cupy as cp
+    record_eos_checks({"p": state.p, "alt": state.alt}, raw, report)
 
-    for name, wrf_names, live in (("P", ("P", "PB"), state.p),
-                                  ("ALT", ("ALT",), state.alt)):
-        if not all(part in raw for part in wrf_names):
+
+def record_eos_checks(live: Mapping[str, object], raw, report) -> None:
+    """The EOS checks of :func:`apply_warm_start_physics` over ``live``'s
+    ``p`` and ``alt``, on the card or in a host store; an absent one is
+    not checked."""
+    for name, wrf_names in (("P", ("P", "PB")), ("ALT", ("ALT",))):
+        value = live.get(name.lower())
+        if value is None or not all(part in raw for part in wrf_names):
             continue
-        expected = np.zeros(live.shape, np.float64)
+        value = value.get() if hasattr(value, "get") and not isinstance(value, np.ndarray) else value
+        value = np.asarray(value, np.float64)
+        expected = np.zeros(value.shape, np.float64)
         for part in wrf_names:
             expected += np.asarray(raw[part], np.float64)
-        diff = np.abs(cp.asnumpy(live).astype(np.float64) - expected)
+        diff = np.abs(value - expected)
         report.checks[f"eos_{name.lower()}_max_abs"] = float(diff.max())
         report.checks[f"eos_{name.lower()}_rms"] = float(np.sqrt(np.mean(diff * diff)))
 
@@ -2316,6 +2327,7 @@ __all__ = [
     "OverlayReport", "PROGNOSTIC_RENAMES", "SCRATCH_SOURCES",
     "STATEFUL_SELECTORS", "WRFRST_DISPOSITIONS", "WarmStart",
     "WrfRestartClock", "apply_warm_start_clock", "apply_warm_start_physics",
+    "record_eos_checks",
     "check_restart_physics", "discover_restart_files",
     "read_wrfrst", "read_wrfrst_clock", "restart_file_name",
 ]

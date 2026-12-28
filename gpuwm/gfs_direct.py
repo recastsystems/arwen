@@ -138,6 +138,7 @@ from gpuwm.wrf_direct import (
     stock_wrf_export_not_requested,
     stock_wrf_export_refused,
 )
+from gpuwm.io import npfiles
 
 
 INPUT_MANIFEST_SCHEMA = "gpuwm-gfs-direct-input-manifest-v1"
@@ -751,11 +752,13 @@ def _parse_gate(path: Path) -> dict[str, str]:
 
 def _read_f32(path: Path, shape: tuple[int, ...]) -> np.ndarray:
     expected = int(np.prod(shape))
-    value = np.fromfile(path, dtype="<f4")
+    value = npfiles.fromfile(path, dtype="<f4")
     if value.size != expected:
         raise ValueError(
             f"{path.name} contains {value.size} FP32 values; expected {expected}")
-    return value.reshape(shape).astype(np.float64)
+    from gpuwm.ingest.host_arrays import owned
+
+    return owned(value.reshape(shape), workers=4)
 
 
 #: The five masses a GFS pgrb2.0p25 lead publishes, in the bridge's order.
@@ -1022,6 +1025,7 @@ def _bridge_snapshot(root: Path, cycle: datetime, hour: int, levels_hpa,
         # (gpuwm.ingest.host_parallel), in the serial order, so each array
         # is the one the serial loop read.  Serially this was a single-core
         # pass over every decoded lead, taken twice per lead.
+        from gpuwm.ingest.grib import own
         from gpuwm.ingest.host_parallel import map_ordered
 
         time_root = Path(root) / f"f{hour:03d}"
@@ -1033,7 +1037,7 @@ def _bridge_snapshot(root: Path, cycle: datetime, hour: int, levels_hpa,
             lambda item: _read_f32(time_root / f"{item[0]}.f32le", item[1]),
             reads)
         for (name, _), array in zip(reads, arrays):
-            fields[name] = array
+            fields[name] = own(array)
         if source_depth:
             fields["SNOW"] = sea_ice_as_published(fields["SNOW"], fields["LANDSEA"])
             fields["SNOWH"] = source_snow_depth(fields["SNOW"], fields["SNOWH"])
@@ -2700,9 +2704,11 @@ def prepare_gfs_wrf(
         # the whole forcing chain had already been fetched.
         initial_result = None
         initial_met = None
+        from gpuwm.ingest.lateral_bc import ring_motion_plan
         forcing = StateBoundaryFrames(
             spec_bdy_width=cfg.spec_bdy_width,
-            spec_zone=cfg.spec_zone, relax_zone=cfg.relax_zone)
+            spec_zone=cfg.spec_zone, relax_zone=cfg.relax_zone,
+            motion=ring_motion_plan(cfg, _sequence_valid_times(snapshots)))
         interpolation_landmask = np.asarray(
             static["LANDMASK"] >= 0.5, dtype=np.bool_).copy()
         # WPS metgrid treats lakes as water for skin temperature and ice,
@@ -2881,6 +2887,19 @@ def prepare_gfs_wrf(
                 cosa=static["COSALPHA"])
             if nudging_writer is not None:
                 nudging_writer.write(index, initialized)
+            if surface_writer is not None and index != 0:
+                # This time's sea temperature and ice (gpuwm/surface_series.py),
+                # written before the boundary interval ending on it is
+                # published.  The start's record is its own open water and
+                # ice, written beside the soil below.
+                surface_writer.write(index, met.fields, water_temperature=(
+                    None if water_statics is None else assemble_for_route(
+                        water_statics, mapped_sst=None,
+                        mapped_skin=_as_host_float64(met.fields["SKINTEMP"]),
+                        ice_fraction=next((_as_host_float64(met.fields[key])
+                                           for key in ("XICE", "SEAICE")
+                                           if key in met.fields), None),
+                        workers=host_step_workers(preprocess)).values))
             return met, initialized
 
         # The plan's times as posted (each snapshot's valid time is the
@@ -2895,6 +2914,11 @@ def prepare_gfs_wrf(
         if getattr(exp, "nudging", None) is not None:
             from gpuwm.spectral_nudging.prepared import analysis_writer
             nudging_writer = analysis_writer(output_root, exp, times, manifest_digest)
+        from gpuwm.ingest.horiz import _as_host_float64
+        from gpuwm.surface_series import series_writer
+        surface_writer = series_writer(
+            output_root, exp, times, static=static, landuse_attrs=landuse_attrs,
+            grid=grid, route="GFS", water_overlay=water_overlay)
         if len(exp.domains) > 1 and not chain_tree:
             for index in start_last_forcing_order(len(snapshots)):
                 met, initialized = build_forcing_time(index)
@@ -3037,6 +3061,11 @@ def prepare_gfs_wrf(
             # land_state.py: HRRR's RUC soil for a RUC run over CONUS).
             land_state=land_state_context(grid, times[0]),
             route=_WATER_ROUTE)
+        if surface_writer is not None:
+            # Record 0 is the start's own open water and ice, so the first
+            # update changes nothing; published before the head.
+            surface_writer.write(0, initial_met.fields,
+                                 water_temperature=water_temperature, xice=soil.xice)
         if len(exp.domains) > 1 and not chain_tree:
             # Every forcing time has been consumed; a single domain and a
             # chained tree prove this after their remaining times, below.

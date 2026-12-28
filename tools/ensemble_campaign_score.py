@@ -201,7 +201,7 @@ def run_campaign(request, *, matcher, scorer, out):
                         request_path, table = prefix.with_suffix(".request.json"), prefix.with_suffix(".tsv")
                         save(request_path, job)
                         result = subprocess.run([str(matcher), "match-diagnostics", str(request_path), str(table)],
-                                                check=True, text=True, capture_output=True)
+                                                check=True, text=True, stdout=subprocess.PIPE)
                         receipt = json.loads(result.stdout)
                         if receipt["plan"]["sha256"] != case["plan"]["sha256"]:
                             raise ValueError("native matcher used a different frozen plan")

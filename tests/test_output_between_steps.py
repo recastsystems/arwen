@@ -111,3 +111,39 @@ def test_checkpoint_at_accepts_the_interval_and_the_step_it_lands_on():
     assert at("2026-07-28_13:00:00") == at("2026-07-28_13:00:18") == frozenset({3618})
     with pytest.raises(ValueError, match="no checkpoint is ever written"):
         at("2026-07-28_13:00:54")
+
+
+def test_the_case_data_loop_writes_the_frame_between_two_seconds(
+        tmp_path, monkeypatch):
+    """60 s output at a 4.5 s step stopped this route at 121.5 s."""
+
+    from types import SimpleNamespace
+
+    import numpy as np
+    netCDF4 = pytest.importorskip("netCDF4")
+    from gpuwm import runtime
+
+    start = datetime(2026, 7, 28)
+    every = runtime.alarm_steps(60.0, 4.5, "output_interval_s")
+    due = [step + 1 for step in range(40)
+           if runtime.history_output_due(step, every)]
+    assert due == [14, 27, 40]
+    monkeypatch.setattr(runtime, "_metadata_frame", lambda *_args: {})
+    monkeypatch.setattr(runtime, "_global_wrf_attrs", lambda *_args, **_kw: {
+        "START_DATE": "2026-07-28_00:00:00", "DT": np.float32(4.5)})
+    cfg = SimpleNamespace(mp_physics=0, nx=3, ny=3, nz=2, dx=3000.0, dy=3000.0,
+                          dt=4.5, sf_surface_physics=2, num_soil_layers=4)
+    state = SimpleNamespace(qv=None, _streamed_domain=SimpleNamespace(
+        history_fields=lambda: {"T2": np.full((3, 3), 280.0, np.float32)}))
+    prepared = SimpleNamespace(cfg=cfg, grid=None, static_fields={},
+                               initial_result=SimpleNamespace(state=state, coord=None))
+    rows = []
+    for step in due:
+        path = runtime.write_case_output(
+            prepared, tmp_path, start + timedelta(seconds=step * 4.5),
+            start_time=start, title="t", expect_refl_10cm=False)
+        with netCDF4.Dataset(path) as ds:
+            rows.append((path.name[-8:], float(ds["XTIME"][0]), int(ds["ITIMESTEP"][0])))
+    assert rows == [("00_01_03", float(np.float32(1.05)), 14),
+                    ("00_02_01", float(np.float32(2.025)), 27),
+                    ("00_03_00", 3.0, 40)]

@@ -3,6 +3,78 @@
 Python callers can use [`gpuwm.simulated_radar.simulate`](simulated-radar-python.md)
 with saved history or a georeferenced in-memory state.
 
+## What a WSR-88D would have recorded
+
+`receiver = "wsr88d"` turns a history into the Level II volume that radar would
+have sent: the seventeen rotations of VCP 212 with half-degree rays at the three
+lowest angles, 250 m gates out to 460 km, reflectivity, velocity, spectrum
+width, ZDR, CC and PHIDP, and the receiver's own limits.
+
+```sh
+gpuwm simulated-radar forecast/wrfout --receiver wsr88d --sites KDMX --outdir forecast
+```
+
+Each history gives one file per radar under `forecast/radar/<domain>/<site>/` and
+the usual PPI images. Without `--sites` every radar whose `range_km` (230 km)
+reaches the domain is scanned; a domain out of reach of all of them writes no
+volume and says so in one line.
+
+`--serve PORT` hands the same files to GR2Analyst and goes on scanning, so it
+can be started beside a run that is still writing histories:
+
+```sh
+gpuwm simulated-radar forecast/wrfout --receiver wsr88d --outdir forecast --serve 8080
+```
+
+The polling address is `http://127.0.0.1:8080/`. It answers this computer only;
+`--serve 0.0.0.0:8080` opens it to the network. It gives out the Level II
+volumes in the manifest and nothing else of the folder. `--follow` goes on
+scanning without serving. Ctrl-C ends either.
+
+A forecast makes the volumes as it writes its histories with
+
+```toml
+[simulated_radar]
+enabled = true
+receiver = "wsr88d"
+sites = ["KDMX"]
+formats = ["level2"]
+```
+
+and `gpuwm simulated-radar --serve 8080 --outdir RUN_DIRECTORY` serves them. The
+default is `receiver = "ideal"`, the simulator described in the rest of this
+page. The forecast's own numbers are the same with the table or without it. If
+the radar cannot be made, for example because the card has no memory left, the
+forecast goes on. The end of the run then says that the radar stopped, why, and
+the command that makes the volumes from the finished run; `radar-failure.json`
+holds the reason too.
+
+### What it computes
+
+| Step | What is done |
+| --- | --- |
+| Echo | The microphysics scheme's own `REFL_10CM` where the history has it; without it, the reflectivity of the cell's rain, snow, graupel, hail, ice and cloud. The same categories give ZDR, CC, PHIDP and fall speed. |
+| Beam | Fifteen points across a 0.95 degree beam (each site's own width where the catalog has one), 4/3 earth, blocked by the model's terrain. |
+| Path | Two-way loss of each polarization and of their covariance, and the differential phase, added up along the ray. |
+| Receiver | Noise of -41.5 dBZ at 1 km, thresholds of 2 dB (3.5 dB for velocity), and the scatter of an estimate from that many pulses at that spectrum width. |
+| Velocity | Folded at the radar's Nyquist velocity: 29.3 m/s at the lowest tilts, 27.1 to 34.3 m/s above. |
+| Range | Echo beyond the unambiguous range lies on top of nearer echo. Where it is too strong the gate is marked range folded (the purple of a real display); SZ-2 separates two trips at the lowest three tilts. |
+
+A gate outside the model domain is "no data". Rays carry the antenna's times
+from the history's valid time, while the atmosphere is that one history. Ground
+clutter, three-body scatter, sidelobes and non-uniform beam filling of the phase
+are not modelled.
+
+Supported microphysics are the schemes that carry rain, snow, graupel and hail as
+categories of their own, among them `mp_physics` 2, 6, 8, 9, 10, 14, 16, 18, 24,
+26, 28, 29, 38 and 40. P3 (50 to 53) and ISHMAEL (55) are refused by name. The band is S, the
+scan is VCP 212 and `timing` is `history`; other choices are refused with the
+option to use instead. The scan runs on the card, in single precision and in a
+process of its own; there is no processor form. A radar needs about 52 bytes for
+each cell within 460 km of it and is scanned in sectors when that is more than
+the card has free. Work files of up to 100 bytes a cell stand in the output
+folder while a history is scanned.
+
 ## Radar bands
 
 The same simulator now supports S, C and X bands. S keeps the existing bulk

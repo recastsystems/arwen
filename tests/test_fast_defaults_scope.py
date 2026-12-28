@@ -146,7 +146,8 @@ def test_the_adjoints_library_entries_run_the_plain_forecasts_thompson(monkeypat
     for name, value in reference_environment().items():          # and the G1 reference process compiles the same
         if name == rs.FAST_DEFAULTS_ENV:
             monkeypatch.setenv(name, value)
-    assert module_source("thompson") == forecast
+    # but for the stores of a zero over a zero that a plain forecast leaves out (3.1.2); they change no value.
+    assert thompson_closed._avoid_zero_stores(module_source("thompson")) == forecast
 
 
 def test_the_adjoints_reference_process_compiles_what_the_recorded_one_does(monkeypatch):

@@ -913,11 +913,11 @@
       "schema": "gpuwm-cross-source-binding-v1",
       "source_id": "gdas-pgrb2-0p25-analysis-donor-grib2-native",
       "status": "PASS",
-      "time_alignment": "source_cycle_analysis_broadcast"
+      "time_alignment": "source_cycle_window_start_broadcast"
     },
     "composition": {
       "path": "${REPO_ROOT}/gpuwm/authorities/rw-wps-aigefs-member-hybrid-grib2.composition.json",
-      "sha256": "00e66475aad21fbe9da4b2782991a1a7ed8d080735e04829d72f248b82e1b97a"
+      "sha256": "316ef6eba992b5566e652b493a93efdae67039971b293a899bc662383cb80f00"
     },
     "contributing_sources": [
       {
@@ -980,7 +980,7 @@
           "schema": "gpuwm-cross-source-binding-v1",
           "source_id": "gdas-pgrb2-0p25-analysis-donor-grib2-native",
           "status": "PASS",
-          "time_alignment": "source_cycle_analysis_broadcast"
+          "time_alignment": "source_cycle_window_start_broadcast"
         },
         "binding": "physical_analysis_surface",
         "data": [
@@ -1006,7 +1006,7 @@
         },
         "provenance": {
           "path": "${REPO_ROOT}/gpuwm/authorities/rw-wps-aigefs-member-hybrid-grib2.provenance.json",
-          "sha256": "7a7feb7c2dcb802bc5f2b7aa787e5490d0f98b991c7f212803fa17e6b6520779"
+          "sha256": "e98af37cad8149af4292b27ba80842b9702bbb9cdafbc55d2c69835e6bd8c9b0"
         },
         "source_id": "gdas-pgrb2-0p25-analysis-donor-grib2-native"
       }
@@ -1208,7 +1208,7 @@
     ],
     "terrain_provenance": {
       "provenance_path": "${REPO_ROOT}/gpuwm/authorities/rw-wps-aigefs-member-hybrid-grib2.provenance.json",
-      "provenance_sha256": "7a7feb7c2dcb802bc5f2b7aa787e5490d0f98b991c7f212803fa17e6b6520779"
+      "provenance_sha256": "e98af37cad8149af4292b27ba80842b9702bbb9cdafbc55d2c69835e6bd8c9b0"
     },
     "valid_times": [
       "2026-08-17T00:00:00",

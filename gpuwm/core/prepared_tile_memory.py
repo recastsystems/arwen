@@ -83,8 +83,9 @@ import math
 GIB = 1024 ** 3
 
 #: The offline child starts with a full device state. For the host store,
-#: charge the larger of the build and stepping peaks. Other stores retain
-#: the full state beside the tile buffers. Buffer calibration on an RTX
+#: charge the larger of the build and stepping peaks, the build at most at
+#: the card's budget (:meth:`PreparedTileMemory.build_card_bytes`). Other
+#: stores retain the full state beside the tile buffers. Buffer calibration on an RTX
 #: 5070 Ti, 735x696x49, NSSL 2-moment, Shin-Hong, Noah, RTE+RRTMGP.
 #: CuPy pool sampled every 10 ms, device memory by memGetInfo:
 #:
@@ -106,6 +107,23 @@ GIB = 1024 ** 3
 #: measured 0.61 GB) are what made its price of this road wrong in the
 #: other direction once the snapshot is counted.
 SNAPSHOT_ROAD_SAFETY = 1.0
+
+#: Kept free on the card for the small arrays of a build that goes through
+#: host memory: only its large blocks are served from there.
+BUILD_CARD_RESERVE_BYTES = 256 * 1024 ** 2
+
+
+def with_child_forcing(domain, cfg):
+    """Widen the external, qv-only tables and their optional outflow mirror."""
+    from gpuwm.core.child_memory import child_forcing_words
+    from gpuwm.ingest.lateral_outflow import storage_shapes
+
+    words = child_forcing_words(cfg)
+    tables = {"lbc_forcing_tables": (words,), **storage_shapes(cfg, words)}
+    return replace(domain, items=tuple(
+        replace(item, shape=tables[item.name])
+        if item.name in tables and math.prod(tables[item.name]) > math.prod(item.shape)
+        else item for item in domain.items))
 
 
 def domain_of(exp, cfg):
@@ -302,6 +320,35 @@ class PreparedTileMemory:
     #: declining to price, and the store road the carriers take.
     options: object = field(default=None, repr=False, compare=False)
     loader_budget_bytes: int | None = field(default=None, repr=False, compare=False)
+    #: What the card may spend on building a child that is given back before
+    #: its tile buffers (:attr:`snapshot_released`); the rest of that build
+    #: goes through pinned host memory.  Set by the caller that knows the
+    #: budget (:meth:`with_build_budget`).  ``None`` charges it all to the card.
+    build_budget_bytes: int | None = field(default=None, repr=False, compare=False)
+    # Offline children pay the CUDA driver allowance of the whole-domain
+    # estimate once, regardless of the number of tile buffers.
+    offline_non_pool_bytes: int = 0
+    offline_tiles: int | None = None
+
+    def forcing_bank_bytes(self, nx, ny, nbuffers):
+        """Optional per-tile forcing cache in addition to the required slot."""
+        if not self.offline_non_pool_bytes or not self.snapshot_released:
+            return 0
+        from tilestream.physics_inventory import _standalone_transfers
+        count = self.offline_tiles
+        if (self.cfg.mp_physics != 18 or self.options.write_mode != "ring"
+                or not _standalone_transfers(self.cfg)
+                or (count is not None and not nbuffers < count <= 12)):
+            return 0
+        # With no tile count (sizing bound) take the maximum cache built
+        # by streaming.attach. A real candidate pays its actual count.
+        from gpuwm.core.child_memory import child_forcing_words
+        words = child_forcing_words(replace(self.cfg, nx=nx, ny=ny))
+        return ((count or 12) * 4 * words + 511) // 512 * 512
+
+    def with_build_budget(self, budget) -> "PreparedTileMemory":
+        """This model with the released child's build held to ``budget``."""
+        return replace(self, build_budget_bytes=max(0, int(budget)))
 
     @property
     def domain_config(self):
@@ -354,12 +401,15 @@ class PreparedTileMemory:
         exp = self.experiment
         dc = self.domain_config
         dc = replace(dc, run=replace(dc.run, nx=nx, ny=ny))
-        return pf.estimate_domain(
+        domain = pf.estimate_domain(
             dc, spec_bdy_width=exp.spec_bdy_width,
             n_lbc_intervals=self.forcing_intervals,
             p_top=exp.vertical.p_top, column_chunk=exp.column_chunk,
             cam_ozone=self.cam_ozone, follower_slots=self.follower_slots,
             tile_buffer=tile_buffer)
+        if tile_buffer and self.offline_non_pool_bytes:
+            return with_child_forcing(domain, dc.run)
+        return domain
 
     def fixed_terms(self):
         if "fixed" not in self._cache:
@@ -618,8 +668,16 @@ class PreparedTileMemory:
             return fixed["template_resident_bytes"]
         return fixed["resident_snapshot_bytes"]
 
+    @property
+    def snapshot_local_bytes(self) -> int:
+        """Selected kernel frame allowance beyond the already priced context."""
+        return max(0, self.offline_non_pool_bytes - self.profile.cuda_context_bytes)
+
     def build_bytes(self):
         """The snapshot road's build peak: the whole child, no buffers yet.
+
+        All of it, wherever it is held: :meth:`build_card_bytes` and
+        :meth:`build_host_bytes` divide it between the card and the host.
 
         The whole child plus the slab its store is filled through
         (streaming.RESIDENT_BUNDLE_SLAB_ROWS rows, resident and transient),
@@ -636,7 +694,37 @@ class PreparedTileMemory:
             self._cache["build_slab"] = slab.resident_bytes + slab.transient_bytes
         return (fixed["resident_snapshot_bytes"] + self._cache["build_slab"]
                 + fixed["cuda_context_bytes"] + fixed["unmodelled_bytes"]
-                + self.device_store_bytes())
+                + self.snapshot_local_bytes + self.device_store_bytes())
+
+    def build_card_floor_bytes(self) -> int:
+        """What the build needs on the card however much the host takes.
+
+        The CUDA context, the residual allowance, the slab the store is
+        filled through and a reserve for the small arrays.
+        """
+        return int(self.build_bytes() - self.fixed_terms()["resident_snapshot_bytes"]
+                   + BUILD_CARD_RESERVE_BYTES)
+
+    def build_card_bytes(self) -> int:
+        """The build's share on the card: at most the budget, never under the floor.
+
+        A build that fits the budget is all on the card, and so is every
+        build whose budget is not known.
+        """
+        build = int(self.build_bytes())
+        if self.build_budget_bytes is None or not self.snapshot_released:
+            return build
+        return min(build, max(int(self.build_budget_bytes),
+                              self.build_card_floor_bytes()))
+
+    def build_host_bytes(self) -> int:
+        """The build's share in pinned host memory, zero when the card holds it.
+
+        It is given back with the child, after the store is filled and
+        before the ring arena is made: the host holds the store and this,
+        then the store and the arena.
+        """
+        return int(self.build_bytes()) - self.build_card_bytes()
 
     def buffer_bytes(self, window_cells, shape=None):
         terms = self.buffer_terms(window_cells, shape)
@@ -649,21 +737,88 @@ class PreparedTileMemory:
                        if k != "radiation_named_storage_bytes")
         return sum(terms.values())
 
+    def _one_shared_workspace_bytes(self, nx: int, ny: int) -> int:
+        """Audited bytes of SharedDycoreStateWorkspace + tile-chunk ScratchArena
+        eliminated from each additional tile buffer when SharedTileWorkspaces
+        is active. Strictly bounded above by the buffer's own resident_bytes."""
+        from gpuwm.core import preflight as pf
+        from gpuwm.core.mynn_pbl_scratch import (
+            mynn_pricing_resident_chunk, resolve_mynn_tile_column_chunk)
+        key = ("shared_ws", int(nx), int(ny))
+        if key not in self._cache:
+            run = replace(self.cfg, nx=int(nx), ny=int(ny))
+            dom = replace(self.domain_config, run=run)
+            dycore_b = int(pf.shared_dycore_state_workspace_bytes((dom,)))
+            tile_chunk = resolve_mynn_tile_column_chunk(int(run.nz))
+            with mynn_pricing_resident_chunk(tile_chunk):
+                arena_b = int(pf.shared_scratch_arena_bytes((dom,)))
+            itemized = self._domain(int(nx), int(ny), tile_buffer=True)
+            scratch_cap = int(itemized.category_bytes("scratch"))
+            # Credit only the arena-eligible scratch (capped at itemized scratch)
+            # plus shared rebuilt dycore symbols — keeping step_transient_bytes
+            # conservatively unshared as additional headroom.
+            saved = min(arena_b, scratch_cap) + dycore_b
+            self._cache[key] = max(0, min(saved, int(itemized.resident_bytes)))
+        return self._cache[key]
+
+    def shared_buffer_savings_bytes(self, window_cells, nbuffers, shape=None) -> int:
+        """VRAM saved across ``nbuffers`` by sharing step-local ScratchArena and
+        SharedDycoreStateWorkspace when ``streaming.attach`` activates it."""
+        nb = int(nbuffers)
+        if nb < 2 or not self.snapshot_road or self.device_store_bytes() > 0:
+            return 0
+        from gpuwm.core.streaming import shared_tile_workspace_enabled
+        nx, ny = self._shape_for(window_cells, shape)
+        store = str(getattr(self.options, "store", None) or "host")
+        write_mode = str(getattr(self.options, "write_mode", None) or "ring")
+        if not shared_tile_workspace_enabled(
+                self.cfg, store=store, write_mode=write_mode,
+                nbuffers=nb, window_cols=nx * ny):
+            return 0
+        per_extra = self._one_shared_workspace_bytes(nx, ny)
+        if shape is None and nx != ny:
+            # Sizing bound must never under-price either orientation.
+            per_extra = min(per_extra, self._one_shared_workspace_bytes(ny, nx))
+        return (nb - 1) * per_extra
+
+    def buffers_bytes(self, window_cells, nbuffers, shape=None) -> int:
+        """Total buffer storage for ``nbuffers`` windows, crediting shared
+        step-local workspaces when active while keeping the shape-free bound
+        monotone across the activation threshold."""
+        nb = int(nbuffers)
+        raw = nb * self.buffer_bytes(window_cells, shape)
+        saved = self.shared_buffer_savings_bytes(window_cells, nb, shape)
+        if saved <= 0:
+            return raw
+        total = raw - saved
+        if shape is None:
+            # Keep the shape-free bound strictly monotone non-decreasing across
+            # SHARED_TILE_WORKSPACE_MIN_COLS so max_window_cells binary search
+            # never sees a downward step at the threshold.
+            from gpuwm.core.streaming import SHARED_TILE_WORKSPACE_MIN_COLS
+            floor_key = ("shared_floor", nb)
+            if floor_key not in self._cache:
+                self._cache[floor_key] = nb * self.buffer_bytes(
+                    SHARED_TILE_WORKSPACE_MIN_COLS * self.nz, None)
+            total = max(total, self._cache[floor_key])
+        return total
+
     def vram_bytes(self, window_cells, nbuffers, shape=None):
         from gpuwm.core import preflight as pf
         fixed = self.fixed_terms()
         tables = fixed["k_tables_bytes"] + fixed["physics_tables_bytes"]
+        bufs = self.buffers_bytes(window_cells, nbuffers, shape)
         if self.snapshot_road:
-            stepping = (math.ceil(SNAPSHOT_ROAD_SAFETY * (
-                        int(nbuffers) * self.buffer_bytes(window_cells, shape)
-                        + tables))
+            bank = self.forcing_bank_bytes(*self._shape_for(window_cells, shape), nbuffers)
+            stepping = (math.ceil(SNAPSHOT_ROAD_SAFETY * (bufs + tables))
+                    + self.snapshot_local_bytes + bank
                     + self._beside_buffers_bytes()
                     + fixed["cuda_context_bytes"] + fixed["unmodelled_bytes"]
                     + self.device_store_bytes())
             if self.snapshot_released:
-                return max(stepping, self.build_bytes())
+                return max(stepping, self.build_card_bytes())
             return stepping
-        pool = (int(nbuffers) * self.buffer_bytes(window_cells, shape)
+        pool = (bufs
                 + fixed["template_resident_bytes"] + tables)
         pool = max(pool, fixed["loader_pool_peak_bytes"] + tables)
         return (math.ceil(self.pool_headroom * pool)
@@ -689,26 +844,38 @@ class PreparedTileMemory:
         per_buffer = self.buffer_bytes(window_cells, shape)
         nbuffers = int(nbuffers)
         if self.snapshot_road:
+            spilled = self.build_host_bytes() if self.snapshot_released else 0
             return {
                 "domain": f"{int(run.nx)}x{int(run.ny)}x{int(run.nz)}",
                 "grid": f"d{int(getattr(self.domain_config, 'grid_id', 1)):02d}",
                 "basis": (("offline child: whole-domain snapshot built on the card, "
-                           "released before the tile buffers; buffers beside "
+                           + ("what the card cannot hold of it in host memory, "
+                              if spilled else "")
+                           + "released before the tile buffers; buffers beside "
                            "a one-row template, measured road")
                           if self.snapshot_released else
                           ("offline child: whole-domain snapshot on the card "
                            "plus tile buffers, measured road")),
                 "window": f"{nx}x{ny}x{int(run.nz)} = {columns:,} columns",
                 "fixed/resident_snapshot_bytes": fixed["resident_snapshot_bytes"],
+                **({"fixed/local_memory_bytes": self.snapshot_local_bytes,
+                    "fixed/forcing_bank_bytes": self.forcing_bank_bytes(nx, ny, nbuffers)}
+                   if self.offline_non_pool_bytes else {}),
                 **({"fixed/template_resident_bytes": fixed["template_resident_bytes"],
                     "build_bytes": self.build_bytes()}
                    if self.snapshot_released else {}),
+                **({"build/card_bytes": self.build_card_bytes(),
+                    "build/host_bytes": spilled} if spilled else {}),
                 "buffer/resident_bytes": buffer["resident_bytes"],
                 "buffer/step_transient_bytes": buffer["step_transient_bytes"],
                 "buffer/column_workspace_bytes": buffer["column_workspace_bytes"],
                 "buffer/total_bytes": per_buffer,
                 "buffers": f"{nbuffers} x {per_buffer / GIB:.3f} GiB",
-                "buffers_bytes": nbuffers * per_buffer,
+                "buffers_bytes": self.buffers_bytes(window_cells, nbuffers, shape),
+                **({"buffers/shared_saved_bytes": (nbuffers * per_buffer
+                    - self.buffers_bytes(window_cells, nbuffers, shape))}
+                   if self.buffers_bytes(window_cells, nbuffers, shape) < nbuffers * per_buffer
+                   else {}),
                 "fixed/k_tables_bytes": fixed["k_tables_bytes"],
                 "fixed/physics_tables_bytes": fixed["physics_tables_bytes"],
                 "safety": f"x {SNAPSHOT_ROAD_SAFETY:.2f} on buffers and tables",
@@ -775,6 +942,7 @@ class PreparedTileMemory:
             return (math.ceil(SNAPSHOT_ROAD_SAFETY * (
                         f["k_tables_bytes"] + f["physics_tables_bytes"]))
                     + self._beside_buffers_bytes() + f["cuda_context_bytes"]
+                    + self.snapshot_local_bytes
                     + f["unmodelled_bytes"])
         return (math.ceil(self.pool_headroom * (
                     f["template_resident_bytes"] + f["k_tables_bytes"]
@@ -829,16 +997,21 @@ def decline_basis(cfg, options, *, estimate=None) -> str | None:
     return None
 
 
-def for_options(cfg, options, *, profile=None, estimate=None, machine=None):
-    """Return an inventoried-contract model, otherwise retain old pricing.
+def released_child_build(cfg, options, *, profile=None, estimate=None, machine=None):
+    """The build model of an offline child whose tiles a measured rung prices.
 
-    Every ``None`` return states its basis through :func:`decline_basis`;
-    none of them is silent.
+    The build is the same whatever the radiation: the whole child on the
+    card, then its store filled through a slab.  ``None`` for a child that is
+    not given back, or whose experiment or estimate was not supplied.
     """
-    context = getattr(options, "resident_context", None)
-    exp = None if context is None else context.experiment
-    if decline_basis(cfg, options, estimate=estimate) is not None:
+    exp = getattr(getattr(options, "resident_context", None), "experiment", None)
+    if (exp is None or estimate is None or len(exp.domains) != 1
+            or not getattr(options, "snapshot_released", False)):
         return None
+    return _model(exp, cfg, options, profile, estimate, machine)
+
+
+def _model(exp, cfg, options, profile, estimate, machine):
     from gpuwm.core import preflight as pf
     # THE DOMAIN BEING PRICED and ITS OWN [tiles], so a tree walk itemizes
     # each streamed domain at its own geometry, boundary tables, radiation
@@ -849,4 +1022,21 @@ def for_options(cfg, options, *, profile=None, estimate=None, machine=None):
     return PreparedTileMemory(exp, profile or pf.MEASURED_LOCAL_MEMORY_PROFILE,
                               estimate.retained_forcing_intervals,
                               domain=domain_of(exp, cfg), options=options,
-                              loader_budget_bytes=budget)
+                              loader_budget_bytes=budget,
+                              offline_non_pool_bytes=(
+                                  int(estimate.non_pool_device_bytes)
+                                  if getattr(estimate, "offline_workspace", False)
+                                  and options.resident_snapshot_bytes else 0))
+
+
+def for_options(cfg, options, *, profile=None, estimate=None, machine=None):
+    """Return an inventoried-contract model, otherwise retain old pricing.
+
+    Every ``None`` return states its basis through :func:`decline_basis`;
+    none of them is silent.
+    """
+    context = getattr(options, "resident_context", None)
+    exp = None if context is None else context.experiment
+    if decline_basis(cfg, options, estimate=estimate) is not None:
+        return None
+    return _model(exp, cfg, options, profile, estimate, machine)

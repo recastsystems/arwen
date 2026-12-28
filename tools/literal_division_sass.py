@@ -46,7 +46,7 @@ def kernel_digests(blob: bytes, nvdisasm: str) -> dict[str, str]:
         fh.write(blob)
         path = fh.name
     try:
-        text = subprocess.run([nvdisasm, "-c", path], capture_output=True,
+        text = subprocess.run([nvdisasm, "-c", path], stdout=subprocess.PIPE,
                               text=True, check=True).stdout
     finally:
         Path(path).unlink()

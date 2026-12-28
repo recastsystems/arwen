@@ -5,7 +5,7 @@ import json,numpy as np,cupy as cp
 from gpuwm.eclipse_windows import EclipseGeometry
 from gpuwm.core.solar import solar_geometry_device
 root=Path(sys.argv[1]).resolve()
-from netCDF4 import Dataset
+from gpuwm.io.ncdata import Dataset
 with Dataset(root/'eclipse-prepared/wrf-native-input/wrfinput_d01') as f:
  lat=np.array(f['XLAT'][0]);lon=np.array(f['XLONG'][0])
 g=EclipseGeometry(lat,lon);valid=datetime(2024,4,8,19)

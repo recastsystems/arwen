@@ -22,6 +22,8 @@ from typing import Mapping
 
 import numpy as np
 
+from gpuwm.io import npfiles
+
 SUPPORTED_SUFFIXES = (".npy", ".npz", ".nc", ".nc4", ".cdf")
 NETCDF_SUFFIXES = (".nc", ".nc4", ".cdf")
 
@@ -172,7 +174,7 @@ def load_array(path: str | Path, *, variable: str | None = None,
             raise ValueError(f"{source} has no named time dimension")
         if variable not in (None, ""):
             raise ValueError("a .npy spectral source has no named variable")
-        value = np.load(source, allow_pickle=False)
+        value = npfiles.load(source, allow_pickle=False)
         metadata["format"] = "npy"
         metadata["dimensions"] = []
         return _finite_array(value, label=str(source)), metadata
@@ -180,7 +182,7 @@ def load_array(path: str | Path, *, variable: str | None = None,
     if suffix == ".npz":
         if time_index != 0:
             raise ValueError(f"{source} has no named time dimension")
-        with np.load(source, allow_pickle=False) as archive:
+        with npfiles.load(source, allow_pickle=False) as archive:
             keys = tuple(archive.files)
             if variable is None:
                 if len(keys) != 1:

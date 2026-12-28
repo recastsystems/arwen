@@ -41,8 +41,8 @@ from pathlib import Path
 
 CONTRACT = "gpuwm-ensemble-wofs-ladder.v1"
 DEFAULT_MEMBERS = 36
-#: The lane harness's illustrative amplitude (+/-0.5 m/s per member and
-#: wind axis), the same default the uniform-wind initializer ships.
+#: Typical size (m/s) of a fill member's own start wind; an illustrative
+#: size, the same default as gpuwm.ensemble.batch_perturbation.WIND_M_S.
 DEFAULT_WIND_AMPLITUDE = 0.5
 #: Two GFS cycles back.  It was 24: a plain GFS ensemble's lagged members were 6, 12, 18 and 24 h old and counted as
 #: much as the newest run (20 Dec 2026 list).
@@ -297,7 +297,7 @@ class LadderMember:
             row["perturbation"] = {
                 "kind": "uniform-wind", "amplitude_m_s": float(self.wind_amplitude),
                 "applied": "after initialized parent checkpoint restore, before the first branch step",
-                "spread": "uncalibrated: one seeded constant U and V offset per member"}
+                "spread": "uncalibrated: one seeded smooth turning wind per member, with balanced temperature and vapour"}
         if self.surface:
             row["surface"] = dict(self.surface)
         if self.rung == RUNG_FILL:

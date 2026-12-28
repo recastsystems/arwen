@@ -35,7 +35,8 @@ and planes are strided again.  The options were:
   and is exercised bitwise by ``test_gather.py``; a layout error cannot pass
   silently.
 
-The same call serves all four directions (H2D, D2H, D2D, H2H), so gather and
+Same-device CUDA transfers can instead batch fields into a word-copy
+kernel. The pitched fallback serves all four directions (H2D, D2H, D2D, H2H), so gather and
 scatter are one code path with the ``kind`` flipped, and an on-device store
 (the bit-exact gate) and a pinned-host store (the real pipeline) differ only
 in a pointer type.
@@ -85,8 +86,10 @@ bounds, and the run produces a plausible forecast instead of an error.
 
 Ordering
 --------
-Nothing here synchronizes.  Copies are issued on the caller's stream and
-return immediately.  A ``non_blocking=True`` stream does NOT synchronize with
+Normally copies are issued on the caller's stream and return immediately.
+If page locking was refused, copies to or from the affected arrays wait
+for the caller's stream and finish before any subsequent work is queued.
+A ``non_blocking=True`` stream does NOT synchronize with
 the default stream, so anything that wrote the store or the tile buffers on
 another stream must be fenced with an event (or a device sync) before the
 gather.  This bit the test suite before it bit the pipeline: see
@@ -94,7 +97,7 @@ gather.  This bit the test suite before it bit the pipeline: see
 
 Pinning
 -------
-Host arrays are REQUIRED to be pinned.  Pageable host memory measures 15 GB/s
+Caller-supplied host arrays are REQUIRED to be pinned.  Pageable host memory measures 15 GB/s
 against 57 GB/s pinned on this machine, and it is also not truly asynchronous,
 so a pageable buffer would quietly destroy both the bandwidth and the
 copy/compute overlap the whole design depends on.  Every host pointer is
@@ -104,7 +107,7 @@ checked with ``cudaPointerGetAttributes`` when a plan is built and
 
 Allocation
 ----------
-No device or host memory is allocated per call.  A :class:`TilePlan` resolves
+No device or pinned memory is allocated per call.  A :class:`TilePlan` resolves
 the spec, classifies every field, validates every extent and preallocates the
 single ``cudaMemcpy3DParms`` struct it mutates in place; plans are cached on
 the spec object keyed by a structural signature of the two inventories.  Call
@@ -195,20 +198,39 @@ _CUDA_MEMORY_TYPE_DEVICE = 2
 _CUDA_MEMORY_TYPE_MANAGED = 3
 
 
+_PINNED_BLOCK = None
+
+
 def _runtime():
     from cupy.cuda import runtime
     return runtime
 
 
+def _cupy_ndarray_type():
+    # Do not retain the first backend's array type across CPU shims.
+    import cupy as cp
+    return cp.ndarray
+
+
+def _pinned_block_type():
+    global _PINNED_BLOCK
+    if _PINNED_BLOCK is None:
+        try:
+            from tilestream.hoststore import PinnedBlock
+            _PINNED_BLOCK = PinnedBlock
+        except Exception:
+            _PINNED_BLOCK = ()
+    return _PINNED_BLOCK
+
+
 def is_device_array(array) -> bool:
     """True for a ``cupy.ndarray`` (device-resident)."""
-    import cupy as cp
-    return isinstance(array, cp.ndarray)
+    return isinstance(array, _cupy_ndarray_type())
 
 
 def array_pointer(array) -> int:
     """Base device/host pointer of a cupy or numpy array."""
-    if is_device_array(array):
+    if isinstance(array, _cupy_ndarray_type()):
         return int(array.data.ptr)
     return int(np.asarray(array).ctypes.data)
 
@@ -221,8 +243,27 @@ def is_pinned(array) -> bool:
     False -- it is not the fast path this module wants and silently accepting
     it would hide a footgun.
     """
-    if is_device_array(array):
+    if is_device_array(array) or (_has_pageable_fallback and pageable_fallback(array)):
         return False
+    # Fast path: views owned by HostStore PinnedBlock (with live ptr) or
+    # CuPy PinnedMemoryPointer are page-locked for their lifetime.
+    if isinstance(array, np.ndarray):
+        pb_type = _pinned_block_type()
+        import cupy as cp
+        pm_type = getattr(getattr(cp, "cuda", None), "PinnedMemoryPointer", None)
+        node = array.base
+        for _ in range(6):
+            if node is None:
+                break
+            if pb_type and isinstance(node, pb_type):
+                if getattr(node, "ptr", 0):
+                    return True
+                break
+            if pm_type is not None and isinstance(node, pm_type):
+                if getattr(node, "ptr", 0):
+                    return True
+                break
+            node = getattr(node, "base", None)
     try:
         attrs = _runtime().pointerGetAttributes(array_pointer(array))
     except Exception:
@@ -245,10 +286,56 @@ def _memcpy_kind(src_is_device: bool, dst_is_device: bool) -> int:
 # pinned host allocation
 # --------------------------------------------------------------------------
 
-def pinned_empty(shape, dtype) -> np.ndarray:
-    """An uninitialised page-locked ``numpy`` array of ``shape``/``dtype``.
+# Avoid walking array owners in the DMA loop on healthy runs.
+_has_pageable_fallback = False
 
-    The returned array's ``.base`` chain keeps the CuPy pinned-memory object
+
+class _PageableOwner(np.ndarray):
+    """Only a refused transfer allocation may enter the blocking copy path."""
+
+
+def pageable_fallback(array) -> bool:
+    """Recognise our own storage, including a ring view, without trusting copies."""
+    while isinstance(array, np.ndarray):
+        if isinstance(array, _PageableOwner):
+            return True
+        array = array.base
+    return False
+
+
+def transfer_empty(shape, dtype, *, require_pinned=False) -> np.ndarray:
+    """Exact storage for a sweep or ring. Never claim an unlocked array is pinned."""
+    import cupy as cp
+    from tilestream.hoststore import alloc_pinned_array
+
+    try:
+        return alloc_pinned_array(shape, dtype)
+    except Exception as exc:
+        from gpuwm.io.checkpoint_staging import allocation_refused, warn_fallback
+        if require_pinned or not allocation_refused(exc, cp):
+            raise
+        warn_fallback("Could not lock tile memory. Ordinary host arrays "
+                      "will use blocking copies and slow the forecast.")
+    # Keep the marker on the owner only. Ordinary copies of this array
+    # must remain subject to the usual external-storage checks.
+    global _has_pageable_fallback
+    _has_pageable_fallback = True
+    array = _PageableOwner(shape, dtype).view(np.ndarray)
+    array.fill(0)
+    return array
+
+
+def _blocking_3d(rt, addr, stream_ptr):
+    """Complete earlier work before a pageable copy, and fence default-stream H2D."""
+    rt.streamSynchronize(stream_ptr)
+    rt.memcpy3D(addr)
+    rt.streamSynchronize(0)
+
+
+def pinned_empty(shape, dtype, *, require_pinned=False) -> np.ndarray:
+    """Allocate transfer storage. Raw-pointer-only consumers require a real pin.
+
+    The returned array's ``.base`` chain keeps the transfer allocation
     alive, so the caller only has to hold the array itself.
     """
     import cupy as cp
@@ -261,22 +348,33 @@ def pinned_empty(shape, dtype) -> np.ndarray:
     count = 1
     for s in shape:
         count *= s
-    mem = cp.cuda.alloc_pinned_memory(max(count * dtype.itemsize, 1))
+    try:
+        mem = cp.cuda.alloc_pinned_memory(max(count * dtype.itemsize, 1))
+    except Exception as exc:
+        from gpuwm.io.checkpoint_staging import allocation_refused, warn_fallback
+        if not allocation_refused(exc, cp):
+            raise
+        warn_fallback("Could not lock a pooled tile buffer. Trying an exact "
+                      "allocation or slower synchronous transfers.")
+        # The pool rounds to a power of two. An exact-size block may still fit.
+        buf = transfer_empty(shape if count else (1,), dtype,
+                             require_pinned=require_pinned)
+        return buf if count else buf[:0].reshape(shape)
     out = np.frombuffer(mem, dtype=dtype, count=count).reshape(shape)
     assert is_pinned(out), "cupy.alloc_pinned_memory returned unpinned memory"
     return out
 
 
 def pinned_empty_like(array) -> np.ndarray:
-    """A pinned host array with ``array``'s shape and dtype."""
+    """A host transfer array with ``array``'s shape and dtype."""
     return pinned_empty(tuple(array.shape), array.dtype)
 
 
-def pinned_copy(array) -> np.ndarray:
-    """A pinned host copy of a cupy or numpy array (synchronous)."""
+def pinned_copy(array, empty=pinned_empty) -> np.ndarray:
+    """A host transfer copy of a cupy or numpy array (synchronous)."""
     import cupy as cp
 
-    out = pinned_empty_like(array)
+    out = empty(tuple(array.shape), array.dtype)
     if is_device_array(array):
         with array.device:
             out[...] = cp.asnumpy(array)
@@ -286,7 +384,7 @@ def pinned_copy(array) -> np.ndarray:
 
 
 class HostStore:
-    """A pinned host mirror of a state's persisted inventory.
+    """A host mirror of a state's persisted inventory, pinned when possible.
 
     Exposes each held field as an attribute (``store.thp``) so it satisfies
     the "``store`` exposes the ``STATE_SERIALIZED_ATTRS``" contract, and
@@ -301,7 +399,7 @@ class HostStore:
     def __init__(self, arrays: Mapping[str, np.ndarray]):
         self._arrays = dict(arrays)
         for name, arr in self._arrays.items():
-            if not is_pinned(arr):
+            if not pageable_fallback(arr) and not is_pinned(arr):
                 raise PageableHostMemoryError(
                     f"HostStore field {name!r} is not page-locked")
 
@@ -778,10 +876,439 @@ class _FieldCopy:
         self.nbytes = self.w_bytes * self.height * self.depth
 
 
+# One grid per common rectangle geometry. Each row of the grid copies one
+# field, so a warp sees a single pointer pair and adjacent words. Passing
+# the pairs by value (3840 B, under the 4 KiB parameter limit) avoids both
+# a metadata DMA and a scratch lifetime spanning multiple streams.
+_COPY_WORDS = r"""
+struct Pair { const unsigned *src; unsigned *dst; };
+struct Batch { Pair fields[240]; };
+
+extern "C" __global__ void tile_copy_words(
+        const __grid_constant__ Batch batch, unsigned n, unsigned width,
+        unsigned height, unsigned sp, unsigned sy, unsigned dp, unsigned dy) {
+    unsigned i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i >= n) return;
+    const Pair pair = batch.fields[blockIdx.y];
+    unsigned row = i / width, x = i - row * width;
+    unsigned z = row / height, y = row - z * height;
+    // Only the packed index fits in 32 bits. A pitched span can be larger.
+    pair.dst[((unsigned long long)z * dy + y) * dp + x] =
+        pair.src[((unsigned long long)z * sy + y) * sp + x];
+}
+"""
+
+
+def _overlapping_fields(spans):
+    """Names sharing even part of a carrier allocation on this issue."""
+    end = 0
+    owner = None
+    names = set()
+    for lo, hi, name in sorted(spans):
+        if lo < end:
+            names.update((name, owner))
+        if hi > end:
+            end, owner = hi, name
+    return names
+
+
+def _word_kernel_available(cp):
+    import os
+
+    rt = cp.cuda.runtime
+    return (not rt.is_hip and os.environ.get("GPUWM_BACKEND") != "hip-nvidia"
+            and rt.runtimeGetVersion() >= 12000
+            and int(cp.cuda.Device().compute_capability) >= 70)
+
+
+class _DeviceWindows:
+    """Batch same-device field rectangles, keeping aliased writes ordered."""
+
+    @classmethod
+    def build(cls, copies):
+        import cupy as cp
+
+        if (not all(c.memkind == cp.cuda.runtime.memcpyDeviceToDevice
+                    and c.itemsize % 4 == 0 for c in copies)
+                or not _word_kernel_available(cp)):
+            return None
+        shapes = {}
+        for c in copies:
+            geom = (c.nbytes // 4, c.w_bytes // 4, c.height,
+                    c.src_pitch // 4, c.src_ysize, c.dst_pitch // 4, c.dst_ysize)
+            if max(geom) >= 2**32:
+                return None
+            shapes.setdefault(geom, []).append(
+                (c.name, c.src_y * c.src_pitch + c.src_x,
+                 c.dst_y * c.dst_pitch + c.dst_x))
+        return cls(cp, shapes, copies)
+
+    def __init__(self, cp, shapes, copies):
+        self.kernel = cp.RawKernel(_COPY_WORDS, "tile_copy_words")
+        self.shapes = shapes
+        self.copies = copies
+        self.names = tuple(dict.fromkeys(c.name for c in copies))
+        self.last = None
+
+    def _prepare(self, src, dst, device):
+        reads, writes = [], []
+        for name in self.names:
+            a, b = src[name], dst[name]
+            x, y = a.data.ptr, b.data.ptr
+            if (x | y) & 3 or a.device.id != device or b.device.id != device:
+                return (), self.copies
+            reads.append((x, x + a.nbytes))
+            writes.append((y, y + b.nbytes, name))
+
+        # The two inventories normally live in distinct allocations.
+        # Never reorder a copy that could feed a subsequent source.
+        reads.sort()
+        writes.sort()
+        i = 0
+        for start, stop, _ in writes:
+            while i < len(reads) and reads[i][1] <= start:
+                i += 1
+            if i < len(reads) and reads[i][0] < stop:
+                return (), self.copies
+        # Rectangles of one field were proved disjoint by build_plan.
+        # Different names may be prefixes of a shared zero backing.
+        aliases = _overlapping_fields(writes)
+        ordered = [c for c in self.copies if c.name in aliases]
+        batches = []
+        for geom, rows in self.shapes.items():
+            fast = [r for r in rows if r[0] not in aliases]
+            for i in range(0, len(fast), 240):
+                part = fast[i:i+240]
+                pairs = np.zeros((240, 2), dtype=np.uint64)
+                pairs[:len(part)] = [(src[name].data.ptr + sx, dst[name].data.ptr + dx)
+                                      for name, sx, dx in part]
+                grid = ((geom[0] + 255) // 256, len(part))
+                batches.append((grid, (np.void(pairs.tobytes()), *map(np.uint32, geom))))
+        return batches, ordered
+
+    def issue(self, src, dst, stream):
+        """Return remaining DMA copies, without allocating device descriptors."""
+        if not hasattr(stream, "ptr"):
+            return self.copies
+        device = _runtime().getDevice()
+        # A cached TilePlan can see a different tile buffer or a fresh
+        # tendency allocation on *any* call. Recheck every address. Keep
+        # only immutable launch arguments, never references to the arrays.
+        key = (device, tuple((src[n].data.ptr, dst[n].data.ptr) for n in self.names))
+        last = self.last
+        if last is None or key != last[0]:
+            batches, ordered = self._prepare(src, dst, device)
+            self.last = key, batches, ordered
+        else:
+            _, batches, ordered = last
+        for grid, args in batches:
+            self.kernel(grid, (256,), args, stream=stream)
+        return ordered
+
+
+# CUDA 13 cudaMemcpy3DBatchOp layout (112 bytes on x86_64 Linux, verified
+# identical on CUDA 13.0 and CUDA 13.2; runtime self-test gates activation).
+_BATCH_OP_DTYPE = np.dtype([
+    ("src_type", "<i4"), ("_spad", "<i4"),
+    ("src_ptr", "<u8"), ("src_row_len", "<u8"), ("src_layer_h", "<u8"),
+    ("src_loc_type", "<i4"), ("src_loc_id", "<i4"),
+    ("dst_type", "<i4"), ("_dpad", "<i4"),
+    ("dst_ptr", "<u8"), ("dst_row_len", "<u8"), ("dst_layer_h", "<u8"),
+    ("dst_loc_type", "<i4"), ("dst_loc_id", "<i4"),
+    ("width", "<u8"), ("height", "<u8"), ("depth", "<u8"),
+    ("src_access_order", "<i4"), ("flags", "<u4"),
+], align=False)
+assert _BATCH_OP_DTYPE.itemsize == 112
+
+_BATCH_MEMCPY3D_PROBED = False
+_BATCH_MEMCPY3D_LIB = None
+_BATCH_MEMCPY3D_FN = None
+_BATCH_MEMCPY3D_DEVICE = None
+
+
+def _batch_memcpy3d_fn():
+    """Use the four-argument CUDA 13 driver call only after a same-device test."""
+    global _BATCH_MEMCPY3D_PROBED, _BATCH_MEMCPY3D_LIB, _BATCH_MEMCPY3D_FN
+    global _BATCH_MEMCPY3D_DEVICE
+    if _BATCH_MEMCPY3D_PROBED:
+        if _BATCH_MEMCPY3D_FN is not None and _runtime().getDevice() == _BATCH_MEMCPY3D_DEVICE:
+            return _BATCH_MEMCPY3D_FN
+        return None
+    _BATCH_MEMCPY3D_PROBED = True
+    import os
+    if os.environ.get("GPUWM_BATCH_MEMCPY", "1").strip().lower() in ("0", "false", "off", "no"):
+        return None
+    if (os.environ.get("GPUWM_BACKEND") == "hip-nvidia"
+            or ctypes.sizeof(ctypes.c_void_p) != 8 or not np.little_endian):
+        return None
+    import cupy as cp
+    rt = cp.cuda.runtime
+    if rt.is_hip or getattr(rt, "driverGetVersion", lambda: 0)() < 13000:
+        return None
+    try:
+        # cuda.h also declares the older five-argument driver entry point.
+        # Never guess the ABI of an unversioned driver or runtime library.
+        lib = ctypes.CDLL("libcuda.so.1")
+        fn = lib.cuMemcpy3DBatchAsync_v2
+    except (OSError, AttributeError):
+        return None
+    try:
+        fn.argtypes = (ctypes.c_size_t, ctypes.c_void_p, ctypes.c_ulonglong, ctypes.c_void_p)
+        fn.restype = ctypes.c_int
+
+        # 1-time 2x2x2 pitched self-test (H2D + D2H) to verify ABI on this driver.
+        h_in = pinned_empty((2, 3, 4), np.uint32, require_pinned=True)
+        h_in[:] = np.arange(24, dtype=np.uint32).reshape(2, 3, 4) + np.uint32(0x13579B00)
+        h_out = pinned_empty((2, 3, 4), np.uint32, require_pinned=True)
+        if not is_pinned(h_in) or not is_pinned(h_out):
+            return None
+        s = cp.cuda.Stream(non_blocking=True)
+        with s:
+            d_buf = cp.empty((2, 2, 2), dtype=np.uint32)
+        h_out.fill(0)
+        expected = np.zeros_like(h_out)
+        expected[:, 1:3, 2:4] = h_in[:, 1:3, 1:3]
+        ops = np.zeros(1, dtype=_BATCH_OP_DTYPE)
+        ops["src_type"] = 1
+        ops["dst_type"] = 1
+        ops["src_ptr"] = int(h_in.ctypes.data) + (1 * 4 + 1) * 4
+        ops["src_row_len"] = 4 * 4
+        ops["src_layer_h"] = 3
+        ops["dst_ptr"] = int(d_buf.data.ptr)
+        ops["dst_row_len"] = 2 * 4
+        ops["dst_layer_h"] = 2
+        ops["width"] = 2 * 4
+        ops["height"] = 2
+        ops["depth"] = 2
+        ops["src_access_order"] = 1
+        ops["flags"] = 0
+    except Exception as exc:
+        from gpuwm.io.checkpoint_staging import allocation_refused
+        if not allocation_refused(exc, cp):
+            raise
+        return None
+    def probe_copy():
+        status = fn(1, ops.ctypes.data, 0, int(s.ptr))
+        # A missing capability on this private test permits the reference
+        # path. A previous execution failure must still reach the caller.
+        if status in (1, 2, 34, 36, 500, 801):
+            return False
+        if status:
+            raise RuntimeError(f"cuMemcpy3DBatchAsync_v2 probe failed: {status}")
+        return True
+
+    try:
+        if not probe_copy():
+            return None
+        ops["src_ptr"] = int(d_buf.data.ptr)
+        ops["src_row_len"] = 2 * 4
+        ops["src_layer_h"] = 2
+        ops["dst_ptr"] = int(h_out.ctypes.data) + (1 * 4 + 2) * 4
+        ops["dst_row_len"] = 4 * 4
+        ops["dst_layer_h"] = 3
+        if not probe_copy():
+            return None
+    finally:
+        # Never return the pins or device storage while H2D is still live.
+        s.synchronize()
+    if not np.array_equal(h_out, expected):
+        return None
+    _BATCH_MEMCPY3D_LIB = lib
+    _BATCH_MEMCPY3D_DEVICE = rt.getDevice()
+    _BATCH_MEMCPY3D_FN = fn
+    return fn
+
+
+class _HostBatch:
+    """Batch H2D or D2H pitched 3-D copies via CUDA 13 ``cudaMemcpy3DBatchAsync``."""
+
+    __slots__ = ("_fn", "copies", "names", "_cache")
+
+    @classmethod
+    def build(cls, copies):
+        if len(copies) < 2:
+            return None
+        rt = _runtime()
+        expected = copies[0].memkind
+        if expected not in (rt.memcpyHostToDevice, rt.memcpyDeviceToHost,
+                            rt.memcpyDeviceToDevice):
+            return None
+        if not all(c.memkind == expected for c in copies):
+            return None
+        fn = _batch_memcpy3d_fn()
+        if fn is None:
+            return None
+        return cls(fn, copies)
+
+    def __init__(self, fn, copies):
+        self._fn = fn
+        self.copies = copies
+        self.names = tuple(dict.fromkeys(c.name for c in copies))
+        self._cache: dict = {}
+
+    def _prepare(self, src, dst):
+        dst_spans = []
+        for name in self.names:
+            b = dst[name]
+            p = array_pointer(b)
+            dst_spans.append((p, p + int(b.nbytes), name))
+        aliases = _overlapping_fields(dst_spans)
+        if aliases:
+            fast = [c for c in self.copies if c.name not in aliases]
+            ordered = tuple(c for c in self.copies if c.name in aliases)
+        else:
+            fast = self.copies
+            ordered = ()
+        if not fast:
+            return None, 0, 0, self.copies
+        ops = np.zeros(len(fast), dtype=_BATCH_OP_DTYPE)
+        ops["src_type"] = 1
+        ops["dst_type"] = 1
+        ops["src_access_order"] = 1
+        for i, c in enumerate(fast):
+            sp, sy = c.src_pitch, c.src_ysize
+            dp, dy = c.dst_pitch, c.dst_ysize
+            w, h, z = c.w_bytes, c.height, c.depth
+            s_ptr = array_pointer(src[c.name]) + c.src_y * sp + c.src_x
+            d_ptr = array_pointer(dst[c.name]) + c.dst_y * dp + c.dst_x
+            if w == sp == dp and h == sy == dy and z > 1:
+                plane = w * h
+                ops["src_ptr"][i] = s_ptr
+                ops["dst_ptr"][i] = d_ptr
+                ops["src_row_len"][i] = plane
+                ops["src_layer_h"][i] = z
+                ops["dst_row_len"][i] = plane
+                ops["dst_layer_h"][i] = z
+                ops["width"][i] = plane
+                ops["height"][i] = z
+                ops["depth"][i] = 1
+            else:
+                ops["src_ptr"][i] = s_ptr
+                ops["dst_ptr"][i] = d_ptr
+                ops["src_row_len"][i] = sp
+                ops["src_layer_h"][i] = sy
+                ops["dst_row_len"][i] = dp
+                ops["dst_layer_h"][i] = dy
+                ops["width"][i] = w
+                ops["height"][i] = h
+                ops["depth"][i] = z
+        return ops, int(ops.ctypes.data), len(fast), ordered
+
+    def issue(self, src, dst, stream):
+        """Submit all non-aliased copies in one CUDA 13 batch call."""
+        if not hasattr(stream, "ptr") or not stream.ptr:
+            return self.copies
+        rt = _runtime()
+        host = src if self.copies[0].memkind == rt.memcpyHostToDevice else dst
+        # A cached plan can see new buffers. Recheck our markers before any
+        # pointer-cache hit so fallback views never enter a raw DMA batch.
+        if _has_pageable_fallback and any(pageable_fallback(host[n]) for n in self.names):
+            return self.copies
+        device = rt.getDevice()
+        if device != _BATCH_MEMCPY3D_DEVICE:
+            return self.copies
+        key = (device, tuple((array_pointer(src[n]), array_pointer(dst[n]))
+                             for n in self.names))
+        entry = self._cache.get(key)
+        if entry is None:
+            if any(not is_pinned(host[n]) for n in self.names):
+                return self.copies
+            try:
+                entry = self._prepare(src, dst)
+                if len(self._cache) >= 8:
+                    self._cache.clear()
+                self._cache[key] = entry
+            except MemoryError:
+                # The descriptors were not submitted. Reuse the original
+                # pitched copies and do not catch a failed live submission.
+                from gpuwm.io.checkpoint_staging import warn_fallback
+                warn_fallback("Could not allocate tile batch descriptors. "
+                              "Individual copies may slow stepping.")
+                return self.copies
+        ops, addr, count, ordered = entry
+        if count:
+            err = self._fn(count, addr, 0, int(stream.ptr))
+            if err:
+                raise RuntimeError(f"cuMemcpy3DBatchAsync_v2 failed: {err}")
+        return ordered
+
+
+def _remaining_rects(h: int, w: int, cuts: list[tuple[int, int, int, int]]) -> list[tuple[int, int, int, int]]:
+    """Subtract disjoint ring-patch rectangles from ``[0, h) x [0, w)``."""
+    for y0, y1, x0, x1 in cuts:
+        if not (0 <= y0 < y1 <= h and 0 <= x0 < x1 <= w):
+            raise SpecError(f"Invalid ring patch cut {(y0, y1, x0, x1)} for {(h, w)}")
+    edges = sorted({0, h} | {v for c in cuts for v in c[:2]})
+    keep: list[tuple[int, int, int, int]] = []
+    for y, z in zip(edges, edges[1:]):
+        left = 0
+        for x, r in sorted((x, r) for a, b, x, r in cuts if a <= y < b):
+            if left < x:
+                keep.append((y, z, left, x))
+            left = r
+        if left < w:
+            keep.append((y, z, left, w))
+    _check_destination_rects(
+        keep + cuts, (h, w),
+        require_full=True,
+        what="host gather plus ring",
+    )
+    return keep
+
+
+def _trim_host_gather(plan: "TilePlan", src: Mapping[str, Any],
+                      dst: Mapping[str, Any], ops, ring_fields: frozenset[str]) -> "TilePlan":
+    """Return a validated gather plan skipping cells overwritten by ``ops``."""
+    if not ops or plan.direction != "gather":
+        return plan
+    rt = _runtime()
+    if any(c.memkind != rt.memcpyHostToDevice for c in plan.copies):
+        return plan
+    from tilestream.rings import geometry_kind
+
+    cuts_by_kind: dict[str, list[tuple[int, int, int, int]]] = {}
+    for o in ops:
+        cuts_by_kind.setdefault(o.band.kind, []).append(
+            (o.ty0, o.ty0 + o.h, o.tx0, o.tx0 + o.w)
+        )
+    if not cuts_by_kind:
+        return plan
+
+    out: list[_FieldCopy] = []
+    changed = False
+    for c in plan.copies:
+        name = c.name
+        if name not in ring_fields:
+            out.append(c)
+            continue
+        cuts = cuts_by_kind.get(geometry_kind(c.kind))
+        if not cuts:
+            out.append(c)
+            continue
+        size = c.itemsize
+        h, w = int(dst[name].shape[-2]), int(dst[name].shape[-1])
+        if (c.dst_y, c.dst_x, c.height, c.w_bytes) != (0, 0, h, w * size):
+            return plan
+        changed = True
+        for y, z, x, r in _remaining_rects(h, w, cuts):
+            out.append(_FieldCopy(
+                name, c.kind, size, c.memkind,
+                src[name].shape, dst[name].shape,
+                c.src_y + y, c.src_x // size + x,
+                y, x, z - y, r - x, c.depth,
+            ))
+    if not changed:
+        return plan
+    return TilePlan(
+        "gather", plan.spec, out,
+        (plan.signature, "ring-trimmed"), plan.field_names,
+    )
+
+
 class TilePlan:
     """A resolved, reusable gather or scatter for one tile.
 
-    Holds no buffers of its own and allocates nothing when executed: the
+    Holds no device buffers. For pitched copies, the
     single ``cudaMemcpy3DParms`` is preallocated here and mutated in place
     per block (the driver reads the struct before ``cudaMemcpy3DAsync``
     returns, so reuse across queued copies is safe).
@@ -789,13 +1316,15 @@ class TilePlan:
 
     __slots__ = ("direction", "spec", "copies", "field_names",
                  "_parms", "_parms_addr", "_src_names", "_dst_names",
-                 "nbytes", "signature")
+                 "nbytes", "signature", "_device_windows", "_host_batch")
 
     def __init__(self, direction: str, spec, copies: list[_FieldCopy],
                  signature, field_names: tuple[str, ...]):
         self.direction = direction
         self.spec = spec
         self.copies = copies
+        self._device_windows = _DeviceWindows.build(copies)
+        self._host_batch = _HostBatch.build(copies)
         self.field_names = field_names
         self.signature = signature
         self.nbytes = sum(c.nbytes for c in copies)
@@ -807,8 +1336,8 @@ class TilePlan:
                 f"blocks={len(self.copies)} bytes={self.nbytes}>")
 
     def execute(self, src: Mapping[str, Any], dst: Mapping[str, Any],
-                stream=None) -> None:
-        """Issue every block copy on ``stream`` (non-blocking).
+                stream=None, *, use_device_windows: bool = True) -> None:
+        """Issue every block copy in stream order, blocking on fallback arrays.
 
         ``src``/``dst`` are the inventories the plan was built for, or any
         inventories with the identical structure -- only base pointers are
@@ -822,11 +1351,18 @@ class TilePlan:
             stream = cp.cuda.get_current_stream()
         stream_ptr = int(getattr(stream, "ptr", stream))
 
+        copies = self.copies
+        if use_device_windows and self._device_windows is not None:
+            copies = self._device_windows.issue(src, dst, stream)
+        elif self._host_batch is not None:
+            copies = self._host_batch.issue(src, dst, stream)
+        if not copies:
+            return
         parms = self._parms
         addr = self._parms_addr
         from gpuwm.hip_runtime import memcpy3d_function
         memcpy3d = memcpy3d_function(rt)
-        for copy in self.copies:
+        for copy in copies:
             src_arr = src[copy.name]
             dst_arr = dst[copy.name]
             parms.srcPtr.ptr = ctypes.c_void_p(array_pointer(src_arr))
@@ -847,12 +1383,18 @@ class TilePlan:
             parms.extent.height = copy.height
             parms.extent.depth = copy.depth
             parms.kind = copy.memkind
-            memcpy3d(addr, stream_ptr)
+            if _has_pageable_fallback and (
+                    pageable_fallback(src_arr) or pageable_fallback(dst_arr)):
+                _blocking_3d(rt, addr, stream_ptr)
+            else:
+                memcpy3d(addr, stream_ptr)
 
 
 def _memkind_tag(array) -> str:
     if is_device_array(array):
         return "device"
+    if pageable_fallback(array):
+        return "blocking"
     return "pinned" if is_pinned(array) else "pageable"
 
 
@@ -868,7 +1410,7 @@ def _signature(direction: str, src: Mapping[str, Any],
 def _check_host(array, name: str, role: str, allow_pageable: bool) -> None:
     if is_device_array(array):
         return
-    if is_pinned(array):
+    if pageable_fallback(array) or is_pinned(array):
         return
     msg = (f"{role} array {name!r} is pageable host memory. Pinned host RAM "
            "transfers at 57 GB/s here; pageable transfers at 15 GB/s and is "
@@ -1089,15 +1631,16 @@ def make_plan(src_arrays: Mapping[str, Any], dst_arrays: Mapping[str, Any],
 
 def gather_tile(store, tile_state, spec, stream=None, *,
                 allow_pageable: bool = False, require_full_gather: bool = True,
-                names=None, inventory_fn=None, nz: int | None = None, global_keys=()
+                names=None, inventory_fn=None, nz: int | None = None, global_keys=(),
+                use_device_windows: bool = True
                 ) -> TilePlan:
     """Full-domain ``store`` -> ``tile_state`` (halo included).
 
     Copies, for every field in the persisted inventory, the horizontal
     window(s) the spec's gather segments name -- including the wraparound
-    pieces a periodic halo needs -- at full vertical extent.  Async on
-    ``stream`` (the current stream when ``None``); nothing is synchronized
-    here, so the caller must order the subsequent ``dycore.step`` on the same
+    pieces a periodic halo needs -- at full vertical extent. Normally async
+    on ``stream`` (the current stream when ``None``). The caller must order
+    the subsequent ``dycore.step`` on the same
     stream or via an event.
 
     Returns the :class:`TilePlan` used, whose ``.nbytes`` is the exact
@@ -1115,9 +1658,12 @@ def gather_tile(store, tile_state, spec, stream=None, *,
     take = inventory_fn or inventory
     src = take(store, names)
     dst = take(tile_state, names)
+    select = getattr(take, "select_transfers", None)
+    if select is not None:
+        select("gather", tile_state, src, dst, stream)
     plan = make_plan(src, dst, spec, "gather", allow_pageable=allow_pageable,
                      require_full_gather=require_full_gather, nz=nz, global_keys=global_keys)
-    plan.execute(src, dst, stream)
+    plan.execute(src, dst, stream, use_device_windows=use_device_windows)
     if "fields/lakemask" in dst:
         lake = getattr(getattr(tile_state, "physics", None), "lake", None)
         if lake is not None:
@@ -1129,20 +1675,24 @@ def gather_tile(store, tile_state, spec, stream=None, *,
 
 def scatter_tile(tile_state, store, spec, stream=None, *,
                  allow_pageable: bool = False, names=None, inventory_fn=None,
-                 nz: int | None = None, global_keys=(), domain_shape=None) -> TilePlan:
+                 nz: int | None = None, global_keys=(), domain_shape=None,
+                 use_device_windows: bool = True) -> TilePlan:
     """``tile_state`` interior -> full-domain ``store``.
 
     The mirror of :func:`gather_tile`, driven by the spec's SCATTER segments,
     which name the halo-free interior on the tile side and where it lands on
-    the domain side.  Async on ``stream``; returns the plan.
+    the domain side. Normally async on ``stream``. Returns the plan.
     ``inventory_fn`` and ``nz`` mean what they do in :func:`gather_tile`.
     """
     take = inventory_fn or inventory
     src = take(tile_state, names)
     dst = take(store, names)
+    select = getattr(take, "select_transfers", None)
+    if select is not None:
+        select("scatter", tile_state, src, dst, stream)
     plan = make_plan(src, dst, spec, "scatter", allow_pageable=allow_pageable,
                      nz=nz, global_keys=global_keys, domain_shape=domain_shape)
-    plan.execute(src, dst, stream)
+    plan.execute(src, dst, stream, use_device_windows=use_device_windows)
     return plan
 
 

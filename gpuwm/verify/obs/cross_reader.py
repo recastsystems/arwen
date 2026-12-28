@@ -542,7 +542,7 @@ def resolve_evaluator_commit(root: Path | None = None) -> str | None:
 
 
 def _open_dataset(path: Path):
-    import netCDF4  # noqa: PLC0415 -- the registration must stay importable
+    from gpuwm.io import ncdata as netCDF4  # noqa: PLC0415 -- the registration must stay importable
 
     return netCDF4.Dataset(str(path))
 

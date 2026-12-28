@@ -30,6 +30,8 @@ import time
 
 import numpy as np
 
+from gpuwm.io import npfiles
+
 ATMOSPHERE = ("u", "v", "w", "thp", "mup", "php", "qv", "qc", "qr", "qi", "qs", "qg", "ni", "nr")
 LAND = ("tslb", "smois", "sh2o", "tsk")
 FIELDS = ATMOSPHERE + LAND
@@ -325,8 +327,8 @@ def _fd_job(cases, case, n, cfg, start, base, dirs_path, grads_path, sizes, out,
     them are written to the masks file as ``limiter_<sign>_<size>`` (``limiter_columns_<sign>`` counts them)."""
     import cupy as cp
     from gpuwm.core import dycore
-    dirs = np.load(dirs_path)
-    grads = np.load(grads_path)
+    dirs = npfiles.load(dirs_path)
+    grads = npfiles.load(grads_path)
     names = tuple(k[3:] for k in dirs.files if k.startswith("dx_"))   # the case's own fields (LES: tke, no land)
     dx = {f: dirs["dx_" + f] for f in names}
     dy = {f: dirs["dy_" + f] for f in names}
@@ -391,7 +393,7 @@ def _fd_job(cases, case, n, cfg, start, base, dirs_path, grads_path, sizes, out,
         row["moved_terms_l2"] = float(np.sqrt(sum(float(np.sum(terms_sq[f][mv[f]])) for f in names)))
         rows.append(row)
     if masks_out:
-        np.savez_compressed(masks_out, **masks)
+        npfiles.savez_compressed(masks_out, **masks)
     meta = dict(mode="fd", case=case, steps=n, J0=j0, limiter_flips_counted=limiter is not None,
                 weighted_terms_l2=float(np.sqrt(np.sum(terms * terms))), rows=rows)
     return meta
@@ -442,7 +444,7 @@ def main(argv) -> int:
         end = fields(state)
         meta = dict(info(), mode="forward", case=case, steps=n, start_hashes=start, end_hashes=hashes(end),
                     record=record_check(), seconds=time.time() - t0)
-        np.savez(out, __meta__=json.dumps(meta), **end)
+        npfiles.savez(out, __meta__=json.dumps(meta), **end)
         print(json.dumps({k: meta[k] for k in ("gpuwm", "adjoint_imported", "record")}))
         return 0
     if mode == "fd":
@@ -450,8 +452,8 @@ def main(argv) -> int:
         import cupy as cp
         from gpuwm.core import dycore
         sizes = [float(s) for s in sizes.split(",")]
-        dirs = np.load(dirs_path)
-        grads = np.load(grads_path)
+        dirs = npfiles.load(dirs_path)
+        grads = npfiles.load(grads_path)
         names = tuple(k[3:] for k in dirs.files if k.startswith("dx_"))
         dx = {f: dirs["dx_" + f] for f in names}
         dy = {f: dirs["dy_" + f] for f in names}

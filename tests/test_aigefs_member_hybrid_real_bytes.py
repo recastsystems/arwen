@@ -152,7 +152,7 @@ def test_a_real_member_composes_the_complete_field_set(tmp_path):
     assert entry["source_id"] == "gdas-pgrb2-0p25-analysis-donor-grib2-native"
     alignment = entry["alignment"]
     assert alignment["status"] == "PASS"
-    assert alignment["time_alignment"] == "source_cycle_analysis_broadcast"
+    assert alignment["time_alignment"] == "source_cycle_window_start_broadcast"
     assert alignment["donor_valid_times"] == ["2026-08-17T00:00:00"]
     assert sorted(alignment["fields"]) == sorted(BORROWED)
 

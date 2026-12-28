@@ -25,6 +25,8 @@ from pathlib import Path
 
 import numpy as np
 
+from gpuwm.io import npfiles
+
 
 #: Eight warps share a column-order buffer, while each workspace warp
 #: remains interleaved over the kernel's 32 lanes.
@@ -302,7 +304,7 @@ def load_kf_table() -> KFTable:
             "kf_lutab.npz")
     from gpuwm.tables import table_path
     path = table_path("kf", path)
-    with np.load(path, allow_pickle=False) as data:
+    with npfiles.load(path, allow_pickle=False) as data:
         arrays = {name: np.ascontiguousarray(data[name], dtype=np.float32)
                   for name in ("temperature", "qsat", "thetae_base",
                                "log_ratio")}

@@ -3637,18 +3637,22 @@ def _run_stage(label: str, command: list[str], *, explain: bool,
     if completed.returncode != 0:
         diagnostic = ("\n".join(_said_lines(completed.stderr)).strip()
                       or "\n".join(_said_lines(completed.stdout)).strip())
-        tail_text = _diagnostic_tail(diagnostic)
+        from gpuwm.prep_output import child_refusal, failure_summary
+        own_words = child_refusal(diagnostic)
+        reason = _diagnostic_tail(failure_summary(diagnostic).strip())
+        tail_text = _diagnostic_tail(own_words or diagnostic)
         # A killed stage says nothing itself, so the run says whether memory
         # ran out and what to lower.
         killed = killed_words(label, completed.returncode, before=oom_kills_before)
         if killed is not None:
             tail_text = (tail_text + "\n" + killed).strip()
+            reason = (reason + "\n" + killed).strip()
         if secondary_failure is not None and secondary_failure():
             _notify(observer, "stage_secondary_end", label=label,
                     exit_code=completed.returncode, ok=False, diagnostic=tail_text,
                     elapsed_seconds=time.monotonic() - started,
                     progress=_progress_payload(progress))
-            raise GoStageFailed(completed.returncode, tail_text)
+            raise GoStageFailed(completed.returncode, tail_text, reason)
         print(f"  FAILED  {label} (exit {completed.returncode})")
         # The stage's own refusal is usually its last few lines; replay
         # a readable tail by default and everything under --explain.
@@ -3662,6 +3666,10 @@ def _run_stage(label: str, command: list[str], *, explain: bool,
                   "re-run with --explain to replay all of them)")
         for line in tail:
             print(f"    {line}")
+        if own_words:
+            print("    The tool that stopped said:")
+            for line in own_words.splitlines():
+                print(f"    {line}")
         if killed is not None:
             print(f"    {killed}")
         # The DOOR the reader typed, not a door they did not.  A
@@ -3683,7 +3691,7 @@ def _run_stage(label: str, command: list[str], *, explain: bool,
                 exit_code=completed.returncode, ok=False,
                 elapsed_seconds=time.monotonic() - started,
                 progress=_progress_payload(progress))
-        raise GoStageFailed(completed.returncode, tail_text)
+        raise GoStageFailed(completed.returncode, tail_text, reason)
     _notify(observer, "stage_end", label=label, exit_code=0, ok=True,
             elapsed_seconds=time.monotonic() - started,
             progress=_progress_payload(progress))
@@ -3793,13 +3801,10 @@ def _diagnostic_tail(text: str) -> str:
     shown the middle of a frame path and never the refusal above it.
     """
 
-    lines = []
-    for line in text.splitlines()[-_DIAGNOSTIC_LINES:]:
-        if len(line) > _DIAGNOSTIC_LINE_CHARS:
-            keep = (_DIAGNOSTIC_LINE_CHARS - len(" ... ")) // 2
-            line = f"{line[:keep]} ... {line[-keep:]}"
-        lines.append(line)
-    return "\n".join(lines)
+    from gpuwm.prep_output import bounded_line
+
+    return "\n".join(bounded_line(line, _DIAGNOSTIC_LINE_CHARS)
+                     for line in text.splitlines()[-_DIAGNOSTIC_LINES:])
 
 
 #: Failure-replay tail length: enough to carry any refusal message this
@@ -4188,9 +4193,11 @@ class GoStageFailed(Exception):
     had to re-run the whole render to learn which product failed.
     """
 
-    def __init__(self, code: int, diagnostic: str = ""):
+    def __init__(self, code: int, diagnostic: str = "", stage_reason: str = ""):
         super().__init__(f"stage exited {code}")
         self.code = code
+        #: The failed tool's own message alone, for a run's ``failed`` event.
+        self.stage_reason = stage_reason
         #: The stage's own last lines, or ``""`` when it produced none.
         self.diagnostic = diagnostic
 
@@ -4571,7 +4578,8 @@ def memory_gate(plan: dict, *, vram_gib: float | None = None,
     if getattr(getattr(exp, "devices", None), "enabled", False):
         from gpuwm.core.devices import probe_devices, validate_device_count
         from gpuwm.core.devices_memory import (devices_fit_advice, devices_gate,
-                                               include_preparation)
+                                               include_preparation,
+                                               include_streaming_over_cards)
         from gpuwm.core.preflight import estimate_devices, host_available_bytes
         measured = probe_devices()
         if measured is not None:
@@ -4603,6 +4611,7 @@ def memory_gate(plan: dict, *, vram_gib: float | None = None,
                 forcing_interval_seconds=interval or DEFAULT_FORCING_INTERVAL_SECONDS)
         host_budget = host_available_bytes()
         gate = devices_gate(estimate, budgets=budgets, host_budget=host_budget)
+        include_streaming_over_cards(gate, exp, budgets=budgets, profiles=profiles)
         include_preparation(
             gate, exp, source=source, budgets=budgets, host_budget=host_budget,
             forcing_intervals=intervals, forcing_interval_seconds=interval or
@@ -6188,8 +6197,11 @@ def _registered_launch(args, *, config: Path, payload: dict,
                 if fields.get("error_class") == "StageExitError" and not explain:
                     # Less the preparer's raw step lines, which were said as
                     # steps while it ran and filled this tail; the log keeps them.
+                    from gpuwm.prep_output import child_refusal
                     lines = (_said_lines(stage_tail["stderr"].rstrip())
-                             or _said_lines(stage_tail["stdout"].rstrip()))[-8:]
+                             or _said_lines(stage_tail["stdout"].rstrip()))
+                    own_words = child_refusal("\n".join(lines))
+                    lines = (own_words.splitlines() or lines)[-8:]
                     if lines:
                         message += "\n" + "\n".join(lines)
                 # Ctrl-C carries no message of its own.
@@ -6819,8 +6831,11 @@ def _record_launch_tiles(prepared_root: Path, exp, config: Path) -> None:
     from gpuwm.hydro.retention import pin_current
     pin_current(prepared_root)
 
-    tiles = getattr(exp, "tiles", None)
-    if tiles is None or not tiles.enabled:
+    from gpuwm.core.devices import tiles_as_written
+
+    # Beside [devices] it is the table the split set aside.
+    tiles = None if getattr(exp, "tiles", None) is None else tiles_as_written(exp)
+    if tiles is None:
         return
     document = {"schema": "gpuwm-launch-tiles-v1",
                 "tiles": tiles.to_mapping(),
@@ -9599,8 +9614,10 @@ def _go_prepared_main(args, *, observer=None) -> int:
     print(f"go: wrote {plan['run']}")
     from gpuwm import products_missing
 
-    # The runner's own store row, and what the render stage could not draw.
-    missing = [*products_missing.read(plan["run"]), *([undrawn] if undrawn is not None else [])]
+    # The runner's own store row, a radar that stopped, and what the render stage could not draw.
+    stopped = products_missing.radar_row(plan["run"], plan["config"])
+    missing = [*products_missing.read(plan["run"]), *([stopped] if stopped is not None else []),
+               *([undrawn] if undrawn is not None else [])]
     products_missing.write(plan["root"], missing)
     if missing:
         print(f"warning: {products_missing.sentence(missing)}", file=sys.stderr)
@@ -9835,7 +9852,8 @@ def _add_go_arguments(parser) -> None:
     parser.add_argument("--vram-gib", type=positive_float,
                         help="card memory in GiB for domain sizing and tiled execution")
     parser.add_argument("--wind-amplitude", type=float, default=_wofs.DEFAULT_WIND_AMPLITUDE,
-                        help="fill uniform U/V amplitude in m/s; 0 disables it")
+                        help="typical size in m/s of a fill member's own start change: a smooth turning "
+                             "wind, with temperature and vapour in balance; 0 disables it")
     parser.add_argument("--era5-provider", choices=("arco", "cds"), default=None,
                         help="ERA5 provider for an ERA5 start: arco reads Google's public hourly ERA5 "
                              "archive without a key, cds uses Copernicus credentials (default: arco; cds "
@@ -9921,9 +9939,9 @@ def _add_go_arguments(parser) -> None:
                              "says beside them what the forecast from them will write")
     parser.add_argument("--tiles", choices=TILES_MODES, default=None,
                         help="[tiles] mode for this launch's forecast: 'auto' "
-                             "streams a domain the card cannot hold through "
-                             "host memory, 'on' always streams, 'off' runs "
-                             "resident. A prepared bundle (--prepared-root, "
+                             "runs a domain the card cannot hold whole in "
+                             "tiles, 'on' always uses tiles, 'off' keeps it "
+                             "whole. A prepared bundle (--prepared-root, "
                              "--restart) takes it as an execution control, "
                              "never into its hash-bound config; a fetching "
                              "launch runs a copy of the config with the mode "

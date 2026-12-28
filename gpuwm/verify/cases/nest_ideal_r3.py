@@ -43,6 +43,7 @@ from gpuwm.verify.cases.nest_ideal_common import (
 from gpuwm.verify.cases.nest_ideal_r1_moist import DEFAULT_CONFIG
 from gpuwm.verify.metrics import boundary_zone_blowup
 from gpuwm.verify.nest_gates import gate
+from gpuwm.io import npfiles
 
 
 BOUNDARY_METRIC = "wk_r3_boundary_zone_blowup"
@@ -350,7 +351,7 @@ def run_nested(outdir: str | Path) -> dict[str, object]:
         raise RuntimeError("pinned N2c valid time was not sampled")
     outdir.mkdir(parents=True, exist_ok=True)
     section_path = outdir / "interface_cross_sections.npz"
-    np.savez_compressed(section_path, **sections)
+    npfiles.savez_compressed(section_path, **sections)
     expected_outputs = int(round(
         exp.run_seconds / exp.root.history_interval_s)) + 1
     expected_sections = int(round(

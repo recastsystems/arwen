@@ -91,11 +91,11 @@ def _packed_launches(monkeypatch, owner):
     import cupy as cp
     fill, real, launched = cp.RawModule(code=_GARBAGE).get_function("fill_shared_memory"), owner._kernel, []
 
-    def kernel(name, count, *tier):
+    def kernel(name, count, *tier, **options):
         def launch(*args, **kwargs):
             fill((4096,), (256,), (np.float32(np.nan),))
             launched.append(name)
-            return real(name, count, *tier)(*args, **kwargs)
+            return real(name, count, *tier, **options)(*args, **kwargs)
         return launch
     monkeypatch.setattr(owner, "_kernel", kernel)
     return launched

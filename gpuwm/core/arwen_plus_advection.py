@@ -434,6 +434,65 @@ def _kernels(device: int):
     return module.get_function("advect_th_w_kmarch"), module.get_function("advect_u_v_kmarch")
 
 
+@lru_cache(maxsize=16)
+def _mapped_momentum(device, reciprocal):
+    """Specialize the three bounded h5/v3 momentum kernels without changing their numerical tiers.
+
+    The ordinary fast path takes reciprocal stencil coefficients on u only.
+    The v and w kernels keep their correctly rounded divisions. Keeping
+    distinct units here avoids a change of trajectory on moist-theta runs.
+    """
+    from gpuwm.core import kernels, dycore_fast
+    import re
+    source = kernels.module_source("advection").replace("size_t", "int")
+    for component in ("u",) if reciprocal else ("v", "w"):
+        begin = source.index("void flux_div_" + component + "(")
+        end = source.index("{", begin)
+        header = source[begin:end]
+        values = {"open_x": 1, "open_y": 1, "spec": 1, "has_msf": 1, "vorder": 3}
+        for key in values:
+            header, count = re.subn(r"int " + key + r"\b", "int runtime_" + key, header)
+            if count != 1:
+                raise ValueError(f"unexpected {component} momentum signature for {key}")
+        constants = "".join(f"constexpr int {key}={value};\n" for key, value in values.items())
+        source = source[:begin] + header + "{\n" + constants + source[end + 1:]
+    if reciprocal:
+        source = "#define GPUWM_ADVECTION_RECIPROCAL 1\n" + source
+    return kernels._load_module_preserving_subnormals(
+        "mapped_momentum_u" if reciprocal else "mapped_momentum_vw", source, dycore_fast.FAST_UNIT_OPTIONS)
+
+
+def launch_moist(state, cfg, theta, ru, rv, ww, vsca, vmom, weno):
+    """Transport the selected prognostic thermal field and its three momenta.
+
+    The caller has constructed theta_m (or its departure for IEVA). It
+    must not be divided by the water-vapour factor at this boundary.
+    """
+    from gpuwm.core import advection, dycore_fast
+    nz, ny, nx = state.p.shape
+    if (weno or not state.has_msf or vsca != 3 or vmom != 3 or cfg.dt < 0
+            or min(nx, ny) < FIFTH_ORDER_STENCIL_AXIS or advection.integrating_backward()
+            or (nz + 1) * (ny + 1) * (nx + 1) >= 2**30 or not dycore_fast.advection_enabled()):
+        return False
+    advection.launch_flux_div_scalar(theta, ru, rv, ww, state.rth_t, state, cfg.dx, cfg.dy,
+                                     open_x=True, open_y=True, msf=state.msft, has_msf=True, spec=True)
+    dims = tuple(np.int32(v) for v in (nz, ny, nx, 1, 1, 1, 1, 3))
+    device = int(cp.cuda.Device().id)
+    for axis, wind, tend, rd, msf in (
+            ("u", state.u, state.ru_t, state.rdnw, state.msfu),
+            ("v", state.v, state.rv_t, state.rdnw, state.msfv),
+            ("w", state.w, state.rw_t, state.rdn, state.msft)):
+        z, y, x = wind.shape
+        # Keep several neighbouring rows of the v and w stencils in
+        # one CTA. A 64-wide block also fits a 255-column tile closely.
+        block = (32, 8, 1) if axis == "u" else (64, 4, 1)
+        grid = ((x + block[0] - 1) // block[0], (y + block[1] - 1) // block[1], z)
+        kernel = _mapped_momentum(device, axis == "u").get_function("flux_div_" + axis)
+        kernel(grid, block, (wind, ru, rv, ww, tend, rd, state.fnm, state.fnp, msf,
+                             DTYPE(1.0 / cfg.dx), DTYPE(1.0 / cfg.dy), *dims))
+    return True
+
+
 def launch(state, cfg, theta, ru, rv, ww, *, specified: bool, vsca: int, vmom: int, h_sca: int, h_mom: int,
            weno: bool, theta_offset: bool) -> bool:
     """Add the stage's theta, u, v and w advection; False when the ordinary launches must."""

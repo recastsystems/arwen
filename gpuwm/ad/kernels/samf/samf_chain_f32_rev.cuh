@@ -48701,7 +48701,7 @@ __device__ __forceinline__ void samf_deep_zero_early_adjoints(
 
 
 __device__ __forceinline__ void samf_shal_zero_early_adjoints(
-    int km, int nn, int ntrac,
+    int km, int nn, int ntrac, int kcnv,
     df32* ten_t_b, df32* ten_u_b, df32* ten_v_b, df32* ten_q_b, df32* dqtr_b,
     df32* rn_b, df32* cnvw_b, df32* cnvc_b, df32* ud_mf_b, df32* dt_mf_b,
     int ct, int NT)
@@ -48711,8 +48711,11 @@ __device__ __forceinline__ void samf_shal_zero_early_adjoints(
     for (int k = 0; k < km; ++k) {
         const long long idx = (long long)k * NT + ct;
         ten_t_b[idx] = 0.0f; ten_u_b[idx] = 0.0f; ten_v_b[idx] = 0.0f;
-        cnvw_b[idx] = 0.0f; cnvc_b[idx] = 0.0f;
-        ud_mf_b[idx] = 0.0f; dt_mf_b[idx] = 0.0f;
+        // With kcnv == 1 the first shallow return precedes the diagnostic initializers.
+        if (kcnv != 1) {
+            cnvw_b[idx] = 0.0f; cnvc_b[idx] = 0.0f;
+            ud_mf_b[idx] = 0.0f; dt_mf_b[idx] = 0.0f;
+        }
     }
     for (int n = 0; n < ntrac; ++n)
         for (int k = 0; k < km; ++k)
@@ -49048,7 +49051,7 @@ extern "C" __global__ void samf_chain_f32_primal_classify(
                               B_gt0, B_gu0, B_gv0, B_gq0, B_ten_t, B_ten_u, B_ten_v, B_ten_q,
                               B_dqtr, B_clw, B_cnvw, B_cnvw_phy_f3d, 0, frain, dtf, B_rn, B_cldwrk_b,
                               B_rainc, B_cldwrk, c, (long long)ncol);
-            samf_shal_zero_early_adjoints(km, nn, ntrac, B_ten_t, B_ten_u, B_ten_v, B_ten_q, B_dqtr,
+            samf_shal_zero_early_adjoints(km, nn, ntrac, I_kcnv[c], B_ten_t, B_ten_u, B_ten_v, B_ten_q, B_dqtr,
                                           B_rn, B_cnvw, B_cnvc, B_ud_mf, B_dt_mf, c, ncol);
             samf_post_f32_rev(km, ntrac, ntrans, trmap, ntcw, ntiw, refill_clw12, delt,
                               B_gt0, B_gu0, B_gv0, B_gq0, B_ten_t, B_ten_u, B_ten_v, B_ten_q,
@@ -49270,7 +49273,7 @@ extern "C" __global__ void samf_chain_f32_rev_indexed(
                           B_gt0, B_gu0, B_gv0, B_gq0, B_ten_t, B_ten_u, B_ten_v, B_ten_q,
                           B_dqtr, B_clw, B_cnvw, B_cnvw_phy_f3d, 0, frain, dtf, B_rn, B_cldwrk_b,
                           B_rainc, B_cldwrk, ct, (long long)NT);
-        samf_shal_zero_early_adjoints(km, nn, ntrac, B_ten_t, B_ten_u, B_ten_v, B_ten_q, B_dqtr,
+        samf_shal_zero_early_adjoints(km, nn, ntrac, I_kcnv[ct], B_ten_t, B_ten_u, B_ten_v, B_ten_q, B_dqtr,
                                       B_rn, B_cnvw, B_cnvc, B_ud_mf, B_dt_mf, ct, NT);
         samf_post_f32_rev(km, ntrac, ntrans, trmap, ntcw, ntiw, refill_clw12, delt,
                           B_gt0, B_gu0, B_gv0, B_gq0, B_ten_t, B_ten_u, B_ten_v, B_ten_q,

@@ -8,7 +8,7 @@ from types import MappingProxyType
 import hashlib, json
 from pathlib import Path
 import numpy as np
-from netCDF4 import Dataset
+from gpuwm.io.ncdata import Dataset
 from gpuwm.core.myjsfc_tables import KZTM, QNSE_PSI_TABLES_SHA256
 from gpuwm.core.noahmp_libm import atanf, atanf_correctly_rounded, logf
 F=np.float32

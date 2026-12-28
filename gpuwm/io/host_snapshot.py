@@ -38,7 +38,10 @@ def snapshot_arrays(manifest, *, owned=False):
     if size:
         try:
             slab = cp.cuda.alloc_pinned_memory(size)
-        except (MemoryError, cp.cuda.runtime.CUDARuntimeError) as exc:
+        except Exception as exc:
+            from gpuwm.io.checkpoint_staging import allocation_refused
+            if not allocation_refused(exc, cp):
+                raise
             warnings.warn(
                 f'pinned checkpoint snapshot allocation of {size} bytes failed; '
                 f'using complete pageable copies for this snapshot: {exc}',

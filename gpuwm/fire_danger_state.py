@@ -48,7 +48,8 @@ def _find() -> Path | None:
     for candidate in candidates:
         if candidate.is_file():
             resolved = accept_resolved(candidate.resolve())
-            result = subprocess.run([str(resolved), "--abi"], capture_output=True, text=True, check=True)
+            from gpuwm.prep_output import run_tool
+            result = run_tool([str(resolved), "--abi"], text=True)
             if result.stdout.strip() != "GPUWM_FIRE_INDICES_V1":
                 raise ValueError(f"Fire-danger executable has an incompatible state contract: {resolved}")
             return resolved

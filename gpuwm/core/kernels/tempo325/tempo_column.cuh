@@ -742,8 +742,12 @@ TEMPO_HDN inline void sum_tendencies(const TempoParams& P, const TempoCtx& C, in
              + T.prg_scw[k] + T.prg_gcw[k] + T.prh_hcw[k] - T.prr_rcs[k] + T.prr_rci[k]
              - T.prr_rcg[k] - T.prr_rch[k])) * orho;
     } else {
+      // closed: water that freezes or melts at temp takes lsub - lvap(temp), above 0 C as below.  Upstream melts with the
+      // heat of 0 C at every temperature, 0.6 % less a kelvin: what freezes and melts again leaves heat behind.
+      double melt = PS(lfus);
+      if (closed) melt = lfus2;
       tten[k] = tten[k]
-          + (PS(lfus) * ocp[k] * (-T.prr_sml[k] - T.prr_gml[k] - T.prr_hml[k] - T.prr_rcg[k]
+          + (melt * ocp[k] * (-T.prr_sml[k] - T.prr_gml[k] - T.prr_hml[k] - T.prr_rcg[k]
              - T.prr_rcs[k])
              + PS(lsub) * ocp[k] * (T.prs_sde[k] + T.prg_gde[k] + T.prh_hde[k])) * orho;
     }
@@ -755,10 +759,10 @@ TEMPO_HDN inline void sum_tendencies(const TempoParams& P, const TempoCtx& C, in
 // below freezing: 2.0 g/kg of cloud water collected by snow at 3 C left the layer 0.7 K too cold in one
 // call (the melting of the same ice, prr_sml and the rest, is charged in full).
 TEMPO_HDN inline void collected_cloud_fusion_heat(const TempoParams& P, int nz, const double* rho,
-    const double* temp, const double* ocp, const TempoTend& T, double* tten) {
+    const double* temp, const double* lvap, const double* ocp, const TempoTend& T, double* tten) {
   for (int k = 1; k <= nz; ++k) {
     if (temp[k] >= PS(t0)) {
-      tten[k] = tten[k] + PS(lfus) * ocp[k] * (T.prs_scw[k] + T.prg_scw[k] + T.prg_gcw[k] + T.prh_hcw[k]) / rho[k];
+      tten[k] = tten[k] + (PS(lsub) - lvap[k]) * ocp[k] * (T.prs_scw[k] + T.prg_scw[k] + T.prg_gcw[k] + T.prh_hcw[k]) / rho[k];
     }
   }
 }
@@ -1380,7 +1384,7 @@ TEMPO_HDN inline void tempo_main_column(const TempoParams& P, const TempoCtx& C,
   sum_tendencies(P, C, nz, W.rho, W.temp, W.idx_bg, W.lvap, W.ocp, T, W.tten, W.qvten, W.qcten,
                  W.ncten, W.qiten, W.niten, W.qsten, W.qrten, W.nrten, W.qgten, W.ngten, W.qbten,
                  W.qhten);
-  if (C.rain_snow_closed_flag) collected_cloud_fusion_heat(P, nz, W.rho, W.temp, W.ocp, T, W.tten);
+  if (C.rain_snow_closed_flag) collected_cloud_fusion_heat(P, nz, W.rho, W.temp, W.lvap, W.ocp, T, W.tten);
 
   for (int k = 1; k <= nz; ++k) {
     W.temp[k] = t1d[k] + W.tten[k] * C.global_dt;

@@ -100,6 +100,7 @@ import math
 import os
 from pathlib import Path
 import struct
+import threading
 from types import MappingProxyType
 from typing import Mapping
 
@@ -118,6 +119,7 @@ from gpuwm.core.thompson_contract import (
     classic_identity,
     validate_table_assets,
 )
+from gpuwm.io import npfiles
 
 
 MP_PHYSICS = 28
@@ -321,7 +323,10 @@ def resolve_ccn_activation_path(
     ``GPUWM_THOMPSON_CCN_ACTIVATE`` file override, then
     ``<resolved table root>/CCN_ACTIVATE.BIN`` where the root itself follows
     the explicit ``root`` argument, ``GPUWM_THOMPSON_TABLE_ROOT``, and the
-    packaged directory in that order.
+    packaged directory in that order.  Where that root is the folder of the
+    classic set this machine's card made, the packaged copy answers after it:
+    an mp=8 run fills that folder with the classic tables alone, and the next
+    mp=28 run reads the activation table from the package.
 
     An explicitly named path that does not exist is an error even if the
     packaged copy would have worked: silently ignoring an operator's override
@@ -336,9 +341,15 @@ def resolve_ccn_activation_path(
         if override:
             candidates.append(Path(override))
         else:
-            candidates.append(
-                resolve_aerosol_table_root(root, env=environ)
-                / AEROSOL_TABLE_FILE)
+            from gpuwm.physics_compat import card_thompson_table_root
+
+            table_root = resolve_aerosol_table_root(root, env=environ)
+            candidates.append(table_root / AEROSOL_TABLE_FILE)
+            try:
+                if table_root == card_thompson_table_root():
+                    candidates.append(packaged_aerosol_table_root() / AEROSOL_TABLE_FILE)
+            except (ImportError, OSError, RuntimeError):  # no companion, or no home directory
+                pass
     for candidate in candidates:
         if candidate.is_file():
             return candidate
@@ -671,6 +682,7 @@ def droplet_number_bin(nc_per_m3: float) -> int:
     ``[1, nbc]``.  ``nic1`` is the truncated integer 7, and the division is
     double-by-integer, i.e. by 7.0 exactly.
     """
+    _bind_derived_constants()
     raw = 1.0 + float(NBC) * math.log(nc_per_m3 / T_NC_MIN) / float(NIC1)
     index = int(math.floor(raw + 0.5))
     return min(max(index, 1), NBC) - 1
@@ -719,6 +731,7 @@ def build_drop_evaporation_tables() -> dict[str, np.ndarray]:
     integrates the bins explicitly and never calls the incomplete gamma
     function, so ``GSER``/``GCF``/``GAMMP`` are dead code on this path.
     """
+    _bind_derived_constants()
     obmr = float(np.float32(1.0) / np.float32(BM_R))
     massc = AM_R * DC ** BM_R
     mass_table = np.empty(DROP_EVAP_SHAPE, dtype=np.float64)
@@ -784,6 +797,7 @@ _DERIVED_CONSTANT_ORDER = (
 
 def derived_constant_arrays() -> Mapping[str, np.ndarray]:
     """Every host array mp=28 derives rather than reads from a file."""
+    _bind_derived_constants()
     arrays = dict(GAMMA_MOMENTS)
     arrays.update({"g_ratio": G_RATIO, "t_Nc": T_NC,
                    "Dc": DC, "dtc": DTC, "r_c": R_C})
@@ -821,11 +835,11 @@ DERIVED_CONSTANT_SHA256 = (
 # in a bin edge is a different lookup index at the boundary, so "close" is
 # not "the same numerical setup".  The constants every committed mp=28
 # measurement used are therefore shipped as canonical bytes, and the module
-# rebinds to them below after recording what the local libm derived.  The
+# binds to them at first use, with a record of what the local libm derived.  The
 # fatal sha gate in :func:`load_validated_aerosol_tables` is unchanged: it
 # now passes on every host, and it still fires loudly on any code drift,
 # because the asset's own file hash is pinned here and the concatenated
-# array pin above must reproduce from the asset's bytes at import.
+# array pin above must reproduce from the asset's bytes when they are read.
 
 DERIVED_CONSTANT_ASSET = "derived_constants_v1.npz"
 DERIVED_CONSTANT_ASSET_SHA256 = (
@@ -847,7 +861,7 @@ def _load_canonical_derived_constants() -> dict[str, np.ndarray]:
             f"canonical derived-constant asset {path} does not match its "
             f"pin: {digest} != {DERIVED_CONSTANT_ASSET_SHA256}")
     arrays: dict[str, np.ndarray] = {}
-    with np.load(path) as archive:
+    with npfiles.load(path) as archive:
         for name in _DERIVED_CONSTANT_ORDER:
             value = np.ascontiguousarray(archive[name], dtype=np.float64)
             value.flags.writeable = False
@@ -866,48 +880,56 @@ def _load_canonical_derived_constants() -> dict[str, np.ndarray]:
     return arrays
 
 
-_CANONICAL_DERIVED = _load_canonical_derived_constants()
+#: What the derivation above gave on this host.  Its names leave the module here: nothing can compute with it by accident.
+_HOST_DERIVED = {**GAMMA_MOMENTS, "g_ratio": G_RATIO, "t_Nc": T_NC, "Dc": DC, "dtc": DTC, "r_c": R_C}
+_DERIVED_NAMES = frozenset((
+    "GAMMA_MOMENTS", "CCE1", "CCE2", "CCE3", "CCE4", "CCE5", "CCG1", "CCG2", "CCG3", "CCG4", "CCG5", "OCG1", "OCG2",
+    "G_RATIO", "T_NC", "DC", "DTC", "R_C", "T_NC_MIN", "T_NC_MAX", "NIC1", "DERIVED_CONSTANT_LOCAL_DRIFT"))
+for _name in _DERIVED_NAMES & set(globals()):
+    del globals()[_name]
+del _name
+_BINDING = threading.Lock()
 
-#: Arrays whose re-derivation through THIS host's libm differs from the
-#: canonical bytes.  Platform truth, recorded rather than fatal: on the
-#: reference toolchain (glibc) it is empty and a test pins that; elsewhere
-#: it names exactly what the local libm rounds differently, while the
-#: numbers actually used stay the canonical ones on every host.
-DERIVED_CONSTANT_LOCAL_DRIFT: tuple[str, ...] = tuple(
-    name for name in _DERIVED_CONSTANT_ORDER
-    if not np.array_equal(
-        _CANONICAL_DERIVED[name],
-        np.ascontiguousarray(derived_constant_arrays()[name],
-                             dtype=np.float64)))
 
-# Rebind every derived module constant to the canonical bytes.  Everything
-# below this point -- and every function above it, which reads these names
-# from module globals at call time -- sees only the canonical values.
-GAMMA_MOMENTS = MappingProxyType({
-    name: _CANONICAL_DERIVED[name]
-    for name in ("cce1", "cce2", "cce3", "cce4", "cce5",
-                 "ccg1", "ccg2", "ccg3", "ccg4", "ccg5",
-                 "ocg1", "ocg2")})
-CCE1 = GAMMA_MOMENTS["cce1"]
-CCE2 = GAMMA_MOMENTS["cce2"]
-CCE3 = GAMMA_MOMENTS["cce3"]
-CCE4 = GAMMA_MOMENTS["cce4"]
-CCE5 = GAMMA_MOMENTS["cce5"]
-CCG1 = GAMMA_MOMENTS["ccg1"]
-CCG2 = GAMMA_MOMENTS["ccg2"]
-CCG3 = GAMMA_MOMENTS["ccg3"]
-CCG4 = GAMMA_MOMENTS["ccg4"]
-CCG5 = GAMMA_MOMENTS["ccg5"]
-OCG1 = GAMMA_MOMENTS["ocg1"]
-OCG2 = GAMMA_MOMENTS["ocg2"]
-G_RATIO = _CANONICAL_DERIVED["g_ratio"]
-T_NC = _CANONICAL_DERIVED["t_Nc"]
-DC = _CANONICAL_DERIVED["Dc"]
-DTC = _CANONICAL_DERIVED["dtc"]
-R_C = _CANONICAL_DERIVED["r_c"]
-T_NC_MIN = float(T_NC[0])
-T_NC_MAX = float(T_NC[-1])
-NIC1 = int(math.log(float(T_NC[NBC - 1]) / float(T_NC[0])))
+def _bind_derived_constants() -> None:
+    """Bind every derived module constant to the canonical bytes: at first use, once in a process.
+
+    Importing this module reads no file and needs no library.  A function here that computes with one of
+    ``_DERIVED_NAMES`` calls this first; from outside, the first look at such a name does (``__getattr__`` below).
+    """
+    with _BINDING:
+        if "NIC1" in globals():
+            return
+        canonical = _load_canonical_derived_constants()
+        moments = MappingProxyType({
+            name: canonical[name]
+            for name in ("cce1", "cce2", "cce3", "cce4", "cce5",
+                         "ccg1", "ccg2", "ccg3", "ccg4", "ccg5",
+                         "ocg1", "ocg2")})
+        number = canonical["t_Nc"]
+        globals().update(
+            {name.upper(): value for name, value in moments.items()},
+            GAMMA_MOMENTS=moments, G_RATIO=canonical["g_ratio"], T_NC=number,
+            DC=canonical["Dc"], DTC=canonical["dtc"], R_C=canonical["r_c"],
+            T_NC_MIN=float(number[0]), T_NC_MAX=float(number[-1]),
+            # Arrays whose re-derivation through THIS host's libm differs from
+            # the canonical bytes.  Platform truth, recorded rather than fatal:
+            # on the reference toolchain (glibc) it is empty and a test pins
+            # that; elsewhere it names exactly what the local libm rounds
+            # differently, while the numbers actually used stay the canonical
+            # ones on every host.
+            DERIVED_CONSTANT_LOCAL_DRIFT=tuple(
+                name for name in _DERIVED_CONSTANT_ORDER
+                if not np.array_equal(canonical[name], _HOST_DERIVED[name])),
+            # Last: a reader without the lock takes it for the sign that all are bound.
+            NIC1=int(math.log(float(number[NBC - 1]) / float(number[0]))))
+
+
+def __getattr__(name: str):
+    if name in _DERIVED_NAMES:
+        _bind_derived_constants()
+        return globals()[name]
+    raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
 
 
 @dataclass(frozen=True)
@@ -1028,7 +1050,7 @@ __all__ = [
     "DC",
     "DERIVED_CONSTANT_ASSET",
     "DERIVED_CONSTANT_ASSET_SHA256",
-    "DERIVED_CONSTANT_LOCAL_DRIFT",
+    "DERIVED_CONSTANT_LOCAL_DRIFT",  # noqa: F822 -- module __getattr__
     "DERIVED_CONSTANT_SHA256",
     "DROP_EVAP_READ_BY_MP28",
     "DROP_EVAP_RELATIVE_TOLERANCE",

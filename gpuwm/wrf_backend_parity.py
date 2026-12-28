@@ -17,7 +17,7 @@ import hashlib
 from pathlib import Path
 from typing import Mapping
 
-import netCDF4
+from gpuwm.io import ncdata as netCDF4
 import numpy as np
 
 from gpuwm.ingest.backend_contract import ArrayParityRule

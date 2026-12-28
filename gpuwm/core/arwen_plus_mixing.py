@@ -78,6 +78,18 @@ def _diff6_module():
     return mod
 
 
+def _ordered_child(cfg) -> bool:
+    """Select the dry MP28 child without changing other regional runs."""
+    return (arwen_plus.settled_aerosol_child(cfg)
+            and cfg.specified and not cfg.nested and not cfg.use_theta_m
+            and cfg.diff_opt == 2 and cfg.km_opt == 4 and cfg.diff_6th_form == "noaa_wrf39"
+            and cfg.h_mom_adv_order == cfg.h_sca_adv_order == 5
+            and cfg.v_mom_adv_order == cfg.v_sca_adv_order == 5 and cfg.zadvect_implicit == 1
+            and cfg.bl_pbl_physics == 5 and cfg.bl_mynn_version == "gsd_41"
+            and cfg.sf_sfclay_physics == 5 and cfg.sf_surface_physics == 3
+            and cfg.ra_rrtmg_variant == "rrtmg_legacy")
+
+
 def _prep_phi_rho(state, cfg, *, time_t: bool):
     """Precompute phi_w = phb + php and rho3d = (1+qv)/alt ONCE into state.scratch."""
     from gpuwm.core import dycore as _dy
@@ -102,6 +114,9 @@ def compute_smag_deform_km_v4(state, cfg, km, kh, *, time_t: bool):
     """Deformation and eddy diffusivity; ``arwen_plus_phiw`` and ``arwen_plus_rho3d`` stay for the rest of the step."""
     from gpuwm.core import dycore as _dy
     from gpuwm.core.state import DTYPE
+
+    if _ordered_child(cfg):
+        return _dy.launch_wrf_smag2d_km(state, cfg, km, kh, time_t=time_t)
 
     nz, ny, nx = km.shape
     index32 = _dy.scalar_index32_fits(nz, ny, nx)
@@ -150,6 +165,10 @@ def compute_smag_hd_fast(state, cfg, km, kh, specs, deformation, *,
     """
     from gpuwm.core import dycore as _dy
     from gpuwm.core.state import DTYPE
+
+    if _ordered_child(cfg):
+        return _ordered_hd(state, cfg, specs, deformation, time_t=time_t,
+                           mix2_exempt=mix2_exempt, diff6_fuse_ctx=diff6_fuse_ctx)
 
     nz, ny, nx = km.shape
     index32 = _dy.scalar_index32_fits(nz, ny, nx)
@@ -345,6 +364,48 @@ def compute_smag_hd_fast(state, cfg, km, kh, specs, deformation, *,
     return fused_d6_slots
 
 
+def _ordered_hd(state, cfg, specs, deformation, *, time_t, mix2_exempt, diff6_fuse_ctx):
+    """Keep the original Smagorinsky instruction order and batch the NOAA filter.
+
+    In fast numerics the same expression in a new kernel can contract differently.
+    Share the ordinary stress and flux entry points, including their theta
+    reconstruction. Cache the mass and taper per four moisture fields without
+    padding any of them. The caller filters the four dry fields as before.
+    """
+    from gpuwm.core import dycore as dy
+
+    # Neither momentum output can overwrite deformation until both finish.
+    for row, temp in zip(specs[:2], ("diff6_x", "diff6_y")):
+        f, _, k, _, _, _, stag = row
+        buf = state.scratch(f.shape, temp)
+        buf[...] = 0
+        dy.launch_wrf_smag2d_hd(state, cfg, f, k, buf, stagger=stag,
+                                time_t=time_t, deformation=deformation)
+        dy._zero_open_strips(buf, cfg, 1)
+    for row, temp in zip(specs[:2], ("diff6_x", "diff6_y")):
+        state.scratch(row[0].shape, row[5])[...] = state.scratch(row[0].shape, temp)
+
+    for f, _, k, _, _, slot, stag in specs[2:]:
+        buf = state.scratch(f.shape, slot)
+        buf[...] = 0
+        if slot in mix2_exempt:
+            continue
+        # full_theta is a nonzero test in smag2d.cu. Value 2 denotes
+        # thp + (thb - 300) here. The previous full_th=1 fusion stays intact.
+        dy.launch_wrf_smag2d_hd(state, cfg, f, k, buf, stagger=stag,
+                                time_t=time_t, full_theta=2 if slot == "smag_rth" else 0)
+        dy._zero_open_strips(buf, cfg, 1)
+
+    if not diff6_fuse_ctx or not diff6_fuse_ctx["to_edge"] or not diff6_enabled(cfg):
+        return set()
+    rows = [row for row in specs[4:] if not row[6] and row[0].shape == state.p.shape
+            and row[5] not in diff6_fuse_ctx["exempt"]]
+    maps = dict(phb=state.phb, msfu=state.msfu, msfv=state.msfv, msft=state.msft)
+    apply_diff6_rows_batched(state, cfg, rows, diff6_fuse_ctx["mu_t"],
+                             to_edge=True, edge=None, maps=maps)
+    return {row[5] for row in rows}
+
+
 def apply_diff6_rows_batched(state, cfg, diff6_rows, mu_t, *,
                              to_edge: bool, edge, maps: dict,
                              already_fused: set[str] | None = None) -> None:
@@ -398,8 +459,14 @@ def apply_diff6_rows_batched(state, cfg, diff6_rows, mu_t, *,
     msfv = maps["msfv"]
     msft = maps["msft"]
     slopeopt = int(cfg.diff_6th_slopeopt) if (int(cfg.diff_6th_slopeopt) >= 1 and phb is not None and phb.ndim == 3) else 0
-    dzthr_x = DTYPE(float(cfg.diff_6th_thresh) * 9.81 * float(cfg.dx)) if slopeopt >= 1 else DTYPE(1.0)
-    dzthr_y = DTYPE(float(cfg.diff_6th_thresh) * 9.81 * float(cfg.dy)) if slopeopt >= 1 else DTYPE(1.0)
+    if slopeopt >= 1 and _ordered_child(cfg):
+        # Match launch_diff6, including both REAL reciprocal operations.
+        scale = DTYPE(cfg.diff_6th_thresh) * DTYPE(9.81)
+        dzthr_x = scale * (DTYPE(1.0) / DTYPE(1.0 / cfg.dx))
+        dzthr_y = scale * (DTYPE(1.0) / DTYPE(1.0 / cfg.dy))
+    else:
+        dzthr_x = DTYPE(float(cfg.diff_6th_thresh) * 9.81 * float(cfg.dx)) if slopeopt >= 1 else DTYPE(1.0)
+        dzthr_y = DTYPE(float(cfg.diff_6th_thresh) * 9.81 * float(cfg.dy)) if slopeopt >= 1 else DTYPE(1.0)
     phb_arg = phb if slopeopt >= 1 else mu_t
     mono = int(cfg.diff_6th_opt)
 

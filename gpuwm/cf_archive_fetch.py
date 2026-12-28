@@ -45,7 +45,7 @@ such answer failed the whole read, and the next try began again from nothing. No
 127.0.0.1 in the reading process: it asks NCAR for each chunk's bytes as netCDF-C asks them and for the metadata in
 whole blocks (``block_bytes``, 1 MiB), one request at a time over one kept-alive connection per host, gives
 each answer the read timeout (``GPUWM_CF_ARCHIVE_READ_S``), asks a failed block again of the next root (``range_tries``)
-and rests a root that answers 429 or 503, and keeps every block it got, so a read netCDF-C gave up on is read again
+and rests a root that answers 429 or 503, and keeps every block it got, so a read that was given up is read again
 from where it stopped.
 
 NCAR's fill value. THE BREAKAGE THIS PREVENTS (17 Dec 2026, the same cell read through the relay and compared with PSL's
@@ -958,11 +958,7 @@ _MIRROR_READER = r"""
 import http.client, http.server, json, os, sys, threading, time, urllib.error, urllib.parse, urllib.request
 import numpy as np
 spec = json.loads(sys.argv[1])
-# netCDF-C reads through this process's own relay on 127.0.0.1, never through a proxy
-os.environ["no_proxy"] = os.environ["NO_PROXY"] = ",".join(
-    [part for part in (os.environ.get("no_proxy") or os.environ.get("NO_PROXY") or "").split(",") if part]
-    + ["127.0.0.1", "localhost"])
-import netCDF4
+from gpuwm.io import ncdata as netCDF4
 
 BLOCK, urls, folder, wait = int(spec["block"]), list(spec["urls"]), spec["blocks"], float(spec["timeout"])
 EXACT = min(BLOCK, 1 << 16)
@@ -1066,10 +1062,10 @@ def size():
 
 
 def read(first, last):
-    # bytes first..last: a chunk's bytes (EXACT or more) asked as netCDF-C asks them and kept under their range;
+    # bytes first..last: a chunk's bytes (more than EXACT) asked as the reader asks them and kept under their range;
     # smaller reads (the file's metadata) from whole blocks; all kept by this child (or an earlier one for this
     # file), the mirror asked only for what is missing, one request at a time
-    if last - first + 1 >= EXACT:
+    if last - first + 1 > EXACT:
         path = os.path.join(folder, f"{first}-{last}")
         with upstream:
             if not os.path.exists(path):
@@ -1101,7 +1097,7 @@ def read(first, last):
 
 class Relay(http.server.BaseHTTPRequestHandler):
     protocol_version = "HTTP/1.1"
-    disable_nagle_algorithm = True  # netCDF-C asks hundreds of small reads: no 40 ms wait on each
+    disable_nagle_algorithm = True  # the reader asks many small reads: no 40 ms wait on each
 
     def log_message(self, *args):
         pass
@@ -1116,7 +1112,7 @@ class Relay(http.server.BaseHTTPRequestHandler):
                     first, _, last = self.headers["Range"].split("=", 1)[1].partition("-")
                     first, last = int(first), min(int(last) if last else total - 1, total - 1)
                     body = read(first, last)
-            except Exception:  # noqa: BLE001 - netCDF-C sees a failed read; the caller asks the file again
+            except Exception:  # noqa: BLE001 - the reader sees a failed read; the caller asks the file again
                 self.send_response(502)
                 self.send_header("Content-Length", "0")
                 self.end_headers()
@@ -1130,7 +1126,7 @@ class Relay(http.server.BaseHTTPRequestHandler):
             if ranged:
                 self.wfile.write(body)
         except OSError:
-            pass  # netCDF-C gave up on this answer (its own 100 s); what was fetched stays in the blocks
+            pass  # the reader gave up on this answer; what was fetched stays in the blocks
         finally:
             with count:
                 state["busy"] -= 1
@@ -1330,13 +1326,14 @@ def _budget(values, lat, lon, ring: bool, target_lat, target_lon, interpolation:
 
 def _mirror_read(table: dict, file: str, spec: dict, destination: Path, policy: dict, *,
                  stop: threading.Event | None, deadline: float, clock=time.time, sleeper=time.sleep) -> dict:
-    """One box of a mirror file, read in a child process by netCDF4 (``#mode=bytes``) through the child's own relay
-    on 127.0.0.1 (module notes): the relay asks the mirror's roots for a chunk's bytes as netCDF-C asks them and for
+    """One box of a mirror file, read in a child process by our NetCDF reader (``#mode=bytes``) through the child's own relay
+    on 127.0.0.1 (module notes): the relay asks the mirror's roots for a chunk's bytes as the reader asks them and for
     the file's metadata in whole blocks, over one kept-alive connection per host, gives each answer the read
-    timeout (not netCDF-C's fixed 100 s), rests a root that answers 429 or 503 and asks the next, and keeps every
-    block it got, so a read netCDF-C gave up on is read again from where it stopped. A child that still fails is
+    timeout, rests a root that answers 429 or 503 and asks the next, and keeps every
+    block it got, so a read that was given up is read again from where it stopped. A child that still fails is
     tried again with the next root first, from the blocks already held."""
     import numpy as np
+    from gpuwm.io import npfiles
     errors = []
     roots = table["roots"]
     tries = int(table.get("tries", 4))
@@ -1376,7 +1373,7 @@ def _mirror_read(table: dict, file: str, spec: dict, destination: Path, policy: 
                         relay = json.loads(tally[0]) if tally else {}
                     except ValueError:
                         relay = {}
-                    with np.load(piece) as loaded:
+                    with npfiles.load(piece) as loaded:
                         return {name: loaded[name] for name in loaded.files} | {"url": urls[0], "relay": relay}
                 finally:
                     piece.unlink(missing_ok=True)
@@ -1504,9 +1501,8 @@ def _mirror_invariant(url: str, plan: dict, destination: Path, policy: dict, *, 
     else:
         raise RuntimeError("; ".join(errors))
     try:
-        import netCDF4
-        from gpuwm.io.netcdf_serialization import netcdf4_session
-        with netcdf4_session(), netCDF4.Dataset(str(piece)) as source:
+        from gpuwm.io import ncdata as netCDF4
+        with netCDF4.Dataset(str(piece)) as source:
             source.set_auto_mask(False)
             grid = np.asarray(source.variables[field["source_variable"]][:], dtype="f8").reshape(
                 source.variables["latitude"].shape + source.variables["longitude"].shape)

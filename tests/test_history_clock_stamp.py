@@ -84,3 +84,47 @@ def test_the_written_file_says_2740_steps_of_24_s(tmp_path):
         assert int(ds.variables["ITIMESTEP"][0]) == 2740
         assert float(ds.DT) == 24.0
         assert float(ds.variables["XTIME"][0]) == 1440.0
+
+
+def test_a_frame_between_two_seconds_is_named_by_the_second_it_falls_in(
+        tmp_path):
+    """60 s output at a 4.5 s step stopped at 121.5 s: the name was refused."""
+
+    writer = _Writer()
+    writer.submit = lambda path, valid_time, state, **kwargs: writer.calls.append(
+        (path.name, valid_time, kwargs))
+    writer.global_attrs["DT"] = np.float32(4.5)
+    shell = _writers(tmp_path, writer)
+    for step in (14, 27, 40):
+        node = _node(False, step_count=step, dt=4.5)
+        node.clock.tick_den = 2
+        shell.submit(node, step * 9)
+    assert [name[-8:] for name, _valid, _kwargs in writer.calls] == [
+        "00_01_03", "00_02_01", "00_03_00"]
+    _name, valid, kwargs = writer.calls[1]
+    assert valid == datetime(2026, 7, 28, 0, 2, 1, 500000)
+    assert kwargs["extra_fields"]["XTIME"] == np.float32(2.025)
+    assert int(kwargs["extra_fields"]["ITIMESTEP"]) == 27
+    # A second frame of one name is still refused, never replaced.
+    with pytest.raises(RuntimeError, match="already published"):
+        node = _node(False, step_count=27, dt=4.5)
+        node.clock.tick_den = 2
+        shell.submit(node, 27 * 9)
+
+
+def test_a_late_nests_frame_between_seconds_counts_from_its_own_start(tmp_path):
+    """XTIME is minutes since the file's START_DATE, on every frame alike."""
+
+    from gpuwm.io.wrfout import between_seconds_stamp
+
+    writer = _Writer()
+    writer.global_attrs = {"DT": np.float32(1.3),
+                           "START_DATE": "2026-07-28_00:00:39"}
+    shell = _writers(tmp_path, writer)
+    node = _node(False, step_count=47, dt=1.3)
+    node.clock.tick_den = 10
+    shell.submit(node, 390 + 47 * 13)  # 61.1 s after the nest's start
+    stamp = writer.calls[0]["extra_fields"]
+    assert stamp["XTIME"] == np.float32(61.1 / 60.0)
+    assert int(stamp["ITIMESTEP"]) == 47
+    assert between_seconds_stamp(datetime(2026, 7, 28), writer.global_attrs) == {}

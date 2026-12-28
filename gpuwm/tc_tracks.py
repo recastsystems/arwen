@@ -321,6 +321,7 @@ def refine_centers(tracks, memberframes, rule):
     node and its finite neighbours on the frame's own regional grid places the
     minimum inside the cell; it never moves a fix more than half a cell."""
     import numpy as np
+    from gpuwm.io import npfiles
     dirs = {(m['member_id'], f['valid']): Path(f['directory']) for m, frames, _ in memberframes for f in frames}
     planes = {}
     count = 0
@@ -338,8 +339,8 @@ def refine_centers(tracks, memberframes, rule):
                 continue
             if d not in planes:
                 grid = json.loads((d / 'grid.json').read_text())
-                plane = np.fromfile(d / f"{rule['field']}.f32", dtype='<f4').reshape(grid['shape']).astype(np.float64)
-                mask = np.fromfile(d / 'mask.u8', dtype=np.uint8).reshape(grid['shape']).astype(bool)
+                plane = npfiles.fromfile(d / f"{rule['field']}.f32", dtype='<f4').reshape(grid['shape']).astype(np.float64)
+                mask = npfiles.fromfile(d / 'mask.u8', dtype=np.uint8).reshape(grid['shape']).astype(bool)
                 planes[d] = (np.asarray(grid['lat'], float), np.asarray(grid['lon'], float), np.where(mask, plane, np.nan))
             ys, xs, plane = planes[d]
             i = int(np.argmin(np.abs(ys - fix['lat'])))

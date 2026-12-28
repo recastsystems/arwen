@@ -1070,7 +1070,7 @@ class _BandTable:
             # cost 1.4 ms of cudaEventDestroy per seam per step (measured).
             self.events = [cp.cuda.Event(block=False, disable_timing=True)
                            for _ in range(2)]
-        self.host = _gather.pinned_empty((2, max(n, 1), 7), np.int64)
+        self.host = _gather.pinned_empty((2, max(n, 1), 7), np.int64, require_pinned=True)
         self.uploaded = [False, False]
         self.slot = 0
         # Per device slot: the (stream, staging pointer, carrier pointers) its
@@ -1185,7 +1185,7 @@ class _SeamChannel:
             self.recv_ptr = int(self.recv.data.ptr)
         self.host = None
         if transport == "host":
-            self.host = _gather.pinned_empty(self.nbytes, np.uint8)
+            self.host = _gather.pinned_empty(self.nbytes, np.uint8, require_pinned=True)
             self.host_ptr = int(self.host.ctypes.data)
         names = [b.name for b in bands]
         widths = [b.width for b in bands]

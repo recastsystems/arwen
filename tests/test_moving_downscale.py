@@ -92,6 +92,45 @@ def test_a_child_too_big_for_the_moving_parent_is_refused_by_name():
                       edge=6)
 
 
+def _places(*starts, span=30):
+    from types import SimpleNamespace
+    return [SimpleNamespace(child_i=i, child_j=j, span_i=span, span_j=span) for i, j in starts]
+
+
+def _parent_grid(dx=1000.0):
+    from gpuwm.static.lambert import LambertGrid
+    return LambertGrid(ref_lat=35.0, ref_lon=-98.0, known_x=150.0, known_y=150.0, dx=dx, dy=dx, truelat1=30.0,
+                       truelat2=60.0, stand_lon=-98.0, e_we=301, e_sn=301)
+
+
+def test_the_ground_of_a_path_is_asked_for_once_before_its_first_segment():
+    """Each move downloaded its own soil windows, 63 of the 67 s it took; ten moves cost ten minutes."""
+    from gpuwm.moving_downscale import path_ground
+    from gpuwm.static.highres_fetch import domain_footprint
+    from gpuwm.static.highres_production import HALO
+
+    parent, places = _parent_grid(), _places((100, 100), (104, 101), (108, 103), (108, 103), (113, 104))
+    (area,) = path_ground(places, parent, ratio=3)
+    for place in places:
+        child = parent.nest(place.child_i + 1, place.child_j + 1, 3, 91, 91)
+        assert area.contains(domain_footprint(child, HALO))
+
+
+def test_a_path_never_downloads_more_ground_than_its_places_would_one_by_one():
+    from gpuwm.moving_downscale import path_ground
+
+    def size(box):
+        return (box.lat_max - box.lat_min) * (box.lon_max - box.lon_min)
+
+    parent = _parent_grid()
+    assert path_ground(_places((100, 100), (100, 100)), parent, ratio=3) == []     # one place: nothing to join
+    assert path_ground(_places((10, 10), (240, 240)), parent, ratio=3) == []       # nothing shared either
+    long = _places(*((8 * n, 8 * n) for n in range(30)))
+    areas = path_ground(long, parent, ratio=3)
+    one = size(path_ground(_places((100, 100), (100, 101)), parent, ratio=3)[0])
+    assert 1 < len(areas) < 15 and sum(map(size, areas)) < 30 * one
+
+
 def test_segments_end_on_frames():
     frames = _moving()
     targets, _ = child_targets(frames, _Lattice(), mode="parent",
@@ -145,6 +184,8 @@ def _frame_attrs(monkeypatch, tmp_path, **moving):
     """The global attributes one offline-child frame is written with."""
     from types import SimpleNamespace
 
+    import numpy as np
+
     import gpuwm.io.wrfout as wrfout
     import gpuwm.offline_child_run as run
 
@@ -170,7 +211,9 @@ def _frame_attrs(monkeypatch, tmp_path, **moving):
                           ny=24, nz=10, dx=1000.0, dy=1000.0)
     run._write_frame(
         tmp_path / "wrfout_d02_2026-10-28_22:00:00", None, cfg,
-        SimpleNamespace(valid_time=datetime(2026, 10, 28, 21, 30)),
+        SimpleNamespace(valid_time=datetime(2026, 10, 28, 21, 30),
+                        fields={"XLAT": np.full((24, 24), 35.0),
+                                "XLONG": np.full((24, 24), -97.0)}),
         datetime(2026, 10, 28, 22), {}, SimpleNamespace(
             i_parent_start=7, j_parent_start=7, parent_grid_ratio=3),
         **moving)
@@ -659,3 +702,57 @@ def test_a_move_larger_than_the_grid_starts_cold_from_the_parent(tmp_path):
                                j_parent_start=97),
         parent_grid_ratio=1, child_nx=nx, child_ny=ny)
     assert not near.disjoint and not _strip_mask(near, (ny, nx)).all()
+
+
+def test_a_segment_counts_its_severe_maxima_from_the_chain_start():
+    from types import SimpleNamespace
+
+    from gpuwm.offline_child_run import _chain_seconds
+
+    start = datetime(2026, 5, 19, 21)
+    later = start + timedelta(minutes=45)
+    assert _chain_seconds(SimpleNamespace(simulation_start=start), later) == 2700.0
+    assert _chain_seconds(SimpleNamespace(simulation_start=start), start) == 0.0
+    # An ordinary child, and one started by hand with --warm-from.
+    assert _chain_seconds(SimpleNamespace(simulation_start=None), later) == 0.0
+    assert _chain_seconds(SimpleNamespace(), later) == 0.0
+
+
+@pytest.mark.parametrize("severe", [False, True])
+def test_a_segment_carries_the_mean_a_lightning_jump_is_judged_by(monkeypatch, tmp_path, severe):
+    from types import SimpleNamespace
+
+    import numpy as np
+
+    import gpuwm.core.diagnostics as diagnostics
+    import gpuwm.core.nest_relocation as relocation
+    import gpuwm.ingest.nest_init as nest_init
+    import gpuwm.offline_child_resume as resume
+    from gpuwm import offline_child_warm as warm
+    from gpuwm.core.severe_diagnostics import FILTER_SLOTS, PERSISTENT
+
+    ny, nx = 6, 8
+    rng = np.random.default_rng(3)
+    stored = {f"scratch/{slot}": rng.random((ny, nx), dtype="f4") for slot in PERSISTENT}
+    monkeypatch.setattr(warm, "_load", lambda path: ({"config": {"nx": nx, "ny": ny, "nz": 5}}, stored))
+    monkeypatch.setattr(resume, "wrong_strict_child", lambda path, header: None)
+    monkeypatch.setattr(relocation, "relocatable_attrs", lambda child: [])
+    monkeypatch.setattr(relocation, "transplant_overlap",
+                        lambda **_: {"stamped_field_count": 0, "skipped": {}})
+    monkeypatch.setattr(diagnostics, "update_diagnostics", lambda child, opt: None)
+    monkeypatch.setattr(nest_init, "seed_rk_time_t_copies", lambda child: [])
+    planes = {slot: np.zeros((ny, nx), "f4") for slot in PERSISTENT} if severe else {}
+    child = SimpleNamespace(existing_scratch=planes.get)
+    cfg = SimpleNamespace(nx=nx, ny=ny, nz=5, dx=300.0, dy=300.0, grid_id=2, spec_zone=1,
+                          enable_severe_diagnostics=severe)
+    receipt = warm.apply_warm_start(child, cfg, SimpleNamespace(fields={}),
+                                    checkpoint=tmp_path / "c.npz", shift=(3, 0))
+    if not severe:
+        assert not planes and "severe_filters" not in receipt
+        return
+    for slot, plane in planes.items():
+        expected = np.zeros((ny, nx), "f4")
+        if slot in FILTER_SLOTS:                 # the extremes were zeroed by the frame the segment ended on
+            expected[:, :nx - 3] = stored[f"scratch/{slot}"][:, 3:]
+        assert plane.tobytes() == expected.tobytes(), slot
+    assert receipt["severe_filters"] == {slot: ny * (nx - 3) for slot in FILTER_SLOTS}

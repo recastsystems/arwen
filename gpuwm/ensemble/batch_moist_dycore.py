@@ -40,7 +40,7 @@ def required_scratch_slots(cfg):
     if cfg.km_opt == 4 or cfg.diff_6th_opt > 0:
         from gpuwm.ensemble.batch_moist_mixing import required_scratch_slots as mixing_slots
         names.update(mixing_slots(cfg))
-    registry = scratch_slot_registry(cfg)
+    registry = scratch_slot_registry(cfg, held_relaxation=True)
     if cfg.specified or cfg.nested:
         names.update(name for name in registry if name.startswith('lbc_'))
     if names - registry.keys():

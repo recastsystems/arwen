@@ -235,6 +235,8 @@ _SOILGRIDS_MARGIN_M = 2000.0
 #: Snap WCS windows to whole kilometres so repeated preparations of the
 #: same domain hit the cache instead of minting near-duplicate windows.
 _SOILGRIDS_SNAP_M = 1000.0
+#: The published raster's pixel, metres on the IGH plane.
+SOILGRIDS_PIXEL_M = 250.0
 
 
 #: Copernicus DEM GLO-30 (COG GeoTIFF, ~30 m, near-global), AWS Open Data.
@@ -711,11 +713,12 @@ def _continued_longitude_range(lon) -> tuple[float, float]:
     representation at all, and is reported as the full longitude band so
     the per-source coverage check sees what it really is.
     """
-    lon = np.asarray(lon, dtype=np.float64)
-    anchor = float(lon.ravel()[0])
-    continued = anchor + _wrap180(lon - anchor)
-    lon_min = float(np.min(continued))
-    lon_max = float(np.max(continued))
+    from gpuwm.ingest import field_formula
+
+    anchor = float(np.asarray(lon).flat[0])
+    continued = dict(anchor=anchor, off=_wrap180(field_formula.compute("float64(lon) - anchor", lon=lon, anchor=anchor)))
+    lon_min = field_formula.smallest("anchor + off", **continued)
+    lon_max = field_formula.greatest("anchor + off", **continued)
     if lon_max - lon_min >= 180.0:
         return -180.0, 180.0
     while lon_min <= -180.0:
@@ -742,13 +745,13 @@ def domain_footprint(grid, halo: int, margin_deg: float = 0.03
     if halo < 0:
         raise ValueError("halo must be non-negative")
     nx, ny = grid.e_we - 1, grid.e_sn - 1
-    xc, yc = np.meshgrid(
-        np.arange(0.5 - halo, nx + halo + 1.0, dtype=np.float64),
-        np.arange(0.5 - halo, ny + halo + 1.0, dtype=np.float64))
+    from gpuwm.ingest import field_formula, host_arrays
+
+    xc, yc = host_arrays.mesh(0.5 - halo, 0.5 - halo, ny + 2 * halo + 1, nx + 2 * halo + 1)
     lat, lon = grid.ij_to_latlon(xc, yc)
     lon_min, lon_max = _continued_longitude_range(lon)
     return FootprintBBox(
-        float(np.min(lat)), float(np.max(lat)),
+        field_formula.smallest("lat", lat=lat), field_formula.greatest("lat", lat=lat),
         lon_min, lon_max).padded(margin_deg)
 
 
@@ -930,7 +933,7 @@ def _read_sidecar(path: Path) -> dict | None:
 
 
 #: Digests this process already read, keyed on the file's identity
-#: (resolved path, size, mtime in ns, inode) and the algorithm.  A cached
+#: (resolved path, device, inode, size, mtime, ctime) and the algorithm. A cached
 #: payload is checked against its sidecar on every cache hit, and the land
 #: cover is a 2.28 GB GeoTIFF: one build of a sub-km grid read it in full
 #: three times (sidecar SHA-256 twice, pinned MD5 once), 4.2 s of a 5.1 s
@@ -941,15 +944,44 @@ _VERIFIED_DIGESTS: dict[tuple, str] = {}
 
 def _verified_digest(path: Path, algorithm: str) -> str:
     path = Path(path)
-    stat = path.stat()
-    key = (str(path.resolve()), stat.st_size, stat.st_mtime_ns,
-           stat.st_ino, algorithm)
-    digest = _VERIFIED_DIGESTS.get(key)
+    from gpuwm.child_inputs import take_digest
+
+    def key():
+        info = path.stat()
+        return (str(path.resolve()), info.st_dev, info.st_ino, info.st_size,
+                info.st_mtime_ns, info.st_ctime_ns, algorithm)
+
+    before = key()
+    digest = _VERIFIED_DIGESTS.get(before)
     if digest is None:
-        digest = (sha256_file(path) if algorithm == "sha256"
-                  else _md5_stream(path))
-        _VERIFIED_DIGESTS[key] = digest
+        digest = take_digest(path, algorithm)
+        if digest is None:
+            digest = (sha256_file(path) if algorithm == "sha256"
+                      else _md5_stream(path))
+        if key() == before:
+            _VERIFIED_DIGESTS[before] = digest
     return digest
+
+
+def prefetch_landcover_digests(config, grid):
+    """Read the cached raster beside plan review. Never fetch or publish here."""
+    from gpuwm.child_inputs import start_digest
+    from .highres_production import overlay_active
+
+    if not overlay_active(config, grid) or config.fields == "terrain":
+        return
+    try:
+        source = landcover_source(config.landcover_source)
+        if source.fetch != "whole-geotiff":
+            return
+        path = Path(config.cache_root) / source.cache_dir / source.file_name
+        if not _sidecar(path).is_file() or not path.is_file():
+            return
+    except (CoverageError, OSError):
+        return
+    if source.pinned_md5:
+        start_digest(path, "md5")
+    start_digest(path)
 
 
 def _write_sidecar(path: Path, payload: dict) -> None:
@@ -2836,6 +2868,202 @@ _SOILGRIDS_INDEXERS = {"vrt-ranges": _soilgrids_index,
                        "copy-tiles": _soilgrids_copy_index}
 
 
+class _CountedResponse:
+    """A reply whose bytes are counted as they are read."""
+
+    def __init__(self, response, count):
+        self._response, self._count = response, count
+
+    def read(self, *args):
+        block = self._response.read(*args)
+        self._count(len(block))
+        return block
+
+    def __getattr__(self, name):
+        return getattr(self._response, name)
+
+    def __enter__(self):
+        self._response.__enter__()
+        return self
+
+    def __exit__(self, *exc):
+        return self._response.__exit__(*exc)
+
+
+class _SoilProgress:
+    """The lines a person waiting for the soil sees.
+
+    THE BREAKAGE (28 Dec 2026): the first 300 m child on a computer printed
+    ``0 to download (about 0 MB)`` for its terrain, then nothing for 162 s,
+    then ``downloaded 35 MB``: the soil's indexes and tiles are small files,
+    each below :data:`PROGRESS_FROM_BYTES`, so none of them said anything.
+    One line says at the start what is fetched, and one every
+    :data:`PROGRESS_EVERY_S` how far it is.  No total is promised: which
+    bytes of which tiles a window needs is known only from the indexes this
+    download starts with.
+    """
+
+    def __init__(self, layers, source: SoilgridsSource,
+                 windows: SoilgridsWindows):
+        self.layers, self.windows = tuple(layers), windows
+        self.received = 0
+        self.start = time.monotonic()
+        self._lock = threading.Lock()
+        self._ended = threading.Event()
+        self._thread = threading.Thread(target=self._repeat, daemon=True,
+                                        name="soil-progress")
+        host = urllib.parse.urlsplit(source.url).netloc
+        where = ("the copy " + SOILGRIDS_COPY_ENV + " names"
+                 if source.source_id == "copy" else host or source.label)
+        self._say(f"getting {len(self.layers)} soil layers for this domain from {where}"
+                  "; size unknown until they are here; kept for later runs")
+
+    def _say(self, text: str) -> None:
+        print(f"[static.highres] soil: {text}", file=sys.stderr, flush=True)
+
+    def _count(self, size: int) -> None:
+        with self._lock:
+            self.received += size
+
+    def opener(self, urlopen):
+        """``urlopen`` (or the module's own) with every byte counted."""
+        def opened(*args):
+            ask = _default_urlopen if urlopen is None else urlopen
+            return _CountedResponse(ask(*args), self._count)
+        return opened
+
+    def _repeat(self) -> None:
+        while not self._ended.wait(PROGRESS_EVERY_S):
+            # An s3:// copy is read past the counter; its files are booked
+            # whole as they land.
+            received = max(self.received, self.windows.bytes_moved)
+            ready = sum(layer in self.windows for layer in self.layers)
+            self._say(f"{ready} of {len(self.layers)} layers ready, "
+                      f"{received / 1e6:,.0f} MB in "
+                      f"{time.monotonic() - self.start:.0f} s so far")
+
+    def __enter__(self):
+        self._thread.start()
+        return self
+
+    def __exit__(self, *exc) -> None:
+        self._ended.set()
+        self._thread.join()
+
+
+#: Areas a caller will ask many windows in (:func:`soil_areas`).
+_SOIL_AREAS: tuple[FootprintBBox, ...] = ()
+
+_SOILGRIDS_WINDOW_NAME = re.compile(
+    r"_Q0\.5_x(-?\d+)_(-?\d+)_y(-?\d+)_(-?\d+)\.tif$")
+
+
+@contextmanager
+def soil_areas(areas):
+    """Say which areas the soil windows asked inside this block lie in.
+
+    The first window asked inside an area downloads the whole area, and
+    every window after it is cut from that on disk.  Whether a grid reads
+    SoilGrids at all, from where and into which cache stays the decision
+    of its own preparation: an area nothing asks a window in is never
+    downloaded.
+    """
+    global _SOIL_AREAS
+    before = _SOIL_AREAS
+    _SOIL_AREAS = tuple(areas)
+    try:
+        yield
+    finally:
+        _SOIL_AREAS = before
+
+
+def _covering_soil_window(cache: Path, component: str, depth: str, window_m):
+    """``(window_m, file)`` of the smallest cached window of this layer
+    that holds ``window_m`` whole; None when none does."""
+    x0, x1, y0, y1 = window_m
+    found = []
+    for path in cache.glob(f"{component}_{depth}_Q0.5_x*.tif"):
+        match = _SOILGRIDS_WINDOW_NAME.search(path.name)
+        if match is None:
+            continue
+        a, b, c, d = (float(edge) for edge in match.groups())
+        if a <= x0 and x1 <= b and c <= y0 and y1 <= d:
+            found.append(((b - a) * (d - c), path.name, (a, b, c, d), path))
+    for _, _, edges, path in sorted(found):
+        hit = _cache_hit(path, "")
+        if hit is not None:
+            return edges, hit
+    return None
+
+
+def _cut_soil_window(component: str, depth: str, window_m, path: Path, cache: Path) -> bool:
+    """Write the window ``path`` names from a larger cached one, if one covers it.
+
+    Windows are whole pixels of one published raster, so the cut holds the
+    very words a download of it holds, in the same file.
+    """
+    covering = _covering_soil_window(cache, component, depth, window_m)
+    bridge = None if covering is None else _static_rust("SoilGrids window cut")
+    if bridge is None:
+        return False
+    (a, b, c, d), hit = covering
+    x0, x1, y0, y1 = window_m
+    pixel = SOILGRIDS_PIXEL_M
+    width, height = round((b - a) / pixel), round((d - c) / pixel)
+    rect = f'xOff="0" yOff="0" xSize="{width}" ySize="{height}"'
+    index = (f'<VRTDataset rasterXSize="{width}" rasterYSize="{height}">'
+             f"<GeoTransform>{a!r}, {pixel!r}, 0, {d!r}, 0, {-pixel!r}</GeoTransform>"
+             f'<VRTRasterBand dataType="Int16" band="1"><NoDataValue>{SOILGRIDS_NODATA!r}</NoDataValue>'
+             '<SimpleSource><SourceFilename relativeToVRT="0">window</SourceFilename><SourceBand>1</SourceBand>'
+             f"<SrcRect {rect}/><DstRect {rect}/></SimpleSource></VRTRasterBand></VRTDataset>")
+    with _derivation_writer(path) as partial:
+        if _read_sidecar(path) is not None:
+            return True
+        source = partial.with_name(partial.name + ".vrt")
+        try:
+            source.write_text(index, encoding="utf-8")
+            bridge.highres_derive_window({
+                "kind": "vrt-window", "source": str(source), "window_m": [x0, x1, y0, y1],
+                "replicas": {"window": str(hit.path)}, "nodata_as": SOILGRIDS_NODATA, "out_path": str(partial)})
+        except (OSError, RuntimeError, ValueError) as error:
+            print(f"[static.highres] SoilGrids: {path.name} could not be cut from {hit.path.name} "
+                  f"({type(error).__name__}: {error}); it is downloaded", file=sys.stderr, flush=True)
+            return False
+        finally:
+            source.unlink(missing_ok=True)
+        _publish_partial(partial, path, url=(
+            f"{hit.url.split('#', 1)[0]}#window=x{x0:.0f}_{x1:.0f}_y{y0:.0f}_{y1:.0f}"))
+        return True
+
+
+def _soil_area_first(bbox: FootprintBBox, window_m, cache_root: Path, *, urlopen, sources,
+                     windows: SoilgridsWindows) -> None:
+    """Download the announced area around ``bbox``, if there is one.
+
+    An area that cannot be had is said and dropped: this place and each one
+    after it asks for its own window, with its own refusal.
+    """
+    global _SOIL_AREAS
+    around = sorted((area for area in _SOIL_AREAS if area.contains(bbox)),
+                    key=lambda area: (area.lat_max - area.lat_min) * (area.lon_max - area.lon_min))
+    if not around or _soilgrids_window_m(around[0]) == window_m:
+        return
+    area, announced = around[0], _SOIL_AREAS
+    _SOIL_AREAS = ()
+    try:
+        print("[static.highres] SoilGrids: the ground of every position is downloaded once, "
+              "before the first", file=sys.stderr, flush=True)
+        whole = fetch_soilgrids(area, cache_root, urlopen=urlopen, sources=sources)
+        for source_id, row in whole.transfer.items():
+            windows.moved(source_id, requests=row["requests"], bytes_=row["bytes"])
+    except (HighresFetchRefusal, CoverageError, OSError, ValueError) as error:
+        announced = tuple(one for one in announced if one is not area)
+        print(f"[static.highres] SoilGrids: the ground of all positions together could not be had ({error}); "
+              "each position fetches its own", file=sys.stderr, flush=True)
+    finally:
+        _SOIL_AREAS = announced
+
+
 def fetch_soilgrids(bbox: FootprintBBox, cache_root: Path, *, urlopen=None,
                     sources: tuple[SoilgridsSource, ...] | None = None
                     ) -> SoilgridsWindows:
@@ -2850,6 +3078,10 @@ def fetch_soilgrids(bbox: FootprintBBox, cache_root: Path, *, urlopen=None,
     :class:`CoverageError` when every row reported the file absent, else
     :class:`HighresFetchRefusal`.  There is no fall-back to the
     30-arc-second soil here.
+
+    A window a larger cached one covers is cut from it, not downloaded
+    (:func:`_cut_soil_window`), and inside :func:`soil_areas` the whole
+    area comes first.
     """
     rows = soilgrids_sources() if sources is None else tuple(sources)
     window_m = _soilgrids_window_m(bbox)
@@ -2857,11 +3089,34 @@ def fetch_soilgrids(bbox: FootprintBBox, cache_root: Path, *, urlopen=None,
     key = f"x{x0:.0f}_{x1:.0f}_y{y0:.0f}_{y1:.0f}"
     cache = Path(cache_root) / "soilgrids_v2"
     out = SoilgridsWindows()
-    refused: dict[str, str] = {}
-    uncached = [(component, depth) for component in SOILGRIDS_COMPONENTS
+
+    def missing():
+        return [(component, depth) for component in SOILGRIDS_COMPONENTS
                 for depth in SOILGRIDS_DEPTHS
                 if _cache_hit(cache / f"{component}_{depth}_Q0.5_{key}.tif",
                               "") is None]
+
+    def cut(layers):
+        return [(component, depth) for component, depth in layers
+                if not _cut_soil_window(component, depth, window_m,
+                                        cache / f"{component}_{depth}_Q0.5_{key}.tif", cache)]
+
+    uncached = cut(missing())
+    if uncached and _SOIL_AREAS:
+        _soil_area_first(bbox, window_m, cache_root, urlopen=urlopen, sources=sources, windows=out)
+        uncached = cut(uncached)
+    if not (uncached and rows):
+        return _soilgrids_layers(rows, window_m, key, cache, uncached, out,
+                                 urlopen=urlopen)
+    with _SoilProgress(uncached, rows[0], out) as progress:
+        return _soilgrids_layers(rows, window_m, key, cache, uncached, out,
+                                 urlopen=progress.opener(urlopen))
+
+
+def _soilgrids_layers(rows, window_m, key: str, cache: Path, uncached,
+                      out: SoilgridsWindows, *, urlopen) -> SoilgridsWindows:
+    """:func:`fetch_soilgrids`, layer by layer."""
+    refused: dict[str, str] = {}
     if uncached and rows and rows[0].fetch in _SOILGRIDS_INDEXERS:
         _prefetch_soilgrids_indexes(rows[0], uncached, cache,
                                     urlopen=urlopen, windows=out)

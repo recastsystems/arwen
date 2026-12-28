@@ -68,6 +68,34 @@ def test_every_patch_target_exists():
             assert callable(getattr(PhysicsDriver, name.split(".", 1)[1])), name
 
 
+def test_timing_preserves_pressure_rotation_and_graph_hook(monkeypatch):
+    """The timed stage must choose the same pressure buffers on every substep."""
+    from gpuwm.core import acoustic_columns, dycore, step_timer
+
+    def stage_options():
+        return [dycore._acoustic_stage_options(nsub, None, None)
+                for nsub in (1, 2, 4)]
+
+    # A prior graph test can leave its time-pointer factory installed.
+    for factory, expected in (
+        (acoustic_columns.prepare_acoustic_substep_launch,
+         [{"stage_substeps": n} for n in (1, 2, 4)]),
+        (lambda *args, **kwargs: None, [{}, {}, {}]),
+    ):
+        monkeypatch.setattr(dycore, "prepare_acoustic_substep_launch", factory)
+        assert stage_options() == expected
+        timer = step_timer.StepTimer(1, 0, clock=step_timer.HostClock())
+        timer.install()
+        try:
+            assert dycore.prepare_acoustic_substep_launch is not factory
+            assert stage_options() == expected
+            assert dycore._acoustic_stage_options(4, object(), None) == {}
+            assert dycore._acoustic_stage_options(4, None, object()) == {}
+        finally:
+            timer.uninstall()
+        assert stage_options() == expected
+
+
 def test_install_puts_every_original_back():
     from gpuwm.core import step_timer
 
@@ -337,3 +365,17 @@ def test_config_route_report_carries_the_table_only_when_on(tmp_path, monkeypatc
     assert on["step_timing"]["schema"] == step_timer.SCHEMA
     assert on["step_timing"]["timed_outer_steps"] == 1
     assert {k: v for k, v in on.items() if k != "step_timing"} == off
+
+
+def test_a_timed_run_rotates_the_pressure_as_an_untimed_one_does():
+    """The acoustic launcher is recognised through the timer's wrapper; the RK3 graph's own launcher is not it."""
+    from gpuwm.core import acoustic_columns, dycore
+    from gpuwm.core.step_timer import StepTimer
+    bound = acoustic_columns.prepare_acoustic_substep_launch
+    timed = StepTimer._wrap_factory(object(), "acoustic", bound, substeps=True)
+    assert timed is not bound
+    assert dycore._takes_stage_substeps(bound) and dycore._takes_stage_substeps(timed)
+    assert not dycore._takes_stage_substeps(lambda *args, **kwargs: None)
+    # The adjoint's marker belongs to the step, not to the helper above it.
+    assert dycore.step.__ad_seam__ == "dycore.step"
+    assert not hasattr(dycore._takes_stage_substeps, "__ad_seam__")

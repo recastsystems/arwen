@@ -27,14 +27,19 @@ THE SLAB.  One pinned allocation per checkpoint member, carved into
 next checkpoint of the same domain, which needs the same size, reuses it
 instead of page-locking 850 MiB again.  At most one generation is in flight
 (the checkpoint publisher waits for the previous one first), so at most one
-slab per domain is held.
+slab per domain is held. If that allocation is refused, keep whole fields
+together in smaller slabs and copy any remaining fields synchronously.
+No partially enqueued transfer is retried.
 
 ``GPUWM_CHECKPOINT_PINNED=0`` takes the synchronous route for every array.
 """
 
 from __future__ import annotations
 
+import errno
 import os
+import sys
+import threading
 
 import numpy as np
 
@@ -42,6 +47,92 @@ import numpy as np
 ENV = "GPUWM_CHECKPOINT_PINNED"
 
 _ALIGN = 256
+_warning_lock = threading.Lock()
+_warned = False
+
+
+def warn_fallback(reason: str) -> None:
+    """One diagnostic per process, including when the refusal recurs every frame."""
+    global _warned
+    with _warning_lock:
+        if not _warned:
+            print("gpuwm: " + reason, file=sys.stderr, flush=True)
+            _warned = True
+
+
+def allocation_refused(error, cp) -> bool:
+    """Do not hide a delayed CUDA execution error at an allocation boundary."""
+    if isinstance(error, MemoryError):
+        return True
+    if isinstance(error, OSError):
+        return error.errno == errno.ENOMEM
+    runtime = getattr(getattr(cp, "cuda", None), "runtime", None)
+    return (isinstance(error, getattr(runtime, "CUDARuntimeError", ()))
+            and error.status == 2)  # cudaErrorMemoryAllocation
+
+
+def _pinned_views(cp, eligible, reserved=None):
+    """Allocate before launching DMA. Each returned array owns its slab via base.
+
+    Back off to the next lower power of two, at most 256 MiB, down to 4
+    MiB. Keep fields contiguous for the writers. A field larger than the
+    current limit uses ordinary memory, as does the tail if pins run out.
+    """
+    sizes = {k: -(-int(a.nbytes) // _ALIGN) * _ALIGN for k, a in eligible.items()}
+    keys = list(sizes)
+    limit = sum(sizes.values())
+    first = 0
+    hosts = {}
+    if reserved is not None:
+        raw = reserved.data
+        offset = 0
+        for key, a in eligible.items():
+            if offset + a.nbytes > raw.nbytes:
+                break
+            hosts[key] = raw[offset:offset + a.nbytes].view(a.dtype).reshape(a.shape)
+            first += 1
+            offset += sizes[key]
+        limit -= offset
+    while first < len(keys):
+        if sizes[keys[first]] > limit:
+            first += 1
+            continue
+        end = first
+        size = 0
+        while end < len(keys) and size + sizes[keys[end]] <= limit:
+            size += sizes[keys[end]]
+            end += 1
+        try:
+            # A single overflow field needs no trailing alignment bytes.
+            slab = cp.cuda.alloc_pinned_memory(
+                int(eligible[keys[first]].nbytes) if end == first + 1 else size)
+        except Exception as exc:
+            if not allocation_refused(exc, cp):
+                raise
+            warn_fallback("Could not lock snapshot memory. Using smaller blocks "
+                          "or ordinary memory, which can slow output and pause stepping.")
+            if size <= 4 << 20:
+                # One field may still fit if the aggregate did not.
+                for key in keys[first:]:
+                    a = eligible[key]
+                    try:
+                        part = cp.cuda.alloc_pinned_memory(int(a.nbytes))
+                    except Exception as error:
+                        if not allocation_refused(error, cp):
+                            raise
+                        continue
+                    hosts[key] = np.frombuffer(part, a.dtype, count=a.size).reshape(a.shape)
+                break
+            limit = min(256 << 20, 1 << ((size - 1).bit_length() - 1))
+            continue
+        raw = np.frombuffer(slab, dtype=np.uint8)
+        offset = 0
+        for key in keys[first:end]:
+            a = eligible[key]
+            hosts[key] = raw[offset:offset + int(a.nbytes)].view(a.dtype).reshape(a.shape)
+            offset += sizes[key]
+        first = end
+    return hosts
 
 
 def enabled() -> bool:
@@ -60,7 +151,10 @@ def _cupy():
 class StagedSnapshot:
     """The pinned host copies of one checkpoint member's device arrays."""
 
-    def __init__(self):
+    def __init__(self, *, reserved=None):
+        # A single producer can supply an already touched, reusable host
+        # buffer. Its previous writer must be joined before reuse.
+        self._reserved = reserved
         self._done = None
         self._holds: list = []
         self.staged_bytes = 0
@@ -87,36 +181,48 @@ class StagedSnapshot:
                 device_id = int(cp.cuda.Device().id)
                 eligible = {key: value for key, value in candidates.items()
                             if int(value.device.id) == device_id}
-        offsets = {}
-        total = 0
-        for key in keys:
-            if key in eligible:
-                offsets[key] = total
-                total += -(-int(eligible[key].nbytes) // _ALIGN) * _ALIGN
-        hosts = {}
-        if total:
+        hosts = _pinned_views(cp, eligible, self._reserved) if eligible else {}
+        if hosts:
             stream = cp.cuda.get_current_stream()
-            slab = cp.cuda.alloc_pinned_memory(total)
-            raw = np.frombuffer(slab, dtype=np.uint8, count=total)
-            for key, value in eligible.items():
-                start = offsets[key]
-                view = raw[start:start + int(value.nbytes)].view(
-                    value.dtype).reshape(value.shape)
-                value.get(out=view, stream=stream, blocking=False)
-                hosts[key] = view
-            done = cp.cuda.Event()
-            done.record(stream)
+            # A stop can interrupt a batch before its event is recorded.
+            # Do not return its pinned slab to the pool while DMA is live.
+            try:
+                for key, view in hosts.items():
+                    reserved = self._reserved
+                    blocking = (reserved is not None and not reserved.pinned
+                                and np.shares_memory(reserved.data, view))
+                    eligible[key].get(out=view, stream=stream, blocking=blocking)
+                done = cp.cuda.Event()
+                done.record(stream)
+            except BaseException:
+                stream.synchronize()
+                raise
             self._done = done
             # The slab and the device arrays stay referenced until the copy
             # has completed and the archive has been written.
-            self._holds = [slab, tuple(eligible.values())]
-            self.staged_bytes = int(sum(int(v.nbytes) for v in eligible.values()))
-            self.staged_arrays = len(eligible)
+            self._holds = [hosts, tuple(eligible[k] for k in hosts)]
+            self.staged_bytes = sum(v.nbytes for v in hosts.values())
+            self.staged_arrays = len(hosts)
         out = {}
         try:
             for key in keys:
                 if key in hosts:
                     out[key] = hosts[key]
+                elif key in eligible:
+                    # A blocking copy into a normal NumPy array needs no other
+                    # pin. If the host cannot supply that destination either,
+                    # let the original owning copier choose its representation.
+                    a = eligible[key]
+                    try:
+                        dst = np.empty(a.shape, dtype=a.dtype)
+                    except MemoryError:
+                        dst = None
+                    if dst is None:
+                        out[key] = owned_host(a)
+                    else:
+                        a.get(out=dst, stream=cp.cuda.get_current_stream(), blocking=True)
+                        out[key] = dst
+                    self.fallback_arrays += 1
                 else:
                     out[key] = owned_host(manifest[key])
                     self.fallback_arrays += 1

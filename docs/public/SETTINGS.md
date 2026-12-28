@@ -831,6 +831,8 @@ out; `gpuwm domain` and the physics profiles write values of their own.
 | `madwrf_dt_relax` | 60 | [CONFIGURATION.md](CONFIGURATION.md) |
 | `madwrf_dt_nudge` | 60 | [CONFIGURATION.md](CONFIGURATION.md) |
 | `uh_layers` | 0 | [RESTARTS.md](RESTARTS.md) |
+| `enable_severe_diagnostics` | false | `true` writes updraft helicity of the step, a derived 10 m gust, lightning and hail size, with their maxima since the last history frame ([severe weather fields](SEVERE-WEATHER-FIELDS.md)). |
+| `severe_diagnostics_start_minutes` | 15 | Minutes after a cold start before the maxima of `enable_severe_diagnostics` begin to count, so that the start-up shock is not in them. |
 | `sf_mynn_sfcflux_land` | 0 | [WRF-NAMELIST-VALUES.md](WRF-NAMELIST-VALUES.md) |
 | `sf_mynn_sfcflux_water` | 1 | [WRF-NAMELIST-VALUES.md](WRF-NAMELIST-VALUES.md) |
 | `shalwater_z0` | 0 | [WRF-NAMELIST-VALUES.md](WRF-NAMELIST-VALUES.md) |

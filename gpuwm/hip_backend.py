@@ -16,6 +16,7 @@ import subprocess
 import tempfile
 
 from gpuwm.hip_source import translate, options_for_amd, REVISION
+from gpuwm.prep_output import run_tool
 
 _HEADER_SNAPSHOTS={}
 
@@ -104,7 +105,7 @@ def toolchain_identity(hipcc=None):
     if not hipcc:
         raise RuntimeError('HIP compilation needs hipcc on PATH or HIPCC pointing to the ROCm compiler')
     env = dict(os.environ, HIP_PLATFORM='amd', HCC_AMDGPU_TARGET='gfx942')
-    result = subprocess.run([hipcc, '--version'], env=env, capture_output=True, text=True, check=True)
+    result = run_tool([hipcc, '--version'], env=env, text=True)
     return hipcc, result.stdout
 
 
@@ -123,8 +124,7 @@ def compiler_dependencies(hipcc):
 
 @functools.lru_cache(maxsize=8)
 def nvidia_banner(compiler):
-    return subprocess.run([compiler,'--version'],env=dict(os.environ,HIP_PLATFORM='nvidia'),
-        capture_output=True,text=True,check=True).stdout
+    return run_tool([compiler,'--version'],env=dict(os.environ,HIP_PLATFORM='nvidia'),text=True).stdout
 
 
 @functools.lru_cache(maxsize=8)
@@ -155,8 +155,7 @@ def code_object_resources(image, hipcc=None):
     import re
     hipcc,_=toolchain_identity(hipcc)
     readelf=Path(hipcc).resolve().parent.parent/'llvm/bin/llvm-readelf'
-    notes=subprocess.run([str(readelf),'--notes',str(image)],check=True,
-                         capture_output=True,text=True).stdout
+    notes=run_tool([str(readelf),'--notes',str(image)],about=image,text=True).stdout
     def values(field):return [int(x) for x in re.findall(r'\.'+field+r':\s*(\d+)',notes)]
     private=values('private_segment_fixed_size')
     return dict(max_private_segment_bytes=max(private,default=0),
@@ -244,9 +243,9 @@ def compile_aot(source, options, target, *, output=None, hipcc=None, cache_only=
             bundler = str(Path(hipcc).resolve().parent.parent/'llvm/bin/clang-offload-bundler')
             if built.read_bytes().startswith(b'__CLANG_OFFLOAD_BUNDLE__'):
                 extracted = Path(tmp)/'device.hsaco'
-                subprocess.run([bundler, '--unbundle', '--type=o',
-                                '--targets=hipv4-amdgcn-amd-amdhsa--'+target,
-                                '--input='+str(built), '--output='+str(extracted)],check=True,capture_output=True)
+                run_tool([bundler, '--unbundle', '--type=o',
+                          '--targets=hipv4-amdgcn-amd-amdhsa--'+target,
+                          '--input='+str(built), '--output='+str(extracted)])
                 built = extracted
         blob = built.read_bytes()
         if blob[:4] != b'\x7fELF': raise RuntimeError('HIP compiler did not produce an ELF device image')
@@ -439,7 +438,7 @@ def compile_fingerprint():
     compiler=os.environ.get('HIPCC_NVIDIA') if requested()=='hip-nvidia' else None
     _,banner=toolchain_identity()
     if compiler:
-        banner += subprocess.run([compiler,'--version'],capture_output=True,text=True,check=True).stdout
+        banner += run_tool([compiler,'--version'],text=True).stdout
     rtc=compiler_runtime_identity()
     return dict(backend=requested(),compiler_build=banner.strip(),
         compiler_library_sha256=rtc['library_sha256'],

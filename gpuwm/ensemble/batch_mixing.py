@@ -363,7 +363,7 @@ def required_scratch_slots(cfg):
         slots.update(("acoustic_a", "acoustic_c2a"))
     if cfg.diff_6th_opt > 0:
         slots.update(("diff6_z", "diff6_m"))
-    registry = scratch_slot_registry(cfg)
+    registry = scratch_slot_registry(cfg, held_relaxation=True)
     if slots - registry.keys():
         raise BatchStateUnsupported("mixing scratch registry changed; audit its named workspace inventory")
     return {name: np.dtype("float32") for name in sorted(slots)}

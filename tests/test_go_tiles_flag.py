@@ -70,6 +70,39 @@ def test_a_prepared_launch_takes_the_flag_then_the_config_then_the_record(
         _plan(forecast_tiles="off"), _exp("on"), bundle).mode == "off"
 
 
+def _stopped_run(folder: Path, *, tiles=None, **options) -> Path:
+    """A run folder's record and a checkpoint of it, as ``gpuwm go`` leaves them."""
+    chain = folder / "chain" / "run"
+    chain.mkdir(parents=True)
+    (folder / "events.jsonl").write_text(json.dumps({
+        "event": "resolved_plan", "run_options": options,
+        "configuration": {"experiment": {"tiles": tiles}}}) + "\n", encoding="utf-8")
+    checkpoint = chain / "gpuwmrst_d01_2024-05-21_18_20_00__0.npz"
+    checkpoint.write_bytes(b"")
+    return checkpoint
+
+
+def test_a_resumed_run_keeps_the_tiles_of_the_run_it_goes_on_from(tmp_path, capsys):
+    bundle = _bundle(tmp_path)
+    ran = StreamingOptions.from_mapping({"mode": "on", "vram_budget_bytes": 13 * 2**30}).to_mapping()
+    first = _stopped_run(tmp_path / "first", tiles=ran)
+    chosen = runplan._prepared_launch_tiles(_plan(restart=str(first)), _exp(None), bundle)
+    assert chosen.mode == "on" and chosen.vram_budget_bytes == 13 * 2**30
+    assert "goes on from" in capsys.readouterr().out
+    # Stopped and resumed once more: the second run's own config names no tiles, the first run's does.
+    second = _stopped_run(tmp_path / "second", tiles=StreamingOptions.from_mapping(None).to_mapping(),
+                          restart=str(first))
+    assert runplan._prepared_launch_tiles(_plan(restart=str(second)), _exp(None), bundle).mode == "on"
+    # The resume's own flag decides, within the same card budget.
+    asked = runplan._prepared_launch_tiles(_plan(restart=str(first), forecast_tiles="auto"), _exp(None), bundle)
+    assert asked.mode == "auto" and asked.vram_budget_bytes == 13 * 2**30
+    assert runplan._prepared_launch_tiles(
+        _plan(restart=str(first), forecast_tiles="off"), _exp(None), bundle).mode == "off"
+    # A run that was whole on the card goes on whole.
+    whole = _stopped_run(tmp_path / "whole")
+    assert runplan._prepared_launch_tiles(_plan(restart=str(whole)), _exp(None), bundle) is None
+
+
 def test_a_resident_launch_records_nothing(tmp_path):
     root = tmp_path / "prepared"
     root.mkdir()

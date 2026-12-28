@@ -192,9 +192,31 @@ MIXED_EDGE_ENTRY_NOTES = {
          "seed a WDM6 inflow face uses."),
     28: ("Thompson aerosol-aware child: nr and ni are carried from a "
          "Morrison or Thompson parent and otherwise diagnosed as on the "
-         "mp=8 edge; nc, nwfa and nifa enter at WRF's non-aerosol-aware "
+         "mp=8 edge; nc, nwfa and nifa are carried from a graupel-hail or "
+         "TEMPO parent and otherwise enter at WRF's non-aerosol-aware "
          "values."),
+    38: ("Thompson graupel-hail child: nr, ni, nc, nwfa and nifa as on the "
+         "mp=28 edge (carried from an aerosol-aware Thompson or TEMPO "
+         "parent); graupel number and volume from graupel mass by the "
+         "scheme's own relation at 400 kg m-3."),
+    900: ("TEMPO child: nr, ni, nc, nwfa and nifa as on the mp=28 edge "
+          "(carried from an aerosol-aware Thompson or graupel-hail parent); "
+          "graupel number and volume from graupel mass by TEMPO's own "
+          "relation at 500 kg m-3."),
 }
+
+#: Graupel number and volume entering Thompson graupel-hail (38) or TEMPO
+#: (900) from a parent that carries neither (or carries them under another
+#: density relation): ``(density kg m-3, log10 of the intercept in m-4 at
+#: 1e-8 kg m-3)``, the relation each scheme takes for a host with no graupel
+#: number -- WRF v4.6.1 module_mp_thompson.F:1267-1277 for 38 (rho_g(idx_bg1),
+#: :78-79) and module_mp_tempo_params.F90:27 for TEMPO.  The same numbers as
+#: gpuwm.ingest.handover_numbers.GRAUPEL_RELATIONS, which the start and the
+#: ring seed with (held equal by a test: this module may not import the
+#: ingest package), and the kernel's thompson_family_edge_graupel_moment.
+THOMPSON_FAMILY_EDGE_GRAUPEL_RELATIONS = {38: (400.0, 3.0), 900: (500.0, 3.4)}
+THOMPSON_FAMILY_EDGE_GRAUPEL_INTERCEPT_BOUNDS = (1.0e2, 1.0e6)
+_GRAUPEL_EDGE_MOMENTS = {38: ("ng", "qvolg"), 900: ("ng", "volg")}
 
 
 def mixed_edge_entry_note(contract) -> str | None:
@@ -270,7 +292,14 @@ def mixed_edge_entry_note(contract) -> str | None:
 #: WSM6R's single rimed category is graupel (WRF's hail_opt does not reach
 #: module_mp_wsm6r.F), so graupel maps straight across to every other
 #: graupel-category scheme.
-PORTED_MP_PHYSICS = (1, 6, 8, 10, 18, 50, 9, 16, 28, 2, 24, 13, 4, 106)
+#: Thompson graupel-hail (38) and TEMPO (900) were APPENDED last.  Their
+#: masses are the six classic ones and their nr/ni/nc/nwfa/nifa take the
+#: mp=28 closure on the codes mp=28 holds; ng reuses 9 and 38's qvolg
+#: NSSL's 18, so the one new code is TEMPO's ``volg`` (28).  Graupel number
+#: and volume are diagnosed from graupel mass by each scheme's own relation
+#: (:data:`THOMPSON_FAMILY_EDGE_GRAUPEL_RELATIONS`).
+PORTED_MP_PHYSICS = (1, 6, 8, 10, 18, 50, 9, 16, 28, 2, 24, 13, 4, 106,
+                     38, 900)
 
 #: Selectors that carry graupel and hail as SEPARATE prognostic categories,
 #: so ``qg`` means graupel unambiguously and ``qh`` is its own species.
@@ -302,7 +331,7 @@ _DUAL_RIMED_SELECTORS = (9, 18, 24)
 #:
 #: mp=3 (WSM3) is a member for a reason of its own: WSM3 has no
 #: moments at all; what a mixed edge lacks for it is a PHASE closure.
-UNVALIDATED_MIXED_EDGE_SELECTORS: tuple[int, ...] = (3, 5, 14, 15, 26, 27, 29, 30, 38, 40, 52, 55, 56, 95, 97)
+UNVALIDATED_MIXED_EDGE_SELECTORS: tuple[int, ...] = (3, 5, 14, 15, 26, 27, 29, 30, 40, 52, 55, 56, 95, 97)
 
 _MASS_FIELDS = {
     2: ("qv", "qc", "qr", "qi", "qs", "qg"),
@@ -335,6 +364,9 @@ _MASS_FIELDS = {
     # WSM6R (Registry.EM_COMMON:3022, wsm6rscheme, moist:qv,qc,qr,qi,qs,qg):
     # WSM6's six masses, no moments.
     106: ("qv", "qc", "qr", "qi", "qs", "qg"),
+    # Thompson graupel-hail (thompsongh) and TEMPO: the six classic masses.
+    38: ("qv", "qc", "qr", "qi", "qs", "qg"),
+    900: ("qv", "qc", "qr", "qi", "qs", "qg"),
 }
 _MOMENT_FIELDS = {
     2: (),
@@ -363,6 +395,11 @@ _MOMENT_FIELDS = {
     16: WDM6_NUMBER_SPECIES,
     # Thompson aerosol-aware, in gpuwm/core/state.py's allocation order.
     28: ("nc", "nr", "ni", "nwfa", "nifa"),
+    # Thompson graupel-hail: mp=28's set plus graupel number and volume
+    # (gpuwm/config.py THOMPSON_AEROSOL_FAMILY), in nest_field_kinds' order.
+    38: ("nr", "ni", "nc", "nwfa", "nifa", "ng", "qvolg"),
+    # TEMPO, in its capability row's order (gpuwm.microphysics_schemes).
+    900: ("nc", "nr", "ni", "ng", "volg", "nwfa", "nifa"),
 }
 
 #: Number moments a mixed edge CARRIES instead of re-diagnosing: rain and
@@ -378,8 +415,17 @@ _MOMENT_FIELDS = {
 #: analysis frame drew a 15-28 dBZ blanket over 9,704 columns that the parent
 #: does not have (gone by +15 min), and the ring drew 10-25 dBZ strips along
 #: the inflow edges for the whole run.
-_CARRIED_NUMBER_SCHEMES = frozenset({8, 10, 28})
+#: Thompson graupel-hail (38) and TEMPO (900) joined with them: both run
+#: Thompson's rain and cloud-ice distributions (mu_r = mu_i = 0, TEMPO's
+#: params as ported in tools/rustwx/crates/rw-tempo).
+_CARRIED_NUMBER_SCHEMES = frozenset({8, 10, 28, 38, 900})
 _CARRIED_NUMBERS = ("nr", "ni")
+#: Droplet number and the two aerosol numbers, carried between the
+#: aerosol-aware Thompson schemes and TEMPO, which predict all three with
+#: one closure family.  Re-seeding them at WRF's non-aerosol-aware values
+#: (the mp=28 entry) would throw away the parent's aerosol at every edge.
+_CARRIED_AEROSOL_SCHEMES = frozenset({28, 38, 900})
+_CARRIED_AEROSOLS = ("nc", "nwfa", "nifa")
 
 #: The two-moment rain schemes whose entry or exit arm drops the rain number:
 #: with ``carry_numbers`` on, an edge into or out of one of them takes the
@@ -433,7 +479,6 @@ UNVALIDATED_MIXED_EDGE_MOMENTS: dict[int, tuple[str, ...]] = {
     52: ("nc", "ni", "qir", "qib", "ni2", "qir2", "qib2"),
     55: ("nr", "ni", "ni2", "ni3", "qvoli", "qaoli", "qvoli2", "qaoli2", "qvoli3", "qaoli3"),
     29: ("nc", "nr", "ni", "nwfa", "nifa"),
-    38: ("ng", "qvolg"),
     # NTU (mp=56): the six numbers lead (nr/ni/ns/ng already hold field
     # codes), then the aerosol budget and the ice volume, shape and
     # moment fields no other scheme carries.
@@ -483,7 +528,6 @@ _UNVALIDATED_MIXED_EDGE_REASONS: dict[int, tuple[str, str]] = {
     52: ("P3 two-category", "a mixed edge would need a category partition and moment closure for both free ice populations; the one-category closure cannot preserve that inventory"),
     27: ("UDM", "A mixed edge has no validated graupel/hail partition and cloud/rain/CCN number closure."),
     29: ("RCON", "No mixed-scheme entry closure has been qualified for RCON aerosol and hydrometeor number moments."),
-    38: ("Thompson graupel-hail", "A cross-scheme edge has no density-consistent graupel number and volume closure."),
     15: ("Ferrier-Aligo advected rime", "no cross-scheme mass-weighted rime "
          "closure; a child would lose QRIMEF and change ice fall speeds"),
     56: ("NTU multi-moment",
@@ -519,6 +563,8 @@ _UNVALIDATED_MIXED_EDGE_REASONS[51] = (
 # yet, so it is refused by name with the scheme's own moment list.
 from gpuwm.microphysics_schemes import NAMED_SCHEMES as _NAMED_MP_SCHEMES
 for _s in _NAMED_MP_SCHEMES.values():
+    if _s.mp_id in PORTED_MP_PHYSICS:
+        continue        # TEMPO: its closure is on PORTED_MP_PHYSICS
     UNVALIDATED_MIXED_EDGE_SELECTORS += (_s.mp_id,)
     UNVALIDATED_MIXED_EDGE_MOMENTS[_s.mp_id] = _s.moment_species + _s.aerosol_species
     _UNVALIDATED_MIXED_EDGE_REASONS[_s.mp_id] = (
@@ -580,7 +626,9 @@ _ALL_EDGE_FIELDS = tuple(dict.fromkeys(
 #:   qir = 20, qib = 21   (mp_physics=50, allocated with its ratification),
 #:   nc = 22, nh = 23     (mp_physics=9, allocated with its ratification),
 #:   nn = 24              (mp_physics=16, allocated with its ratification),
-#:   nwfa = 25, nifa = 26 (mp_physics=28, allocated with its ratification).
+#:   nwfa = 25, nifa = 26 (mp_physics=28, allocated with its ratification),
+#:   rimi = 27            (mp_physics=13, written by its own kernel),
+#:   volg = 28            (mp_physics=900; mp=38 reuses ng = 9, qvolg = 18).
 #:
 #: 22..26 were allocated by APPENDING 9, then 16, then 28 to
 #: :data:`PORTED_MP_PHYSICS`, so every code below kept the value it had --
@@ -633,6 +681,10 @@ def _rimed_category(cfg) -> str | None:
     """Return the physical meaning of a scheme's single ``qg`` category."""
 
     mp = int(getattr(cfg, "mp_physics", 0))
+    if mp in (38, 900):
+        # Thompson graupel-hail and TEMPO carry one rimed category, graupel
+        # (hail-aware: its density follows its volume), and no hail mass.
+        return "graupel"
     if mp in (8, 28):
         # Thompson's single rimed category is graupel in both entries:
         # module_mp_thompson.F declares one rho_g/am_g/bm_g set used by the
@@ -699,13 +751,17 @@ class MicrophysicsTransitionContract:
         :attr:`carry_numbers` for the exact-mode switch.
         """
 
-        if (self.mixed and self.carry_numbers
-                and target_field in _CARRIED_NUMBERS
-                and self.source_mp_physics in _CARRIED_NUMBER_SCHEMES
-                and self.target_mp_physics in _CARRIED_NUMBER_SCHEMES
+        if not (self.mixed and self.carry_numbers
                 and target_field in _MOMENT_FIELDS[self.source_mp_physics]
                 and target_field in _MOMENT_FIELDS[self.target_mp_physics]):
-            return target_field
+            return None
+        for fields, schemes in (
+                (_CARRIED_NUMBERS, _CARRIED_NUMBER_SCHEMES),
+                (_CARRIED_AEROSOLS, _CARRIED_AEROSOL_SCHEMES)):
+            if (target_field in fields
+                    and self.source_mp_physics in schemes
+                    and self.target_mp_physics in schemes):
+                return target_field
         if (target_field == "nr" and self.closes_number(target_field)
                 and self.source_mp_physics in _RAIN_NUMBER_SCHEMES):
             return target_field
@@ -889,7 +945,9 @@ class MicrophysicsTransitionContract:
                     "action": "mapped",
                     "source_field": source,
                     "target_field": target,
-                    "reason": "shared_exponential_number_moment",
+                    "reason": ("shared_exponential_number_moment"
+                               if source in _CARRIED_NUMBERS
+                               else "shared_aerosol_aware_thompson_moment"),
                 })
                 continue
             row = {
@@ -924,11 +982,18 @@ class MicrophysicsTransitionContract:
                     else 0.0)
                 row["units"] = ("number_per_m3" if target == "nn"
                                 else "number_per_kg")
-            elif self.mixed and self.target_mp_physics == 28 and (
+            elif self.mixed and self.target_mp_physics in (28, 38, 900) and (
                     target in _MP28_EDGE_ENTRY_REASONS):
                 row["reason"] = _MP28_EDGE_ENTRY_REASONS[target]
                 row["seeded_value"] = _MP28_EDGE_ENTRY_VALUES[target]
                 row["units"] = "number_per_m3_divided_by_air_density"
+            elif self.mixed and target in _GRAUPEL_EDGE_MOMENTS.get(
+                    self.target_mp_physics, ()):
+                density, at_1e8 = THOMPSON_FAMILY_EDGE_GRAUPEL_RELATIONS[
+                    self.target_mp_physics]
+                row["reason"] = "scheme_graupel_relation_for_a_host_without_graupel_number"
+                row["graupel_density_kg_m3"] = density
+                row["log10_intercept_at_1e-8_kg_m3"] = at_1e8
             rows.append(row)
         for source in _MASS_FIELDS[self.source_mp_physics]:
             if source not in consumed:
@@ -1501,9 +1566,9 @@ def transition_source_field_shape(state, field_name: str) -> tuple[int, ...]:
 _WINDOWED_EDGE_PLANES = (
     "alt", "qv", "qc", "qr", "qi", "qs", "qg", "qh",
     "qir", "qib", "mub2d", "mup", "thp", "p",
-    # The numbers a mixed edge carries (_CARRIED_NUMBERS); a parent without
-    # them skips them, as an mp8 parent skips qh.
-    "nr", "ni",
+    # The numbers a mixed edge carries (_CARRIED_NUMBERS, _CARRIED_AEROSOLS);
+    # a parent without them skips them, as an mp8 parent skips qh.
+    "nr", "ni", "nc", "nwfa", "nifa",
 )
 
 
@@ -1772,7 +1837,10 @@ def _joined_rimed_source(contract, state, field_name):
     if merged is None:
         return state
     names, target = merged
-    if field_name != target and not (target == "qs" and field_name == "rimi"):
+    if (field_name != target and not (target == "qs" and field_name == "rimi")
+            # The graupel number and volume are sized from the joined mass.
+            and field_name not in _GRAUPEL_EDGE_MOMENTS.get(
+                contract.target_mp_physics, ())):
         return state
     import cupy as cp
 

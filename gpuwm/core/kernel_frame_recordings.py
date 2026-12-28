@@ -4028,6 +4028,20 @@ KERNEL_LOCAL_FRAME_RECORDINGS += (KernelFrameRecording(
         frames=MappingProxyType({"chem_convective": 0})),
 ),)
 
+# NSSL's preparation over empty cells (nssl2_prepare.cu), 2026-12-28: 0 B through the loader and through its own sparse
+# loader (gpuwm.core.nssl2_fast.kernel), fast and strict (GPUWM_NUMERICS).
+KERNEL_LOCAL_FRAME_RECORDINGS += (KernelFrameRecording(
+    box="test host B", device="NVIDIA GeForce RTX 5090",
+    compute_capability="120", nvrtc_build="13.4.92", platform_family="linux",
+    measured="2026-12-28", complete=False,
+    frames=MappingProxyType({"nssl2_prepare": 0}),
+    strict_recording=KernelFrameRecording(
+        box="test host B", device="NVIDIA GeForce RTX 5090",
+        compute_capability="120", nvrtc_build="13.4.92", platform_family="linux",
+        measured="2026-12-28", complete=False,
+        frames=MappingProxyType({"nssl2_prepare": 0})),
+),)
+
 # 2026-12-21, joined_planes (gpuwm/core/joined_planes.py), all seven kernels through load_module on an RTX PRO 6000
 # (sm_120, NVRTC 13.4.92, CuPy 14.3.0): 0 B in the fast image, under GPUWM_NUMERICS=strict and under
 # GPUWM_WRF_EXACT=1.  scalar_pack.cu compiles only inside its composed unit (preflight.CHAINED_TRANSLATION_UNIT_FRAMES).
@@ -4054,6 +4068,22 @@ KERNEL_LOCAL_FRAME_RECORDINGS += (KernelFrameRecording(
         frames=MappingProxyType({"damp_km": 32, "lbc_outflow": 0})),
 ),)
 
+# The two entries of severe_diagnostics and the five of radar_receiver, NVRTC 13.4.92 with the production source and
+# options: the largest minimum stack in the cubin's .nv.info. The radar's 176 B is its intrinsic entry; the other
+# four hold at most 32 B. severe_diagnostics holds none, and the WRF-exact options change no reading.
+def _storm_frames(target, strict=None):
+    return KernelFrameRecording(
+        box="measured-host (compile-only NVRTC)",
+        device=f"sm_{target} compiler target (no GPU execution)",
+        compute_capability=target, nvrtc_build="13.4.92", platform_family="linux",
+        measured="2026-12-28", complete=False,
+        frames=MappingProxyType({"severe_diagnostics": 0, "radar_receiver": 176}), strict_recording=strict)
+
+
+KERNEL_LOCAL_FRAME_RECORDINGS += tuple(
+    _storm_frames(target, _storm_frames(target))
+    for target in ("120", "100", "90", "89"))
+
 # sstskin_rain (the heat rain takes from the sea skin, plain runs only), read 2026-12-24 through load_module: 0 B, fast and strict.
 KERNEL_LOCAL_FRAME_RECORDINGS += (KernelFrameRecording(
     box="lab box (RTX 5070 Ti)", device="NVIDIA GeForce RTX 5070 Ti",
@@ -4066,6 +4096,14 @@ KERNEL_LOCAL_FRAME_RECORDINGS += tuple(KernelFrameRecording(
     box="test host B (compile-only NVRTC)", device=f"sm_{target} compiler target (no GPU execution)",
     compute_capability=target, nvrtc_build="13.4.92", platform_family="linux", measured="2026-12-22", complete=False,
     frames=MappingProxyType({"thompson_fall": 0})) for target in ("120", "89"))
+
+# nssl2_prepare_theta, 2026-12-28. NVRTC cubin .nv.info and resource usage
+# give 0 B frame, minimum stack and local memory for fast, strict and exact.
+# The sm_120 fast inline Exner and ice sources also measured 0 B.
+KERNEL_LOCAL_FRAME_RECORDINGS += tuple(KernelFrameRecording(
+    box="measured-host (compile-only NVRTC)", device=f"sm_{target} compiler target (no GPU execution)",
+    compute_capability=target, nvrtc_build="13.4.92", platform_family="linux", measured="2026-12-28", complete=False,
+    frames=MappingProxyType({"nssl2_prepare": 0})) for target in ("120", "100", "89"))
 
 # 2026-11-09, test host B (RTX 5090, sm_120, NVRTC 12.9.86), read with
 # `tools/measure_noahmp_frames.py measure` (fresh process, no launch).  The

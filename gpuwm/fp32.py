@@ -235,7 +235,8 @@ def _binary32_for(source: str, options=()) -> str:
     if found is not None:
         return found
     try:
-        text, report = fp32_source.rewrite_report(source, options or ())
+        from gpuwm import fp32_source_cache
+        text, report = fp32_source_cache.rewrite(source, options or ())
     except (ValueError, IndexError, KeyError) as error:
         # a text this pass cannot turn into binary32 with the same meaning is compiled as it is written
         names = re.findall(r"__global__\s+void\s+(\w+)", source)

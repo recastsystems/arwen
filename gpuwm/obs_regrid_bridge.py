@@ -33,8 +33,8 @@ moved.
 Default-on contract (ArWen's fixed-means-default law): a bare
 ``python -m tools.obs_battery_score`` builds and applies its remap plans
 here.  The pure-Python implementation stays importable as the parity
-reference and as an explicit fallback (``GPUWM_OBSREGRID_PYTHON=1``),
-and every use of the fallback is a reported workaround, never silent.
+reference and by name (``GPUWM_OBSREGRID_PYTHON=1``), and every such use
+is a reported workaround.  Without the library an operation stops and says so.
 
 **What the fallback announcement names**, because a refusal or a
 degradation that does not name its breakage does not exist: on the
@@ -209,19 +209,23 @@ _REPORTED_FALLBACKS: set[str] = set()
 def route(operation: str):
     """This module when the Rust seam is the active default, else None.
 
-    ``None`` means the caller must run its pure-Python body -- either
-    because :data:`OBSREGRID_PYTHON_ENV` explicitly opted out or because
-    the library is not loadable -- and the reason has been printed once
-    per operation as a WORKAROUND line naming what the degradation
-    costs.
+    ``None`` means the caller must run its pure-Python body, because
+    :data:`OBSREGRID_PYTHON_ENV` names it; that is printed once per
+    operation as a WORKAROUND line naming what it costs.  A library that
+    is missing or will not load stops the operation and says so.
     """
-    if python_fallback_requested():
-        reason = f"{OBSREGRID_PYTHON_ENV}=1"
-    else:
+    if not python_fallback_requested():
         reason = unavailable_reason()
         if reason is None:
             return sys.modules[__name__]
-    report_workaround(operation, reason)
+        from gpuwm import native_package
+
+        raise RuntimeError(
+            f"{operation} runs in the Rust obs-regrid library, which cannot be used here: {reason}\n"
+            f"  remedy: {native_package.stage_command('obs_regrid')}\n"
+            f"  ({OBSREGRID_PYTHON_ENV}=1 names the old scipy bodies instead, whose ties between equally near points "
+            "are resolved differently)")
+    report_workaround(operation, f"{OBSREGRID_PYTHON_ENV}=1")
     return None
 
 

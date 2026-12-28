@@ -26,6 +26,7 @@ import numpy as np
 from gpuwm.core.rcon import TABLE_BYTES, TABLE_FILENAME, TABLE_SHA256, table_root
 from gpuwm.core.thompson_contract import TableAsset, validate_table_assets
 from gpuwm.table_assets import TableAssetError, classify_assets, fetch_asset_from_url, hold_tables
+from gpuwm.io import npfiles
 
 RCON_TABLE_ASSET = TableAsset(TABLE_FILENAME, TABLE_BYTES, TABLE_SHA256)
 WRF_SOURCE = "https://raw.githubusercontent.com/wrf-model/WRF/v4.7.1/"
@@ -94,9 +95,9 @@ def why_not_here() -> str | None:
 
 def join_shares(files: list[Path]) -> np.ndarray:
     """The shares' streams as one: each element is zero in all files but its own."""
-    joined = np.fromfile(files[0], np.uint64)
+    joined = npfiles.fromfile(files[0], np.uint64)
     for path in files[1:]:
-        share = np.fromfile(path, np.uint64)
+        share = npfiles.fromfile(path, np.uint64)
         if share.size != joined.size:
             raise TableAssetError(f"{path} has {share.nbytes} bytes, {files[0]} has {joined.nbytes}")
         np.bitwise_or(joined, share, out=joined)

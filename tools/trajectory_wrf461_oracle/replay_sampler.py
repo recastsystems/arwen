@@ -3,7 +3,7 @@ from pathlib import Path
 import json,os,sys
 import numpy as np
 import cupy as cp
-import netCDF4
+from gpuwm.io import ncdata as netCDF4
 from gpuwm.core.kernels import get_kernel
 sys.path.insert(0,str(Path(__file__).resolve().parents[1]/'tracer_wrf461_oracle'))
 from replay import Stream,compare,digest

@@ -54,6 +54,8 @@ from typing import Mapping
 
 import numpy as np
 
+from gpuwm.ingest import field_formula, host_arrays
+
 
 #: ``init_soil_depth_3`` (:1161-1167) tabulates the level depths in metres and
 #: supports exactly these two lengths.  The nine-level table is the one a
@@ -137,13 +139,13 @@ def ruc_soil_depths(num_soil_layers: int = 9) -> tuple[np.ndarray, np.ndarray]:
 
 
 def _as_profile(value, name: str, count: int) -> np.ndarray:
-    array = np.asarray(value, dtype=np.float32)
+    array = host_arrays.contiguous(value, np.float32)
     if array.ndim < 1 or array.shape[0] != count:
         raise ValueError(
             f"{name} must have {count} leading source levels, got shape "
             f"{array.shape}"
         )
-    if not np.isfinite(array).all():
+    if not host_arrays.all_finite(array):
         raise ValueError(f"{name} contains non-finite values")
     return array
 
@@ -170,7 +172,7 @@ def _interpolate(
 ) -> np.ndarray:
     """WRF's linear interpolation, in WRF's float32 expression order."""
 
-    out = np.empty((targets.size,) + samples.shape[1:], dtype=np.float32)
+    lower = []
     for want, target in enumerate(targets):
         have = _bracket(target, depths)
         if have < 0:
@@ -181,13 +183,10 @@ def _interpolate(
                 "leaves such a level UNSET in an INTENT(OUT) array rather "
                 "than extrapolating, so there is no value to reproduce"
             )
-        upper = depths[have]
-        lower = depths[have + 1]
-        out[want] = (
-            samples[have] * (lower - target)
-            + samples[have + 1] * (target - upper)
-        ) / (lower - upper)
-    return out
+        lower.append(have)
+    under = [have + 1 for have in lower]
+    above, below = depths[lower], depths[under]
+    return host_arrays.blend_fields(samples, lower, under, (below - targets, targets - above, below - above))
 
 
 def remap_soil_to_ruc_levels(
@@ -300,9 +299,9 @@ def remap_soil_to_ruc_levels(
     if moisture.shape[1:] != field_shape:
         raise ValueError("source temperature and moisture shapes differ")
 
-    tsk = np.array(skin_temperature, dtype=np.float32, copy=True)
-    tmn = np.asarray(deep_temperature, dtype=np.float32)
-    mask = np.asarray(landmask, dtype=np.float32)
+    tsk = host_arrays.owned(np.asarray(skin_temperature), np.float32)
+    tmn = host_arrays.contiguous(deep_temperature, np.float32)
+    mask = host_arrays.contiguous(landmask, np.float32)
     for name, value in (
         ("skin_temperature", tsk), ("deep_temperature", tmn),
         ("landmask", mask),
@@ -312,7 +311,7 @@ def remap_soil_to_ruc_levels(
                 f"{name} shape {value.shape} differs from the source field "
                 f"shape {field_shape}"
             )
-        if not np.isfinite(value).all():
+        if not host_arrays.all_finite(value):
             raise ValueError(f"{name} contains non-finite values")
 
     hundred = np.float32(scale_value)
@@ -328,23 +327,22 @@ def remap_soil_to_ruc_levels(
         # :1990 and :2033 spell the deep anchor as 300./100., not as 3, so
         # it is formed at the declared scale rather than written as 3.0.
         depths[nlev + 1] = np.float32(3.0 * scale_value) / hundred
-        ground = tsk if ground_temperature is None else np.asarray(
-            ground_temperature, dtype=np.float32)
-        if ground.shape != field_shape or not np.isfinite(ground).all():
+        ground = tsk if ground_temperature is None else host_arrays.contiguous(
+            ground_temperature, np.float32)
+        if ground.shape != field_shape or not host_arrays.all_finite(ground):
             raise ValueError(
                 "ground_temperature must be finite on the source field shape "
                 f"{field_shape}, got {ground.shape}")
-        temperature_samples = np.concatenate(
-            (ground[None, ...], temperature, tmn[None, ...]), axis=0)
+        temperature_samples = host_arrays.stack([ground, *temperature, tmn])
         # :1938-1943.  Note it divides by the difference of the TEMPERATURE
         # level depths; WRF reads st_levels_input here even though the array
         # being extrapolated is moisture.  They coincide for every metgrid
         # source, and this function enforces that by taking one level list.
         span = np.float32(int(levels_cm[1]) - int(levels_cm[0]))
         shallow = np.float32(int(levels_cm[0]))
-        surface = (moisture[0] - moisture[1]) / span * shallow + moisture[0]
-        moisture_samples = np.concatenate(
-            (surface[None, ...], moisture, moisture[-1:]), axis=0)
+        surface = field_formula.compute("(top - below) / span * shallow + top", top=moisture[0], below=moisture[1],
+                                        span=span, shallow=shallow)
+        moisture_samples = host_arrays.stack([surface, *moisture, moisture[-1]])
         moisture_depths = depths
 
     soil_t = _interpolate(
@@ -369,20 +367,19 @@ def remap_soil_to_ruc_levels(
             )
         soil_m = _apply_moisture_adjustment(soil_m, moisture, mask, dzs)
 
-    land = mask >= np.float32(0.5)
-    water = ~land
-    if np.any(water):
+    water = field_formula.compute("~(land >= 0.5)", land=mask)
+    if host_arrays.flagged(water):
         # :2131-2157.  With an SST field the whole water column, including
         # TSK, is reset to SST; without one it is reset to TSK.
         if sea_surface_temperature is None:
             fill = tsk
         else:
-            sst = np.asarray(sea_surface_temperature, dtype=np.float32)
+            sst = host_arrays.contiguous(sea_surface_temperature, np.float32)
             if sst.shape != field_shape:
                 raise ValueError(
                     "sea_surface_temperature shape differs from the source "
                     "field shape")
-            if not np.isfinite(sst).all():
+            if not host_arrays.all_finite(sst):
                 raise ValueError(
                     "sea_surface_temperature contains non-finite values")
             # :2138 assigns tsk(i,j) = sst(i,j) on every water column with no
@@ -401,11 +398,10 @@ def remap_soil_to_ruc_levels(
             # Refused at the seam, where the caller can substitute a skin
             # temperature the way preprocess_noah_soil already does, rather
             # than propagated as a 0 K ocean.
-            unusable = water & (
-                (sst < np.float32(170.0)) | (sst > np.float32(400.0)))
-            if np.any(unusable):
+            unusable = field_formula.count("water & ((sst < 170.0) | (sst > 400.0))", water=water, sst=sst)
+            if unusable:
                 raise ValueError(
-                    f"{int(unusable.sum())} of {int(water.sum())} water "
+                    f"{unusable} of {host_arrays.flagged(water)} water "
                     "columns have a nonphysical sea_surface_temperature.  "
                     "init_soil_3_real:2131-2144 writes it into TSK unchecked "
                     "-- unlike Noah's init_soil_2_real, which never writes "
@@ -414,10 +410,10 @@ def remap_soil_to_ruc_levels(
                     "against a valid skin temperature before this seam"
                 )
             fill = sst
-            tsk = np.where(water, sst, tsk).astype(np.float32)
-        soil_t = np.where(water[None, ...], fill[None, ...], soil_t)
-        soil_m = np.where(
-            water[None, ...], np.float32(1.0), soil_m).astype(np.float32)
+            tsk = host_arrays.choose(water, sst, tsk, dtype=np.float32)
+        soil_t = host_arrays.choose(water, fill, soil_t)
+        soil_m = host_arrays.choose(
+            water, np.float32(1.0), soil_m, dtype=np.float32)
 
     return RucSoilColumns(
         soil_temperature=np.ascontiguousarray(soil_t, dtype=np.float32),
@@ -896,9 +892,9 @@ def preprocess_ruc_soil(
     # arm's moisture admission judges; the Noah call names a source
     # without either.
     decision = landmask if landmask is not None else fields.get("LANDSEA")
-    terrestrial = None if decision is None else _host(decision) >= 0.5
+    terrestrial = None if decision is None else field_formula.compute("land >= 0.5", land=decision)
     if terrestrial is not None and lake_mask is not None:
-        terrestrial = terrestrial & ~_host(lake_mask).astype(bool)
+        terrestrial = host_arrays.without(terrestrial, field_formula.flags(lake_mask))
     # Selected BEFORE the Noah call, so a source RUC has no arm for is
     # refused by name rather than by whatever preprocess_noah_soil says
     # about it first.
@@ -927,13 +923,9 @@ def preprocess_ruc_soil(
         # preprocess_noah_soil builds it (static landmask over met-source
         # LANDSEA; lake-override cells are water), because the increment
         # must be zero on every column WRF would not adjust.
-        decision = (_host(landmask) if landmask is not None
-                    else _host(fields["LANDSEA"])) >= 0.5
-        if lake_mask is not None:
-            decision = decision.copy()
-            decision[_host(lake_mask).astype(bool)] = False
-        temperature = temperature + _soil_temperature_elevation_delta(
-            terrain, source_orography, decision)
+        temperature = host_arrays.add_column(
+            temperature, _soil_temperature_elevation_delta(
+                terrain, source_orography, terrestrial))
 
     # The sub-source-cell reconstitution, on the SOURCE profiles and before
     # the vertical remap.  It is a purely horizontal, per-slab affine map,
@@ -945,11 +937,6 @@ def preprocess_ruc_soil(
         from gpuwm.core.noah import load_tables, pack_params
         from gpuwm.ingest.soil_downscale import downscale_soil_moisture
 
-        terrestrial = (_host(landmask) if landmask is not None
-                       else _host(fields["LANDSEA"])) >= 0.5
-        if lake_mask is not None:
-            terrestrial = terrestrial.copy()
-            terrestrial[_host(lake_mask).astype(bool)] = False
         moisture, downscale_receipt = downscale_soil_moisture(
             moisture, soil_type=soil_type, terrestrial=terrestrial,
             params=pack_params(load_tables(mminsl="STAS-RUC")),
@@ -973,21 +960,17 @@ def preprocess_ruc_soil(
                                    tsk_tmn_soil_profile,
                                    unreasonable_land_soil_columns)
 
-    repair_land = (_host(landmask) if landmask is not None
-                   else _host(fields["LANDSEA"])) >= 0.5
-    if lake_mask is not None:
-        repair_land = repair_land & ~_host(lake_mask).astype(bool)
+    repair_land = terrestrial
     band_columns = unreasonable_land_soil_columns(temperature, repair_land)
     snow_columns = snow_soil_below_skin_columns(
         temperature, repair_land, skin=_host(surface.tsk),
         snow_water=_host(surface.snow_water))
-    rebuilt_columns = band_columns | snow_columns
+    rebuilt_columns = host_arrays.either(band_columns, snow_columns)
     temperature_repair = soil_temperature_repair_receipt(
         temperature, band_columns, repair_land, snow_columns=snow_columns,
         skin=_host(surface.tsk))
     if temperature_repair:
-        temperature = np.array(temperature, copy=True)
-        temperature[:, rebuilt_columns] = _host(surface.tsk)[rebuilt_columns]
+        temperature = host_arrays.choose(rebuilt_columns, _host(surface.tsk), temperature, dtype=temperature.dtype)
 
     from gpuwm.wrf_exact import ENABLED as WRF_EXACT
 
@@ -1025,11 +1008,9 @@ def preprocess_ruc_soil(
 
     soil_temperature = columns.soil_temperature
     if temperature_repair:
-        soil_temperature = np.array(soil_temperature, copy=True)
-        soil_temperature[:, rebuilt_columns] = tsk_tmn_soil_profile(
-            columns.level_depths, surface.tsk,
-            surface.deep_soil_temperature)[:, rebuilt_columns].astype(
-                soil_temperature.dtype)
+        soil_temperature = host_arrays.choose(rebuilt_columns, tsk_tmn_soil_profile(
+            columns.level_depths, surface.tsk, surface.deep_soil_temperature), soil_temperature,
+            dtype=soil_temperature.dtype)
 
     soil_moisture, moisture_floor = account_for_zero_ruc_soil_moisture(
         columns.soil_moisture, geometry)
@@ -1037,14 +1018,14 @@ def preprocess_ruc_soil(
     if geometry == _LAYER_SOURCE and not WRF_EXACT and not moisture_adjustment:
         soil_moisture, surface_receipt = surface_moisture(
             soil_moisture, soil_type=_host(soil_type), land=repair_land)
-    liquid_moisture = np.array(soil_moisture, copy=True)
+    liquid_moisture = host_arrays.duplicate(soil_moisture)
     tsk = surface.tsk
     # adjust_for_seaice_post's RUC arm at both settings (see "sea ice"
     # above).  At the binary default a domain without ice is left exactly
     # as it was, and TSK keeps its own dtype off the ice cells.
-    ice_cells = (np.asarray(surface.xice) > 0.0 if surface.sea_ice_cells is None
-                 else np.asarray(surface.sea_ice_cells, dtype=bool))
-    if fractional_seaice or ice_cells.any():
+    ice_cells = (field_formula.compute("ice > 0.0", ice=surface.xice) if surface.sea_ice_cells is None
+                 else field_formula.flags(surface.sea_ice_cells))
+    if fractional_seaice or host_arrays.flagged(ice_cells):
         sea_water = None
         if water_temperature is not None:
             sea_water = water_temperature
@@ -1058,8 +1039,8 @@ def preprocess_ruc_soil(
                 soil_temperature=soil_temperature,
                 soil_moisture=soil_moisture,
                 liquid_moisture=liquid_moisture))
-        tsk = blended if fractional_seaice else np.where(
-            ice_cells, blended, tsk).astype(np.asarray(tsk).dtype, copy=False)
+        tsk = blended if fractional_seaice else field_formula.compute(
+            "where(ice, blended, skin)", ice=ice_cells, blended=blended, skin=tsk, dtype=np.asarray(tsk).dtype)
 
     return RucSoilState(
         soil_temperature=soil_temperature,
@@ -1184,39 +1165,13 @@ def fractional_sea_ice_post(*, xice, tsk, sst, deep_soil_temperature,
     analysed -- possibly 0, so the blend is then the SST.  ``None`` keeps
     the fraction-only decision ``xice > 0``.
     """
-    f32 = np.float32
-    xice = np.asarray(xice, dtype=f32)
-    ice = (xice > f32(0.0)) if ice is None else np.asarray(ice, dtype=bool)
-    tsk = np.array(tsk, dtype=f32, copy=True)
-    if sst is None:
-        water = tsk
-    else:
-        candidate = np.asarray(sst, dtype=f32)
-        valid = (np.isfinite(candidate) & (candidate >= f32(170.0))
-                 & (candidate <= f32(400.0)))
-        water = np.where(valid, candidate, tsk).astype(f32)
-    blended = (xice * np.minimum(f32(271.4), tsk)
-               + (f32(1.0) - xice) * water).astype(f32)
-    tsk = np.where(ice, blended, tsk).astype(f32)
-    soil_temperature = np.array(soil_temperature, copy=True)
-    soil_moisture = np.array(soil_moisture, copy=True)
-    liquid_moisture = np.array(liquid_moisture, copy=True)
-    if not np.any(ice):
-        return tsk, soil_temperature, soil_moisture, liquid_moisture
-    n = soil_temperature.shape[0]
-    tmn = np.asarray(deep_soil_temperature, dtype=f32)
-    total = f32(3.0)
-    layer = total / f32(n)
-    column = np.empty((n,) + tsk.shape, dtype=f32)
-    column[0] = tsk
-    column[n - 1] = tmn
-    for k in range(2, n):
-        mid = layer / f32(4.0) + f32(k - 2) * layer
-        column[k - 1] = ((total - mid) * tsk + mid * tmn) / total
-    soil_temperature[:, ice] = column[:, ice].astype(soil_temperature.dtype)
-    soil_moisture[:, ice] = 1.0
-    liquid_moisture[:, ice] = 0.0
-    return tsk, soil_temperature, soil_moisture, liquid_moisture
+    columns = (soil_temperature, soil_moisture, liquid_moisture)
+    skin, *soil = host_arrays.sea_ice_column(xice, tsk, sst, deep_soil_temperature, ice, *columns)
+    if any(np.asarray(value).dtype != np.float32 for value in columns):
+        # A column kept in another precision: the ice cells are real.exe's REAL, the rest stay as given.
+        on = np.asarray(xice, dtype=np.float32) > 0 if ice is None else np.asarray(ice, dtype=bool)
+        soil = [np.where(on, new, value).astype(np.asarray(value).dtype) for new, value in zip(soil, columns)]
+    return (skin, *soil)
 
 
 #: WRF's SLABSCHEME selector value.

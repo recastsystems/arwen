@@ -38,6 +38,7 @@ from pathlib import Path
 import numpy as np
 
 from gpuwm.core import constants as c
+from gpuwm.io import npfiles
 
 F32 = np.float32
 
@@ -118,7 +119,7 @@ def host_tables() -> dict[str, np.ndarray]:
             f"{GRIMS_TABLE_SHA256}: the run would interpolate tables that "
             "were not checked against WRF's grimsinit")
     import io
-    with np.load(io.BytesIO(raw), allow_pickle=False) as archive:
+    with npfiles.load(io.BytesIO(raw), allow_pickle=False) as archive:
         tables = {name: np.ascontiguousarray(archive[name], dtype=F32)
                   for name in TABLE_SHAPES}
     for name, shape in TABLE_SHAPES.items():

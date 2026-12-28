@@ -92,16 +92,33 @@ def test_a_bounded_pair_keeps_its_mean_at_the_centre_where_humidity_clips(tmp_pa
     assert np.max(np.abs(off)) > 1e-7
 
 
-def test_where_a_member_cools_below_the_centres_humidity_the_residual_is_stated(tmp_path):
+def test_a_pair_in_moist_air_stays_centred_and_keeps_its_humidity_difference(tmp_path):
+    """THE BREAKAGE THIS PREVENTS (24 Dec 2026): one bound for both directions was zero wherever the colder member
+    would saturate, so the warmer one got no moisture, the colder one was cut to saturation and the pair came out dry."""
     met, level = _near_saturation()
-    plus, minus, a, b, off = _apply_pair(tmp_path, met, {**DELTA, "SPFH": 5e-6}, "pair")
-    stated = sum(member.receipt["times"][-1]["moisture_detail"][0]["levels"][level]["pair_mean_residual_max_kg_kg"]
-                 for member in (plus, minus))
-    held = minus.receipt["times"][-1]["moisture_detail"][0]["levels"][level]["held_at_own_saturation"]
-    assert held == pytest.approx(3 / 12, abs=1e-6) and stated > 0
-    assert np.max(np.abs(off[level])) <= stated * (1 + 1e-5) + 1e-12
-    others = [k for k in range(off.shape[0]) if k != level]
-    assert np.max(np.abs(off[others])) < 1e-11
+    met.fields["TT"][1:3] = np.float32(288.15)                    # 1000 and 850 hPa, saturated
+    for k, pressure in ((1, 1000e2), (2, 850e2)):
+        met.fields["SPFH"][k] = (R.saturation_q(288.15, pressure) * (1 - 1e-6)).astype(np.float32)
+    plus, minus, a, b, off = _apply_pair(tmp_path, met, {**DELTA, "SPFH": 0.002}, "pair")
+    assert np.max(np.abs(off)) < 2e-9                             # float32 of 12 g/kg; 0.35 g/kg at 850 hPa before
+    for k, pressure in ((1, 1000e2), (2, 850e2)):
+        warm, cold = (R.saturation_q(np.asarray(out.fields["TT"][k], np.float64), pressure) for out in (a, b))
+        q = met.fields["SPFH"][k].astype(np.float64)
+        assert np.allclose(a.fields["SPFH"][k], np.minimum(q + 0.002, warm), rtol=2e-6)      # the warm member stays moist
+        assert np.allclose(b.fields["SPFH"][k], 2 * q - np.minimum(q + 0.002, warm), rtol=2e-6)
+        assert np.all(b.fields["SPFH"][k] <= cold * (1 + 1e-6))
+
+
+def test_where_no_pair_fits_across_freezing_the_residual_is_stated(tmp_path):
+    met, level = _near_saturation()
+    met.fields["TT"][2] = np.float32(273.15)                      # ice below, liquid above: the mean saturation is lower
+    met.fields["SPFH"][2] = (R.saturation_q(np.float64(np.float32(273.15)), 850e2) * (1 - 1e-6)).astype(np.float32)
+    plus, minus, a, b, off = _apply_pair(tmp_path, met, DELTA, "pair")
+    levels = [member.receipt["times"][-1]["moisture_detail"][0]["levels"][2] for member in (plus, minus)]
+    stated = sum(row["pair_mean_residual_max_kg_kg"] for row in levels)
+    assert all(row["held_at_own_saturation"] == 1.0 for row in levels) and 0 < stated < 2e-5
+    assert np.max(np.abs(off[2])) <= stated * (1 + 1e-3) + 1e-9
+    assert np.max(np.abs(off[[k for k in range(off.shape[0]) if k != 2]])) < 1e-9
 
 
 def test_a_broken_member_is_still_refused_under_the_pair_bound(tmp_path):

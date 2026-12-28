@@ -28,6 +28,7 @@ from pathlib import Path
 import numpy as np
 
 from . import grib
+from gpuwm.io import npfiles
 
 LAMBERT_3KM = "lambert:1799:1059:21.138123:-122.719528:-97.5:38.5:38.5:3000:3000"
 CONE = np.sin(np.radians(38.5))
@@ -85,7 +86,7 @@ def save_npz(path: Path, **arrays):
     """Write an .npz whole or not at all: runs that share a cache directory never read a half-written file."""
     path.parent.mkdir(parents=True, exist_ok=True)
     partial = path.with_name(f".{path.stem}.{os.getpid()}.{threading.get_ident()}.npz")
-    np.savez(partial, **arrays)
+    npfiles.savez(partial, **arrays)
     os.replace(partial, path)
 
 
@@ -108,7 +109,7 @@ def fetch_terrain(lattice, source, cycle, member, valids, cache_dir: Path, latti
     """The source model's own ground (m) on the lattice [ny * nx], or None where it posts none. Read once and kept."""
     kept = hour_path(Path(cache_dir), lattice_key, source, cycle, member, cycle, ["hgt"])
     if kept.exists():
-        with np.load(kept, allow_pickle=False) as z:
+        with npfiles.load(kept, allow_pickle=False) as z:
             return z["hgt"]
     for valid in valids:
         lead = int(round((valid - cycle).total_seconds() / 3600.0))
@@ -167,7 +168,7 @@ def fetch_member(lattice, source, cycle, member, valids, stations_upper, threads
         if cache_dir is not None:
             kept = hour_path(Path(cache_dir), lattice_key, source, cycle, member, valids[n], pats)
             if kept.exists():
-                with np.load(kept, allow_pickle=False) as z:
+                with npfiles.load(kept, allow_pickle=False) as z:
                     return n, {k: z[k] for k in z.files}
         msgs = grib.fetch(_url(source, cycle, lead, member), pats)
         vals = {}

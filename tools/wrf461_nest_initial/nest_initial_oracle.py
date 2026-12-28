@@ -35,7 +35,7 @@ measured here (nested 9 km/3 km, physics off, feedback = 1, every field below
 import glob
 import sys
 
-import netCDF4
+from gpuwm.io import ncdata as netCDF4
 import numpy as np
 
 from gpuwm.core.nest_interp import register_nest, sint

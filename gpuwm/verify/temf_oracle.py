@@ -16,6 +16,8 @@ from pathlib import Path
 
 import numpy as np
 
+from gpuwm.io import npfiles
+
 MAGIC = 1413827910           # b"FMET" little-endian: 'TEMF'
 VERSION = 1
 
@@ -91,7 +93,7 @@ def read_outputs(path, cases: Cases) -> dict:
     file's words unchanged.
     """
     ncol, nz, nsteps = cases.ncol, cases.nz, cases.nsteps
-    raw = np.fromfile(path, dtype="<u4")
+    raw = npfiles.fromfile(path, dtype="<u4")
     per = step_words(ncol, nz)
     if raw.size != per * nsteps:
         raise ValueError(f"{path}: {raw.size} words, expected {per * nsteps}")

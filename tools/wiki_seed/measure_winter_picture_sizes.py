@@ -84,7 +84,7 @@ def main():
         raise ValueError("scratch must not exist: inputs and PNGs belong to this measurement")
     args.scratch.mkdir(parents=True)
     catalog_run = subprocess.run([str(args.renderer), "--list-products"], check=True,
-                                  capture_output=True, text=True)
+                                  stdout=subprocess.PIPE, text=True)
     record = json.loads(RECORD.read_text())
     catalog = dict(record["catalog"])
     for line in catalog_run.stdout.splitlines():

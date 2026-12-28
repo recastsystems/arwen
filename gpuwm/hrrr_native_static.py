@@ -9,6 +9,8 @@ from types import SimpleNamespace
 
 import numpy as np
 
+from gpuwm.ingest import host_arrays
+
 from gpuwm.ingest.hrrr_target import (
     HrrrTargetDomain,
     required_hrrr_source_window,
@@ -16,6 +18,7 @@ from gpuwm.ingest.hrrr_target import (
 from gpuwm.native_wrf_contract import require_land_terrain
 from gpuwm.static.build import GeogSelection
 from gpuwm.static.geog import GeogDataset
+from gpuwm.io import npfiles
 
 
 _GEOG_FIELDS = (
@@ -50,11 +53,9 @@ _SOURCE_OUTPUTS = {
 
 
 def sha256_file(path: Path) -> str:
-    digest = hashlib.sha256()
-    with Path(path).open("rb") as stream:
-        for block in iter(lambda: stream.read(8 * 1024 * 1024), b""):
-            digest.update(block)
-    return digest.hexdigest()
+    from gpuwm.io import npfiles
+
+    return npfiles.sha256_file(path)
 
 
 def _array_sha256(value: np.ndarray) -> str:
@@ -314,7 +315,7 @@ def verify_hrrr_native_static(
     elif named_path.name != cache_path.name:
         raise ValueError("root static receipt cache name mismatch")
 
-    with np.load(cache_path, allow_pickle=False) as stored:
+    with npfiles.load(cache_path, allow_pickle=False) as stored:
         from gpuwm.static.orographic import GWDO_480_EXTRA_FIELDS, OROGRAPHIC_ROWS
         optional = ({"LAKE_DEPTH", "SLOPECAT"} | set(OROGRAPHIC_ROWS) | set(GWDO_480_EXTRA_FIELDS)) & set(
             receipt.get("array_sha256", {}))
@@ -330,7 +331,7 @@ def verify_hrrr_native_static(
                 raise ValueError(
                     f"root static field {name} must be exact float64")
             fields[name] = np.ascontiguousarray(value)
-    if any(not np.isfinite(value).all() for value in fields.values()):
+    if any(not host_arrays.all_finite(value) for value in fields.values()):
         raise ValueError("root static cache contains non-finite values")
     mass_shape = (target.ny, target.nx)
     for name in sorted(_MASS_2D_FIELDS | optional):
@@ -346,15 +347,16 @@ def verify_hrrr_native_static(
         raise ValueError("root static MAPFAC_U shape mismatch")
     if fields["MAPFAC_V"].shape != (target.ny + 1, target.nx):
         raise ValueError("root static MAPFAC_V shape mismatch")
-    if not np.isin(fields["LANDMASK"], (0.0, 1.0)).all():
+    from gpuwm.ingest import field_formula
+
+    if field_formula.count("(land != 0.0) & (land != 1.0)", land=fields["LANDMASK"]):
         raise ValueError("root static LANDMASK is not binary")
     require_land_terrain(fields["HGT_M"], fields["LANDMASK"],
                          subject="root static HGT_M")
-    if not (fields["LU_INDEX"].min() >= 1.0
-            and fields["LU_INDEX"].max() <= 21.0):
+    if field_formula.count("(category < 1.0) | (category > 21.0)", category=fields["LU_INDEX"]):
         raise ValueError("root static LU_INDEX is outside MODIS categories")
     for name in ("SCT_DOM", "SCB_DOM"):
-        if not (fields[name].min() >= 1.0 and fields[name].max() <= 16.0):
+        if field_formula.count("(category < 1.0) | (category > 16.0)", category=fields[name]):
             raise ValueError(
                 f"root static {name} is outside Noah soil categories")
     observed_arrays = {

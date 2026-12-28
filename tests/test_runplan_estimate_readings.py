@@ -598,6 +598,10 @@ def test_the_probe_ships_the_census_and_no_sample(tmp_path):
     # that must not open the card (the run supervisor) can derive the MYNN
     # column chunk from it (mynn_pbl_scratch.card_from_device_probe).
     card = {**_CARD, "registers_per_multiprocessor": 65536, "warp_size": 32}
+    for each in payloads:                # the compiler it names is this environment's own, or none where none is installed
+        platform = each["profile"].pop("compile_platform")
+        assert platform is None or platform[0] == "99"
+    card.pop("compile_platform", None)
     assert payload["profile"] == card
     assert payloads[1]["profile"] == card
     assert "bare_context_bytes" not in payload["profile"]

@@ -24,6 +24,7 @@ import numpy as np
 
 from gpuwm.ensemble.batch_products import (DEFAULT_THRESHOLDS, FieldProducts, apply_member_weights,
     default_product_requests, prepare_product_frame, write_product_frame)
+from gpuwm.io import npfiles
 
 SCHEMA = "gpuwm-family-products.v1"
 
@@ -393,7 +394,7 @@ def _read_input(item):
     if kind == "history":
         return _read_history(value)
     if kind == "npz":
-        with np.load(value, allow_pickle=False) as data:
+        with npfiles.load(value, allow_pickle=False) as data:
             return {key: data[key] for key in data.files}
     from gpuwm.netcdf_bridge import open_dataset
     path, position = value

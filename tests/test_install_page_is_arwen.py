@@ -3,7 +3,7 @@
 The breakage it prevents (items 56 and 65 of 20 Dec 2026): docs/install.md, where SETUP.md and the
 changelog send readers, opened "# Install and verify RW-WPS", said "RW-WPS does not yet publish a
 community package" and that "the project owner must select a repository license"; FIRST-LIGHT.md
-promised a ~150 MB download where pip downloads 1.75 GB for `gpuwm[all-cu13]` on Linux.
+promised a ~150 MB download where pip downloads 1.76 GB for `gpuwm[all-cu13]` on Linux.
 """
 from __future__ import annotations
 
@@ -24,7 +24,7 @@ def test_the_install_page_is_the_arwen_install_page():
     assert "Apache-2.0" in text
     version = tomllib.loads(_read("pyproject.toml"))["project"]["version"]
     assert f"'gpuwm[all-cu13]=={version}'" in text, "the install line must name the release (SETUP.md says why)"
-    assert "1.75 GB" in text and "2.24 GB" in text
+    assert "1.76 GB" in text and "2.25 GB" in text
 
 
 def test_no_install_page_says_the_licence_is_still_to_be_chosen():

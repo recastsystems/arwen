@@ -16,8 +16,10 @@ if the receipt admits which pins went unmeasured.
 
 from __future__ import annotations
 
+import hashlib
 import os
 import re
+import sys
 from dataclasses import dataclass
 from typing import Any, Mapping
 
@@ -65,7 +67,8 @@ PINS: tuple[Pin, ...] = (
     Pin("netcdf4_version", "netCDF4 / HDF5 versions", "netCDF4",
         "importlib.metadata"),
     Pin("hdf5_version", "netCDF4 / HDF5 versions", "HDF5",
-        "netCDF4.__hdf5libversion__"),
+        "netCDF4.__hdf5libversion__ where the old writer loaded it, else the "
+        "sha256 of the project's NetCDF library"),
     Pin("arwen_version_and_commit", "ArWen version and git commit", None,
         "gpuwm.__version__ + gpuwm.supervisor.git_commit"),
     Pin("config_bytes", "Configuration file bytes", None, "run context"),
@@ -105,6 +108,16 @@ def _distribution_version(name: str) -> str:
     from importlib.metadata import version
 
     return str(version(name))
+
+
+def _netcdf4_version() -> str:
+    """netCDF4's version; the base install has none, since the project's own library writes the files."""
+    from importlib.metadata import PackageNotFoundError
+
+    try:
+        return _distribution_version("netCDF4")
+    except PackageNotFoundError:
+        return "not installed"
 
 
 _CUPY_DISTRIBUTION = re.compile(r"^cupy(-cuda\d+x)?$")
@@ -235,11 +248,22 @@ def _gpu_pins(entries: dict[str, dict[str, Any]], *, require_gpu: bool) -> None:
     })
 
 
+def _hdf5_writer() -> str:
+    """What writes HDF5 bytes in this process: the HDF5 library an old writer loaded, or the project's own."""
+    old = sys.modules.get("netCDF4")
+    if old is not None:
+        return str(old.__hdf5libversion__)
+    from gpuwm.io import nc_writer_bridge
+
+    library = nc_writer_bridge.resolve_ncwrite_bridge()
+    return f"no HDF5 library: {library.name} sha256:{hashlib.sha256(library.read_bytes()).hexdigest()}"
+
+
 def _package_pins(entries: dict[str, dict[str, Any]]) -> None:
     for key, resolve in (
             ("cupy_version", _installed_cupy_version),
             ("numpy_version", lambda: _distribution_version("numpy")),
-            ("netcdf4_version", lambda: _distribution_version("netCDF4"))):
+            ("netcdf4_version", _netcdf4_version)):
         pin = _PIN_BY_KEY[key]
         try:
             entries[key] = _resolved(pin, resolve())
@@ -256,10 +280,7 @@ def _package_pins(entries: dict[str, dict[str, Any]]) -> None:
 
     hdf5 = _PIN_BY_KEY["hdf5_version"]
     try:
-        import netCDF4
-
-        entries["hdf5_version"] = _resolved(
-            hdf5, str(netCDF4.__hdf5libversion__))
+        entries["hdf5_version"] = _resolved(hdf5, _hdf5_writer())
     except Exception as error:
         entries["hdf5_version"] = _unavailable(
             hdf5, f"{type(error).__name__}: {error}")

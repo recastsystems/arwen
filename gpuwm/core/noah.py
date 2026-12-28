@@ -389,8 +389,9 @@ def noah_frh2o(tkelv: float, smc: float, sh2o: float, smcmax: float,
 def sh2o_init(smois, tslb, isltyp, params: NoahParams) -> np.ndarray:
     """SH2O from SMOIS/TSLB exactly as LSMINIT (module_sf_noahdrv.F):
     Flerchinger explicit first guess, then the FRH2O Newton iteration."""
-    smois = np.asarray(smois, np.float64)
-    tslb = np.asarray(tslb, np.float64)
+    from gpuwm.ingest import host_arrays
+
+    smois, tslb = host_arrays.contiguous(smois), host_arrays.contiguous(tslb)
     if smois.shape != tslb.shape or smois.ndim == 0:
         raise ValueError("smois and tslb must be same-shape soil profiles")
     column_shape = smois.shape[1:]

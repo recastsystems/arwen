@@ -106,3 +106,43 @@ def test_graph_cadence_uses_the_actual_domain_epoch():
     key = cadence_key(NS(physics=driver, elapsed_seconds=12.,
                          domain_start_offset=12.), cfg)
     assert key[1] is True and key[2] is True and key[4] is True
+
+
+@pytest.mark.parametrize("graphs", [False, True])
+def test_a_domain_that_must_renew_its_radiation_does_so_in_tiles(graphs):
+    """A WRF restart on the adaptive clock marks radiation older than its last
+    due call for one renewal at the first step.  Tiles never heard of it and
+    stepped on with the old fluxes; under a captured step the renewal would
+    also have run again on every later step."""
+    from gpuwm.config import RunConfig, validate_run_config
+    from tilestream import driver, gather, harness, physics_inventory
+
+    cfg = validate_run_config(RunConfig(
+        nx=48, ny=40, nz=24, dx=12000., dy=12000., ztop=18000., dt=20., time_step_sound=4,
+        run_seconds=0., moist=True, mp_physics=6, bl_pbl_physics=1, sf_sfclay_physics=1,
+        sf_surface_physics=2, ra_lw_physics=1, ra_sw_physics=1, radt=10.))
+    state, physics = physics_inventory.default_builder(cfg)
+    harness.run_steps(state, cfg, 2)
+    assert physics.call_counts["radiation"] == 1
+    # The fluxes a restart file brings, not the ones a call here would make.
+    physics.fields["glw"][...] *= cp.float32(.5)
+    physics.fields["swdown"][...] *= cp.float32(.5)
+    physics.carriers_need_producer_refresh = True
+    store = {key: gather.pinned_copy(value)
+             for key, value in physics_inventory.carrier_inventory(state).items()}
+    old = store["fields/glw"].copy()
+    kwargs = driver.physics_run_kwargs(cfg, state)
+    assert kwargs["scalars"]["carriers_need_producer_refresh"] is True
+
+    harness.run_steps(state, cfg, 3)
+    assert physics.call_counts["radiation"] == 2, "one renewal, then the cadence"
+    whole = {key: cp.asnumpy(value)
+             for key, value in physics_inventory.carrier_inventory(state).items()}
+    assert not np.array_equal(whole["fields/glw"], old)
+
+    report = {}
+    driver.run_tiled(store, cfg, 16, 20, halo=harness.halo_radius(cfg), nsteps=3, nbuffers=2,
+                     use_graph=graphs, report=report, **kwargs)
+    cp.cuda.runtime.deviceSynchronize()
+    wrong = [key for key in whole if not np.array_equal(whole[key], store[key])]
+    assert not wrong, wrong

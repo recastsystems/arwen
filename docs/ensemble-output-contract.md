@@ -41,8 +41,10 @@ Relative humidity counts at or below its limits.
 
 Every variable has a `long_name` and, where its values belong to a time, a
 `valid_period` ("from 2026-12-22_21:00:00 to 2026-12-23_00:00:00"); planes
-name `XLAT XLONG` as their `coordinates`. `forecast_start` and `grid_spacing_m`
-are file attributes. What an hour leaves out is listed with its reason in the
+name `XLAT XLONG` as their `coordinates`. `forecast_start`, `forecast_hour` and
+`grid_spacing_m` are file attributes, with the wrfout's projection attributes
+(`MAP_PROJ`, `TRUELAT1`, `TRUELAT2`, `STAND_LON`, `MOAD_CEN_LAT`, `DX`, `DY`) for a
+Lambert, polar or Mercator domain. What an hour leaves out is listed with its reason in the
 file attribute `ensemble_left_out`, and limits left out of a field also in
 `not_reached` of its `*_thresholds`.
 
@@ -61,12 +63,14 @@ metadata are present, `*_members` carries JSON string attributes
 `member_labels` and `member_families`: a stamp's title names the member
 and its subtitle line the family, falling back to `Member N` only when
 absent. A member that carries a `gpuwm-member-provenance` record (a
-`gpuwm ensemble` run) is titled with its member ID (`m03`) and its
-subtitle gives the short recipe: source and source member, the cycle it
-started from (`12Z`, or `07/18Z` when members start on several days),
-a physics arm other than the base, and a perturbation
-(`gfs 06Z thompson-ysu wind 1.5 m/s`). The record's own `label`, its
-canonical JSON identity, is never a title. These planes exist only in the private
+`gpuwm ensemble` run) is titled `Member N`, N its place in the run's order
+counted from 1 (member ID `m03` is `Member 4`); a plain label the record
+gives is kept, and its canonical JSON identity is never a title. The
+subtitle names only what tells the members apart: the family or source, the
+source member and the start, each where it differs (`HRRR 17Z`, `Init 18Z`),
+with the day whenever a start falls on another day than the valid time or
+than another member's (`Init 22 Dec 00Z`). A physics arm or a perturbation is
+not on the stamp; it is in the member's record. These planes exist only in the private
 render-source CDF5 cache and are removed after rendering and durable manifest
 publication. The public aggregate CDF5 omits them, so a spaghetti map cannot be drawn from it again (the renderer
 says `NOT_DRAWN`). These fields are not member wrfouts.

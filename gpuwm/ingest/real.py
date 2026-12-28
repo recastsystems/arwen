@@ -38,6 +38,7 @@ from gpuwm.core.grid import (BaseState, VerticalCoord,
                              hybrid_column_ordering_refusal)
 from gpuwm.core.noahmp_libm import log1pf_array
 from gpuwm.core.state import DomainState
+from gpuwm.ingest import host_arrays
 from gpuwm.ingest.horiz import (
     HorizontalSnapshot,
     source_orography_from_catalog as _source_orography_from_catalog,
@@ -158,6 +159,13 @@ def _column_pool(max_workers: int):
             _return_freed_host_memory()
 
 
+def _refused_by(reference, *args, **kwargs):
+    """Let the NumPy reference word the refusal of a value the native routine would not take."""
+    reference(*args, **kwargs)
+    raise RuntimeError(
+        f"the CPU preprocessing library refused a value {reference.__name__} accepts")
+
+
 def _column_worker_count(value) -> int:
     """Validate an explicit setup-only CPU column-worker count."""
     if isinstance(value, (bool, np.bool_)) or not isinstance(value, (int, np.integer)):
@@ -202,14 +210,17 @@ def _fill_axis0_chunk(output, start, stop, operation, args, kwargs=None):
 def _host(value) -> np.ndarray:
     if hasattr(value, "get"):
         value = value.get()
-    return np.asarray(value, dtype=np.float64)
+    return host_arrays.contiguous(value)
 
 
 def _host_owned_float64(value) -> np.ndarray:
     """Widen once into independent storage, retaining the existing layout."""
     if hasattr(value, "get"):
         value = value.get()
-    return np.array(value, dtype=np.float64, copy=True, order="K")
+    value = np.asarray(value)
+    if not value.flags.c_contiguous:
+        return np.array(value, dtype=np.float64)
+    return host_arrays.owned(value)
 
 
 HRRR_ANALYZED_HYDROMETEORS = ("QC", "QR", "QI", "QS", "QG")
@@ -277,6 +288,12 @@ def vertical_velocity_from_omega(omega, temperature, qv, pressure, *, xp=np):
     constants, on whatever array module ``xp`` the four operands share.
     """
 
+    if xp is np and _all_f64(omega, temperature, qv, pressure):
+        converted = host_arrays.convert(
+            "vertical_velocity", (omega, temperature, qv, pressure),
+            (UPP_OMEGA_RD / UPP_OMEGA_G, UPP_OMEGA_D608))
+        if converted is not None:       # None: a value the caller refuses
+            return converted
     virtual = temperature * (1.0 + UPP_OMEGA_D608 * qv)
     return -(omega * (UPP_OMEGA_RD / UPP_OMEGA_G)) * virtual / pressure
 
@@ -292,6 +309,8 @@ def interface_vertical_velocity(w_mass, *, xp=np):
 
     if w_mass.ndim != 3 or w_mass.shape[0] < 2:
         raise ValueError("mass-level W must be (nz, ny, nx) with nz >= 2")
+    if xp is np and w_mass.dtype == np.float32:
+        return host_arrays.interface_w(w_mass)
     nz = w_mass.shape[0]
     out = xp.zeros((nz + 1,) + tuple(w_mass.shape[1:]), dtype=w_mass.dtype)
     out[1:nz] = 0.5 * (w_mass[:-1] + w_mass[1:])
@@ -310,6 +329,18 @@ def vertical_velocity_receipt(source_name, w_mass, w_interfaces, *, xp=np):
             "inverted)")
     else:
         receipt["conversion"] = "source geometric vertical velocity in m s-1, no conversion"
+    if xp is np:
+        mass = host_arrays.scan(w_mass, above=1.0, under=-1.0)
+        faces = host_arrays.scan(w_interfaces)
+        if mass.non_finite == 0 and faces.non_finite == 0:
+            receipt["mass_level_w_m_s"] = {
+                "minimum": mass.least, "maximum": mass.greatest,
+                "cells_above_1_m_s": int(mass.above),
+                "cells_below_minus_1_m_s": int(mass.under)}
+            receipt["interface_w_m_s"] = {
+                "minimum": faces.least, "maximum": faces.greatest,
+                "nonzero_count": int(w_interfaces.size - faces.zero)}
+            return receipt
     receipt["mass_level_w_m_s"] = {
         "minimum": float(xp.min(w_mass)), "maximum": float(xp.max(w_mass)),
         "cells_above_1_m_s": int(xp.count_nonzero(w_mass > 1.0)),
@@ -420,11 +451,9 @@ def lowest_level_gap_fraction(pressure, surface_pressure) -> float | None:
     ``None`` when it is not a positive number.
     """
 
-    level = max(range(pressure.shape[0]),
-                key=lambda index: float(pressure[index].max()))
-    lowest = _host(pressure[level]).astype(np.float64)
-    surface = _host(surface_pressure).astype(np.float64)
-    fraction = round(float(np.median((surface - lowest) / lowest)), 9)
+    fraction = round(host_arrays.lowest_level_gap(
+        pressure if isinstance(pressure, np.ndarray) else _host(pressure),
+        _host(surface_pressure)), 9)
     return fraction if np.isfinite(fraction) and fraction > 0.0 else None
 
 
@@ -454,6 +483,11 @@ def assembled_surface_pressure(surface, lowest, assembly):
                 else assembly.get("lowest_level_gap_fraction"))
     if fraction is None:
         return surface
+    if isinstance(surface, np.ndarray) and isinstance(lowest, np.ndarray):
+        assembled = host_arrays.convert("assembled_surface", (surface, lowest), (float(fraction),))
+        from gpuwm.ingest import field_formula
+
+        return assembled if field_formula.count("a != b", a=assembled, b=surface) else surface
     # Through FP32, the precision a row block hands its whole-domain receipt.
     lowest = lowest.astype(np.float32).astype(np.float64)
     gap = lowest * float(fraction)
@@ -581,6 +615,14 @@ def precipitation_reaches_ground(assembly) -> bool:
     return bool(assembly) and bool(assembly.get("ground_floor"))
 
 
+#: P0, RCP, RD and G, as the near-ground steps of the CPU preparation library take them.
+_NEAR_GROUND_CONSTANTS = (c.P0, c.RCP, c.RD, c.G)
+
+
+def _all_f64(*values) -> bool:
+    return all(isinstance(value, np.ndarray) and value.dtype == np.float64 for value in values)
+
+
 def two_metre_temperature_on_our_ground(two_metre, temperature, pressure, source_surface, our_surface, xp=np):
     """The source's 2 m temperature carried from the source's ground to ours along its own temperature profile.
 
@@ -592,6 +634,10 @@ def two_metre_temperature_on_our_ground(two_metre, temperature, pressure, source
     (GFS 15 Jul 2025 06Z) 13 % of the land was more than 3 K, and 1 % more than 5 K, away from the map 15 minutes
     later.  The first step replaces the value, so no forecast changes.  Never in exact mode or under strict numerics.
     """
+    if xp is np and _all_f64(two_metre, temperature, pressure, source_surface, our_surface):
+        return host_arrays.near_ground(
+            "two_metre_on_our_ground", (two_metre, source_surface, our_surface), (temperature, pressure),
+            _NEAR_GROUND_CONSTANTS, levels=pressure.shape[0])
     lower = pressure[0]
     levels = xp.log(pressure)
 
@@ -630,6 +676,10 @@ def ground_values_under_mixed_air(two_metre, two_metre_qv, surface, temperature,
     0.01 g/kg.  Vapour beyond what goes with the heat excess is the mixed layer's own (a shallow one under dry air)
     and stays.  Never in exact mode or under strict numerics, which keep real.exe's line.
     """
+    if xp is np and _all_f64(two_metre, two_metre_qv, surface, temperature, qv, pressure):
+        return host_arrays.near_ground(
+            "under_mixed_air", (two_metre, two_metre_qv, surface, temperature, qv, pressure),
+            constants=(*_NEAR_GROUND_CONSTANTS, GROUND_EXCESS_LEFT, GROUND_EXCESS_VAPOUR_PER_K), answers=2)
     to_potential = lambda p: (c.P0 / p) ** c.RCP
     excess = two_metre * to_potential(surface) - temperature * to_potential(pressure)
     unstable = (excess > 0.0) & (pressure < surface)
@@ -647,6 +697,9 @@ NEAR_GROUND_SCALE_HEIGHT = 8430.0
 def inversion_above_the_ground(two_metre, temperature, surface, pressure, xp=np):
     """0 where the 2 m air is as warm as the first level above the ground (in potential temperature) or warmer, 1 where that
     level is 5 K warmer or more, in between by the difference.  ``temperature`` and ``pressure`` are that level's."""
+    if xp is np and _all_f64(two_metre, temperature, surface, pressure):
+        return host_arrays.near_ground("inversion", (two_metre, temperature, surface, pressure),
+                                       constants=_NEAR_GROUND_CONSTANTS)
     warmer = temperature * (c.P0 / pressure) ** c.RCP - two_metre * (c.P0 / surface) ** c.RCP
     return xp.clip(warmer / 5.0, 0.0, 1.0)
 
@@ -667,6 +720,14 @@ def wind_above_ten_metres(column, ten_metre, first_wind, first_pressure, surface
     from 0.95 to 0.44 and from 2.3 to 1.7; with GFS's levels 0.14 and 0.35 too slow, now 0.02 and 0.08 too fast.  The layers
     from there to the first level gain as much.  Never in exact mode or under strict numerics, which keep real.exe's line.
     """
+    if xp is np and _all_f64(first_pressure, surface, target, inversion):
+        whole = host_arrays.owned(column)
+        host_arrays.near_ground(
+            "wind", (ten_metre, first_wind, first_pressure, surface, inversion), (whole, target),
+            (*_NEAR_GROUND_CONSTANTS, NEAR_GROUND_SCALE_HEIGHT), levels=target.shape[0], out=whole)
+        if not host_arrays.copy_float32(column, whole):
+            column[...] = whole
+        return column
     height = lambda pressure: NEAR_GROUND_SCALE_HEIGHT * xp.log(surface / pressure)
     top = xp.maximum(height(first_pressure), 11.0)
     far = xp.clip((top - 150.0) / 250.0, 0.0, 1.0)
@@ -701,6 +762,10 @@ def temperature_under_an_inversion(column, two_metre, skin, first_temperature, f
     GFS's; one hour of the 19 is worse, by 0.02 K.  With the skin 1 K colder and 2 K of deficit the line was 2.5 and 1.4 K
     too cold, this 0.7 and 0.6.  Never in exact mode or under strict numerics, which keep real.exe's line.
     """
+    if xp is np and _all_f64(column, two_metre, skin, first_temperature, first_pressure, surface, target, inversion):
+        return host_arrays.near_ground(
+            "under_inversion", (two_metre, skin, first_temperature, first_pressure, surface, inversion),
+            (column, target), (*_NEAR_GROUND_CONSTANTS, NEAR_GROUND_SCALE_HEIGHT), levels=target.shape[0])
     share = inversion * xp.clip((two_metre - skin) / 0.5, 0.0, 1.0)
     cold = two_metre * (c.P0 / surface) ** c.RCP
     warm = first_temperature * (c.P0 / first_pressure) ** c.RCP
@@ -721,6 +786,8 @@ def temperature_under_an_inversion(column, two_metre, skin, first_temperature, f
 
 def lowest_level_above_ground(ordered, source_pressure, surface_pressure, xp=np):
     """``ordered`` (levels from the ground up) at each column's first level above its ground."""
+    if xp is np and ordered.ndim == 3:
+        return host_arrays.first_level_above(ordered, source_pressure, surface_pressure)
     first = xp.argmax(source_pressure < surface_pressure[None], axis=0)
     return xp.take_along_axis(ordered, first[None], axis=0)[0]
 
@@ -1534,9 +1601,7 @@ def _canonical_receipt_sha256(value: Mapping[str, object]) -> str:
 
 
 def _packed_mask_sha256(mask) -> str:
-    packed = np.packbits(
-        np.ravel(np.asarray(mask, dtype=np.bool_)), bitorder="little")
-    return hashlib.sha256(packed.tobytes()).hexdigest()
+    return host_arrays.mask_digest("nonzero", mask)[0]
 
 
 def _zero_byte_sha256(length: int) -> str:
@@ -1550,13 +1615,56 @@ def _zero_byte_sha256(length: int) -> str:
     return digest.hexdigest()
 
 
+def _finite_amounts(value, xp) -> bool:
+    """Whether every cell of a field is finite and at or above zero."""
+    if xp is np:
+        return host_arrays.outside(value, 0.0, np.finfo(np.float64).max) == 0
+    return bool(xp.isfinite(value).all()) and not bool((value < 0).any())
+
+
 def _host_float32(value) -> np.ndarray:
     if hasattr(value, "get"):
         value = value.get()
-    return np.ascontiguousarray(value, dtype=np.float32)
+    return host_arrays.contiguous(value, np.float32)
 
 
 def _hrrr_operator_geometry(
+        source_pressure, surface_pressure, target_pressure, active_mask, *,
+        force_sfc_in_vinterp=1, zap_close_levels=500.0):
+    """:func:`_hrrr_operator_geometry_reference`, run column by column in the
+    CPU preparation library (tools/grib1_bridge/src/real_receipts.rs)."""
+    source = _host_float32(source_pressure)
+    surface = _host_float32(surface_pressure)
+    target = _host_float32(target_pressure)
+    active = np.ascontiguousarray(active_mask, dtype=np.bool_)
+    options = {"force_sfc_in_vinterp": force_sfc_in_vinterp,
+               "zap_close_levels": zap_close_levels}
+    fields = (source, surface, target)
+    if (source.ndim != 3 or target.ndim != 3
+            or surface.shape != source.shape[1:]
+            or target.shape[1:] != source.shape[1:]
+            or active.shape != source.shape
+            or not all(map(host_arrays.finite_and_positive, fields))):
+        _refused_by(_hrrr_operator_geometry_reference, *fields, active, **options)
+    tie_band = _logarithm_tie_band(*fields)
+    found = host_arrays.hydrometeor_geometry(
+        *fields, active, force_sfc_in_vinterp, zap_close_levels, tie_band)
+    if found is None:
+        _refused_by(_hrrr_operator_geometry_reference, *fields, active, **options)
+    first_above, knext, operator_class, log_tie = found
+    return {
+        "source_pressure": source,
+        "surface_pressure": surface,
+        "target_pressure": target,
+        "first_above": first_above,
+        "knext": knext,
+        "operator_class": operator_class,
+        "log_tie": log_tie,
+        "logarithm_tie_band": tie_band,
+    }
+
+
+def _hrrr_operator_geometry_reference(
         source_pressure, surface_pressure, target_pressure, active_mask, *,
         force_sfc_in_vinterp=1, zap_close_levels=500.0):
     """Classify WRF's assembled Q-column support in exact FP32 geometry.
@@ -1737,8 +1845,9 @@ def _logarithm_tie_band(*pressures) -> float:
     by every such kernel as by the pressures themselves.
     """
 
-    lowest = min(float(np.min(value)) for value in pressures)
-    highest = max(float(np.max(value)) for value in pressures)
+    found = [host_arrays.scan(value) for value in pressures]
+    lowest = min(value.least for value in found)
+    highest = max(value.greatest for value in found)
     extent = max(abs(pm.log(lowest)), abs(pm.log(highest)))
     return 4.0 * float(np.spacing(np.float32(extent)))
 
@@ -1802,14 +1911,13 @@ def _pressure_partition_crosscheck(
     reader can find the column.  Nothing here can refuse.
     """
 
-    predicted = geometry["operator_class"] == 1
-    log_tie = active & geometry["log_tie"]
-    disagreement = active & ~log_tie & (predicted != production_support)
-    raw_disagreement = np.zeros_like(disagreement)
-    raw_disagreement[order] = disagreement
+    raw_disagreement, counts = host_arrays.hydrometeor_crosscheck(
+        active, geometry["log_tie"], geometry["operator_class"],
+        production_support, order)
+    digest, _, first = host_arrays.mask_digest(
+        "nonzero", raw_disagreement, limit=_HRRR_DISPOSITION_EXAMPLE_LIMIT)
     records = []
-    for flat_index in np.flatnonzero(raw_disagreement.ravel())[
-            :_HRRR_DISPOSITION_EXAMPLE_LIMIT]:
+    for flat_index in first:
         raw_level, y, x = (int(value) for value in np.unravel_index(
             int(flat_index), raw_disagreement.shape))
         ordered_level = int(np.flatnonzero(order == raw_level)[0])
@@ -1821,7 +1929,7 @@ def _pressure_partition_crosscheck(
         records.append({
             "raw_source_index": [raw_level, y, x],
             "wrf_ordered_source_level": ordered_level,
-            "geometry_support": bool(predicted[ordered_level, y, x]),
+            "geometry_support": assembly == 1,
             "production_support": bool(
                 production_support[ordered_level, y, x]),
             "column_assembly": (
@@ -1837,16 +1945,13 @@ def _pressure_partition_crosscheck(
         "schema": _HRRR_PRESSURE_PARTITION_SCHEMA,
         "support_authority": "production-operator-replay",
         "logarithm_tie_band": float(geometry["logarithm_tie_band"]),
-        "active_sample_count": int(np.count_nonzero(active)),
-        "logarithm_tie_sample_count": int(np.count_nonzero(log_tie)),
-        "logarithm_tie_supported_count": int(np.count_nonzero(
-            log_tie & production_support)),
-        "disagreeing_sample_count": int(np.count_nonzero(disagreement)),
-        "geometry_only_count": int(np.count_nonzero(
-            disagreement & predicted)),
-        "production_only_count": int(np.count_nonzero(
-            disagreement & production_support)),
-        "disagreement_mask_sha256": _packed_mask_sha256(raw_disagreement),
+        "active_sample_count": counts[0],
+        "logarithm_tie_sample_count": counts[1],
+        "logarithm_tie_supported_count": counts[2],
+        "disagreeing_sample_count": counts[3],
+        "geometry_only_count": counts[4],
+        "production_only_count": counts[5],
+        "disagreement_mask_sha256": digest,
         "disagreements": records,
     }
 
@@ -1984,50 +2089,21 @@ def _receipt_array_fingerprint(value):
 
 def _receipt_mask_float32(mask):
     """``np.asarray(mask, dtype=np.float32)`` for a boolean replay mask,
-    widened in slabs side by side (the same 0/1 floats).
+    widened by the native workers (the same 0/1 floats).
 
     Breakage it removes: a CPU-prepared 1 km child (678 x 534 x 50) widened
     its 18 M-cell mask once per source level on the receipt thread, 1.4 s of
     the receipt the start joins.
     """
-    mask = np.asarray(mask)
-    if mask.size < _RECEIPT_HASH_MIN_CELLS or not mask.flags.c_contiguous:
-        return np.asarray(mask, dtype=np.float32)
-    out = np.empty(mask.shape, dtype=np.float32)
-    flat_in, flat_out = mask.reshape(-1), out.reshape(-1)
-    step = 1 << 21
-    from os import cpu_count
-
-    def widen(start):
-        flat_out[start:start + step] = flat_in[start:start + step]
-    with ThreadPoolExecutor(max_workers=max(1, min(16, cpu_count() or 1)),
-                            thread_name_prefix="receipt-mask") as pool:
-        for _ in pool.map(widen, range(0, flat_in.size, step)):
-            pass
-    return out
+    return host_arrays.mask("nonzero", mask, dtype=np.float32)
 
 
 def _receipt_nonnegative_finite(value):
     valid = getattr(value, "receipt_valid", None)
     if valid is not None:
         return bool(valid)
-    array = np.asarray(value)
-    if array.size < _RECEIPT_HASH_MIN_CELLS or not array.flags.c_contiguous:
-        return bool(np.isfinite(array).all()) and not bool(np.any(array < 0.0))
-    # A host replay output is one CONUS volume per source level: the two
-    # whole-array passes took 6.3 s of the receipt thread on one core
-    # (bounded CUDA road, a 5090 host, 2026-10-21).  Chunks answer the same
-    # question side by side (NumPy releases the GIL); the verdict is an AND.
-    flat = array.reshape(-1)
-    step = 1 << 22
-    chunks = [flat[start:start + step] for start in range(0, flat.size, step)]
-
-    def ok(chunk):
-        return bool(np.isfinite(chunk).all()) and not bool(np.any(chunk < 0.0))
-    from os import cpu_count
-    with ThreadPoolExecutor(max_workers=max(1, min(16, cpu_count() or 1)),
-                            thread_name_prefix="receipt-check") as pool:
-        return all(pool.map(ok, chunks))
+    found = host_arrays.scan(value)
+    return found.non_finite == 0 and found.negative == 0
 
 
 def _fingerprints_side_by_side(values) -> list:
@@ -2264,8 +2340,9 @@ def _build_hrrr_hydrometeor_vertical_disposition(
         if not _receipt_nonnegative_finite(raw):
             raise ValueError(
                 f"hydrometeor disposition source {name} is invalid")
-        raw_positive[name] = raw != 0.0
-        active |= _ordered_levels(raw, order) != 0.0
+        raw_positive[name] = host_arrays.mask("nonzero", raw)
+        active = host_arrays.mask(
+            "either", active, host_arrays.take_levels(raw_positive[name], order))
     assembly_options = column_assembly_options(column_assembly)
     geometry = _hrrr_operator_geometry(
         source_pressure, surface_pressure, target_pressure, active,
@@ -2273,12 +2350,6 @@ def _build_hrrr_hydrometeor_vertical_disposition(
     if geometry["source_pressure"].shape != first_shape:
         raise ValueError(
             "hydrometeor disposition pressure/source shapes differ")
-    if np.any(~np.isin(
-            geometry["operator_class"], np.asarray([0, 1, 2, 3],
-                                                   dtype=np.uint8))):
-        raise AssertionError(
-            "WRF hydrometeor operator geometry is unclassified")
-
     # Establish the exact production support of each source sample from the
     # operator that wrote the state.  Vertical interpolation is
     # column-local, linear, and nonnegative for this Q path, so replaying one
@@ -2304,22 +2375,24 @@ def _build_hrrr_hydrometeor_vertical_disposition(
                 f"failed at ordered level {ordered_level}")
         level_support = getattr(level_output, "receipt_column_support", None)
         if level_support is None:
-            level_support = np.any(level_output != 0.0, axis=0)
+            level_support = host_arrays.column_any(level_output)
         production_support[ordered_level] = level_support
         raw_level = int(order[ordered_level])
         written = level_output.reshape(level_output.shape[0], -1)
         for name, positive_mask in raw_positive.items():
-            for column in np.flatnonzero(
-                    (positive_mask[raw_level] & level_support).ravel())[
-                        :_HRRR_DISPOSITION_EXAMPLE_LIMIT]:
+            for column in host_arrays.mask_digest(
+                    "both", positive_mask[raw_level], level_support,
+                    limit=_HRRR_DISPOSITION_EXAMPLE_LIMIT)[2]:
                 influencing_targets[(name, raw_level, int(column))] = [
                     int(index) for index in
                     np.flatnonzero(written[:, column] != 0.0)]
+        support_sha256, supported, _ = host_arrays.mask_digest(
+            "nonzero", level_support)
         level_replays.append({
             "ordered_source_level": ordered_level,
             "raw_source_level": raw_level,
-            "supported_column_count": int(np.count_nonzero(level_support)),
-            "support_mask_sha256": _packed_mask_sha256(level_support),
+            "supported_column_count": supported,
+            "support_mask_sha256": support_sha256,
             "output": hasher.submit(level_output),
         })
         del level_output, level_support, written
@@ -2330,10 +2403,9 @@ def _build_hrrr_hydrometeor_vertical_disposition(
         geometry, active, production_support, order)
     del active
 
-    raw_production_support = np.zeros_like(production_support)
-    raw_production_support[order] = production_support
-    packed_production_support = np.packbits(
-        raw_production_support.ravel(), bitorder="little")
+    # Back in the source's own order of levels.
+    raw_production_support = host_arrays.take_levels(production_support, np.argsort(order))
+    packed_production_support = host_arrays.pack_bits(raw_production_support)
     production_support_receipt = {
         "schema": _HRRR_PRODUCTION_SUPPORT_SCHEMA,
         "shape": list(first_shape),
@@ -2342,7 +2414,7 @@ def _build_hrrr_hydrometeor_vertical_disposition(
             packed_production_support.tobytes(), level=9)).decode("ascii"),
         "mask_sha256": hashlib.sha256(
             packed_production_support.tobytes()).hexdigest(),
-        "support_count": int(np.count_nonzero(raw_production_support)),
+        "support_count": host_arrays.flagged(raw_production_support),
         "level_replays": level_replays,
     }
     del raw_production_support, packed_production_support
@@ -2362,52 +2434,22 @@ def _build_hrrr_hydrometeor_vertical_disposition(
     species_receipts = {}
     for name in sorted(source_fields):
         raw = _receipt_host_float32(source_fields[name])
-        ordered = _ordered_levels(raw, order)
-        positive = ordered != 0.0
-        labels = np.zeros(first_shape, dtype=np.uint8)
-        operator_class = geometry["operator_class"]
         # The operator's own support decides TARGET_INFLUENCING.  A sample
         # it did not use keeps the geometry's reason: a column-assembly
-        # exclusion, or one of the three no-stencil reasons below.
-        target_influencing = positive & production_support
-        unused = positive & ~production_support
-        excluded = unused & (operator_class >= 2)
-        labels[excluded] = operator_class[excluded]
-        labels[target_influencing] = _HRRR_DISPOSITION_CLASSES[
-            "TARGET_INFLUENCING"]
-        unsupported = unused & (operator_class <= 1)
-        labels[
-            unsupported
-            & (geometry["source_pressure"]
-               >= geometry["surface_pressure"][None, :, :])
-        ] = _HRRR_DISPOSITION_CLASSES[
-            "WRF_BELOW_GROUND_OUTSIDE_TARGET_SUPPORT"]
-        labels[
-            unsupported
-            & (geometry["source_pressure"]
-               < np.min(geometry["target_pressure"], axis=0)[None, :, :])
-        ] = _HRRR_DISPOSITION_CLASSES[
-            "WRF_ABOVE_TARGET_TOP_OUTSIDE_TARGET_SUPPORT"]
-        labels[unsupported & (labels == 0)] = _HRRR_DISPOSITION_CLASSES[
-            "WRF_NO_TARGET_STENCIL"]
-        if np.any(positive & (labels == 0)) or np.any(~positive & (labels != 0)):
-            raise AssertionError(
-                f"hydrometeor disposition partition failed for {name}")
-
-        raw_labels = np.zeros_like(labels)
-        raw_labels[order] = labels
+        # exclusion, or one of the three no-stencil reasons.
+        labels, raw_labels = host_arrays.hydrometeor_labels(
+            raw, order, production_support, geometry)
         encoded = zlib.compress(raw_labels.tobytes(order="C"), level=9)
         counts = {}
         mask_hashes = {}
         examples = {}
         for class_name, code in _HRRR_DISPOSITION_CLASSES.items():
-            class_mask = raw_labels == code
-            count = int(np.count_nonzero(class_mask))
+            mask_hashes[class_name], count, flat_indices = (
+                host_arrays.mask_digest(
+                    "equal", raw_labels, code=code,
+                    limit=_HRRR_DISPOSITION_EXAMPLE_LIMIT))
             counts[class_name] = count
-            mask_hashes[class_name] = _packed_mask_sha256(class_mask)
             records = []
-            flat_indices = np.flatnonzero(class_mask.ravel())[
-                :_HRRR_DISPOSITION_EXAMPLE_LIMIT]
             for flat_index in flat_indices:
                 raw_level, y, x = np.unravel_index(
                     int(flat_index), first_shape)
@@ -2441,7 +2483,9 @@ def _build_hrrr_hydrometeor_vertical_disposition(
         # the initial state, which the operator has already written, so an
         # operator that ever broke them would be reported by this receipt
         # rather than cost a valid preparation.
-        source_replay = _receipt_host_float32(operator_replay(labels != 0))
+        reaches = _HRRR_DISPOSITION_CLASSES["TARGET_INFLUENCING"]
+        source_replay = _receipt_host_float32(
+            operator_replay(host_arrays.mask("nonzero", labels)))
         source_replay_fingerprint_job = hasher.submit(source_replay)
         live_fingerprint = live_fingerprint_job.result()
         if (list(source_replay.shape) != live_fingerprint["shape"]
@@ -2450,9 +2494,7 @@ def _build_hrrr_hydrometeor_vertical_disposition(
                 f"hydrometeor disposition operator replay failed for {name}")
         del source_replay
         influencing_replay = _receipt_host_float32(
-            operator_replay(
-                labels == _HRRR_DISPOSITION_CLASSES[
-                    "TARGET_INFLUENCING"]))
+            operator_replay(host_arrays.mask("equal", labels, code=reaches)))
         if (list(influencing_replay.shape) != live_fingerprint["shape"]
                 or not _receipt_nonnegative_finite(influencing_replay)):
             raise ValueError(
@@ -2461,9 +2503,7 @@ def _build_hrrr_hydrometeor_vertical_disposition(
             influencing_replay)
         del influencing_replay
         excluded_replay = _receipt_host_float32(operator_replay(
-            (labels != 0)
-            & (labels != _HRRR_DISPOSITION_CLASSES[
-                "TARGET_INFLUENCING"])))
+            host_arrays.mask("other", labels, code=reaches)))
         if (list(excluded_replay.shape) != live_fingerprint["shape"]
                 or not _receipt_nonnegative_finite(excluded_replay)):
             raise ValueError(
@@ -2473,22 +2513,19 @@ def _build_hrrr_hydrometeor_vertical_disposition(
         influencing_replay_fingerprint = influencing_replay_fingerprint_job.result()
         operator_replay_receipt = {
             "schema": "gpuwm-wrf-q-binary-mask-production-replay-v1",
-            "source_mask_sha256": _packed_mask_sha256(raw != 0.0),
-            "target_influencing_mask_sha256": _packed_mask_sha256(
-                raw_labels == _HRRR_DISPOSITION_CLASSES[
-                    "TARGET_INFLUENCING"]),
-            "excluded_mask_sha256": _packed_mask_sha256(
-                (raw_labels != 0)
-                & (raw_labels != _HRRR_DISPOSITION_CLASSES[
-                    "TARGET_INFLUENCING"])),
+            "source_mask_sha256": _packed_mask_sha256(raw),
+            "target_influencing_mask_sha256": mask_hashes[
+                "TARGET_INFLUENCING"],
+            "excluded_mask_sha256": host_arrays.mask_digest(
+                "other", raw_labels, code=reaches)[0],
             "source_output": source_replay_fingerprint,
             "target_influencing_output": influencing_replay_fingerprint,
             "excluded_output": array_correspondence_fingerprint(
                 excluded_replay),
             "source_target_outputs_byte_equal": (
                 source_replay_fingerprint == influencing_replay_fingerprint),
-            "excluded_output_all_exact_zero": not bool(
-                np.any(excluded_replay != 0.0)),
+            "excluded_output_all_exact_zero": (
+                host_arrays.scan(excluded_replay).zero == excluded_replay.size),
         }
         del excluded_replay
         influencing_count = counts["TARGET_INFLUENCING"]
@@ -2556,7 +2593,7 @@ def _decode_hrrr_disposition_labels(
             or decompressor.unused_data or decompressor.unconsumed_tail):
         raise ValueError(
             "hydrometeor disposition label payload has the wrong length")
-    return np.frombuffer(decoded, dtype=np.uint8).copy()
+    return np.frombuffer(decoded, dtype=np.uint8)
 
 
 def _decode_hrrr_production_support(
@@ -2570,11 +2607,8 @@ def _decode_hrrr_production_support(
     except ValueError as exc:
         raise ValueError(
             "hydrometeor production support encoding is invalid") from exc
-    support = np.unpackbits(
-        packed, bitorder="little", count=expected_bits).astype(
-            np.bool_, copy=False)
-    if not np.array_equal(
-            np.packbits(support, bitorder="little"), packed):
+    support = host_arrays.unpack_bits(packed, expected_bits)
+    if support is None:
         raise ValueError(
             "hydrometeor production support padding is noncanonical")
     return support
@@ -2746,7 +2780,7 @@ def validate_hrrr_hydrometeor_vertical_disposition(
     if (support_receipt["mask_sha256"]
             != _packed_mask_sha256(production_support)
             or support_receipt["support_count"]
-            != int(np.count_nonzero(production_support))):
+            != host_arrays.mask_digest("nonzero", production_support)[1]):
         raise ValueError(
             "hydrometeor production target support mask is invalid")
     ncolumn = source_shape[1] * source_shape[2]
@@ -2755,7 +2789,8 @@ def validate_hrrr_hydrometeor_vertical_disposition(
             support_receipt["level_replays"]):
         raw_level = order_values[ordered_level]
         level_support = production_support[raw_level]
-        support_count = int(np.count_nonzero(level_support))
+        support_sha256, support_count, _ = host_arrays.mask_digest(
+            "nonzero", level_support)
         if (not isinstance(replay, Mapping)
                 or set(replay) != {
                     "ordered_source_level", "raw_source_level",
@@ -2766,8 +2801,7 @@ def validate_hrrr_hydrometeor_vertical_disposition(
                 or isinstance(replay.get("supported_column_count"), bool)
                 or replay.get("supported_column_count") != support_count
                 or support_count > ncolumn
-                or replay.get("support_mask_sha256")
-                != _packed_mask_sha256(level_support)
+                or replay.get("support_mask_sha256") != support_sha256
                 or not isinstance(replay.get("output"), Mapping)
                 or set(replay["output"]) != required_fingerprint
                 or replay["output"].get("shape") != state_shape
@@ -2846,16 +2880,19 @@ def validate_hrrr_hydrometeor_vertical_disposition(
                 or item.get("partition_complete") is not True):
             raise ValueError(
                 f"hydrometeor disposition {name} identity is invalid")
-        allowed_codes = np.asarray(
-            [0, *_HRRR_DISPOSITION_CLASS_BY_CODE], dtype=np.uint8)
-        if np.any(~np.isin(labels, allowed_codes)):
+        source_mask_sha256, labelled, _ = host_arrays.mask_digest(
+            "nonzero", labels)
+        class_masks = {
+            class_name: host_arrays.mask_digest("equal", labels, code=code)
+            for class_name, code in _HRRR_DISPOSITION_CLASSES.items()}
+        if labelled != sum(count for _, count, _ in class_masks.values()):
             raise ValueError(
                 f"hydrometeor disposition {name} has an unknown class")
         source_count = int(source.get("nonzero_count", -1))
         if (source_count < 0
                 or item.get("source_nonzero_count") != source_count
-                or int(np.count_nonzero(labels)) != source_count
-                or _packed_mask_sha256(labels != 0)
+                or labelled != source_count
+                or source_mask_sha256
                 != source.get("nonzero_mask_sha256")):
             raise ValueError(
                 f"hydrometeor disposition {name} does not partition the "
@@ -2873,15 +2910,13 @@ def validate_hrrr_hydrometeor_vertical_disposition(
                 f"hydrometeor disposition {name} class evidence is invalid")
         observed_counts = {}
         for class_name, code in _HRRR_DISPOSITION_CLASSES.items():
-            class_mask = labels == code
-            count = int(np.count_nonzero(class_mask))
+            mask_sha256, count, _ = class_masks[class_name]
             observed_counts[class_name] = count
             example = examples[class_name]
             if (isinstance(counts[class_name], bool)
                     or not isinstance(counts[class_name], int)
                     or counts[class_name] != count
-                    or mask_hashes[class_name]
-                    != _packed_mask_sha256(class_mask)
+                    or mask_hashes[class_name] != mask_sha256
                     or not isinstance(example, Mapping)
                     or set(example) != {"complete", "total_count", "records"}
                     or isinstance(example.get("total_count"), bool)
@@ -2914,10 +2949,10 @@ def validate_hrrr_hydrometeor_vertical_disposition(
                 seen.add(record["raw_flat_index"])
         influencing_count = observed_counts["TARGET_INFLUENCING"]
         excluded_count = source_count - influencing_count
-        expected_target = (labels != 0) & production_support
-        if not np.array_equal(
-                labels == _HRRR_DISPOSITION_CLASSES["TARGET_INFLUENCING"],
-                expected_target):
+        target_code = _HRRR_DISPOSITION_CLASSES["TARGET_INFLUENCING"]
+        if host_arrays.mask_digest(
+                "both", labels, production_support)[:2] != (
+                    class_masks["TARGET_INFLUENCING"][:2]):
             raise ValueError(
                 f"hydrometeor disposition {name} contradicts exact "
                 "production target support")
@@ -2943,16 +2978,12 @@ def validate_hrrr_hydrometeor_vertical_disposition(
                 or replay.get("schema")
                 != "gpuwm-wrf-q-binary-mask-production-replay-v1"
                 or replay.get("source_mask_sha256")
-                != _packed_mask_sha256(labels != 0)
+                != source_mask_sha256
                 or replay.get("target_influencing_mask_sha256")
-                != _packed_mask_sha256(
-                    labels == _HRRR_DISPOSITION_CLASSES[
-                        "TARGET_INFLUENCING"])
+                != class_masks["TARGET_INFLUENCING"][0]
                 or replay.get("excluded_mask_sha256")
-                != _packed_mask_sha256(
-                    (labels != 0)
-                    & (labels != _HRRR_DISPOSITION_CLASSES[
-                        "TARGET_INFLUENCING"]))
+                != host_arrays.mask_digest(
+                    "other", labels, code=target_code)[0]
                 or replay.get("source_target_outputs_byte_equal")
                 is not outputs_byte_equal
                 or not isinstance(
@@ -3062,35 +3093,13 @@ def _saturation_mixing_ratio(temperature, pressure, relative_humidity=100.0,
                              *, column_workers=1):
     """WRF/Bolton liquid-water saturation mixing ratio (kg kg-1).
 
-    Large setup arrays are divided into deterministic contiguous chunks.
-    NumPy performs the unchanged float64 expression in independent threads,
-    preserving every element's arithmetic while using otherwise-idle host
-    cores during native initial-condition preparation.
+    Runs in the CPU preparation library (tools/grib1_bridge/src/real_init.rs),
+    value for value :func:`_saturation_mixing_ratio_serial`.
     """
-    workers = _column_worker_count(column_workers)
-    temperature, pressure, rh = np.broadcast_arrays(
-        np.asarray(temperature, dtype=np.float64),
-        np.asarray(pressure, dtype=np.float64),
-        np.clip(np.asarray(relative_humidity, dtype=np.float64), 0.0, 100.0),
-    )
-    if workers == 1 or temperature.ndim == 0 or temperature.shape[0] < 2:
-        with pm.worker_limit(workers):
-            return _saturation_mixing_ratio_serial(temperature, pressure, rh)
-
-    chunks = _axis0_chunks(temperature.shape[0], workers)
-    output = np.empty(temperature.shape, dtype=np.float64)
-    with _column_pool(len(chunks)) as executor:
-        futures = [
-            executor.submit(
-                _fill_axis0_chunk, output, start, stop,
-                _saturation_mixing_ratio_serial,
-                (temperature[start:stop], pressure[start:stop],
-                 rh[start:stop]))
-            for start, stop in chunks
-        ]
-        for future in futures:
-            future.result()
-    return output
+    return host_arrays.convert(
+        "saturation_mixing_ratio", (temperature, pressure, relative_humidity),
+        (c.SVP1, c.SVP2, c.SVP3, c.SVPT0),
+        workers=_column_worker_count(column_workers))
 
 
 def _cap_stratospheric_qv_serial(qv, pressure):
@@ -3110,27 +3119,9 @@ def _cap_stratospheric_qv(qv, pressure, *, column_workers=1):
     -> 1e-6) is already realized by the unconditional 1e-6 floor in
     :func:`_saturation_mixing_ratio` for this domain's pressure range.
     """
-    workers = _column_worker_count(column_workers)
-    qv, pressure = np.broadcast_arrays(
-        np.asarray(qv, dtype=np.float64),
-        np.asarray(pressure, dtype=np.float64),
-    )
-    if workers == 1 or qv.ndim == 0 or qv.shape[0] < 2:
-        return _cap_stratospheric_qv_serial(qv, pressure)
-
-    chunks = _axis0_chunks(qv.shape[0], workers)
-    output = np.empty(qv.shape, dtype=np.float64)
-    with _column_pool(len(chunks)) as executor:
-        futures = [
-            executor.submit(
-                _fill_axis0_chunk, output, start, stop,
-                _cap_stratospheric_qv_serial,
-                (qv[start:stop], pressure[start:stop]))
-            for start, stop in chunks
-        ]
-        for future in futures:
-            future.result()
-    return output
+    return host_arrays.convert(
+        "stratospheric_cap", (qv, pressure),
+        workers=_column_worker_count(column_workers))
 
 
 def relative_humidity_to_specific_humidity(temperature, pressure,
@@ -3277,28 +3268,15 @@ def _specific_humidity_to_mixing_ratio(
     if not isinstance(allow_wps_undershoot, (bool, np.bool_)):
         raise TypeError("allow_wps_undershoot must be boolean")
     workers = _column_worker_count(column_workers)
-    specific = np.asarray(specific_humidity, dtype=np.float64)
-    if (workers == 1 or specific.ndim == 0 or specific.shape[0] < 2):
-        return _specific_humidity_to_mixing_ratio_serial(
-            specific, allow_wps_undershoot=allow_wps_undershoot,
-            undershoot_floor=undershoot_floor)
-
-    chunks = _axis0_chunks(specific.shape[0], workers)
-    output = np.empty(specific.shape, dtype=np.float64)
-    with _column_pool(len(chunks)) as executor:
-        futures = [
-            executor.submit(
-                _fill_axis0_chunk, output, start, stop,
-                _specific_humidity_to_mixing_ratio_serial,
-                (specific[start:stop],),
-                {"allow_wps_undershoot": allow_wps_undershoot,
-                 "undershoot_floor": undershoot_floor,
-                 "axis0_span": (start, stop)})
-            for start, stop in chunks
-        ]
-        for future in futures:
-            future.result()
-    return output
+    lower, _ = _specific_humidity_undershoot_bound(
+        allow_wps_undershoot, undershoot_floor)
+    result = host_arrays.convert(
+        "mixing_ratio", (specific_humidity,), (lower,), workers=workers)
+    if result is None:
+        _refused_by(_specific_humidity_to_mixing_ratio_serial, specific_humidity,
+                    allow_wps_undershoot=allow_wps_undershoot,
+                    undershoot_floor=undershoot_floor)
+    return result
 
 
 #: WRF v4.6.1's ``qv_min`` sanity floor and the pressure below which it applies
@@ -3378,19 +3356,22 @@ def _floor_flag_sh_surface_mixing_ratio(surface_qv, surface_pressure):
     Returns the floored array and a receipt; the receipt is empty when
     nothing was floored, and that is the overwhelmingly common case.
     """
-    surface_qv = np.asarray(surface_qv, dtype=np.float64)
-    pressure = np.asarray(surface_pressure, dtype=np.float64)
+    from gpuwm.ingest import field_formula
+
+    surface_qv = host_arrays.contiguous(surface_qv)
+    pressure = host_arrays.contiguous(surface_pressure)
     if pressure.shape != surface_qv.shape:
         raise ValueError(
             "surface pressure and surface mixing ratio shapes differ")
-    below = ((pressure < _WRF_QV_MIN_P_SAFE)
-             & (surface_qv < _WRF_QV_MIN_VALUE))
-    if not below.any():
+    below = field_formula.compute("(pressure < safe) & (vapour < least)", pressure=pressure, vapour=surface_qv,
+                                  safe=float(_WRF_QV_MIN_P_SAFE), least=float(_WRF_QV_MIN_VALUE))
+    count = host_arrays.flagged(below)
+    if not count:
         return surface_qv, {}
-    floored = np.where(below, _WRF_QV_MIN_VALUE, surface_qv)
-    count = int(np.count_nonzero(below))
-    negative = int(np.count_nonzero(below & (surface_qv < 0.0)))
-    minimum = float(np.min(surface_qv[below]))
+    floored = field_formula.compute("where(below, least, vapour)", below=below, vapour=surface_qv,
+                                    least=float(_WRF_QV_MIN_VALUE))
+    negative = field_formula.count("below & (vapour < 0.0)", below=below, vapour=surface_qv)
+    minimum = host_arrays.flagged_range(surface_qv, below)[3]
     receipt = {
         "policy": "flag-sh-surface-qv-floored-to-wrf-qv-min-value",
         "wrf_reference": dict(_SURFACE_QV_FLOOR_WRF_REFERENCE),
@@ -3640,33 +3621,17 @@ def _mixing_ratio_to_relative_humidity(
     if not isinstance(allow_wps_undershoot, (bool, np.bool_)):
         raise TypeError("allow_wps_undershoot must be boolean")
     workers = _column_worker_count(column_workers)
-    temperature, pressure, qv = np.broadcast_arrays(
-        np.asarray(temperature, dtype=np.float64),
-        np.asarray(pressure, dtype=np.float64),
-        np.asarray(mixing_ratio, dtype=np.float64),
-    )
-    if (workers == 1 or temperature.ndim == 0
-            or temperature.shape[0] < 2):
-        with pm.worker_limit(workers):
-            return _mixing_ratio_to_relative_humidity_serial(
-                temperature, pressure, qv,
-                allow_wps_undershoot=allow_wps_undershoot)
-
-    chunks = _axis0_chunks(temperature.shape[0], workers)
-    output = np.empty(temperature.shape, dtype=np.float64)
-    with _column_pool(len(chunks)) as executor:
-        futures = [
-            executor.submit(
-                _fill_axis0_chunk, output, start, stop,
-                _mixing_ratio_to_relative_humidity_serial,
-                (temperature[start:stop], pressure[start:stop],
-                 qv[start:stop]),
-                {"allow_wps_undershoot": allow_wps_undershoot})
-            for start, stop in chunks
-        ]
-        for future in futures:
-            future.result()
-    return output
+    minimum_qv = (_WPS_SPFH_UNDERSHOOT_LOWER_BOUND
+                  / (1.0 - _WPS_SPFH_UNDERSHOOT_LOWER_BOUND)
+                  if allow_wps_undershoot else 0.0)
+    result = host_arrays.convert(
+        "relative_humidity", (temperature, pressure, mixing_ratio),
+        (c.SVP1, c.SVP2, c.SVP3, c.SVPT0, minimum_qv), workers=workers)
+    if result is None:
+        _refused_by(_mixing_ratio_to_relative_humidity_serial, temperature,
+                    pressure, mixing_ratio,
+                    allow_wps_undershoot=allow_wps_undershoot)
+    return result
 
 
 def _potential_temperature_from_temperature_serial(temperature, pressure):
@@ -3677,29 +3642,9 @@ def _potential_temperature_from_temperature_serial(temperature, pressure):
 def _potential_temperature_from_temperature(
         temperature, pressure, *, column_workers=1):
     """Column-parallel, byte-stable WRF T-to-theta conversion."""
-    workers = _column_worker_count(column_workers)
-    temperature, pressure = np.broadcast_arrays(
-        np.asarray(temperature, dtype=np.float64),
-        np.asarray(pressure, dtype=np.float64),
-    )
-    if (workers == 1 or temperature.ndim == 0
-            or temperature.shape[0] < 2):
-        with pm.worker_limit(workers):
-            return _potential_temperature_from_temperature_serial(
-                temperature, pressure)
-    chunks = _axis0_chunks(temperature.shape[0], workers)
-    output = np.empty(temperature.shape, dtype=np.float64)
-    with _column_pool(len(chunks)) as executor:
-        futures = [
-            executor.submit(
-                _fill_axis0_chunk, output, start, stop,
-                _potential_temperature_from_temperature_serial,
-                (temperature[start:stop], pressure[start:stop]))
-            for start, stop in chunks
-        ]
-        for future in futures:
-            future.result()
-    return output
+    return host_arrays.convert(
+        "potential_temperature", (temperature, pressure), (c.P0, c.RCP),
+        workers=_column_worker_count(column_workers))
 
 
 def _temperature_from_potential_temperature_serial(theta, pressure):
@@ -3710,28 +3655,9 @@ def _temperature_from_potential_temperature_serial(theta, pressure):
 def _temperature_from_potential_temperature(
         theta, pressure, *, column_workers=1):
     """Column-parallel, byte-stable WRF theta-to-T conversion."""
-    workers = _column_worker_count(column_workers)
-    theta, pressure = np.broadcast_arrays(
-        np.asarray(theta, dtype=np.float64),
-        np.asarray(pressure, dtype=np.float64),
-    )
-    if workers == 1 or theta.ndim == 0 or theta.shape[0] < 2:
-        with pm.worker_limit(workers):
-            return _temperature_from_potential_temperature_serial(
-                theta, pressure)
-    chunks = _axis0_chunks(theta.shape[0], workers)
-    output = np.empty(theta.shape, dtype=np.float64)
-    with _column_pool(len(chunks)) as executor:
-        futures = [
-            executor.submit(
-                _fill_axis0_chunk, output, start, stop,
-                _temperature_from_potential_temperature_serial,
-                (theta[start:stop], pressure[start:stop]))
-            for start, stop in chunks
-        ]
-        for future in futures:
-            future.result()
-    return output
+    return host_arrays.convert(
+        "temperature", (theta, pressure), (c.P0, c.RCP),
+        workers=_column_worker_count(column_workers))
 
 
 def _moist_specific_volume_serial(theta, qv, pressure):
@@ -3742,28 +3668,10 @@ def _moist_specific_volume_serial(theta, qv, pressure):
 
 def _moist_specific_volume(theta, qv, pressure, *, column_workers=1):
     """Column-parallel, byte-stable moist specific-volume diagnostic."""
-    workers = _column_worker_count(column_workers)
-    theta, qv, pressure = np.broadcast_arrays(
-        np.asarray(theta, dtype=np.float64),
-        np.asarray(qv, dtype=np.float64),
-        np.asarray(pressure, dtype=np.float64),
-    )
-    if workers == 1 or theta.ndim == 0 or theta.shape[0] < 2:
-        with pm.worker_limit(workers):
-            return _moist_specific_volume_serial(theta, qv, pressure)
-    chunks = _axis0_chunks(theta.shape[0], workers)
-    output = np.empty(theta.shape, dtype=np.float64)
-    with _column_pool(len(chunks)) as executor:
-        futures = [
-            executor.submit(
-                _fill_axis0_chunk, output, start, stop,
-                _moist_specific_volume_serial,
-                (theta[start:stop], qv[start:stop], pressure[start:stop]))
-            for start, stop in chunks
-        ]
-        for future in futures:
-            future.result()
-    return output
+    return host_arrays.convert(
+        "specific_volume", (theta, qv, pressure),
+        (c.P0, c.RCP, c.RD, c.RVOVRD),
+        workers=_column_worker_count(column_workers))
 
 
 def _wrf_flag_sh_surface_specific_humidity(
@@ -3831,15 +3739,12 @@ def _surface_relative_humidity(dewpoint, temperature):
     """
     from gpuwm.wrf_exact import ENABLED as wrf_exact
 
-    dewpoint = _host(dewpoint)
-    temperature = _host(temperature)
+    operands = (_host(dewpoint), _host(temperature))
     if not wrf_exact:
-        return 100.0 * pm.exp(
-            c.SVP2 * (dewpoint - c.SVPT0) / (dewpoint - c.SVP3)
-            - c.SVP2 * (temperature - c.SVPT0) / (temperature - c.SVP3))
-    xlv_over_rv = 2.5e6 / 461.5
-    return 100.0 * pm.exp(
-        xlv_over_rv * (1.0 / temperature - 1.0 / dewpoint))
+        return host_arrays.convert("dewpoint_humidity", operands,
+                                   (c.SVP2, c.SVP3, c.SVPT0))
+    return host_arrays.convert("dewpoint_humidity_ungrib", operands,
+                               (2.5e6 / 461.5,))
 
 
 def _sfcprs_levels(first_column_pressure):
@@ -3968,14 +3873,15 @@ def surface_pressure_from_surface(psfc_in, source_orography, terrain,
     # a silently regressed source-orography artifact (e.g. a SOILHGT
     # regenerated byte-equal to HGT_M) is the job of that case's pinned
     # wrfinput gates, which fail by orders of magnitude on such data.
-    virtual_temperature = temperature * (1.0 + 0.608 * qv)
-    if (not np.isfinite(virtual_temperature).all()
-            or np.any(virtual_temperature <= 0.0)):
-        raise ValueError("surface virtual temperature must be finite and positive")
-    result = psfc * pm.exp(
-        c.G * (source_z - target_z) / (c.RD * virtual_temperature))
-    if not np.isfinite(result).all() or np.any(result <= 0.0):
-        raise ValueError("adjusted surface pressure is invalid")
+    result = host_arrays.convert(
+        "surface_pressure", (psfc, source_z, target_z, temperature, qv),
+        (c.G, c.RD))
+    if result is None:
+        virtual = temperature * (1.0 + 0.608 * qv)
+        raise ValueError(
+            "adjusted surface pressure is invalid"
+            if host_arrays.finite_and_positive(virtual) else
+            "surface virtual temperature must be finite and positive")
     return result
 
 
@@ -4114,12 +4020,9 @@ def _integrate_moisture(qv, pressure, temperature, height, psfc, tsfc, qsfc,
                         level_order=None, row_offset=0):
     """Column-parallel transcription of WRF ``integ_moist``.
 
-    The original Python row/column loop is vectorized within each row slab.
-    Large domains may additionally divide those independent slabs among an
-    explicit number of setup-only host threads.  Every column keeps the same
-    vertical operation order, and source-level ordering is resolved once from
-    the complete domain, so the threaded result is byte-identical to the
-    single-thread vectorized implementation.
+    Runs in the CPU preparation library (tools/grib1_bridge/src/real_init.rs),
+    value for value :func:`_integrate_moisture_vectorized_slab`.  Source-level
+    ordering is resolved once from the complete domain.
 
     ``level_order`` is that domain-wide ordering, for a caller handing in
     one row block of the domain (``row_offset`` is the block's first row):
@@ -4131,30 +4034,24 @@ def _integrate_moisture(qv, pressure, temperature, height, psfc, tsfc, qsfc,
         raise ValueError("pressure must have shape (level, y, x)")
     order = (np.argsort(-pressure[:, 0, 0]) if level_order is None
              else np.asarray(level_order))
-    pd = np.empty(pressure.shape, dtype=pressure.dtype)
-    intq = np.empty(pressure.shape[1:], dtype=pressure.dtype)
-    if workers == 1 or pressure.shape[1] < 2:
+    fields = (qv, pressure, temperature, height, psfc, tsfc, qsfc,
+              surface_height)
+    if any(np.asarray(value).dtype != np.float64 for value in fields):
+        # The operands' own precision is the reference's; every preparation
+        # hands float64.
+        pd = np.empty(pressure.shape, dtype=pressure.dtype)
+        intq = np.empty(pressure.shape[1:], dtype=pressure.dtype)
         _integrate_moisture_vectorized_slab(
-            qv, pressure, temperature, height, psfc, tsfc, qsfc,
-            surface_height, order=order, out_pd=pd, out_intq=intq,
+            *fields, order=order, out_pd=pd, out_intq=intq,
             row_offset=row_offset)
         return pd, intq, order
-
-    chunks = _axis0_chunks(pressure.shape[1], workers)
-    with _column_pool(len(chunks)) as executor:
-        futures = [
-            executor.submit(
-                _integrate_moisture_vectorized_slab,
-                qv[:, start:stop], pressure[:, start:stop],
-                temperature[:, start:stop], height[:, start:stop],
-                psfc[start:stop], tsfc[start:stop], qsfc[start:stop],
-                surface_height[start:stop], order=order,
-                out_pd=pd[:, start:stop], out_intq=intq[start:stop],
-                row_offset=row_offset + start)
-            for start, stop in chunks
-        ]
-        for future in futures:
-            future.result()
+    pd, intq, below = host_arrays.integrate_moisture(
+        *fields, order, c.G, c.RD, workers=workers)
+    if below is not None:
+        j, i = divmod(below, pressure.shape[2])
+        raise ValueError(
+            "no pressure level above the surface at column "
+            f"({j + int(row_offset)}, {i})")
     return pd, intq, order
 
 
@@ -4220,20 +4117,6 @@ def _make_real_base_serial(coord: VerticalCoord, terrain: np.ndarray,
                      phb=phb, terrain_z=terrain)
 
 
-def _fill_real_base_rows(output, coord, terrain, start, stop, p_top,
-                         base_temp, hypsometric_opt):
-    """Build then immediately copy one independent analytic-base row tile."""
-    part = _make_real_base_serial(
-        coord, terrain[start:stop], p_top, base_temp, hypsometric_opt,
-        row_offset=start)
-    output.mub[start:stop] = part.mub
-    output.pb[:, start:stop] = part.pb
-    output.alb[:, start:stop] = part.alb
-    output.thb[:, start:stop] = part.thb
-    output.phb[:, start:stop] = part.phb
-    output.terrain_z[start:stop] = part.terrain_z
-
-
 def _make_real_base(coord: VerticalCoord, terrain: np.ndarray, p_top: float,
                     base_temp: float, hypsometric_opt: int = 1, *,
                     column_workers=1) -> BaseState:
@@ -4278,36 +4161,22 @@ def _make_real_base_uncached(coord: VerticalCoord, terrain: np.ndarray, p_top: f
     """Build the exact analytic base over independent horizontal chunks."""
     workers = _column_worker_count(column_workers)
     finalize_vertical_coord(coord, p_top)
-    terrain = np.asarray(terrain, dtype=np.float64)
-    if workers == 1 or terrain.shape[0] < 2:
-        with pm.worker_limit(workers):
-            return _make_real_base_serial(
-                coord, terrain, p_top, base_temp, hypsometric_opt)
-
-    ny, nx = terrain.shape
-    nz = coord.dnw.size
-    output = BaseState(
-        mub=np.empty((ny, nx), dtype=np.float64),
-        p_top=float(p_top),
-        pb=np.empty((nz, ny, nx), dtype=np.float64),
-        alb=np.empty((nz, ny, nx), dtype=np.float64),
-        thb=np.empty((nz, ny, nx), dtype=np.float64),
-        phb=np.empty((nz + 1, ny, nx), dtype=np.float64),
-        terrain_z=np.empty((ny, nx), dtype=np.float64),
-    )
-    # More tiles than workers bounds live temporary BaseStates and avoids a
-    # serial multi-gigabyte concatenate on large domains.
-    chunks = _axis0_chunks(ny, min(ny, workers * 4))
-    with _column_pool(workers) as executor:
-        futures = [
-            executor.submit(
-                _fill_real_base_rows, output, coord, terrain, start, stop,
-                p_top, base_temp, hypsometric_opt)
-            for start, stop in chunks
-        ]
-        for future in futures:
-            future.result()
-    return output
+    if hypsometric_opt not in (1, 2):
+        raise ValueError(
+            f"hypsometric_opt must be 1 or 2, got {hypsometric_opt}")
+    terrain = host_arrays.owned(np.asarray(terrain))
+    lapse = 50.0
+    result = host_arrays.base_state(
+        coord, terrain, (float(p_top), float(base_temp), lapse, 200.0,
+                         float((base_temp / lapse) ** 2), c.G, c.RD, c.P0,
+                         c.RCP),
+        int(hypsometric_opt), workers=workers)
+    if result is None:
+        _refused_by(_make_real_base_serial, coord, terrain, p_top, base_temp,
+                    hypsometric_opt)
+    mub, pb, alb, thb, phb = result
+    return BaseState(mub=mub, p_top=float(p_top), pb=pb, alb=alb, thb=thb,
+                     phb=phb, terrain_z=terrain)
 
 
 def _pressure_at_u(pressure):
@@ -4391,7 +4260,6 @@ def _rebalance_moist_pressure(pressure_guess, qtot, dry_mass, base, coord, *,
                               column_workers=1):
     """Use native columns, retaining the exact parallel row-slab reference."""
     workers = _column_worker_count(column_workers)
-    from gpuwm.ingest import host_arrays
     native = host_arrays.moist_pressure(
         pressure_guess, qtot, dry_mass, base, coord, workers=workers)
     if native is not None:
@@ -4431,29 +4299,8 @@ def _half_level_height_agl(base, coord, dry_mass, alpha, *,
     if hypsometric_opt not in (1, 2):
         raise ValueError(
             f"hypsometric_opt must be 1 or 2, got {hypsometric_opt}")
-    mu = np.asarray(dry_mass, dtype=np.float64)
-    target = np.asarray(alpha, dtype=np.float64)
-    nz = coord.dnw.size
-    dphi = np.empty_like(target)
-    if hypsometric_opt == 2:
-        c3f = np.asarray(coord.c3f, dtype=np.float64)[:, None, None]
-        c4f = np.asarray(coord.c4f, dtype=np.float64)[:, None, None]
-        c3h = np.asarray(coord.c3h, dtype=np.float64)[:, None, None]
-        c4h = np.asarray(coord.c4h, dtype=np.float64)[:, None, None]
-        p_top = float(base.p_top)
-        pfu = c3f[1:] * mu[None] + c4f[1:] + p_top
-        pfd = c3f[:-1] * mu[None] + c4f[:-1] + p_top
-        phm = c3h * mu[None] + c4h + p_top
-        dphi[...] = target * phm * pm.log(pfd / pfu)
-    else:
-        dnw = np.asarray(coord.dnw, dtype=np.float64)[:, None, None]
-        increment = (np.asarray(coord.c1h, dtype=np.float64)[:, None, None]
-                     * mu[None]
-                     + np.asarray(coord.c2h, dtype=np.float64)[:, None, None])
-        dphi[...] = -dnw * increment * target
-    phi_agl = np.zeros((nz + 1,) + mu.shape, dtype=np.float64)
-    np.cumsum(dphi, axis=0, out=phi_agl[1:])
-    return (0.5 * (phi_agl[:-1] + phi_agl[1:])) / c.G
+    return host_arrays.half_level_height(
+        coord, dry_mass, alpha, base.p_top, c.G, int(hypsometric_opt))
 
 
 def _fp32_geopotential_split_serial(base, coord, dry_mass, alpha,
@@ -4576,22 +4423,12 @@ def _fp32_geopotential_split(base, coord, dry_mass, alpha,
                              column_workers=1):
     """Quantize geopotential independently over parallel mass-grid slabs."""
     workers = _column_worker_count(column_workers)
-    if workers == 1 or dry_mass.shape[0] < 2:
-        return _fp32_geopotential_split_serial(
-            base, coord, dry_mass, alpha, hypsometric_opt)
-
-    chunks = _axis0_chunks(dry_mass.shape[0], workers)
-    with _column_pool(len(chunks)) as executor:
-        futures = [
-            executor.submit(
-                _fp32_geopotential_split_serial,
-                _slice_base_rows(base, start, stop), coord,
-                dry_mass[start:stop], alpha[:, start:stop],
-                hypsometric_opt)
-            for start, stop in chunks
-        ]
-        parts = [future.result() for future in futures]
-    return np.concatenate(parts, axis=1)
+    if hypsometric_opt not in (1, 2):
+        raise ValueError(
+            f"hypsometric_opt must be 1 or 2, got {hypsometric_opt}")
+    return host_arrays.geopotential_split(
+        base.phb, coord, dry_mass, alpha, base.p_top, int(hypsometric_opt),
+        workers=workers)
 
 
 @dataclass(frozen=True)
@@ -5428,12 +5265,11 @@ def initialize_real(snapshot: HorizontalSnapshot, cfg: RunConfig,
         invalid_source = []
         for name in decoded_species:
             if not every_block_valid(fields[name], lambda part: (
-                    bool(backend_xp.isfinite(plan_float32(part)).all())
-                    and not bool((plan_float32(part) < 0.0).any()))):
+                    _finite_amounts(plan_float32(part), backend_xp))):
                 invalid_source.append(name)
             if name in supplied_mass_surfaces:
                 surface = plan_float32(fields[name+"_SFC"])
-                if not bool(backend_xp.isfinite(surface).all()) or bool((surface < 0).any()):
+                if not _finite_amounts(surface, backend_xp):
                     invalid_source.append(name+"_SFC")
         if invalid_source:
             raise ValueError(
@@ -5477,8 +5313,7 @@ def initialize_real(snapshot: HorizontalSnapshot, cfg: RunConfig,
             number_fields = (aerosol_snapshot.fields if name in donor_numbers
                              else fields)
             if any(not every_block_valid(value, lambda part: (
-                    bool(backend_xp.isfinite(plan_float32(part)).all())
-                    and not bool((plan_float32(part) < 0).any())))
+                    _finite_amounts(plan_float32(part), backend_xp)))
                    for value in (number_fields[name], number_fields[name+"_SFC"])):
                 raise ValueError(f"analyzed number field {name} is non-finite or negative")
 
@@ -5541,6 +5376,11 @@ def initialize_real(snapshot: HorizontalSnapshot, cfg: RunConfig,
             hypsometric_opt=cfg.hypsometric_opt,
             column_workers=column_workers)
 
+    def all_positive(value):
+        if isinstance(value, host_numpy.ndarray):
+            return _host_arrays.finite_and_positive(value, workers=column_workers)
+        return bool(np.isfinite(value).all()) and not bool(np.any(value <= 0.0))
+
     def initialize_columns(start, stop, owned_start=0, owned_stop=None):
         """Every column-local field of rows ``start:stop`` (all rows, whole).
 
@@ -5572,14 +5412,13 @@ def initialize_real(snapshot: HorizontalSnapshot, cfg: RunConfig,
                 pressure = np.broadcast_to(
                     np.asarray(snapshot.levels_hpa)[:, None, None] * 100.0,
                     (nsource,) + block_shape).copy()
-            if not np.isfinite(pressure).all() or np.any(pressure <= 0.0):
+            if not all_positive(pressure):
                 raise ValueError("PRES must be finite and positive")
             surface_qv = np.zeros(block_shape, dtype=np.float64)
             source_qv = np.zeros_like(pressure)
         elif has_specific_humidity:
             pressure = fields_b["PRES"]
-            if not blocked and (
-                    not np.isfinite(pressure).all() or np.any(pressure <= 0.0)):
+            if not blocked and not all_positive(pressure):
                 raise ValueError("PRES must be finite and positive")
             surface_specific = (rows(surface_specific_whole) if blocked else
                                 _ops._wrf_flag_sh_surface_specific_humidity(
@@ -5658,8 +5497,13 @@ def initialize_real(snapshot: HorizontalSnapshot, cfg: RunConfig,
         # weighed twice; strict numerics and physics.mode = "exact" keep that.
         source_water = source_qv
         if condensate_in_pressure:
-            for name in decoded_species:
-                source_water = source_water + _setup(fields_b[name]).astype(np.float64)
+            water = [source_qv, *(_setup(fields_b[name]) for name in decoded_species)]
+            source_water = host_arrays.sum_fields(water, workers=column_workers)
+            if source_water is None:  # arrays on the card
+                source_water = source_qv
+                for part in water[1:]:
+                    source_water = source_water + part.astype(np.float64)
+            del water
         source_pd, intq, order = _ops._integrate_moisture(
             source_water, pressure, fields_b["TT"], fields_b["GHT"], fields_b["PSFC"],
             fields_b["T2"], surface_qv,
@@ -5695,7 +5539,9 @@ def initialize_real(snapshot: HorizontalSnapshot, cfg: RunConfig,
         # (integ_moist:7130), i.e. the ORIGINAL met PSFC minus the vapor column.
         # A model-level column holds it off its lowest level.
         surface_pd = assembled_surface_pressure(
-            fields_b["PSFC"] - intq, source_pd[0], column_assembly)
+            fields_b["PSFC"] - intq if device_route else
+            _host_arrays.convert("difference", (fields_b["PSFC"], intq)),
+            source_pd[0], column_assembly)
         if dry or use_sh_qv:
             surface_rh = None
         elif has_specific_humidity:
@@ -5721,25 +5567,33 @@ def initialize_real(snapshot: HorizontalSnapshot, cfg: RunConfig,
                 ground_temperature, ground_qv = ground_values_under_mixed_air(
                     t2, q2, ps, first(source_temperature), first(source_qv), first(pressure), xp=on)
             saturation = lambda t: on.exp(c.SVP2 * (t - c.SVPT0) / (t - c.SVP3))
-            if surface_rh is not None and not dry:
+            if surface_rh is not None and not dry and on is host_numpy:
+                surface_rh = _host_arrays.near_ground(
+                    "ground_humidity", (surface_rh, q2, ground_qv, t2, ground_temperature),
+                    constants=(*_NEAR_GROUND_CONSTANTS, c.SVP2, c.SVP3, c.SVPT0))
+            elif surface_rh is not None and not dry:
                 vapour = lambda qv: qv / (qv + 0.622)
                 surface_rh = on.where(
                     (ground_temperature != t2) & (q2 > 0.0) & (ground_qv > 0.0),
                     wide(surface_rh) * (vapour(ground_qv) / vapour(on.maximum(q2, 1.0e-12)))
                     * (saturation(t2) / saturation(ground_temperature)), wide(surface_rh))
-        dry_mass = surface_pressure - intq - float(p_top)
-        if np.any(dry_mass <= 0.0):
+        dry_mass = (surface_pressure - intq - float(p_top) if device_route else
+                    _host_arrays.convert("dry_mass", (surface_pressure, intq), (float(p_top),),
+                                         workers=column_workers))
+        if dry_mass is None or (device_route and np.any(dry_mass <= 0.0)):
             raise ValueError("non-positive dry column mass")
         if device_route:
             dry_pressure = _ops.dry_pressure_ladder(dry_mass, coord.c3h, coord.c4h, p_top)
             dry_pressure_full = _ops.dry_pressure_ladder(dry_mass, coord.c3f, coord.c4f, p_top)
+            falling = (bool(np.all(np.diff(dry_pressure, axis=0) < 0.0))
+                       and bool(np.all(np.diff(dry_pressure_full, axis=0) < 0.0)))
         else:
-            dry_pressure = (coord.c3h[:, None, None] * dry_mass[None]
-                            + coord.c4h[:, None, None] + float(p_top))
-            dry_pressure_full = (coord.c3f[:, None, None] * dry_mass[None]
-                                 + coord.c4f[:, None, None] + float(p_top))
-        if (not np.all(np.diff(dry_pressure, axis=0) < 0.0)
-                or not np.all(np.diff(dry_pressure_full, axis=0) < 0.0)):
+            dry_pressure, half_falls = _host_arrays.pressure_ladder(
+                coord.c3h, coord.c4h, dry_mass, p_top, workers=column_workers)
+            dry_pressure_full, full_falls = _host_arrays.pressure_ladder(
+                coord.c3f, coord.c4f, dry_mass, p_top, workers=column_workers)
+            falling = half_falls and full_falls
+        if not falling:
             raise ValueError(hybrid_column_ordering_refusal(
                 coord, float(p_top), _host(dry_mass + float(p_top)),
                 quantity="target dry pressure", row_offset=start)
@@ -5752,18 +5606,8 @@ def initialize_real(snapshot: HorizontalSnapshot, cfg: RunConfig,
 
         def backend_ordered_levels(value):
             value = plan_float32(value)
-            if backend_xp is host_numpy and value.ndim == 3 and value.size >= _RECEIPT_HASH_MIN_CELLS:
-                # The same take, one source level per copy, side by side: on the
-                # host roads a CONUS volume per field was one 4.6 s single-core
-                # np.take (bounded CUDA road, a 5090 host, 2026-10-21).
-                out = host_numpy.empty((len(order), *value.shape[1:]), dtype=value.dtype)
-                def copy(level):
-                    out[level] = value[int(order[level])]
-                from os import cpu_count
-                with ThreadPoolExecutor(max_workers=max(1, min(16, cpu_count() or 1)),
-                                        thread_name_prefix="ordered-levels") as pool:
-                    list(pool.map(copy, range(len(order))))
-                return out
+            if backend_xp is host_numpy and value.ndim == 3:
+                return _host_arrays.take_levels(value, order)
             return backend_xp.take(value, order_backend, axis=0)
 
         mass_source_pd_f32 = plan_float32(source_pd)
@@ -5836,8 +5680,7 @@ def initialize_real(snapshot: HorizontalSnapshot, cfg: RunConfig,
         # ::test_generic_ingest_and_runtime_have_no_metgrid-output_reader asserts
         # nothing under gpuwm/ingest names it, and a comment that did would
         # retire that instrument.)
-        if (not np.isfinite(total_pressure_h).all()
-                or np.any(total_pressure_h <= 0.0)):
+        if not all_positive(total_pressure_h):
             raise ValueError(
                 "interpolated total pressure is non-finite or non-positive: "
                 "the vertical interpolation of p_gc produced a value no "
@@ -5848,7 +5691,9 @@ def initialize_real(snapshot: HorizontalSnapshot, cfg: RunConfig,
             temperature_h = temperature_under_an_inversion(
                 line, t2, wide(fields_b["SKINTEMP"]), first(source_temperature), first(pressure), ps, total_pressure_h,
                 inversion, xp=on)
-            if rh_h is not None:        # the vapour stays what it was
+            if rh_h is not None and on is host_numpy:
+                rh_h = _host_arrays.keep_vapour(line, temperature_h, rh_h, (c.SVP2, c.SVP3, c.SVPT0))
+            elif rh_h is not None:      # the vapour stays what it was
                 rh_h = on.where(temperature_h != line, on.clip(rh_h, 0.0, 100.0)
                                 * (saturation(line) / saturation(temperature_h)), rh_h)
             del line
@@ -5899,12 +5744,14 @@ def initialize_real(snapshot: HorizontalSnapshot, cfg: RunConfig,
             if vertical_velocity_source == "OMEGA":
                 carried_w = vertical_velocity_from_omega(
                     carried_w, temperature_h, qv_h, total_pressure_h, xp=np)
-            if not bool(np.isfinite(carried_w).all()):
+            if (_host_arrays.scan(carried_w).non_finite if isinstance(carried_w, host_numpy.ndarray)
+                    else not bool(np.isfinite(carried_w).all())):
                 raise ValueError(
                     f"the source vertical velocity ({vertical_velocity_source}) "
                     "interpolated to a non-finite value: a defect in the forcing "
                     "column, not a value to be clamped away")
-            w_mass_h = carried_w.astype(np.float32)
+            w_mass_h = (_host_arrays.owned(carried_w, np.float32) if isinstance(carried_w, host_numpy.ndarray)
+                        else carried_w.astype(np.float32))
             del carried_w, source_w_target
             if release_completed_host:
                 fields_b[vertical_velocity_source] = rows(snapshot.fields[vertical_velocity_source])
@@ -5955,8 +5802,7 @@ def initialize_real(snapshot: HorizontalSnapshot, cfg: RunConfig,
                      if name in grounded_species else zero_surface),
                     interp_in_logp=True, extrap="constant",
                     vboundb=cfg.nz + 1, values_are_finite=True)
-                if (not bool(backend_xp.isfinite(value).all())
-                        or bool((value < 0.0).any())):
+                if not _finite_amounts(value, backend_xp):
                     raise ValueError(
                         f"interpolated hydrometeor {name} is non-finite or negative")
                 if column_cloud is not None and name in column_cloud[0]:
@@ -6029,7 +5875,7 @@ def initialize_real(snapshot: HorizontalSnapshot, cfg: RunConfig,
                     ordered_number, surface,
                     interp_in_logp=True, extrap="constant",
                     vboundb=cfg.nz + 1, values_are_finite=True)
-                if not bool(backend_xp.isfinite(value).all()) or bool((value < 0).any()):
+                if not _finite_amounts(value, backend_xp):
                     raise ValueError(f"interpolated number field {name} is invalid")
                 number_moments[number_targets[name]] = value
             if required_donor:
@@ -6048,7 +5894,7 @@ def initialize_real(snapshot: HorizontalSnapshot, cfg: RunConfig,
         # exactly the retained set, in the package's own qc/qr/qi/qs/qg order,
         # and the accumulation below is WRF's own left-to-right one.
         condensate_h = (None if device_route else _host_arrays.sum_fields(
-            hydrometeors.values(), workers=column_workers))
+            [_setup(analyzed) for analyzed in hydrometeors.values()], workers=column_workers))
         if condensate_h is None:
             for analyzed in hydrometeors.values():
                 contribution = _setup(analyzed).astype(np.float64)
@@ -6390,10 +6236,10 @@ def initialize_real(snapshot: HorizontalSnapshot, cfg: RunConfig,
                              state_xp.asarray(qv_h, dtype=state_xp.float32))
         if hydrometeors:
             for source_name, value in hydrometeors.items():
-                if state_xp is host_numpy:
-                    value = _host_float32(value)
-                getattr(state, source_name.lower())[...] = state_xp.asarray(
-                    value, dtype=state_xp.float32)
+                target = getattr(state, source_name.lower())
+                if not (state_xp is host_numpy and _host_arrays.copy_float32(target, value, workers=column_workers)):
+                    target[...] = state_xp.asarray(
+                        _host_float32(value) if state_xp is host_numpy else value, dtype=state_xp.float32)
     else:
         # One block of rows at a time: its fields are finished into the
         # whole state and the whole result arrays, then released.
@@ -7173,9 +7019,7 @@ def initialize_real(snapshot: HorizontalSnapshot, cfg: RunConfig,
             graupel = _handover.close_numbers(
                 int(cfg.mp_physics), {"qg": state.qg},
                 {name: getattr(state, name) for name in graupel_names},
-                rho=lambda idx: 1.0 / _handover.take(
-                    alpha, idx, state.qg.shape).astype("float64"),
-                temperature=lambda idx: idx[0])
+                air=_handover.CellAir(inverse=alpha))
             if graupel is not None and closure_receipt:
                 for key in ("graupel_number_seed", "graupel_volume_seed"):
                     closure_receipt[key] = graupel[key]
@@ -7205,11 +7049,7 @@ def initialize_real(snapshot: HorizontalSnapshot, cfg: RunConfig,
                            if getattr(state, n, None) is not None}
                 closure_receipt = _handover.close_numbers(
                     int(cfg.mp_physics), masses, numbers,
-                    rho=lambda idx: 1.0 / _handover.take(
-                        alpha, idx, masses["qr"].shape).astype("float64"),
-                    temperature=lambda idx: _handover.temperature_from_theta(
-                        _handover.take(theta_h, idx, masses["qr"].shape),
-                        _handover.take(total_pressure_h, idx, masses["qr"].shape)),
+                    air=_handover.CellAir(inverse=alpha, theta=theta_h, pressure=total_pressure_h),
                     rimed=int(getattr(cfg, "morr_rimed_ice", 1)))
                 if closure_receipt is not None and not boundary_only:
                     closure_receipt["droplet_number"] = (
@@ -7242,7 +7082,9 @@ def initialize_real(snapshot: HorizontalSnapshot, cfg: RunConfig,
         state.w[...] = state_xp.asarray(w_interfaces, dtype=state_xp.float32)
         del w_interfaces, w_mass_h
     mark_timing("vertical_velocity_upload")
-    total_phi = None if boundary_only else _setup(state.phb + state.php)
+    total_phi = None if boundary_only else (
+        _host_arrays.plus(state.phb, state.php) if isinstance(state.phb, host_numpy.ndarray)
+        else _setup(state.phb + state.php))
     mark_timing("remaining_state_upload_and_geopotential_readback")
     # The ONE place a surface mixing ratio is published rather than
     # consumed: everything above has had WRF's raw value, and this is what

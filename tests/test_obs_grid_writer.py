@@ -159,15 +159,9 @@ def test_the_bare_satellite_default_writes_classic_without_netcdf4(
     assert path.read_bytes()[:4] == b"CDF\x05"
 
 
-def test_the_radar_read_reaches_netcdf4_only_for_the_character_variables(
+def test_the_radar_read_opens_no_c_library(
         tmp_path: Path, monkeypatch):
-    """Every observation array is decoded in Rust; the ids are not.
-
-    ``netcrust`` exposes no character read at all, so the radar ids and
-    per-volume timestamps are the one part of the file the bridge cannot
-    hand back.  Everything else must not be quietly riding along with
-    them.
-    """
+    """Observation arrays, radar ids and volume times all come from Rust."""
 
     _require_writer()
     grid = _grid()
@@ -184,9 +178,7 @@ def test_the_radar_read_reaches_netcdf4_only_for_the_character_variables(
     monkeypatch.setattr(netCDF4, "Dataset", watched)
     document = read_radar_grid(path, expected_grid=grid)
 
-    assert len(opened) == 1, (
-        f"the radar read opened netCDF4 {len(opened)} times; exactly one "
-        f"open, for the two character variables, is the contract")
+    assert opened == []
     assert document["radars"][0]["id"] == "KTLX"
     assert document["variables"]["z_obs"].shape == (grid.nz, grid.ny, grid.nx)
 

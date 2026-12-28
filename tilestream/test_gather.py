@@ -1031,6 +1031,193 @@ def test_no_allocation_and_plan_reuse():
               f"{before}, {len(specs)} plan objects reused")
 
 
+def test_device_window_batches_refresh_addresses_and_order_aliases():
+    """Over one parameter block of fields and a new alias on each issue."""
+    import cupy as cp
+    from tilestream import spec
+
+    s = spec.plan_tiles(64, 48, 32, 24, 4, periodic=False)[1]
+    t, = s.gather("mass")
+    count = 243
+    raw = np.arange(count * 48 * 64, dtype=np.uint32).reshape(count, 48, 64)
+    source = cp.asarray(raw)
+    buffers = [cp.zeros((count, s.cny, s.cnx), np.uint32) for _ in range(3)]
+    stream = cp.cuda.Stream(non_blocking=True)
+    src = {str(i): source[i] for i in range(count)}
+    cp.cuda.runtime.deviceSynchronize()
+    for index, buf in enumerate(buffers):
+        dst = {str(i): buf[i] for i in range(count)}
+        # This field must be copied last, even when its destination is
+        # also written by the first batch. Do not carry an old alias list.
+        if index:
+            dst[str(count - 1)] = dst[str(index)]
+        if not index:
+            plan = G.make_plan(src, dst, s, "gather", nz=3)
+        plan.execute(src, dst, stream)
+    stream.synchronize()
+    for index, buf in enumerate(buffers):
+        expected = raw[:, t.full_y, t.full_x].copy()
+        if index:
+            expected[index] = expected[-1]
+            expected[-1] = 0
+        np.testing.assert_array_equal(buf.get(), expected)
+
+
+def test_ring_patch_orders_overlapping_carriers():
+    """A patch of one field aliases a pending save and another patch."""
+    import cupy as cp
+    from tilestream import rings, spec
+
+    plan = rings.build_ring_plan(spec.plan_tiles(96, 80, 32, 40, 4, False))
+    shape = (3, 48, 40)
+    words = int(np.prod(shape))
+    # Patch columns 0..3 (incl.) in 'c' overlap columns 4..7 of 'a',
+    # which tile 1 must save first. 'b' shares the first patch with 'a'.
+    offsets = {"a": 0, "b": 1, "c": 4}
+    backing = cp.full(words + 4, 42, dtype=cp.float32)
+    tile = {k: backing[x:x+words].reshape(shape) for k, x in offsets.items()}
+    home = {k: G.pinned_empty((3, 80, 96), np.float32) for k in tile}
+    arena = rings.RingArena(plan, home, [tile], nz=3,
+                            inventory_fn=lambda t, names: t)
+    expected = np.full(words + 4, 42, dtype=np.float32)
+    for value, (name, x) in enumerate(offsets.items(), 1):
+        arena.buffers[name].fill(value)
+        view = expected[x:x+words].reshape(shape)
+        for p in plan.patches[1]:
+            if p.band.kind == "mass":
+                view[:, p.ty0:p.ty0+p.h, p.tx0:p.tx0+p.w] = value
+    writer = cp.cuda.Stream(non_blocking=True)
+    reader = cp.cuda.Stream(non_blocking=True)
+    delay = cp.RawKernel(r"""
+        extern "C" __global__ void wait_for_patch() {
+            unsigned long long start = clock64();
+            while (clock64() - start < 10000000ULL) {}
+        }
+    """, "wait_for_patch")
+    cp.cuda.runtime.deviceSynchronize()
+    arena.save(1, tile, writer)
+    writer.synchronize()
+    delay((1,), (1,), (), stream=writer)
+    arena.save(1, tile, writer)
+    arena.patch(1, tile, reader)
+    reader.synchronize()
+    writer.synchronize()
+    np.testing.assert_array_equal(backing.get(), expected)
+    for op in plan.saves[1]:
+        if op.band.kind == "mass":
+            assert np.all(arena.views["a"][op.band.index] == 42)
+
+
+def test_ring_skip_tracks_gather_mask_and_reverts_to_full():
+    """A stale field stays poisoned only while its gather is omitted."""
+    import cupy as cp
+    from tilestream import rings, spec
+    from tilestream.physics_inventory import StepInventory
+
+    plan = rings.build_ring_plan(
+        spec.plan_tiles(64, 48, 32, 24, 4, periodic=False), prefetch_depth=1)
+    take = StepInventory(lambda t, names: t)
+    keys = ("thp", "out")
+    home = {k: G.pinned_empty((3, 48, 64), np.float32) for k in keys}
+    tile = {k: cp.empty((3, 32, 40), dtype=cp.float32) for k in keys}
+    arena = rings.RingArena(plan, home, [tile], nz=3, inventory_fn=take)
+    stream = cp.cuda.Stream(non_blocking=True)
+    # Dropping a scatter alone must never suppress a gather or a patch.
+    take.outputs = frozenset(keys)
+    for skip in [("out",), ("thp",), keys, (), ("out",), ()]:
+        take.inputs = frozenset(skip)
+        for buf in arena.buffers.values():
+            buf.fill(np.nan)
+        with stream:
+            for k in keys:
+                tile[k].fill(42)
+            saved = sum(arena.save(i, tile, stream) for i in range(plan.ntiles))
+            for k in keys:
+                tile[k].fill(-1)
+            patched = sum(arena.patch(i, tile, stream) for i in range(plan.ntiles))
+        stream.synchronize()
+        assert saved * 2 == arena.save_bytes * (2 - len(skip))
+        assert patched * 2 == arena.patch_bytes * (2 - len(skip))
+        for k in keys:
+            if k in skip:
+                assert np.isnan(arena.buffers[k]).all()
+                assert np.all(tile[k].get() == -1)
+            else:
+                assert np.all(arena.buffers[k] == 42)
+                assert np.any(tile[k].get() == 42)
+    arena.free()
+
+
+def test_delayed_ring_copies_follow_live_tile_pointers():
+    """Re-use a ring with fresh carriers while the first save is in flight."""
+    import cupy as cp
+
+    for device_store in (False, True):
+        _check_delayed_ring(cp, device_store)
+
+
+def _check_delayed_ring(cp, device_store):
+    from tilestream import rings, spec
+
+    ny, nx, nz = 61, 73, 3
+    specs = spec.plan_tiles(nx, ny, 28, 23, 5, periodic=False)
+    plan = rings.build_ring_plan(specs, prefetch_depth=1)
+    shapes = {"thp": (nz, ny, nx), "u": (nz, ny, nx+1),
+              "v": (nz, ny+1, nx), "w": (nz+1, ny, nx),
+              "surface": (ny, nx)}
+    home = {k: G.pinned_empty(s, np.float32) for k, s in shapes.items()}
+    rng = np.random.default_rng(382)
+    kinds = {k: G.classify(s, nz, ny, nx) for k, s in shapes.items()}
+    writer, reader = cp.cuda.Stream(non_blocking=True), cp.cuda.Stream(non_blocking=True)
+    delay = cp.RawKernel(r"""
+        extern "C" __global__ void delay_save() {
+            unsigned long long start = clock64();
+            while (clock64() - start < 5000000ULL) {}
+        }
+    """, "delay_save")
+    arena = None
+    keep = []
+    for generation in range(2):
+        for a in home.values():
+            a.view(np.uint32)[:] = rng.integers(2**32, size=a.shape, dtype=np.uint32)
+        for j, s in enumerate(specs):
+            tile, expected = {}, {}
+            for k, a in home.items():
+                # Nonperiodic tiles have one direct source rectangle.
+                transfer, = s.gather(kinds[k])
+                want = a[..., transfer.full_y, transfer.full_x].view(np.uint32).copy()
+                initial = want.copy()
+                for p in plan.patches[j]:
+                    if p.band.kind == rings.geometry_kind(kinds[k]):
+                        initial[..., p.ty0:p.ty0+p.h, p.tx0:p.tx0+p.w] = 0
+                expected[k] = want
+                tile[k] = cp.asarray(initial.view(np.float32))
+            keep.append((tile, expected))
+        if arena is None:
+            store = ({k: cp.asarray(v) for k, v in home.items()}
+                     if device_store else home)
+            arena = rings.RingArena(plan, store, [keep[0][0]], nz=nz,
+                                    inventory_fn=lambda t, names: t)
+    cp.cuda.runtime.deviceSynchronize()
+    for generation in range(2):
+        if generation:
+            writer.wait_event(done)  # noqa: F821 -- set at the end of the round before
+        delay((1,), (1,), (), stream=writer)
+        for j in range(len(specs)):
+            tile, _ = keep[generation * len(specs) + j]
+            arena.save(j, tile, writer)
+        saved = writer.record()
+        reader.wait_event(saved)
+        for j in range(len(specs)):
+            tile, _ = keep[generation * len(specs) + j]
+            arena.patch(j, tile, reader)
+        done = reader.record()
+    done.synchronize()
+    for tile, expected in keep:
+        for k, want in expected.items():
+            np.testing.assert_array_equal(tile[k].get().view(np.uint32), want)
+
+
 def test_bad_spec_is_rejected():
     """Extent mismatches and missing kinds raise instead of copying garbage."""
     nz, ny, nx, tile, halo = 4, 32, 32, 16, 4
@@ -1256,6 +1443,74 @@ def benchmark_gather_bandwidth(*, force=False):
 
 # ==========================================================================
 
+
+def test_gather_and_scatter_use_device_windows_flag() -> None:
+    """Both gather_tile and scatter_tile accept use_device_windows=True/False
+    and forward it to plan.execute with bit-identical results."""
+    import cupy as cp
+    from tilestream.gather import gather_tile, scatter_tile, pinned_empty
+    from tilestream.spec import plan_tiles
+
+    nx, ny, nz = 64, 48, 8
+    specs = plan_tiles(nx, ny, 32, 24, halo=4, periodic=False)
+    spec = specs[0]
+    rng = np.random.default_rng(77)
+    base_3d = rng.standard_normal((nz, ny, nx), dtype=np.float32)
+    base_2d = rng.standard_normal((ny, nx), dtype=np.float32)
+
+    take = lambda obj, names=None: obj
+    for use_dw in (True, False):
+        # Device-store roundtrip (exercises device-window path when True and
+        # raw memcpy path when False).
+        dev_store = {
+            "a3": cp.asarray(base_3d.copy()),
+            "a2": cp.asarray(base_2d.copy()),
+        }
+        tile = {
+            "a3": cp.empty((nz, spec.cny, spec.cnx), dtype=cp.float32),
+            "a2": cp.empty((spec.cny, spec.cnx), dtype=cp.float32),
+        }
+        gather_tile(dev_store, tile, spec, inventory_fn=take,
+                    use_device_windows=use_dw)
+        tile["a3"][...] += np.float32(1.5)
+        tile["a2"][...] -= np.float32(0.5)
+        out_dev = {
+            "a3": cp.asarray(base_3d.copy()),
+            "a2": cp.asarray(base_2d.copy()),
+        }
+        scatter_tile(tile, out_dev, spec, inventory_fn=take,
+                     use_device_windows=use_dw)
+        cp.cuda.runtime.deviceSynchronize()
+
+        expected_3d = base_3d.copy()
+        expected_2d = base_2d.copy()
+        y0, y1 = spec.j0, spec.j1
+        x0, x1 = spec.i0, spec.i1
+        expected_3d[:, y0:y1, x0:x1] += np.float32(1.5)
+        expected_2d[y0:y1, x0:x1] -= np.float32(0.5)
+        np.testing.assert_array_equal(cp.asnumpy(out_dev["a3"]), expected_3d)
+        np.testing.assert_array_equal(cp.asnumpy(out_dev["a2"]), expected_2d)
+
+        # Pinned host-store roundtrip.
+        host_store = {
+            "a3": pinned_empty((nz, ny, nx), np.float32),
+            "a2": pinned_empty((ny, nx), np.float32),
+        }
+        host_store["a3"][...] = base_3d
+        host_store["a2"][...] = base_2d
+        gather_tile(host_store, tile, spec, inventory_fn=take,
+                    use_device_windows=use_dw)
+        tile["a3"][...] += np.float32(1.5)
+        tile["a2"][...] -= np.float32(0.5)
+        scatter_tile(tile, host_store, spec, inventory_fn=take,
+                     use_device_windows=use_dw)
+        cp.cuda.runtime.deviceSynchronize()
+        np.testing.assert_array_equal(host_store["a3"], expected_3d)
+        np.testing.assert_array_equal(host_store["a2"], expected_2d)
+
+
+# ==========================================================================
+
 TESTS = [
     test_classify_derives_stagger_from_shape,
     test_extents_inferred_from_inventory,
@@ -1271,6 +1526,7 @@ TESTS = [
     test_no_allocation_and_plan_reuse,
     test_bad_spec_is_rejected,
     test_real_spec_is_under_test,
+    test_gather_and_scatter_use_device_windows_flag,
 ]
 
 

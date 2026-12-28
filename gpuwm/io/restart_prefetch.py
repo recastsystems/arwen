@@ -172,7 +172,8 @@ def restart_archive(path):
     cached = cached_restart(path, with_arrays=True)
     if cached is None:
         import numpy as np
-        with np.load(path, allow_pickle=False) as archive:
+        from gpuwm.io import npfiles
+        with npfiles.load(path, allow_pickle=False) as archive:
             yield archive
     else:
         class Archive:

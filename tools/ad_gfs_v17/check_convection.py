@@ -47,7 +47,7 @@ def _decades(a, b):
 
 def load_pool(path):
     import cupy as cp
-    import netCDF4
+    from gpuwm.io import ncdata as netCDF4
     out = {}
     with netCDF4.Dataset(path) as d:
         d.set_auto_mask(False)

@@ -8,7 +8,7 @@ at all, is hundreds of pascals under heavy rain.  Published heights are not used
   gfs ATMF.nc [PGRB2.grib2]  the model-level history of GFS: is a layer's mass short of the coordinate's share by its
                              condensate, and is the published surface pressure (0.25 degree file) the history file's
 
-s near 1: the pressure holds the condensate.  Needs eccodes (and netCDF4 for ``gfs``).
+s near 1: the pressure holds the condensate.  Needs eccodes.
 """
 import sys
 
@@ -53,7 +53,9 @@ def hrrr(path):
 
 
 def gfs(path, published=None):
-    import netCDF4
+    from pathlib import Path
+    sys.path.insert(0, str(Path(__file__).resolve().parents[1]))      # the gpuwm this tool belongs to
+    from gpuwm.io import ncdata as netCDF4
     d = netCDF4.Dataset(path)
     layer = lambda name, k: np.asarray(d[name][0, k], "f8")
     ak, bk, ps = np.asarray(d.ak, "f8"), np.asarray(d.bk, "f8"), np.asarray(d["pressfc"][0], "f8")

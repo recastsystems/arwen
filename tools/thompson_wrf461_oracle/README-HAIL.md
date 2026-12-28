@@ -32,8 +32,8 @@ policy, rather than on every step.
 Prognostic `ng` and `qvolg` accompany graupel mass through state allocation,
 RK/acoustic transport, boundaries, history, restart/checkpoint and ordinary
 ensemble members. Both same-scheme nest feedback modes carry the moments.
-Mixed-scheme nest edges and offline-child conversion remain refused:
-there is no density-consistent number/volume conversion for those paths.
+A mixed-scheme nest edge and `gpuwm downscale` form them from graupel mass by
+the scheme's own relation for a host without a graupel number (400 kg m-3).
 The old fork generation without prognostic volume is refused by name.
 
 Stock import preserves selector 38 and the global native controls

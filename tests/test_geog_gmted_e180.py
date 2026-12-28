@@ -3,6 +3,8 @@ GMTED tiles once per geography root, interior and the neighbouring tiles' border
 0 m, and never under GPUWM_GEOG_SEAM_REPAIR=off or on another layout."""
 from __future__ import annotations
 
+import errno
+import time
 from pathlib import Path
 
 import numpy as np
@@ -91,6 +93,70 @@ def test_off_switch_and_other_layouts_read_as_stored(geog, monkeypatch):
     assert geog_assets.repair_gmted_east_of_180(root, progress=lambda s: None) == 0
     assert (_read(east) == before).all()
     assert not (root / geog_assets.GMTED_E180_MARK).exists()
+
+
+def test_a_download_stopped_after_the_terrain_is_repaired_by_the_next_for_the_rest(geog, monkeypatch):
+    """The terrain stands unrepaired, and the second call names only what is still missing."""
+    from test_fetch_geog import _build_archive, _fake_transport, _pin
+
+    root, east, _ = geog
+    (root / geog_assets.GMTED_DATASET).rename(root / "unpacked")
+    tiles = {path.name: path.read_bytes() for path in (root / "unpacked").iterdir()}
+    payload = {name: _build_archive((name,)) for name in (geog_assets.GMTED_DATASET, "alpha_ds")}
+    monkeypatch.setattr(geog_assets, "GEOG_ARCHIVES", tuple(_pin(name, data) for name, data in payload.items()))
+    files = {f"{name}.tar.bz2": data for name, data in payload.items()}
+    served = _fake_transport(files)
+
+    def stopped(request, *args, **kwargs):
+        url = getattr(request, "full_url", request)
+        if "alpha_ds" in url:                               # the archives come side by side: this one ends last
+            for _ in range(600):
+                if (root / geog_assets.GMTED_DATASET / "index").is_file():
+                    break
+                time.sleep(0.05)
+            raise KeyboardInterrupt
+        return served(request, *args, **kwargs)
+
+    # The first download ends inside its second archive: the terrain is unpacked, nothing after it has run.
+    with pytest.raises(BaseException):
+        geog_assets.fetch_geog(root=root, datasets=(geog_assets.GMTED_DATASET, "alpha_ds"), source="hf",
+                               progress=lambda s: None, urlopen_fn=stopped)
+    assert (root / geog_assets.GMTED_DATASET / "index").is_file()
+    assert not (root / geog_assets.GMTED_E180_MARK).exists()
+    for name, data in tiles.items():                        # the tiles the patch was made for, at the unpacked place
+        (root / geog_assets.GMTED_DATASET / name).write_bytes(data)
+
+    geog_assets.fetch_geog(root=root, datasets=("alpha_ds",), source="hf",
+                           progress=lambda s: None, urlopen_fn=served)
+    assert (root / geog_assets.GMTED_E180_MARK).is_file()
+    assert _read(east)[8784 - 8401 + 3, 0 + 3] == 812
+
+    # The same when nothing is missing any more, and the terrain is not named either.
+    (root / geog_assets.GMTED_E180_MARK).unlink()
+    (root / geog_assets.GMTED_DATASET / east.name).write_bytes(tiles[east.name])
+    geog_assets.fetch_geog(root=root, datasets=("alpha_ds",), source="hf",
+                           progress=lambda s: None, urlopen_fn=served)
+    assert _read(east)[8784 - 8401 + 3, 0 + 3] == 812
+
+
+def test_terrain_of_another_account_does_not_end_a_finished_download(geog, monkeypatch):
+    """A shared archive: this account may add a dataset, and may not write the terrain tiles."""
+    from test_fetch_geog import _build_archive, _fake_transport, _pin
+
+    root, east, _ = geog
+    before = _read(east).copy()
+    data = _build_archive(("alpha_ds",))
+    monkeypatch.setattr(geog_assets, "GEOG_ARCHIVES", (_pin("alpha_ds", data),))
+
+    def refused(root, *, progress=print):
+        raise PermissionError(errno.EACCES, "Permission denied")
+
+    monkeypatch.setattr(geog_assets, "repair_gmted_east_of_180", refused)
+    said = []
+    assert geog_assets.fetch_geog(root=root, datasets=("alpha_ds",), source="hf", progress=said.append,
+                                  urlopen_fn=_fake_transport({"alpha_ds.tar.bz2": data})) == 1
+    assert any("the east-of-180 repair is not written" in line for line in said)
+    assert (_read(east) == before).all()
 
 
 def test_the_shipped_patch_carries_taveuni():

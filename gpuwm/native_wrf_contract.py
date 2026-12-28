@@ -11,12 +11,14 @@ import uuid
 
 import numpy as np
 
+from gpuwm.ingest import host_arrays
 from gpuwm.static.lambert import (
     _parse_wps_namelist,
     grids_from_projection_config,
     grids_from_wps_namelist,
 )
 from gpuwm.vertical_contract import validate_explicit_eta_grid
+from gpuwm.io import npfiles
 
 
 CERTIFIED_ETA_LEVELS = (
@@ -105,6 +107,8 @@ def native_geometry_contract(grid, cfg) -> dict[str, object]:
         raise ValueError(
             "native grid geometry differs from the domain configuration: "
             f"grid={observed}, config={expected}")
+    from gpuwm.ingest import field_formula
+
     latitude, longitude = grid.latlon_mass()
     return {
         "mass_shape": [cfg.ny, cfg.nx],
@@ -133,8 +137,8 @@ def native_geometry_contract(grid, cfg) -> dict[str, object]:
         # same value on every domain of a hierarchy.
         "moad_cen_lat": grid.moad_cen_lat,
         "moad_cen_lon": grid.moad_cen_lon,
-        "lat_range": [float(latitude.min()), float(latitude.max())],
-        "lon_range": [float(longitude.min()), float(longitude.max())],
+        "lat_range": [find("degrees", degrees=latitude) for find in (field_formula.smallest, field_formula.greatest)],
+        "lon_range": [find("degrees", degrees=longitude) for find in (field_formula.smallest, field_formula.greatest)],
         **({"definition": grid.definition()}
            if callable(getattr(grid, "definition", None)) else {}),
     }
@@ -212,22 +216,15 @@ def require_land_terrain(hgt, landmask, *, subject="native static HGT_M"):
     counts.  A field whose land is all shoreline passes, and that is said
     once per grid on stderr.
     """
-    land = np.asarray(landmask, dtype=np.float64) >= 0.5
-    if not np.any(land):
+    from gpuwm.ingest import host_arrays
+
+    land_cells, raised, inland_cells = host_arrays.land_heights(hgt, landmask)
+    if not land_cells or raised:
         return
-    height = np.asarray(hgt, dtype=np.float64)
-    if np.any(height[land] != 0.0):
-        return
-    if land.ndim != 2:
+    if np.ndim(landmask) != 2:
         raise ValueError(
             f"{subject} is identically zero over every land cell and is not "
             "a 2-D grid whose shoreline could be told apart from inland")
-    inland = np.zeros_like(land)
-    inland[1:-1, 1:-1] = (land[1:-1, 1:-1]
-                          & land[:-2, 1:-1] & land[2:, 1:-1]
-                          & land[1:-1, :-2] & land[1:-1, 2:])
-    land_cells = int(np.count_nonzero(land))
-    inland_cells = int(np.count_nonzero(inland))
     if inland_cells:
         raise ValueError(
             f"{subject} is identically zero over every land cell, and "
@@ -240,13 +237,13 @@ def require_land_terrain(hgt, landmask, *, subject="native static HGT_M"):
             "holds 0 m on some islands).  Declaring [static.highres] with "
             "fields = \"terrain\" gives this land its Copernicus GLO-30 "
             "height")
-    key = (land.shape, land_cells)
+    key = (np.shape(landmask), land_cells)
     if key not in _ANNOUNCED_SHORELINE_LAND:
         _ANNOUNCED_SHORELINE_LAND.add(key)
         import sys
         print(
             f"terrain: every one of the {land_cells} land cell(s) of this "
-            f"{land.shape[0]}x{land.shape[1]} grid is shoreline the terrain "
+            f"{key[0][0]}x{key[0][1]} grid is shoreline the terrain "
             "dataset holds at 0 m (atolls and cays at sea level, or islets "
             "too small for its 30 arc-second height), and they are prepared "
             "at 0 m; [static.highres] terrain gives them their Copernicus "
@@ -274,14 +271,14 @@ def write_native_static_cache(
     for name, value in sorted(fields.items()):
         if not isinstance(name, str) or not name:
             raise ValueError("native static field names must be non-empty strings")
-        array = np.asarray(value, dtype=np.float64)
-        if array.dtype.hasobject or not np.isfinite(array).all():
+        array = host_arrays.contiguous(value)
+        if not host_arrays.all_finite(array):
             raise ValueError(f"native static field {name!r} is not finite numeric")
         arrays[name] = array
     if not arrays:
         raise ValueError("native static cache cannot be empty")
     try:
-        np.savez(temporary, **arrays)
+        npfiles.savez(temporary, **arrays)
         os.replace(temporary, path)
     except BaseException:
         temporary.unlink(missing_ok=True)
@@ -377,8 +374,8 @@ def native_static_export_fields(
         generated["SINALPHA"], generated["COSALPHA"] = grid.rotation_m()
     for name, value in generated.items():
         if name in result:
-            stored = np.asarray(result[name], dtype=np.float64)
-            regen = np.asarray(value, dtype=np.float64)
+            stored = host_arrays.contiguous(result[name])
+            regen = host_arrays.contiguous(value)
             # Cross-platform NumPy/libm replay can differ in the last
             # bits (measured: 4 output ulps in MAPFAC_M).  Rotation first
             # wraps longitudes and subtracts degree-valued coordinates;
@@ -389,20 +386,18 @@ def native_static_export_fields(
             # unit-vector scale for this dimensionless pair alone:
             # 16 * spacing(1) = 3.55e-15.  All other fields retain their
             # output-relative bound.
-            scale = np.maximum(np.abs(stored), np.abs(regen))
-            if name in {"SINALPHA", "COSALPHA"}:
-                scale = np.maximum(1.0, scale)
-            tol = 16.0 * np.spacing(scale)
-            if stored.shape != regen.shape or not bool(
-                    np.all(np.abs(stored - regen) <= tol)):
-                d = np.abs(stored - regen)
-                other_sign = (name == "SINALPHA" and stored.shape == regen.shape
-                              and bool(np.all(np.abs(stored + regen) <= tol)))
+            if stored.shape != regen.shape:
+                raise ValueError(
+                    f"native static {name} is a field of {stored.shape} and the regenerated grid's is {regen.shape}")
+            within, turned, greatest, differ = host_arrays.replay_within(
+                stored, regen, 16.0, at_one=name in {"SINALPHA", "COSALPHA"})
+            if not within:
+                other_sign = name == "SINALPHA" and turned
                 raise ValueError(
                     f"native static {name} differs from regenerated grid"
                     f" geometry beyond libm rounding: max_abs"
-                    f" {float(d.max())!r} at {int(np.count_nonzero(d))}"
-                    f" of {d.size} points"
+                    f" {greatest!r} at {differ}"
+                    f" of {stored.size} points"
                     + ("; it has the opposite sign, so this southern grid was"
                        " prepared by an earlier version, which turned the"
                        " winds the wrong way, or in the other numerics mode:"
@@ -445,57 +440,12 @@ def _landuse_category_count(landusef) -> int:
     return _NATIVE_STATIC_CATEGORY_COUNT["LANDUSEF"]
 
 
-# Small archives and caller-provided mappings keep their serial read order.
-_NATIVE_STATIC_PARALLEL_BYTES = 32 * 1024 * 1024
-
-
 def _decode_native_static_fields(fields, names):
-    """Decode large NPZ members concurrently without changing validation."""
+    """The named fields in double precision: an archive's all at once, on all cores; a mapping's in order."""
     names = sorted(names)
-    workers = 1
-    if type(fields) is np.lib.npyio.NpzFile and len(names) > 1:
-        members = fields.zip.NameToInfo
-        size = sum(members[name if name in members else name + ".npy"].file_size
-                   for name in names)
-        if size >= _NATIVE_STATIC_PARALLEL_BYTES:
-            available = (len(os.sched_getaffinity(0))
-                         if hasattr(os, "sched_getaffinity") else os.cpu_count())
-            workers = min(8, available or 1, len(names))
-    # Each worker reads through its OWN handle on the archive file.  One
-    # NpzFile shared across threads raced on Python 3.12.3: the forecast of
-    # a full-grid HRRR (1797x1057, 1.93 GB native-static.npz) failed at
-    # preflight with "BadZipFile: Overlapped entries: 'CONLS.npy' (possible
-    # zip bomb)" from zipfile's overlap check reading the shared cursor
-    # (test host, 2026-10-19).  An archive with no file path stays serial.
-    path = getattr(getattr(fields, "zip", None), "filename", None)
-    if workers > 1 and not (isinstance(path, (str, os.PathLike))
-                            and os.path.isfile(path)):
-        workers = 1
-    if workers == 1:
-        return {name: np.asarray(fields[name], dtype=np.float64)
-                for name in names}
-    import threading
-    from concurrent.futures import ThreadPoolExecutor
-    local = threading.local()
-    opened = []
-    opened_lock = threading.Lock()
-
-    def decode(name):
-        handle = getattr(local, "npz", None)
-        if handle is None:
-            handle = local.npz = np.load(path, allow_pickle=False)
-            with opened_lock:
-                opened.append(handle)
-        return np.asarray(handle[name], dtype=np.float64)
-    # map preserves the serial field/error order, and shutdown joins all
-    # readers before their handles close, including on failure.
-    try:
-        with ThreadPoolExecutor(max_workers=workers,
-                                thread_name_prefix="native-static") as pool:
-            return dict(zip(names, pool.map(decode, names)))
-    finally:
-        for handle in opened:
-            handle.close()
+    if isinstance(fields, npfiles.NpzFile):
+        return {name: np.asarray(value, dtype=np.float64) for name, value in fields.read_many(names).items()}
+    return {name: np.asarray(fields[name], dtype=np.float64) for name in names}
 
 
 def validate_native_static_fields(
@@ -534,6 +484,11 @@ def validate_native_static_fields(
                 | chem_fields
                 | ({"FRC_URB2D"} & set(fields))
                 | (set(orographic) & set(fields)))
+    from gpuwm.ingest import host_arrays
+
+    def whole(value, least, most):
+        return not host_arrays.outside(value, least, most) and host_arrays.integer_categories(value) is not None
+
     result = _decode_native_static_fields(fields, retained)
     landuse_categories = _landuse_category_count(result["LANDUSEF"])
     expected_shapes = {
@@ -566,37 +521,30 @@ def validate_native_static_fields(
             raise ValueError(
                 f"static field {name} has shape {value.shape}, "
                 f"expected {expected}")
-        if not np.isfinite(value).all():
+        if not host_arrays.all_finite(value):
             raise ValueError(f"static field {name} contains non-finite values")
-    if not np.isin(result["LANDMASK"], (0.0, 1.0)).all():
+    if not whole(result["LANDMASK"], 0.0, 1.0):
         raise ValueError("static field LANDMASK must be exactly binary")
-    if "FRC_URB2D" in result and (
-            result["FRC_URB2D"].min() < 0.0
-            or result["FRC_URB2D"].max() > 1.0):
+    if "FRC_URB2D" in result and host_arrays.outside(result["FRC_URB2D"], 0.0, 1.0):
         raise ValueError("static field FRC_URB2D is outside 0..1")
     for name, upper in (("LU_INDEX", landuse_categories), ("SCT_DOM", 16),
                         ("SCB_DOM", 16)):
-        value = result[name]
-        if (np.any(value != np.floor(value)) or value.min() < 1.0
-                or value.max() > float(upper)):
+        if not whole(result[name], 1.0, float(upper)):
             raise ValueError(
                 f"static field {name} is outside the exact 1..{upper} "
                 "category contract")
     for name in _NATIVE_STATIC_CATEGORY_COUNT:
         value = result[name]
-        if value.min() < 0.0 or value.max() > 1.0:
+        if host_arrays.outside(value, 0.0, 1.0):
             raise ValueError(f"static field {name} fractions are outside 0..1")
-        if not np.allclose(
-                value.sum(axis=0), 1.0, rtol=0.0, atol=2.0e-6):
+        if host_arrays.fraction_sums_off(value) > 2.0e-6:
             raise ValueError(
                 f"static field {name} category fractions do not sum to one")
-    if result["GREENFRAC"].min() < 0.0 \
-            or result["GREENFRAC"].max() > 1.0:
+    if host_arrays.outside(result["GREENFRAC"], 0.0, 1.0):
         raise ValueError("static field GREENFRAC is outside 0..1")
-    if result["LAI12M"].min() < 0.0:
+    if host_arrays.outside(result["LAI12M"], 0.0, np.inf):
         raise ValueError("static field LAI12M contains negative values")
-    if result["ALBEDO12M"].min() < 0.0 \
-            or result["ALBEDO12M"].max() > 100.0:
+    if host_arrays.outside(result["ALBEDO12M"], 0.0, 100.0):
         raise ValueError("static field ALBEDO12M is outside 0..100 percent")
     if land_terrain:
         require_land_terrain(result["HGT_M"], result["LANDMASK"])
@@ -611,7 +559,7 @@ def load_native_static_cache(
     ``land_terrain`` as in :func:`validate_native_static_fields`.
     """
 
-    with np.load(Path(path), allow_pickle=False) as source:
+    with npfiles.load(Path(path), allow_pickle=False) as source:
         return validate_native_static_fields(
             source, grid, ny, nx, land_terrain=land_terrain)
 

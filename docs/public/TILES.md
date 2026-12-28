@@ -1,6 +1,8 @@
 # Tiling a domain that does not fit on the card
 
-[`[devices]`](MULTIGPU.md) is the resident split across cards; `[tiles]` is the single-card stream.
+[`[devices]`](MULTIGPU.md) is the resident split across cards; `[tiles]` is the stream through a
+card. Beside `[devices]`, `[tiles]` streams one domain over all the cards when their split does
+not fit them ([multi-card refusals](MULTIGPU.md#refusals)).
 
 **This page is not [Streaming: forecasts that run as their source posts](STREAMING.md).** That page
 is about when a forecast starts and waits against a source still posting its
@@ -33,6 +35,28 @@ prices the configuration at hand, and `tests/test_readme_card_table.py` checks
 these rows against the wizard. A domain larger than its card is what `[tiles]`
 is for.
 
+## How large a domain can be in tiles
+
+The computer's memory sets the size, more than the card: the whole domain lives there. The planner gives these largest
+domains for the same 3 km suite, started from GFS for 6 hours
+(`gpuwm domain --point 41.5,-94 --source gfs --cycle 2024-05-21T18 --hours 6 --root-dx 3 --card 16gb --tiles auto`), on a
+computer with 6 GB of its memory in use by other things:
+
+| System memory | System | 12 GB card | 16 GB card | 24 GB card | 32 GB card |
+|---:|---|---:|---:|---:|---:|
+| 32 GB | Windows, WSL2 | 1008 x 808 | 1028 x 824 | 1022 x 816 | 1034 x 826 |
+| 32 GB | Linux | 1090 x 872 | 1110 x 888 | 1102 x 882 | 1128 x 902 |
+| 64 GB | Windows, WSL2 | 1438 x 1152 | 1416 x 1132 | 1464 x 1172 | 1486 x 1188 |
+| 64 GB | Linux | 1654 x 1324 | 1710 x 1368 | 1686 x 1350 | 1714 x 1372 |
+| 128 GB | Windows, WSL2 | 1902 x 1522 | 2000 x 1600 | 2000 x 1600 | 2000 x 1600 |
+| 128 GB | Linux | 1902 x 1522 | 2000 x 1600 | 2000 x 1600 | 2000 x 1600 |
+
+Under Windows (WSL2) the driver pins about half of the memory WSL2 has, so a table row counts the memory given to WSL2
+(`memory=` in `.wslconfig`), not the memory in the computer. 2000 x 1600 is where the search around a point stops,
+6,000 km; `--point-extent-km` widens it. These are the planner's sizes, not runs. `gpuwm domain --tiles auto`
+sizes the computer it runs on, `gpuwm go CONFIG --dry-run` says whether a configuration fits, and
+`python tools/tile_sizes.py` writes this table.
+
 `[tiles]` turns on the out-of-core mode: **the whole domain lives in
 pinned host RAM and one tile of it at a time is cycled through the GPU**.
 The forecast is not an approximation of the resident one — it is bit-exact
@@ -50,6 +74,23 @@ on the CPU. To compare a streamed run with a resident one, prepare both
 with the same `--preprocess-backend`.
 
 ## Turning it on
+
+`gpuwm go`, `gpuwm run` and `gpuwm downscale` turn it on by themselves for a
+domain the card cannot hold whole, and say so in one line:
+
+```bash
+gpuwm go conus5km.toml
+```
+
+```
+go: memory -- the resident forecast does not fit this card (53.69 GiB against 30.46 GiB free) and this config names no [tiles] mode, so it streams: [tiles] mode = 'auto' (identical output; --tiles off restores the refusal)
+```
+
+A domain that fits stays whole.  `--tiles off` keeps every domain whole and
+refuses one that does not fit, with the memory it needs and the memory that
+is free; `--tiles on` streams whatever the size.  A run over several cards
+(`--devices`) and one with `--no-memory-gate` are left as they are.  The same
+choice can stand in the configuration:
 
 ```toml
 [tiles]
@@ -220,6 +261,16 @@ or 279.5 with MYNN or Noah-MP), and the dearer suites prepared a whole start
 and then stopped with "store needs 1.18 GiB but budget_bytes is 1.14 GiB".
 Every door asks before it fetches or prepares anything, and a store the host
 cannot hold is refused there with its size and what may be pinned.
+
+How much may be pinned depends on the system.  On plain Linux it is the memory
+that is free when the run starts, less 8 GiB for the system (an eighth of the
+memory below 64 GiB) and less a fifth of the rest for the run's own files and
+buffers: on a 128 GiB computer with 120 GiB free, about 90 GiB.  Windows and WSL2
+stop page-locking at half of the memory, so there it is 47 percent of all
+memory: 60 GiB of 128.  Other large programs count against it on plain Linux,
+because they hold memory the store would need.  `GPUWM_PINNED_CEILING_BYTES`
+states a limit you have measured.
+
 The dry figure
 against a measured 44.14 GiB pinned ceiling that is 5476² × 49 dry.  The
 planner refuses with `resource="host"` rather than sizing a pinned store from
@@ -333,17 +384,17 @@ distinguishable from a run that never asked.
 
 | door | how the table gets there | `[tiles]` |
 |------|--------------------------|-----------|
-| `gpuwm run CONFIG.toml` | the `[tiles]` table written in `CONFIG.toml` beside its `[case_data]` table.  There is no `--case-data` flag and no `--tiles` flag on this door: the config IS the argument (`gpuwm import-namelist --tiles {on,auto}` writes the table into a translated config). | streams.  The single-domain arm builds through `standalone_domain_builder`; the tree arm builds the whole mapping through `builders_for_tree`, honouring the per-domain tables. |
+| `gpuwm run CONFIG.toml` | the `[tiles]` table written in `CONFIG.toml` beside its `[case_data]` table.  `--tiles {off,auto,on}` replaces the table's mode for one run and keeps its two memory budgets.  With neither, a run the card cannot hold whole runs in tiles by itself. | streams.  The single-domain arm builds through `standalone_domain_builder`; the tree arm builds the whole mapping through `builders_for_tree`, honouring the per-domain tables. |
 | `gpuwm go CONFIG.toml` | the `[tiles]` table written in `CONFIG.toml`.  The authority stage carries it into the hash-bound `experiment.toml` byte for byte, and the forecast stage reads it there -- no flag, no relay. | streams (the forecast stage is one of the two runners below).  The routing is said before any stage runs: the plan records it, the banner and `--dry-run` print it, and the memory gate prices the streamed envelope -- tile buffers, the measured RRTMGP per-call transient on top of them, and the pinned host store -- before the download.  All selected domains and coupling corridors share the same memory budget. |
 | `gpuwm-prepared-forecast` (`python -m gpuwm.prepared_single_domain_forecast`) | the hash-bound experiment's own `[tiles]` table (the `gpuwm go` route), or `--tiles JSON` -- the same keys as the table, as a JSON object, validated by the same `StreamingOptions.from_mapping`.  The flag exists for the native HRRR chain, whose preparer-published authority is rendered from tables built in code and cannot carry a user's `[tiles]`; supplied beside a declared table, the flag is the later statement and replaces it, out loud. | streams (`builders_for_tree`). |
 | `gpuwm-prepared-tree-forecast` (`python -m gpuwm.prepared_domain_tree_forecast`) | the hash-bound experiment's own `[tiles]` table. | streams (`builders_for_tree`). |
 | `gpuwm run-plan PLAN.json` | the plan's `config`, inline or by path. | relays whichever of the above the chain dispatches to; the `experiment` chain resolves as `tiles_delivery: tree`. |
 | `gpuwm run --met-em DIR --tiles {on,auto}` | the door translates `namelist.input` itself, so a table cannot be written beside it: `--tiles MODE` appends `[tiles] mode = "MODE"` to the translated configuration (`gpuwm.metem_door.with_tiles_table`, the one writer `gpuwm import-namelist --tiles` uses too).  Absent, no table is written and the run is unchanged.  `--tiles-vram-gib GIB` adds the table's `vram_budget_bytes` (a card shared with other work).  `gpuwm check --met-em DIR --tiles MODE` prices the same table. | streams through the prepared tree runner, which restores a streamed met_em domain straight into the pinned host store as it restores a native one.  Without `--tiles`, a met_em forecast the card cannot hold resident still streams on its own (`_external_door_streams`), with its restored state kept on the card beside the tiles (a tree with a nest that starts late goes to the host store instead).  A nest that starts late is born from a streamed parent, or into its own store, as it is resident. |
-| `gpuwm run --wrfinput DIR --tiles {on,auto}`, `gpuwm go --wrfinput DIR --tiles {on,auto}` | as for `--met-em`: `--tiles MODE` appends the table to the configuration translated from `namelist.input`, and `gpuwm run` takes `--tiles-vram-gib GIB`. | streams through the prepared tree runner.  A single domain is read off `wrfinput_d01` straight into the pinned host store, a few rows at a time, and the tiles have all of the card's free memory; without `--tiles`, a domain the card cannot hold takes the same road by itself.  Nests, a digital filter, an analysis, a WRF restart, nudging and strict numerics keep the restored state on the card beside the tiles. |
+| `gpuwm run --wrfinput DIR --tiles {on,auto}`, `gpuwm go --wrfinput DIR --tiles {on,auto}` | as for `--met-em`: `--tiles MODE` appends the table to the configuration translated from `namelist.input`, and `gpuwm run` takes `--tiles-vram-gib GIB`. | streams through the prepared tree runner.  A single domain is read off `wrfinput_d01` straight into the pinned host store, a few rows at a time, and the tiles have all of the card's free memory; without `--tiles`, a domain the card cannot hold takes the same road by itself.  Strict numerics (`GPUWM_WRF_EXACT=1`) takes that road too: a 3 km 701 x 601 x 50 domain run strict for 1 h wrote the same bytes in all 271 variables whole and with `--tiles on`.  So does a WRF restart (`--restart-from wrfrst_d01_...`): each slab lays the restart's carriers over its own rows, and WRF 4.6.1's 3 km 151 x 151 x 50 restart continued 45 min whole and with `--tiles on` wrote the same bytes in all 209 variables of its four frames.  Nests, a digital filter, an analysis and nudging keep the restored state on the card beside the tiles. |
 
-The `gpuwm downscale` wizard authors the child TOML for you, so a `[tiles]`
-table you wrote by hand would be overwritten.  `--tiles {on,auto}` (with
-`--child-size`) is how you ask that door for a streamed child; see
+`gpuwm downscale` does the same for a child: one the card cannot hold whole
+runs in tiles by itself.  It writes the child's TOML for you, so `--tiles
+{off,auto,on}` is how you choose there; see
 [CLI-OPTIONS.md](CLI-OPTIONS.md#gpuwm-downscale).
 
 `gpuwm run` is also a door for **two-way feedback with `[tiles]`**.  Neither

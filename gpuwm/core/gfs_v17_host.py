@@ -239,11 +239,10 @@ class GfsV17Host:
     # -- start fields -------------------------------------------------------------------------------
     def _load_start(self, path):
         import cupy as cp
-        from netCDF4 import Dataset
-        from gpuwm.io.netcdf_serialization import netcdf4_session
+        from gpuwm.io.ncdata import Dataset
         from gpuwm.core.gfs_v17_bind import local_to_standard
         f = self.f
-        with netcdf4_session(), Dataset(path) as d:
+        with Dataset(path) as d:
             d.set_auto_mask(False)
 
             idx = self.cells

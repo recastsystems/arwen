@@ -2,6 +2,7 @@
 
 import copy
 import dataclasses
+from fractions import Fraction
 from datetime import datetime
 import json
 from types import SimpleNamespace
@@ -104,7 +105,7 @@ def test_hrrr_runner_capability_query_is_side_effect_free_without_run_args(
     cadence = payload["output"]["history_interval_seconds"]
     assert cadence["required_for_mode"] == "history"
     assert cadence["accepted_for_prepare_only_cache_identity"] is True
-    assert cadence["must_be_whole_model_steps"] is True
+    assert cadence["must_be_whole_model_steps"] is False
     assert cadence["must_evenly_divide_run"] is False
     assert cadence["last_scheduled_frame_may_precede_run_end"] is True
     assert payload["readiness"] \
@@ -1045,9 +1046,7 @@ def test_native_hrrr_history_uses_floor_schedule_for_any_due_output(
 
     receipt = hrrr_runner._validate_history_output_cadence(
         exp, cadence_seconds)
-    schedule = hrrr_runner._history_output_schedule(
-        start_time=exp.start_time, run_seconds=run_seconds,
-        cadence_seconds=cadence_seconds)
+    schedule = hrrr_runner._history_output_schedule(exp)
 
     assert [record[0] for record in schedule] == expected_offsets
     assert schedule[-1][2].endswith(final_suffix)
@@ -1060,7 +1059,7 @@ def test_native_hrrr_history_uses_floor_schedule_for_any_due_output(
     assert exp.root.run.output_interval_s == cadence_seconds
 
 
-def test_native_hrrr_history_rejects_mismatch_and_nonstep_cadence():
+def test_native_hrrr_history_rejects_mismatch_and_rounds_nonstep_cadence():
     vertical = VerticalConfig(
         eta_levels=(1.0, 0.75, 0.5, 0.25, 0.0),
         p_top=5000.0, hybrid_opt=2, etac=0.2)
@@ -1073,12 +1072,39 @@ def test_native_hrrr_history_rejects_mismatch_and_nonstep_cadence():
 
     with pytest.raises(ValueError, match="exactly match the generated"):
         hrrr_runner._validate_history_output_cadence(exp, 3600.0)
-    domain = dataclasses.replace(
-        exp.root, history_interval_s=71.0,
-        run=dataclasses.replace(exp.root.run, output_interval_s=71.0))
-    nonstep = dataclasses.replace(exp, domains=(domain,))
-    with pytest.raises(ValueError, match="whole number of exact model"):
-        hrrr_runner._validate_history_output_cadence(nonstep, 71.0)
+    step = exp.dt_exact(exp.root.grid_id)
+
+    def every(seconds):
+        domain = dataclasses.replace(
+            exp.root, history_interval_s=seconds,
+            run=dataclasses.replace(exp.root.run, output_interval_s=seconds))
+        return dataclasses.replace(exp, domains=(domain,))
+
+    # The loader accepts an interval between steps and writes it on the
+    # first step at or after it; this tool refused the same file.
+    interval = float(step) * 13 + 1.0
+    nonstep = every(interval)
+    receipt = hrrr_runner._validate_history_output_cadence(nonstep, interval)
+    offsets = [record[0] for record in
+               hrrr_runner._history_output_schedule(nonstep)]
+    due = [int(-((-Fraction(interval) * n) // step))
+           for n in range(len(offsets) + 1)]
+    assert offsets == [float(n * step) for n in due if n * step <= 10800]
+    assert receipt["expected_frame_count"] == len(offsets)
+    assert receipt["last_scheduled_offset_seconds"] == offsets[-1]
+    assert receipt["exact_model_steps_per_interval"] == pytest.approx(
+        float(Fraction(interval) / step))
+    # The tool's own schedule is the run clock's, name for name.
+    from gpuwm.ingest.preflight import output_records
+
+    for seconds in (interval, 61.0, 100.0, 600.0, 7200.0):
+        case = every(seconds)
+        assert [record[1:] for record in
+                hrrr_runner._history_output_schedule(case)] == [
+            record[1:] for record in output_records(case, 1)]
+    short = float(step) / 2
+    with pytest.raises(ValueError, match="shorter than one of its steps"):
+        hrrr_runner._validate_history_output_cadence(every(short), short)
 
 
 def test_native_hrrr_cli_requires_explicit_history_cadence():

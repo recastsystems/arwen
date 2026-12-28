@@ -37,6 +37,8 @@ from typing import Mapping
 
 import numpy as np
 
+from gpuwm.io import npfiles
+
 
 REPOSITORY_ROOT = Path(__file__).resolve().parents[1]
 
@@ -122,6 +124,7 @@ from gpuwm.supervisor import (  # noqa: E402
 from gpuwm.ingest.prepared_cache import (  # noqa: E402
     PreparedCacheReader,
     refuse_old_southern_winds,
+    refuse_twice_converted_theta,
     compare_prepared_domain_config,
     effective_prepared_domain_config,
     prepared_domain_config_identity,
@@ -1244,14 +1247,15 @@ def _external_door_streams(exp, initialization, refusal, *, store_direct=False,
         # preparation; the card's refusal is the true answer.
         return None
     options = getattr(exp, "tiles", None) or streaming.OFF
-    if options.enabled or any(getattr(dc, "tiles", None) is not None
-                              for dc in exp.domains):
+    if options.declared or options.enabled or any(
+            getattr(dc, "tiles", None) is not None for dc in exp.domains):
         return None
     if store_direct:
         say(f"prepared tree: the resident forecast does not fit this card "
               f"({int(refusal.need_bytes) / 2**30:.2f} GiB envelope against "
               f"{int(refusal.free_bytes) / 2**30:.2f} GiB free), so it streams "
-              "through host memory: [tiles] mode = 'auto' (identical output)", flush=True)
+              "in tiles: [tiles] mode = 'auto' (identical output; "
+              "--tiles off refuses instead)", flush=True)
         return replace(exp, tiles=streaming.StreamingOptions(mode="auto"))
     held = sum(int(refusal.terms.get(name, 0)) for name in (
         "model state", "physics", "lateral boundary tables"))
@@ -1277,7 +1281,8 @@ def _external_door_streams(exp, initialization, refusal, *, store_direct=False,
     say(f"prepared tree: the resident forecast does not fit this card "
           f"({int(refusal.need_bytes) / 2**30:.2f} GiB envelope against "
           f"{int(refusal.free_bytes) / 2**30:.2f} GiB free), so it streams "
-          "through host memory: [tiles] mode = 'auto' (identical output), "
+          "in tiles: [tiles] mode = 'auto' (identical output; "
+          "--tiles off refuses instead), "
           f"tiles within the {budget / 2**30:.2f} GiB the restored domain "
           f"leaves ({held / 2**30:.2f} GiB held{beside})", flush=True)
     return replace(exp, tiles=streaming.StreamingOptions(
@@ -1523,7 +1528,7 @@ def _validate_domain_receipt(
     if any(receipt.get(key) != value for key, value in expected_identity.items()):
         raise ValueError(f"d{domain.grid_id:02d} artifact receipt identity differs")
     artifacts = receipt.get("artifacts")
-    with np.load(static_path, allow_pickle=False) as archive:
+    with npfiles.load(static_path, allow_pickle=False) as archive:
         static_fields = sorted(archive.files)
         from gpuwm.static.terrain_autosmooth import verify_receipt
         smoothing = verify_receipt(
@@ -2717,6 +2722,7 @@ def preflight_prepared_tree(
         else:
             reader = PreparedCacheReader(cache, expected_identity=identity)
             refuse_old_southern_winds(reader.header, exp.projection, experiment_config)
+            refuse_twice_converted_theta(reader.header, experiment_config)
             _validate_delayed_prepared_time(
                 exp, domain, reader, domain_receipt)
             # Retain only a wholly sealed tree. Head-bound child activation
@@ -3892,6 +3898,9 @@ def run_prepared_tree(
                 "before the split could take them, so the grids the split exists "
                 "for would be allocated whole on one card")
         cp.cuda.Device(inputs.experiment.devices.device_ids()[0]).use()
+        from gpuwm.surface_series import held_where_divided
+        inputs = replace(inputs, experiment=held_where_divided(
+            inputs.experiment, split_ids, log=lambda line: print(line, flush=True)))
 
     from gpuwm import runtime
     from gpuwm.config import radiation_scheme_ids
@@ -4161,7 +4170,7 @@ def run_prepared_tree(
             # at 700 to 850 ms a step for a whole forecast with nobody told).
             fallback_line, resident_fallback = resident_fallback_receipt(
                 refusal,
-                road="streamed through host memory in tiles ([tiles] mode = 'auto')",
+                road="in tiles ([tiles] mode = 'auto')",
                 tile_budget_bytes=streamed_exp.tiles.vram_budget_bytes)
             print(fallback_line, flush=True)
             exp = streamed_exp
@@ -4176,6 +4185,11 @@ def run_prepared_tree(
                 decisions=cold_decisions, source=priced_boundary,
                 urban_columns=urban_columns)
     refuse_streamed_dormant_nests(exp, cold_decisions, split_ids)
+    from gpuwm.surface_series import held_where_divided
+    held = held_where_divided(exp, (gid for gid, decision in cold_decisions.items() if decision.stream),
+                              log=lambda line: print(line, flush=True))
+    if held is not exp:
+        exp, inputs = held, replace(inputs, experiment=held)
     store_ids = ({gid for gid, decision in cold_decisions.items() if decision.stream}
                  if store_direct else set()) | set(split_ids)
     resident_domains = tuple(dc for dc in exp.domains if dc.grid_id not in store_ids)
@@ -4274,8 +4288,14 @@ def run_prepared_tree(
         from gpuwm.core.radiation_composition import attach_modern_workspace
 
         cam = cam_ozone_setup(exp=exp, dc=domain, grid=grid)
+        # sst_update = 1: the series the GFS or ERA5 preparation wrote beside
+        # the bundle, or for a nest its link to it (gpuwm/surface_series.py).
+        from gpuwm.surface_series import bind_prepared_series
         driver = initialize_prepared_physics(
-            restored.initial_result, domain.run, restored.met,
+            restored.initial_result, bind_prepared_series(
+                domain.run, inputs.prepared_root, domain.grid_id, exp=exp, grid=grid,
+                static=bundle.static_fields,
+                landuse_attrs=native_landuse_identity(bundle.static_fields)), restored.met,
             restored.surface, bundle.static_fields,
             native_landuse_identity(bundle.static_fields),
             grid, exp.domain_start_time(domain.grid_id),
@@ -4413,6 +4433,11 @@ def run_prepared_tree(
                 # sea-ice and soil-water identity), the ones its resident
                 # restore passes.
                 kwargs = {**kwargs, **initialization.store_physics(cfg, domain, source)}
+            from gpuwm.surface_series import bind_prepared_series
+            cfg = bind_prepared_series(
+                cfg, inputs.prepared_root, domain.grid_id, exp=exp, grid=slab_grid, static=static,
+                landuse_attrs=landuse,
+                sliced=domain_rows is not None and int(cfg.ny) != int(domain_rows))
             driver = initialize_prepared_physics(result, cfg, met, surface, static,
                 landuse, slab_grid, valid_time, **kwargs,
                 simulation_start_time=exp.start_time, p_top=exp.vertical.p_top,
@@ -5240,7 +5265,8 @@ def run_prepared_tree(
                 valid = exp.start_time + timedelta(seconds=node.clock.elapsed_seconds)
                 history_callback(
                     model=model, node=node, ticks=ticks,
-                    history_path=outdir / "wrfout" / wrfout_filename(valid, node.cfg.grid_id),
+                    history_path=outdir / "wrfout" / wrfout_filename(
+                        valid.replace(microsecond=0), node.cfg.grid_id),
                     wait_history=writers.drain)
         memory_watch.sample()
 
@@ -5441,6 +5467,9 @@ def run_prepared_tree(
         exp.tiles, tile_decisions)
     if streaming_report:
         print(f"prepared tree: {streaming_report['summary']}", flush=True)
+        in_tiles = streaming.tiles_in_plain_words(tile_decisions)
+        if in_tiles:
+            print(f"prepared tree: {in_tiles}", flush=True)
 
     # ONE line per model time step per DOMAIN, which on a tree is the
     # whole point: `progress_callback` fires once per ROOT step, so a

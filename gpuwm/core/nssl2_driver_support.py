@@ -287,6 +287,34 @@ def gather_initialize_and_sediment(
 
     state = (cp.empty((_FIELD_COUNT, nz, ny, nx), dtype=DTYPE)
              if workspace is None else workspace.state)
+    # With no first-step initialization or cumulus rates, load the
+    # Registry directly in the six shallow solvers. Capture without a
+    # cached gamma table, unusual modes and public scratch-free calls
+    # retain the original gather. All six surface receipts are overwritten.
+    from gpuwm.core import nssl2_fast
+    if (workspace is not None and nz <= _SHALLOW_KMAX and not first_step
+            and not cu_used and predicted_ccn and shapes == DEFAULT_SHAPES
+            and nssl2_cccn_concentration(nssl_cccn) == np.float32(0.5e9)
+            and hasattr(state, "__cuda_array_interface__") and nssl2_fast.enabled()
+            and cp.cuda.Device().compute_capability == "120"):
+        registry = (qv, qc, qr, qi, qs, qg, qh, qndrop, qnr,
+                    qni, qns, qng, qnh, qnn, qvolg, qvolh)
+        gamma = _velocity_gamma_table(cp.cuda.runtime.getDevice(), shapes)
+        if gamma is not None and nssl2_fast.distinct_buffers(
+                air_density, dz, temperature_k, state, *registry,
+                workspace.category_surface_export, workspace.ignored_accumulator):
+            gamma_table, ready, _ = gamma
+            cp.cuda.get_current_stream().wait_event(ready)
+            # Each warp spans four levels of eight columns. Level 49
+            # needs 13 complete warps. Other profiles keep 16 warps.
+            height = 52 if nz == 49 else 64
+            nssl2_fast.kernel("nssl2_registry_fall", "nssl2_sediment_all_parallel_64", height)(
+                (ny * nx, 7), (_COLUMN_TPB,),
+                (*registry, air_density, temperature_k, state, dz, workspace.ignored_accumulator,
+                 workspace.category_surface_export, gamma_table, step,
+                 np.int32(nz), np.int32(ny), np.int32(nx)))
+            return workspace
+
     zero_rate = None
     rate_args = []
     for value in rates.values():

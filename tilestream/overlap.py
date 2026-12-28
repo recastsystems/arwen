@@ -46,8 +46,8 @@ free and skipped; save and patch now sit on DIFFERENT streams even when the
 tiles share a buffer, so no case is skipped.
 
 ``scatter_waits[k]`` -- WAR on the store, within a sweep.  gather(j),
-j < k, reads store cells that scatter(k) overwrites, and there is no patch
-in that direction.  :attr:`RingPlan.war_deps` verbatim, waited on the
+issued before scatter(k), reads store cells the scatter will overwrite.
+This includes prefetched neighbours with j > k.  :attr:`RingPlan.war_deps` verbatim, waited on the
 gather-complete event.
 
 ``gather_seam_waits[j]`` -- RAW on the store, ACROSS the sweep seam.
@@ -97,6 +97,7 @@ and removing "their" synchronization would be optimizing the noise floor.
 
 from __future__ import annotations
 
+from contextlib import contextmanager
 from dataclasses import dataclass
 
 from tilestream import rings as _rings
@@ -141,11 +142,10 @@ class OverlapSchedule:
 
         ``patch_deps`` and ``war_deps`` are taken verbatim.  The two seam
         lists are compositions of the same sets read in both directions:
-        tile k's writes reach tile j's reads exactly when ``k < j`` and
-        ``k in patch_deps[j]`` (the band planner saved that overlap), or
-        ``k > j`` and ``j in war_deps[k]`` (the planner ordered that read
-        ahead of the write), or ``k == j`` (a window contains its own
-        interior).  ``save_seam_waits`` is ``patch_deps`` transposed: the
+        tile k's writes reach tile j's reads exactly when
+        ``k in patch_deps[j]`` (the band planner saved that overlap),
+        ``j in war_deps[k]`` (including prefetched reads ordered ahead
+        of the write), or ``k == j`` (the window owns its interior).  ``save_seam_waits`` is ``patch_deps`` transposed: the
         tiles whose patches read tile j's bands.
         """
         n = plan.ntiles
@@ -233,7 +233,7 @@ def assert_schedule_covers_hazards(schedule: OverlapSchedule,
                 "next sweep's gather could read the previous generation")
         if k == j:
             continue
-        if k < j:
+        if k + plan.prefetch_depth < j:
             if k not in schedule.patch_waits[j]:
                 raise OverlapError(
                     f"tile {j}'s patch reads tile {k}'s saved band but the "
@@ -255,3 +255,271 @@ def assert_schedule_covers_hazards(schedule: OverlapSchedule,
                     f"patch({j}) reads tile {k}'s bands but the schedule "
                     f"does not order the next sweep's save({k}) after it; "
                     "the arena could be refilled under a live read")
+
+
+@contextmanager
+def protect_flag_read():
+    """Do not interrupt a destructive flag read between consuming and reporting.
+
+    Restore and deliver a requested stop if validation passed. On a refusal
+    the older scheme error takes precedence. Only the main thread runs
+    Python signal handlers.
+    """
+    import signal
+    import threading
+
+    if threading.current_thread() is not threading.main_thread():
+        yield
+        return
+    previous = {}
+    pending = []
+
+    def remember(number, frame):
+        if not pending:
+            pending.append((number, frame))
+
+    try:
+        for number in (signal.SIGTERM, signal.SIGINT):
+            handler = signal.getsignal(number)
+            if callable(handler):
+                previous[number] = handler
+                signal.signal(number, remember)
+        yield
+    finally:
+        for number, handler in previous.items():
+            signal.signal(number, handler)
+    if pending:
+        number, frame = pending[0]
+        previous[number](number, frame)
+
+
+class SweepChecks:
+    """Keep the same validation slots for each compute stream across sweeps.
+
+    A tiled downscale run has no domain health ledger. Without one the
+    schemes read their status words synchronously inside each tile. Use the
+    existing deferred checks, including their error descriptions. Separate
+    streams must never OR into the same slots. Physics graphs also need the
+    ledger identity and slot addresses to remain stable between replays.
+    """
+
+    def __init__(self, streams):
+        from gpuwm.core.health_ledger import HealthLedger
+
+        self.ledgers = []
+        for stream in streams:
+            # The initial clear, like every subsequent clear, belongs on
+            # the owning stream. Nonblocking streams ignore the null stream.
+            with stream:
+                self.ledgers.append(HealthLedger(stream=stream))
+
+        # HealthLedger drains every child, even when an earlier one failed.
+        for child in self.ledgers[1:]:
+            self.ledgers[0].attach(child)
+
+    def poll_stream(self, index: int):
+        """Drain any previous sweep snapshot for stream ``index`` and queue the
+        current one ahead of large D2H scatters on the copy engine."""
+        ledger = self.ledgers[index]
+        ledger._finish_pending(wait=True)
+        ledger._poll_own()
+
+    def has_pending(self) -> bool:
+        """Whether any compute stream has an unvalidated snapshot in flight."""
+        return any(ledger._pending is not None for ledger in self.ledgers)
+
+    def finish_pending(self):
+        """Wait for and check already-queued snapshots from the previous sweep.
+
+        Unlike :meth:`finish` / :meth:`drain`, this never polls or reads the
+        live device ``_slots`` of the next sweep.  Every
+        ledger's pending snapshot is drained in deterministic stream order so
+        no snapshot is leaked even when an earlier stream raised.
+        """
+        failure = None
+        for ledger in self.ledgers:
+            try:
+                ledger._finish_pending(wait=True)
+            except BaseException as error:  # noqa: BLE001 - re-raised below
+                if failure is None:
+                    failure = error
+        if failure is not None:
+            raise failure
+
+    def finish(self):
+        """Queue the pinned snapshots before waiting on any of them."""
+        self.ledgers[0].poll()
+        self.drain()
+
+    def drain(self):
+        self.ledgers[0].drain()
+
+
+def try_sweep_checks(streams):
+    """If the status slots do not fit, keep the scheme's immediate checks."""
+    try:
+        return SweepChecks(streams)
+    except Exception as exc:
+        import cupy as cp
+        from gpuwm.io.checkpoint_staging import allocation_refused, warn_fallback
+        if not allocation_refused(exc, cp):
+            raise
+        warn_fallback("Could not allocate tile health slots. "
+                      "Immediate checks may pause stepping.")
+        return None
+
+
+def use_sweep_checks(cfg, *, device_window=False, tile_scoped=False):
+    """Use the forecast executor's health policy for standalone fast tiles.
+
+    The carrier contract checks every footprint under a ledger, including
+    all-water windows. Its source and age checks still run synchronously.
+    """
+    from gpuwm.core import arwen_plus, health_ledger, regional_speed
+
+    # The ARWEN_PLUS land latch caches its census by TSK pointer. In a
+    # rotating buffer the same pointer represents several footprints.
+    return (getattr(cfg, "bl_pbl_physics", None) == 5
+            and getattr(cfg, "sf_surface_physics", None) == 3
+            and health_ledger.active() is None
+            and regional_speed.fast_defaults_active()
+            and regional_speed.fast_libm_enabled()
+            and (device_window or tile_scoped or not arwen_plus.on("ARWEN_PLUS_LAND")))
+
+
+def invalidate_land_census(tile, stream):
+    """RUC must read its own census every time a footprint changes.
+
+    A reused buffer has the same TSK address for every tile. Keep the
+    immediate RUC status read even when other schemes defer their flags.
+    """
+    from gpuwm.core import arwen_plus, ruc_fused
+
+    if not arwen_plus.on("ARWEN_PLUS_LAND"):
+        return
+    fields = tile.physics.fields
+    tsk = fields["tsk"]
+    key = (tsk.device.id, tuple(tsk.shape), fields["tslb"].shape[0], stream.ptr)
+    workspace = ruc_fused._WORKSPACES.get(key)
+    if workspace is not None:
+        row = workspace.deferred.get(int(tsk.data.ptr))
+        if row is not None:
+            row["census"] = None
+
+
+def duplex_resources(home, specs, event, n=16, *, tile_inv=None, skip_weight=None):
+    """Install the extra fences together, or keep whole-scatter waits."""
+    try:
+        return host_groups(home, n, tile_inv=tile_inv, skip_weight=skip_weight), [[event() for _ in range(n + 1)] for _ in specs]
+    except Exception as exc:
+        import cupy as cp
+        from gpuwm.io.checkpoint_staging import allocation_refused, warn_fallback
+        if not allocation_refused(exc, cp):
+            raise
+        warn_fallback("Could not allocate overlap events. "
+                      "Waiting for full tile transfers may slow stepping.")
+        return None, None
+
+
+def host_groups(home, n=16, tile_inv=None, skip_weight=None):
+    parent = {k: k for k in home}
+
+    def find(x):
+        while parent[x] != x:
+            parent[x] = parent[parent[x]]
+            x = parent[x]
+        return x
+
+    def union(a, b):
+        ra, rb = find(a), find(b)
+        if ra != rb:
+            if ra < rb:
+                parent[rb] = ra
+            else:
+                parent[ra] = rb
+
+    def _union_spans(mapping):
+        if not mapping:
+            return
+        spans = []
+        for k, arr in mapping.items():
+            if k not in parent or arr is None:
+                continue
+            data = getattr(arr, "data", None)
+            ptr = int(data.ptr) if hasattr(data, "ptr") else int(arr.ctypes.data)
+            nb = int(arr.nbytes)
+            if nb > 0:
+                spans.append((ptr, ptr + nb, k))
+        end, owner = -1, None
+        for lo, hi, k in sorted(spans):
+            if lo < end and owner is not None:
+                union(owner, k)
+            if hi > end:
+                end, owner = hi, k
+
+    _union_spans(tile_inv)
+    _union_spans(home)
+
+    comps = {}
+    for k in home:
+        comps.setdefault(find(k), []).append(k)
+
+    group = {}
+    sw_root = find("fields/swdown") if "fields/swdown" in parent else None
+    if sw_root is not None:
+        for k in comps.pop(sw_root):
+            group[k] = 0
+    else:
+        group["fields/swdown"] = 0
+
+    _skip = frozenset(skip_weight) if skip_weight else frozenset()
+    def _wt(k):
+        return 0 if k in _skip else int(home[k].nbytes)
+    ordered = [sorted(ks) for _r, ks in sorted(comps.items())]
+    size = sum(_wt(k) for ks in ordered for k in ks)
+    if size <= 0:
+        size = sum(home[k].nbytes for ks in ordered for k in ks)
+        _wt = lambda k: int(home[k].nbytes)
+    pos = 0
+    for ks in ordered:
+        g = 1 + min(n - 1, n * pos // max(size, 1))
+        for k in ks:
+            group[k] = g
+            pos += _wt(k)
+    return group
+
+
+def host_parts(plan, group, n=16):
+    from tilestream.gather import TilePlan
+    bins = [[] for _ in range(n + 1)]
+    for c in plan.copies:
+        g = group.get(c.name, n)
+        bins[g].append(c)
+    return tuple(
+        TilePlan(
+            plan.direction, plan.spec, cs,
+            (plan.signature, q),
+            tuple(dict.fromkeys(c.name for c in cs)),
+        ) if cs else None
+        for q, cs in enumerate(bins)
+    )
+
+
+def issue_parts(parts, src, dst, stream, *, wait=None, signal=None):
+    for q, part in enumerate(parts):
+        if part is not None:
+            if wait is not None:
+                stream.wait_event(wait[q])
+            part.execute(src, dst, stream)
+        if signal is not None:
+            signal[q].record(stream)
+
+
+def spans_compatible(spans):
+    end, owner = -1, None
+    for lo, hi, q in sorted(spans):
+        if lo < end and q != owner:
+            return False
+        if hi > end:
+            end, owner = hi, q
+    return True

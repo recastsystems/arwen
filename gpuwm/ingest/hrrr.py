@@ -13,7 +13,6 @@ from __future__ import annotations
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, field
 from datetime import datetime, timedelta
-import hashlib
 import sys
 from pathlib import Path
 from types import MappingProxyType
@@ -23,6 +22,7 @@ import numpy as np
 
 from gpuwm import perf_timing
 from gpuwm.hrrr_forecast import validate_hrrr_source_forecast_hours
+from gpuwm.ingest import field_formula, host_arrays
 from gpuwm.ingest.quantization import clamp_bound_kissing
 from gpuwm.ingest.horiz import (
     HorizontalSnapshot,
@@ -88,11 +88,9 @@ def native_domain_coverage(latitude, longitude):
 
 
 def _sha256(path: Path) -> str:
-    digest = hashlib.sha256()
-    with path.open("rb") as stream:
-        for block in iter(lambda: stream.read(8 * 1024 * 1024), b""):
-            digest.update(block)
-    return digest.hexdigest()
+    from gpuwm.io import npfiles
+
+    return npfiles.sha256_file(path)
 
 
 def _verify_manifest(root: Path, expected_manifest_sha256: str) -> frozenset[Path]:
@@ -487,9 +485,10 @@ def hrrr_source_grid() -> LambertGrid:
     own geo_em's latitudes and longitudes are this grid's to a metre, and
     its orography registers on GMTED2010 with no displacement.  The GRIB
     header names another sphere (shape of the earth 6, 6,371.229 km).
-    Read on that one, as WPS reads it, every cell lies past its place by
-    the distance from the south-west corner times 1.9e-4: 0.5 km in
-    Colorado, 1.2 to 1.5 km in Maine, over terrain that stays put.
+    Read on that one, as WPS reads it, every cell falls short of its
+    place, towards the grid's south-west corner, by the distance from
+    that corner times 1.9e-4: 0.5 km in Colorado, 1.2 to 1.5 km in Maine,
+    over terrain that stays put.
 
     ``GPUWM_WRF_EXACT=1`` keeps WPS's reading (``dx`` scaled by
     ``R_WPS / R_GRIB``).
@@ -571,20 +570,15 @@ def _snap_to_native_lattice(global_x, global_y, *, nx: int, ny: int,
             f"staggering ({mass_ny} x {mass_nx}, {mass_ny} x "
             f"{mass_nx + 1} or {mass_ny + 1} x {mass_nx}); "
             f"got a target of shape {shape}")
-    rows, cols = np.indices(shape, dtype=np.float64)
-    exact_x = cols + offset_x + i0
-    exact_y = rows + offset_y + j0
-    distance = float(max(np.abs(exact_x - global_x).max(),
-                         np.abs(exact_y - global_y).max()))
+    # The outer faces: -0.5 and nx - 0.5 (ny - 0.5) are half a cell past
+    # the edge; they take the edge cell.
+    snapped_x, snapped_y, distance = host_arrays.snap_lattice(
+        global_x, global_y, (offset_x, offset_y), (i0, j0), (nx - 1, ny - 1))
     if not distance <= IDENTITY_SNAP_LIMIT_CELLS:
         raise ValueError(
             "the target was declared the native HRRR grid but a point of "
             f"it projects {distance:.3f} cells from its lattice position "
             f"(limit {IDENTITY_SNAP_LIMIT_CELLS:g}); it is not that grid")
-    # The outer faces: -0.5 and nx - 0.5 (ny - 0.5) are half a cell past
-    # the edge; they take the edge cell.
-    snapped_x = np.clip(exact_x, 0.0, float(nx - 1))
-    snapped_y = np.clip(exact_y, 0.0, float(ny - 1))
     return snapped_x, snapped_y, distance
 
 
@@ -607,8 +601,7 @@ def _projected_index_geometry(snapshot: HrrrNativeSnapshot,
         target_lat, target_lon)
     # LambertGrid coordinates are one-based; bridge window origins are
     # zero-based indices in the original south-to-north GRIB scan.
-    global_x = np.asarray(source_x, dtype=np.float64) - 1.0
-    global_y = np.asarray(source_y, dtype=np.float64) - 1.0
+    global_x, global_y = (field_formula.compute("float64(at) - 1.0", at=at) for at in (source_x, source_y))
     if identity:
         from gpuwm.ingest.hrrr_target import HRRR_SOURCE_NX, HRRR_SOURCE_NY
 
@@ -621,10 +614,13 @@ def _projected_index_geometry(snapshot: HrrrNativeSnapshot,
         global_x, global_y, _snap = _snap_to_native_lattice(
             global_x, global_y, nx=HRRR_SOURCE_NX, ny=HRRR_SOURCE_NY,
             placement=placement)
-    global_ix = np.floor(global_x).astype(np.int64)
-    global_iy = np.floor(global_y).astype(np.int64)
-    ix = global_ix - snapshot.i_start
-    iy = global_iy - snapshot.j_start
+    # On the identity route a whole-cell position on the last column floors
+    # to nx - 1, whose bilinear partner nx would be read (unweighted) by the
+    # operators that check it; it is spelled as the cell before with a unit
+    # fraction, which both operators return exactly.
+    (x, y), (ix, iy, nearest_ix, nearest_iy), reach = host_arrays.window_cells(
+        global_x, global_y, (snapshot.i_start, snapshot.j_start),
+        (snapshot.nx, snapshot.ny), whole=identity)
     if not identity:
         from gpuwm.ingest.hrrr_target import HRRR_SOURCE_NX, HRRR_SOURCE_NY
 
@@ -634,37 +630,23 @@ def _projected_index_geometry(snapshot: HrrrNativeSnapshot,
         # stencil leaves the source and falls back to four-point bilinear
         # (_parabolic_stencil_leaves_window); anywhere else a short
         # window is a crop defect.
-        if (np.min(ix) < 0 or np.max(ix + 1) >= snapshot.nx
-                or np.min(iy) < 0 or np.max(iy + 1) >= snapshot.ny):
+        least_ix, greatest_ix, least_iy, greatest_iy = reach
+        if (least_ix < 0 or greatest_ix + 1 >= snapshot.nx
+                or least_iy < 0 or greatest_iy + 1 >= snapshot.ny):
             raise ValueError(
                 "HRRR bridge window lacks the bilinear donor cell")
         native_edges = (
-            (np.min(ix - 1) < 0, snapshot.i_start == 0),
-            (np.max(ix + 2) >= snapshot.nx,
+            (least_ix - 1 < 0, snapshot.i_start == 0),
+            (greatest_ix + 2 >= snapshot.nx,
              snapshot.i_start + snapshot.nx == HRRR_SOURCE_NX),
-            (np.min(iy - 1) < 0, snapshot.j_start == 0),
-            (np.max(iy + 2) >= snapshot.ny,
+            (least_iy - 1 < 0, snapshot.j_start == 0),
+            (greatest_iy + 2 >= snapshot.ny,
              snapshot.j_start + snapshot.ny == HRRR_SOURCE_NY))
         if any(short and not at_native_edge
                for short, at_native_edge in native_edges):
             raise ValueError(
                 "HRRR bridge window lacks the four-point interpolation halo")
-    if identity:
-        # A whole-cell position on the last column floors to nx - 1,
-        # whose bilinear partner nx would be read (unweighted) by the
-        # operators that check it; spell it as the cell before with a
-        # unit fraction, which both operators return exactly.
-        for index, limit in ((ix, snapshot.nx), (iy, snapshot.ny)):
-            np.subtract(index, 1, out=index, where=index >= limit - 1)
-        global_ix = ix + snapshot.i_start
-        global_iy = iy + snapshot.j_start
-    x = global_x - snapshot.i_start
-    y = global_y - snapshot.j_start
-    nearest_ix = (
-        np.floor(global_x + 0.5).astype(np.int64) - snapshot.i_start)
-    nearest_iy = (
-        np.floor(global_y + 0.5).astype(np.int64) - snapshot.j_start)
-    return x, y, ix, iy, nearest_ix, nearest_iy, global_ix, global_iy
+    return x, y, ix, iy, nearest_ix, nearest_iy
 
 
 def _wps_oned_cpu(x, a, b, c, d):
@@ -717,11 +699,7 @@ def _parabolic_stencil_leaves_window(ix, iy, nx: int, ny: int, *,
 
     if identity:
         return None
-    ix = np.asarray(ix)
-    iy = np.asarray(iy)
-    leaves = ((ix - 1 < 0) | (ix + 2 > nx - 1)
-              | (iy - 1 < 0) | (iy + 2 > ny - 1))
-    return leaves if bool(leaves.any()) else None
+    return host_arrays.stencil_leaves(ix, iy, nx, ny)
 
 
 def _bilinear_at(field, lead, iy, ix, fy, fx, xp):
@@ -756,36 +734,14 @@ PROJECTED_OPERATOR_CUDA = "cuda-projected-donor-v1"
 PROJECTED_OPERATOR_RUST = "rust-indexed-donor-v1"
 PROJECTED_OPERATOR_NUMPY = "numpy-projected-donor-v1"
 
-#: One process, one sentence.  A child hierarchy builds three plans per
-#: domain and every one of them would otherwise say the same thing.
-_PROJECTED_FALLBACK_ANNOUNCED = False
+def _no_native_projected_operator(reason: str) -> RuntimeError:
+    """The projected-source mapping runs in Rust or on the card, never in NumPy."""
+    from gpuwm import bridges, native_package
 
-
-def _announce_projected_numpy_fallback(reason: str) -> None:
-    """Say once, loudly, that this run is on the slow projected operator."""
-
-    global _PROJECTED_FALLBACK_ANNOUNCED
-    if _PROJECTED_FALLBACK_ANNOUNCED:
-        return
-    _PROJECTED_FALLBACK_ANNOUNCED = True
-    from gpuwm import bridges, explain
-
-    # The build line comes from the shared shell rule: a literal `&&`
-    # here was a Windows PowerShell 5.1 parser error.
-    explain.warn(
-        "projected-source horizontal mapping is running the NumPy mirror "
-        f"instead of the native operator ({reason}).  It is the same "
-        "arithmetic and it is slow: the native entry evaluates the same "
-        "stencil across every core with no whole-array temporaries.  "
-        "Rebuild the CPU preprocessing bridge ("
-        + bridges.cargo_build_one_liner(bridges.CRATE_RELATIVE)
-        + ") or stage a current bridges bundle.",
-        "The NumPy mirror issues 32 fancy-index gathers per 3-D field and "
-        "evaluates roughly 150 whole-target-shape temporaries inside the "
-        "five `oned` calls, on one core, to produce one target-shape "
-        "answer.  Nested HRRR preparation is dominated by this operator, "
-        "so an install that quietly inherits the mirror pays it on every "
-        "child of every run.")
+    return RuntimeError(
+        f"projected-source horizontal mapping cannot run: {reason}.  It runs in the Rust CPU preprocessing library (gpuwm_preprocess_cpu).\n"
+        f"  remedy: {native_package.stage_command('gpuwm_preprocess_cpu')}\n"
+        f"  or in a checkout: {bridges.cargo_build_one_liner(bridges.CRATE_RELATIVE)}")
 
 
 class _ProjectedGpuPlan:
@@ -797,25 +753,22 @@ class _ProjectedGpuPlan:
                  *, identity: bool = False, placement=None):
         cp = _cupy()
         self.route = "identity" if identity else "interpolated"
-        (x, y, ix, iy, nearest_ix, nearest_iy,
-         global_ix, global_iy) = _projected_index_geometry(
+        x, y, ix, iy, nearest_ix, nearest_iy = _projected_index_geometry(
              snapshot, target_lat, target_lon, identity=identity,
              placement=placement)
-        global_x = x + snapshot.i_start
-        global_y = y + snapshot.j_start
         self.source_shape = (snapshot.ny, snapshot.nx)
-        self.target_shape = global_x.shape
+        self.target_shape = x.shape
         self.x_host = x
         self.y_host = y
-        self.ix = cp.asarray(ix, dtype=cp.int32)
-        self.iy = cp.asarray(iy, dtype=cp.int32)
+        self.ix = cp.asarray(host_arrays.narrow_cells(ix))
+        self.iy = cp.asarray(host_arrays.narrow_cells(iy))
         # Split global coordinates into an exact integer donor and an FP32
         # fractional weight.  This keeps stencil selection independent of the
         # bridge crop and avoids a second FP32 floor near integer boundaries.
-        self.fx = cp.asarray(global_x - global_ix, dtype=cp.float32)
-        self.fy = cp.asarray(global_y - global_iy, dtype=cp.float32)
-        self.nearest_ix = cp.asarray(nearest_ix, dtype=cp.int32)
-        self.nearest_iy = cp.asarray(nearest_iy, dtype=cp.int32)
+        self.fx = cp.asarray(host_arrays.cell_fraction(x, ix, snapshot.i_start))
+        self.fy = cp.asarray(host_arrays.cell_fraction(y, iy, snapshot.j_start))
+        self.nearest_ix = cp.asarray(host_arrays.narrow_cells(nearest_ix))
+        self.nearest_iy = cp.asarray(host_arrays.narrow_cells(nearest_iy))
         edge = _parabolic_stencil_leaves_window(
             ix, iy, snapshot.nx, snapshot.ny, identity=identity)
         self.edge = None if edge is None else cp.asarray(edge)
@@ -900,46 +853,44 @@ class _ProjectedCpuPlan:
     def __init__(self, snapshot: HrrrNativeSnapshot, target_lat, target_lon,
                  backend, *, identity: bool = False, placement=None):
         self.route = "identity" if identity else "interpolated"
-        (x, y, ix, iy, nearest_ix, nearest_iy,
-         global_ix, global_iy) = _projected_index_geometry(
+        x, y, ix, iy, nearest_ix, nearest_iy = _projected_index_geometry(
              snapshot, target_lat, target_lon, identity=identity,
              placement=placement)
-        global_x = x + snapshot.i_start
-        global_y = y + snapshot.j_start
         self.source_shape = (snapshot.ny, snapshot.nx)
         self.target_shape = tuple(map(int, x.shape))
         self.x_host = x
         self.y_host = y
-        self.ix = ix.astype(np.int32)
-        self.iy = iy.astype(np.int32)
-        self.fx = np.asarray(global_x - global_ix, dtype=np.float32)
-        self.fy = np.asarray(global_y - global_iy, dtype=np.float32)
-        self.nearest_ix = nearest_ix.astype(np.int32)
-        self.nearest_iy = nearest_iy.astype(np.int32)
+        self.ix = host_arrays.narrow_cells(ix)
+        self.iy = host_arrays.narrow_cells(iy)
+        self.fx = host_arrays.cell_fraction(x, ix, snapshot.i_start)
+        self.fy = host_arrays.cell_fraction(y, iy, snapshot.j_start)
+        self.nearest_ix = host_arrays.narrow_cells(nearest_ix)
+        self.nearest_iy = host_arrays.narrow_cells(nearest_iy)
         self.edge = _parabolic_stencil_leaves_window(
             ix, iy, snapshot.nx, snapshot.ny, identity=identity)
         self._native = None
         self.operator = PROJECTED_OPERATOR_NUMPY
+        if backend is None:
+            return  # the NumPy reference, for the tests that compare with it
         builder = getattr(backend, "indexed_donor_plan", None)
         if builder is None:
-            _announce_projected_numpy_fallback(
+            raise _no_native_projected_operator(
                 "this preprocessing backend has no indexed-donor plan")
-        elif not getattr(backend, "indexed_donor_interp", False):
-            _announce_projected_numpy_fallback(
-                "the loaded CPU preprocessing bridge does not export "
+        if not getattr(backend, "indexed_donor_interp", False):
+            raise _no_native_projected_operator(
+                "the loaded CPU preprocessing library does not export "
                 "gpuwm_indexed_interp_f32")
-        else:
-            self._native = builder(
-                self.source_shape, self.iy, self.ix, self.fy, self.fx)
-            self.operator = PROJECTED_OPERATOR_RUST
+        self._native = builder(
+            self.source_shape, self.iy, self.ix, self.fy, self.fx)
+        self.operator = PROJECTED_OPERATOR_RUST
 
     def apply(self, field, *, method="parabolic"):
         field = np.asarray(field, dtype=np.float32)
         if field.ndim < 2 or field.shape[-2:] != self.source_shape:
             raise ValueError("HRRR field trailing dimensions do not match window")
         if method == "nearest":
-            lead = (slice(None),) * (field.ndim - 2)
-            return field[lead + (self.nearest_iy, self.nearest_ix)]
+            return host_arrays.take_points(
+                field, self.nearest_iy, self.nearest_ix)
         if method not in ("bilinear", "parabolic"):
             raise ValueError(
                 "method must be 'nearest', 'bilinear', or 'parabolic'")
@@ -1345,22 +1296,11 @@ def _source_window_rotation(
     """Return source-grid ``(SINALPHA, COSALPHA)`` on a bridge window."""
 
     source = hrrr_source_grid()
-    x = np.arange(
-        snapshot.i_start + 1,
-        snapshot.i_start + snapshot.nx + 1,
-        dtype=np.float64,
-    )
-    y = np.arange(
-        snapshot.j_start + 1,
-        snapshot.j_start + snapshot.ny + 1,
-        dtype=np.float64,
-    )
-    _, longitude = source.ij_to_latlon(*np.meshgrid(x, y))
-    difference = source.stand_lon - longitude
-    difference = np.where(difference > 180.0, difference - 360.0, difference)
-    difference = np.where(difference < -180.0, difference + 360.0, difference)
-    alpha = source.hemi * source.cone * np.pi / 180.0 * difference
-    return np.sin(alpha), np.cos(alpha)
+    _, longitude = source.ij_to_latlon(*host_arrays.mesh(
+        snapshot.i_start + 1, snapshot.j_start + 1, snapshot.ny, snapshot.nx))
+    return host_arrays.wind_angle(
+        longitude, source.stand_lon,
+        source.hemi * source.cone * np.pi / 180.0)
 
 
 def _require_source_physical_ranges(source: Mapping[str, np.ndarray]) -> None:
@@ -1409,13 +1349,11 @@ def _require_source_physical_ranges(source: Mapping[str, np.ndarray]) -> None:
     soilt = np.asarray(source["SOILT"])
     spfh = np.asarray(source["SPFH"])
     q2 = np.asarray(source["Q2"])
-    if (not np.isfinite(landsea).all()
-            or np.any((landsea < 0.0) | (landsea > 1.0))):
+    if host_arrays.outside(landsea, 0.0, 1.0):
         raise ValueError("source HRRR LANDSEA is non-finite or outside 0..1")
-    if (not np.isfinite(soilw).all()
-            or np.any((soilw < 0.0) | (soilw > 1.0))):
+    if host_arrays.outside(soilw, 0.0, 1.0):
         raise ValueError("source HRRR SOILW is non-finite or outside 0..1")
-    if not np.isfinite(soilt).all():
+    if not host_arrays.all_finite(soilt):
         raise ValueError("source HRRR SOILT is non-finite")
     # Named breakage: a SOILT record out of band on OPEN WATER, where no
     # land or ice model runs, is not the snowpack analysis the land
@@ -1423,13 +1361,16 @@ def _require_source_physical_ranges(source: Mapping[str, np.ndarray]) -> None:
     # admitting it would pass that record's land cells to the rebuild as
     # if they were snowpack.  A source without XICE is judged on LANDSEA
     # alone, the stricter reading.
-    open_water = np.asarray(landsea) < 0.5
+    open_water = field_formula.compute("land < 0.5", land=landsea)
     xice = source.get("XICE") if hasattr(source, "get") else None
     if xice is not None:
-        open_water = open_water & ~(np.asarray(xice) >= 0.5)
-    outside = (soilt < 170.0) | (soilt > 400.0)
-    water_cells = int(np.count_nonzero(
-        open_water & outside.reshape((-1,) + open_water.shape).any(axis=0)))
+        open_water = field_formula.compute("water & ~(ice >= 0.5)", water=open_water, ice=xice)
+    # Counting the levels' cells first: a field whose every value is in the
+    # band, the ordinary one, needs no look at the surface below it.
+    water_cells = 0
+    if host_arrays.outside(soilt, 170.0, 400.0):
+        beyond = host_arrays.column_band(soilt.reshape((-1,) + open_water.shape), 170.0, 400.0)[1]
+        water_cells = host_arrays.flagged(host_arrays.every(open_water, beyond))
     if water_cells:
         raise ValueError(
             "source HRRR SOILT is outside 170..400 K on "
@@ -1438,11 +1379,9 @@ def _require_source_physical_ranges(source: Mapping[str, np.ndarray]) -> None:
             "range, and a land column is rebuilt TSK-to-TMN as real.exe "
             "rebuilds it, so a value out of range on open water is a "
             "broken SOILT record")
-    if (not np.isfinite(spfh).all()
-            or np.any((spfh < 0.0) | (spfh > 0.1))):
+    if host_arrays.outside(spfh, 0.0, 0.1):
         raise ValueError("source HRRR SPFH is non-finite or outside 0..0.1")
-    if (not np.isfinite(q2).all()
-            or np.any((q2 < 0.0) | (q2 > 0.1))):
+    if host_arrays.outside(q2, 0.0, 0.1):
         raise ValueError("source HRRR Q2 is non-finite or outside 0..0.1")
 
 
@@ -1466,17 +1405,24 @@ def _zero_snow_undershoot(out, source, xp, *, target_name, valid_time):
     """
     for name in ("SNOW", "SNOWH"):
         values = np.asarray(source[name])
-        if values.size == 0 or not np.isfinite(values).all() \
-                or float(values.min()) < 0.0:
+        if values.size == 0 or not host_arrays.all_finite(values) \
+                or field_formula.smallest("values", values=values) < 0.0:
             continue
         mapped = out[name]
-        below = mapped < 0
-        count = int(xp.count_nonzero(below))
-        if not count:
-            continue
-        lowest = float(mapped.min())
-        out[name] = xp.where(below, xp.float32(0.0), mapped).astype(
-            xp.float32, copy=False)
+        if isinstance(mapped, np.ndarray):
+            count = field_formula.count("mapped < 0", mapped=mapped)
+            if not count:
+                continue
+            lowest = field_formula.smallest("mapped", mapped=mapped)
+            out[name] = field_formula.compute("where(mapped < 0, 0.0, mapped)", mapped=mapped, dtype=np.float32)
+        else:
+            below = mapped < 0
+            count = int(xp.count_nonzero(below))
+            if not count:
+                continue
+            lowest = float(mapped.min())
+            out[name] = xp.where(below, xp.float32(0.0), mapped).astype(
+                xp.float32, copy=False)
         key = (target_name, name)
         if key in _REPORTED_SNOW_UNDERSHOOT:
             continue
@@ -1487,7 +1433,7 @@ def _zero_snow_undershoot(out, source, xp, *, target_name, valid_time):
             f"HRRR {name} on {target_name} at {when}: {count} value(s) the "
             "overlapping parabola took below zero beside cells with little snow "
             f"(most negative {lowest:.4g}, source maximum "
-            f"{float(values.max()):.4g}) put at 0; said once per grid",
+            f"{field_formula.greatest('values', values=values):.4g}) put at 0; said once per grid",
             file=sys.stderr)
 
 
@@ -1745,21 +1691,19 @@ def _record_soil_field_stats(report, name, source, candidate,
     """
     if hasattr(candidate, "get"):
         candidate = candidate.get()
-    candidate = np.asarray(candidate).astype(np.float64, copy=False)
-    source = np.asarray(source, dtype=np.float64)
-    source_values = source[:, source_land]
-    target_values = candidate[:, target_land]
+
+    candidate = host_arrays.contiguous(candidate)
+    source_min, source_max, source_mean, source_count = host_arrays.level_statistics(source, source_land)
+    target_min, target_max, target_mean, target_count = host_arrays.level_statistics(candidate, target_land)
+    mapped = candidate
     lower, upper = limits
     # Interpolation inherits the source's bound-kissing cells, so the
     # mapped output is admitted on the same terms the source was.
     candidate, _ = clamp_bound_kissing(candidate, minimum=lower, maximum=upper)
-    outside = (candidate < lower) | (candidate > upper)
-    rebuilt_land_columns = 0
-    if land_columns_rebuilt:
-        land_outside = np.any(outside, axis=0) & target_land
-        rebuilt_land_columns = int(np.count_nonzero(land_outside))
-        outside = outside & ~target_land[None, ...]
-    if not np.isfinite(candidate).all() or np.any(outside):
+    land_columns, elsewhere = host_arrays.soil_outside(candidate, target_land, lower, upper)
+    rebuilt_land_columns = land_columns if land_columns_rebuilt else 0
+    whole = host_arrays.scan(candidate)
+    if whole.non_finite or elsewhere or (land_columns and not land_columns_rebuilt):
         raise ValueError(
             f"mapped HRRR {name} for {target_name} is non-finite or outside "
             f"{lower}..{upper}")
@@ -1768,48 +1712,37 @@ def _record_soil_field_stats(report, name, source, candidate,
     rebuilt_entry = (
         {"target_land_columns_outside_limits_rebuilt_tsk_to_tmn":
             rebuilt_land_columns} if rebuilt_land_columns else {})
-    if source_values.shape[1] == 0 or target_values.shape[1] == 0:
-        empty = "target" if target_values.shape[1] == 0 else "source window"
+    if not source_count or not target_count:
+        empty = "source window" if target_count else "target"
         report[name] = {
             "physical_limits": [lower, upper],
-            "all_target_minimum": float(np.min(candidate)),
-            "all_target_maximum": float(np.max(candidate)),
+            "all_target_minimum": whole.least,
+            "all_target_maximum": whole.greatest,
             "land_window_statistics": None,
             "land_window_statistics_absent_because": (
                 f"{target_name} has no land cells in the {empty}; every "
                 "soil cell here is the target-water fill and no land "
                 "donor is consulted, so there is no source-to-target "
                 "land comparison to report"),
-            "source_land_cell_count": int(source_values.shape[1]),
-            "target_land_cell_count": int(target_values.shape[1]),
+            "source_land_cell_count": source_count,
+            "target_land_cell_count": target_count,
             **rebuilt_entry,
         }
         return
-    source_min = np.min(source_values, axis=1)
-    source_max = np.max(source_values, axis=1)
-    target_min = np.min(target_values, axis=1)
-    target_max = np.max(target_values, axis=1)
     tolerance = 4.0 * np.finfo(np.float32).eps * np.maximum(
         1.0, np.maximum(np.abs(source_min), np.abs(source_max)))
-    convex_violations = np.sum(
-        (target_values < (source_min[:, None] - tolerance[:, None]))
-        | (target_values > (source_max[:, None] + tolerance[:, None])),
-        axis=1,
-    )
+    convex_violations = host_arrays.level_outside(mapped, target_land, source_min - tolerance, source_max + tolerance)
     report[name] = {
         "physical_limits": [lower, upper],
-        "all_target_minimum": float(np.min(candidate)),
-        "all_target_maximum": float(np.max(candidate)),
+        "all_target_minimum": whole.least,
+        "all_target_maximum": whole.greatest,
         "source_land_minimum_by_depth": source_min.tolist(),
         "source_land_maximum_by_depth": source_max.tolist(),
         "target_land_minimum_by_depth": target_min.tolist(),
         "target_land_maximum_by_depth": target_max.tolist(),
-        "source_window_land_mean_by_depth": np.mean(
-            source_values, axis=1).tolist(),
-        "target_land_mean_by_depth": np.mean(target_values, axis=1).tolist(),
-        "target_minus_source_window_land_mean_by_depth": (
-            np.mean(target_values, axis=1)
-            - np.mean(source_values, axis=1)).tolist(),
+        "source_window_land_mean_by_depth": source_mean.tolist(),
+        "target_land_mean_by_depth": target_mean.tolist(),
+        "target_minus_source_window_land_mean_by_depth": (target_mean - source_mean).tolist(),
         "convex_bound_violation_count_by_depth": convex_violations.tolist(),
         "convex_bounds_conserved": bool(np.count_nonzero(convex_violations) == 0),
         "mean_delta_note": (
@@ -1907,11 +1840,10 @@ def interpolate_hrrr_to_lambert(
     if target_landmask.shape != mass_plan.target_shape:
         raise ValueError(
             "target_landmask shape does not match the target mass grid")
-    if (not np.isfinite(target_landmask).all()
-            or np.any((target_landmask != 0.0) & (target_landmask != 1.0))):
+    if field_formula.count("(land != 0.0) & (land != 1.0)", land=target_landmask):
         raise ValueError("target_landmask must contain only finite 0/1 values")
-    target_land = target_landmask.astype(bool)
-    source_land = np.asarray(source["LANDSEA"]) >= 0.5
+    target_land = field_formula.flags(target_landmask)
+    source_land = field_formula.compute("land >= 0.5", land=source["LANDSEA"])
     # Soil is built and (on the CPU) applied in the Rust preprocessing
     # library under both backends: the CPU backend's own library and
     # worker count, or the ladder's library on every CPU under CUDA.  A
@@ -2081,7 +2013,7 @@ def interpolate_hrrr_to_lambert(
     # nearest donors decide whether the original result needs correction;
     # the masked four-point chain retains the actual fractional target.
     out["XICE"], coastal_repairs["XICE"] = _coastal_surface_match(
-        source["XICE"], out["XICE"], ~source_land, ~target_land,
+        source["XICE"], out["XICE"], host_arrays.neither(source_land), host_arrays.neither(target_land),
         mass_plan.iy, mass_plan.ix, mass_plan.fy, mass_plan.fx,
         engine=engine, native=stencil_native, workers=stencil_workers,
         method="nearest", chain=_WPS_SNOW_CHAIN, land_only=True,
@@ -2104,10 +2036,14 @@ def interpolate_hrrr_to_lambert(
         source_cosa_backend = engine.float32(source_cosa)
         if source_u.shape != source_v.shape:
             raise ValueError("u_grid and v_grid shapes differ")
-        source_u_earth = (
-            source_u * source_cosa_backend - source_v * source_sina_backend)
-        source_v_earth = (
-            source_v * source_cosa_backend + source_u * source_sina_backend)
+        if isinstance(source_u, np.ndarray):
+            source_u_earth, source_v_earth = host_arrays.wind_to_earth(
+                source_u, source_v, source_sina_backend, source_cosa_backend)
+        else:
+            source_u_earth = (
+                source_u * source_cosa_backend - source_v * source_sina_backend)
+            source_v_earth = (
+                source_v * source_cosa_backend + source_u * source_sina_backend)
         u_earth_at_u = u_plan.apply(source_u_earth, method="parabolic")
         v_earth_at_u = u_plan.apply(source_v_earth, method="parabolic")
         target_sina_u, target_cosa_u = lambert_rotation(grid, "u")
@@ -2134,9 +2070,7 @@ def interpolate_hrrr_to_lambert(
     skin_host = out["SKINTEMP"]
     if hasattr(skin_host, "get"):
         skin_host = skin_host.get()
-    skin_host = np.asarray(skin_host)
-    if (not np.isfinite(skin_host).all()
-            or np.any((skin_host < 170.0) | (skin_host > 400.0))):
+    if host_arrays.outside(skin_host, 170.0, 400.0):
         raise ValueError(
             f"mapped HRRR SKINTEMP for {target_name} is non-finite or "
             "outside 170..400 K")
@@ -2171,10 +2105,10 @@ def interpolate_hrrr_to_lambert(
                 "stand_lon": grid.stand_lon,
             },
         },
-        "source_land_count": int(np.count_nonzero(source_land)),
-        "source_water_count": int(np.count_nonzero(~source_land)),
-        "target_land_count": int(np.count_nonzero(target_land)),
-        "target_water_count": int(np.count_nonzero(~target_land)),
+        "source_land_count": host_arrays.flagged(source_land),
+        "source_water_count": source_land.size - host_arrays.flagged(source_land),
+        "target_land_count": host_arrays.flagged(target_land),
+        "target_water_count": target_land.size - host_arrays.flagged(target_land),
         "land_stencil": _named_distant_donors(
             land_stencil.report, snapshot, mass_lat, mass_lon, target_name),
         "fields": {},

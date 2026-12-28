@@ -12,6 +12,8 @@ from pathlib import Path
 
 import numpy as np
 
+from gpuwm.io import npfiles
+
 INPUT_FIELDS = ("t", "p", "qv", "qc", "qr", "qi", "qs", "qg", "dz8w", "pii",
                 "rho")
 OUTPUT_FIELDS = ("rthraten", "gsw", "swdown")
@@ -42,7 +44,7 @@ def read_inputs_bin(path: Path) -> dict:
 
 
 def read_outputs_bin(path: Path, nz: int, ncol: int, ncase: int) -> dict:
-    raw = np.fromfile(path, "<f4")
+    raw = npfiles.fromfile(path, "<f4")
     per_case = nz * ncol + 2 * ncol
     if raw.size != per_case * ncase:
         raise ValueError(f"{path}: {raw.size} words, expected "
@@ -189,9 +191,9 @@ FIXTURE_DIR = (Path(__file__).resolve().parents[2] / "tests" / "data"
 
 def load_fixture(fixture_dir: Path = FIXTURE_DIR) -> tuple[dict, dict]:
     """The committed oracle: (inputs, WRF outputs) as float32 arrays."""
-    with np.load(fixture_dir / "dudhia-inputs.npz") as f:
+    with npfiles.load(fixture_dir / "dudhia-inputs.npz") as f:
         inputs = {k: f[k] for k in f.files}
-    with np.load(fixture_dir / "dudhia-wrf461.npz") as f:
+    with npfiles.load(fixture_dir / "dudhia-wrf461.npz") as f:
         wrf = {k: f[k] for k in f.files}
     return inputs, wrf
 

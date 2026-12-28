@@ -23,6 +23,7 @@ from pathlib import Path
 
 import numpy as np
 from gpuwm.core.fp32_ulp import monotone_fp32_key
+from gpuwm.io import npfiles
 
 FIELDS_3D = ("rthcuten", "rqvcuten", "rqccuten", "rqrcuten", "rqicuten",
              "rqscuten", "rucuten", "rvcuten", "cldfra_dp", "cldfra_sh",
@@ -56,9 +57,9 @@ def load_fixture(directory: Path = FIXTURE_DIR) -> Fixture:
     directory = Path(directory)
     meta = json.loads((directory / "cases.json").read_text())
     n, nz = meta["ncase"], meta["nz"]
-    ints = np.fromfile(directory / "cases_i32.bin", "<i4").reshape(n, -1)
-    recs = np.fromfile(directory / "cases_f32.bin", "<f4").reshape(n, -1)
-    out = np.fromfile(directory / "out_f32.bin", "<f4").reshape(
+    ints = npfiles.fromfile(directory / "cases_i32.bin", "<i4").reshape(n, -1)
+    recs = npfiles.fromfile(directory / "cases_f32.bin", "<f4").reshape(n, -1)
+    out = npfiles.fromfile(directory / "out_f32.bin", "<f4").reshape(
         n, len(FIELDS_3D) * nz + len(FIELDS_2D))
     return Fixture(meta, ints, recs, out)
 

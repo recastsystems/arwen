@@ -114,17 +114,22 @@ def same_start_and_forcing(header, state, elapsed) -> bool:
     if intervals is None or before is None or not isinstance(wanted, str):
         return False
     total = len(intervals)
+    # A series whose tables are built as they are read says its times without that.
+    bounds = getattr(intervals, "bounds", None)
+
+    def end(index):
+        return float(intervals[index].end_seconds if bounds is None else bounds[index][1])
+
     # The interval the shorter run ended in, then its neighbours: a source
     # may prepare one frame past the end, or have ended inside an interval.
-    last = next((index for index in range(total)
-                 if float(intervals[index].end_seconds) >= before), total - 1)
+    last = next((index for index in range(total) if end(index) >= before), total - 1)
     for count in dict.fromkeys((last + 1, last + 2, last)):
         if not 1 <= count < total:
             continue
-        if float(intervals[count - 1].end_seconds) < float(elapsed):
+        if end(count - 1) < float(elapsed):
             continue
         view = restart._ReadyPrefixState(state, intervals, count=count)
-        if restart.setup_fingerprint(view) == wanted:
+        if restart.setup_fingerprint_matches(view, wanted):
             return True
     return False
 

@@ -38,7 +38,7 @@ def require_equal(a, b, path="prefix"):
 
 def merge_boundary(old_run, later_run, destination):
     """Create a new run directory with the exact old input and an audited tail."""
-    import netCDF4 as nc
+    from gpuwm.io import ncdata as nc
     old_run, later_run, destination = map(Path, (old_run, later_run, destination))
     if destination.exists():
         raise FileExistsError(destination)

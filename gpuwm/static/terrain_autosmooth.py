@@ -71,12 +71,14 @@ def smooth_to_limit(terrain, grid, *, domain_id, run=None,
     """Return (terrain, receipt), with no copy or receipt inside the limit."""
     if type(max_passes) is not int or not 0 <= max_passes <= MAX_PASSES:
         raise ValueError(f"terrain smoothing pass bound must be 0..{MAX_PASSES}")
-    h = np.asarray(terrain, dtype=np.float64)
-    if h.ndim != 2 or h.size == 0 or not np.isfinite(h).all():
+    from gpuwm.ingest import field_formula, host_arrays
+
+    h = host_arrays.contiguous(terrain)
+    if h.ndim != 2 or h.size == 0 or not host_arrays.all_finite(h):
         raise ValueError(
             f"d{int(domain_id):02d} terrain must be a non-empty finite plane; "
             "non-finite heights cannot define a stable terrain slope")
-    if np.all(h == h.flat[0]):
+    if not field_formula.count("h != first", h=h, first=float(h.flat[0])):
         return terrain, None
     label = f"d{int(domain_id):02d}"
     limit, arms = measured_slope_limit(grid, run)
@@ -88,11 +90,12 @@ def smooth_to_limit(terrain, grid, *, domain_id, run=None,
         return terrain, None
     # Stage an owned edge-extended plane. Rust performs every numerical
     # smoothing sweep; the cropped field is checked after each one.
-    extended = np.pad(h, 1, mode="edge")
+    rows, columns = (np.clip(np.arange(-1, size + 1), 0, size - 1) for size in h.shape)
+    extended = host_arrays.take_columns(host_arrays.take_levels(h, rows), columns)
     after = before
     for passes in range(1, max_passes + 1):
         extended = smooth_terrain(extended, TerrainSmoothing("1-2-1", 1))
-        candidate = extended[1:-1, 1:-1].copy()
+        candidate = host_arrays.contiguous(extended[1:-1, 1:-1])
         after = steepest_slope(candidate, grid.dx, grid.dy, **factors)
         if after.slope < limit:
             from . import rust_bridge

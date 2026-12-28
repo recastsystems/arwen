@@ -2,7 +2,7 @@
 
 ArWen's `gpuwm` command creates configurations, acquires forcing, prepares model inputs, integrates forecasts, and renders saved history. You can run the complete workflow with `go` or use each stage independently.
 
-This manual describes the interface of gpuwm 3.1.1, the release it ships with. Check your executing version with `gpuwm version`; the command makes no network request unless `--check-pypi` is given. For the keyboard-and-mouse interface, see the [terminal workspace user manual](TUI-USER-MANUAL.md).
+This manual describes the interface of gpuwm 3.1.2, the release it ships with. Check your executing version with `gpuwm version`; the command makes no network request unless `--check-pypi` is given. For the keyboard-and-mouse interface, see the [terminal workspace user manual](TUI-USER-MANUAL.md).
 
 ## Contents
 
@@ -430,7 +430,7 @@ Supply `wrfinput_d0*`, `wrfbdy_d01`, and the producing `namelist.input`. For a W
 gpuwm run --met-em MET_EM_DIR --outdir runs/from-met-em
 ```
 
-Supply `met_em.d0*.nc` and the producing `namelist.input`. When its eta levels are absent and you intend native eta initialization, the met_em route accepts `--vertical-grid native`. `--run-seconds` can shorten a directory-input run within its forcing coverage. `--tiles auto` streams a domain the card cannot hold through host memory, and `gpuwm check --met-em MET_EM_DIR --tiles auto` prices it first. A nest may start later than d01: give it its later `start_*` and its met_em at that time (WRF-INPUTS.md).
+Supply `met_em.d0*.nc` and the producing `namelist.input`. When its eta levels are absent and you intend native eta initialization, the met_em route accepts `--vertical-grid native`. `--run-seconds` can shorten a directory-input run within its forcing coverage. `--tiles auto` runs a domain the card cannot hold in tiles, one after another, and `gpuwm check --met-em MET_EM_DIR --tiles auto` prices it first. A nest may start later than d01: give it its later `start_*` and its met_em at that time (WRF-INPUTS.md).
 
 The directory's geometry, times, and physics evidence are checked. `run --wrfinput` and `run --met-em` use the producing namelist rather than a separate positional TOML. Inspect any radiation substitution before explicitly changing `--rrtmg-variant`.
 
@@ -568,6 +568,8 @@ Default output is grouped under a timestamped render directory by domain, produc
 History files and checkpoint files serve different purposes. Restart files are `gpuwmrst_*.npz`; multi-domain checkpoints require a complete compatible set. Preserve their companions and original placement. A forced stop does not guarantee that another checkpoint was written.
 
 Enable the intended positive `restart_interval_s` in the experiment before running; zero disables checkpoint writing. Cadence must satisfy the configuration's time-step rules. Keep the original configuration and input identities available for restoration.
+
+Finish a run in WRF-exact mode (`GPUWM_WRF_EXACT=1`) with the version it was started with. The mode promises the same bits, only the same build can keep that promise, and a checkpoint from another build may be refused.
 
 ### Continue a run
 
@@ -747,6 +749,7 @@ Keep return codes, exact command arguments, configuration copies, and reported o
 | `import-namelist` | Translate a WRF namelist pair and report substitutions. | Omit `--output`. |
 | `downscale` | Integrate an offline child from archived history. | `--dry-run` writes a derived plan into new output. |
 | `render` | Draw saved history. | `--list-products`, preferably with actual inputs and `--series`. |
+| `point` | A run's forecast at a place, from its point-forecast series (RUN/columns/<domain>/series.wser): a printed table and the meteogram. | `--table-only`. |
 | `resume` | Continue a run from its newest valid checkpoint. | Inspect the selected original run and checkpoint. |
 | `branch` | New run with permitted checkpoint-compatible changes. | `--prepare-only` writes branch artifacts without integration. |
 | `remote` | Durable Linux-node jobs. | `probe`; `start/resume --dry-run`; `list/status/logs`. |

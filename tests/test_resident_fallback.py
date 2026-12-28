@@ -274,9 +274,13 @@ def _short_then(monkeypatch, tree, *, free_by_read):
 
 def _door(monkeypatch, tmp_path):
     from test_resident_admission import _cyclone, _handed_in_boundaries, _wrf_door
-    from gpuwm.core import preflight as pf
+    from dataclasses import replace
 
-    exp = _cyclone("off", single=False)
+    from gpuwm.core import preflight as pf
+    from gpuwm.core import streaming
+
+    # No flag and no [tiles] table: a stated "off" keeps the refusal.
+    exp = replace(_cyclone("off", single=False), tiles=streaming.OFF)
     boundaries = _handed_in_boundaries(("u", "qv"))
     held = pf.estimate_experiment(exp, forcing_interval_seconds=3600, forcing_intervals=6,
                                   lateral_boundaries=boundaries).peak_envelope_bytes
@@ -298,6 +302,7 @@ def test_the_wrfinput_door_says_it_left_the_resident_road(tmp_path, monkeypatch,
     said = capsys.readouterr().out
     warnings = [line for line in said.splitlines() if line.startswith("WARNING: this forecast left the resident")]
     assert len(warnings) == 1, said
+    assert "runs in tiles ([tiles] mode = 'auto') for the whole run" in warnings[0]
     assert f"{held / GIB:.2f} GiB and the card had {(held - 1) / GIB:.2f} GiB free." in warnings[0]
     assert slept == [] and "try 1 of" not in said
 
@@ -318,7 +323,7 @@ def test_the_wrfinput_door_waits_for_a_shared_card_and_stays_resident(tmp_path, 
     assert slept == [5.0, 10.0]
     assert said.count("try 1 of 5 refused") == 1 and said.count("try 2 of 5 refused") == 1
     assert "admitted resident on try 3 after waiting 15 s" in said
-    assert "WARNING" not in said and "streams through host memory" not in said
+    assert "WARNING" not in said and "streams through host memory" not in said and "in tiles" not in said
 
 
 def test_the_wrfinput_door_gives_up_a_card_that_stays_short_loudly(tmp_path, monkeypatch, capsys):

@@ -36,7 +36,6 @@ import os
 from dataclasses import dataclass
 
 import numpy as np
-from gpuwm.io.netcdf_serialization import netcdf4_session
 
 try:  # the card is optional for the host-side table builders and their tests
     import cupy as cp
@@ -332,29 +331,25 @@ def merra2_month_pair(year: int, month: int, day: int, hour: int):
     return n1, n2, tx1, tx2
 
 
-@netcdf4_session()
 def read_merra2_month(path: str):
-    """read_netfaer with iflip 1: float32 pressure (Pa, cumulative DELP from the top, bottom first) and float32
-    mixing ratios (bottom first, values outside [0, 1] set to 1e-15). Returns (aer_pres[72,lat,lon],
-    aerin[15,72,lat,lon], lat, lon)."""
-    import netCDF4
-    ds = netCDF4.Dataset(path)
-    ds.set_auto_maskandscale(False)
-    lat = np.asarray(ds["lat"][:], dtype=np.float64)
-    lon = np.asarray(ds["lon"][:], dtype=np.float64)
-    delp = np.asarray(ds["DELP"][0], dtype=np.float32)          # (lev top-down, lat, lon)
-    levsw = delp.shape[0]
-    pres = np.empty_like(delp)
-    pres[0] = np.float32(0.0)
-    for k in range(1, levsw):
-        pres[k] = pres[k - 1] + delp[k]                           # float32, sequential as the Fortran
-    aer_pres = np.ascontiguousarray(pres[::-1])
-    aerin = np.empty((15,) + delp.shape, dtype=np.float32)
-    for ii, name in enumerate(SPECNAME):
-        a = np.asarray(ds[name][0], dtype=np.float32)[::-1]
-        a = np.where((a < 0) | (a > 1.), np.float32(1.e-15), a)
-        aerin[ii] = a
-    ds.close()
+    """read_netfaer with iflip 1, on the card from the file's words on: float32 pressure (Pa, cumulative DELP from the
+    top, bottom first) and float32 mixing ratios (bottom first, values outside [0, 1] set to 1e-15). Returns
+    (aer_pres[72,lat,lon], aerin[15,72,lat,lon], lat, lon), the first two on the card."""
+    from gpuwm.io.ncdata import Dataset
+    with Dataset(path) as ds:
+        ds.set_auto_maskandscale(False)
+        lat = np.asarray(ds["lat"][:], dtype=np.float64)
+        lon = np.asarray(ds["lon"][:], dtype=np.float64)
+        delp = cp.asarray(ds["DELP"][0], dtype=cp.float32)          # (lev top-down, lat, lon)
+        levsw = delp.shape[0]
+        aer_pres = cp.empty_like(delp)
+        aer_pres[-1] = 0.0
+        for k in range(1, levsw):
+            aer_pres[levsw - 1 - k] = aer_pres[levsw - k] + delp[k]     # float32, sequential as the Fortran
+        aerin = cp.empty((len(SPECNAME),) + delp.shape, dtype=cp.float32)
+        for ii, name in enumerate(SPECNAME):
+            a = cp.asarray(ds[name][0], dtype=cp.float32)[::-1]
+            aerin[ii] = cp.where((a < 0) | (a > 1.), cp.float32(1.e-15), a)
     return aer_pres, aerin, lat, lon
 
 
@@ -541,9 +536,8 @@ class GfsRadiationInputs:
             return
         p1, a1, lat, lon = read_merra2_month(self._merra2_path(n1))
         p2, a2, _, _ = read_merra2_month(self._merra2_path(n2))
-        self.aer_pres = cp.asarray(np.stack([p1, p2]))
-        self.aerin = cp.asarray(np.stack([a1, a2]))
-        del a1, a2
+        self.aer_pres, self.aerin = cp.stack([p1, p2]), cp.stack([a1, a2])
+        del p1, p2, a1, a2
         self.nlat, self.nlon = lat.size, lon.size
         self._months = ((n1, n2),)
         if self._idx is None:

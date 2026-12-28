@@ -105,7 +105,7 @@ REF_FIELDS = ("kcnv", "kbot", "ktop", "rn", "ten_t", "ten_u", "ten_v", "dqtr", "
 
 
 def extract(a):
-    import netCDF4
+    from gpuwm.io import ncdata as netCDF4
     h = netCDF4.Dataset(a.frame)
     s = netCDF4.Dataset(a.static)
     v = lambda ds, n: np.asarray(ds.variables[n][0] if ds.variables[n].dimensions[0] == "Time"

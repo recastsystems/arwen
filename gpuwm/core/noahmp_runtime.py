@@ -1749,6 +1749,23 @@ def noahmp_cold_start(fields, *, params: NoahmpRuntimeParameters,
             fields[diagnostic][...] = fields[source]
 
 
+def start_warm_under_trace_of_ice(fields) -> None:
+    """A child's start: canopy and ground take the parent's skin temperature where the ice on the ground makes no snow layer.
+
+    NOAHMP_INIT puts them at 273.15 K wherever SNOW > 0, which is meant for an analysis' snow cover. A running Noah or RUC
+    parent keeps a few tenths of a millimetre of hail on warm ground, and its child began there at 273.15 K in May: after a
+    minute the skin was 13 K and the 2 m air 7 K colder than beside it.
+
+    The line is the scheme's own: from 0.025 m of depth it makes a snow layer (SNOW_INIT, SNOWFALL, COMBINE), which has a
+    temperature and keeps WRF's start. Thinner ice has none and lies on the top soil layer. SNOW and SNOWH are not
+    changed: the first step melts what that layer's heat can melt, and the water goes into the soil or runs off.
+    """
+    tsk = fields["tsk"]
+    trace = (fields["snow"] > 0) & (fields["isnowxy"] == 0) & (tsk > np.float32(273.15))
+    for name in ("tvxy", "tgxy", "tahxy", "t2mvxy", "t2mbxy"):
+        fields[name][trace] = tsk[trace]
+
+
 def cold_start_on_device(slab, *, params: NoahmpRuntimeParameters,
                          dzs, sf_urban_physics: int = 0, latitude=None) -> None:
     """``NOAHMP_INIT`` + ``SNOW_INIT`` for the whole slab, on the GPU.

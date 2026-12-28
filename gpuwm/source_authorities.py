@@ -903,8 +903,8 @@ _PACKAGED_PROFILES = MappingProxyType({
         "rw-wps-aigfs-gdas-hybrid-grib2",
         source_format="grib2",
         mapping="a12cf1d8eb8453387d3f0c28e23c0d1626c0155d2d5938771d11f05978933c55",
-        composition="a7d1a0ed760d8eecd93ac2b888b743e8d2ec04b20534fc07847fc6da41d357dd",
-        provenance="d39f190c6a15f00a4671fc4a02b1d0fedbc2e68eab30dfa50be67748b3507113",
+        composition="923af20ee4a2ac8c3eaa1a5201c66d40a0a011181ca985dd90ffaaaf9eb6611a",
+        provenance="4d3523a132886462189fbc467b3cf0d15f3e61280ff5e0fbac09d0ef4f89e392",
         data_role="physical_analysis_surface_data",
         provenance_role="physical_analysis_surface_provenance",
         contributing_mappings={
@@ -1020,8 +1020,8 @@ _PACKAGED_PROFILES = MappingProxyType({
         "rw-wps-aigefs-member-hybrid-grib2",
         source_format="grib2",
         mapping="5fac59fa232d3f6b13c3affb9f216565cb579eaca0b309d1511e15a443c9dd0d",
-        composition="b126517bafccde9c28ca3775162d02cf3f8bce79ffcb230c3a5b9bc7c91f1525",
-        provenance="282a9f38a16d927d31e275b315126653ca085a65916f6504478f2126d9cebe8b",
+        composition="325f716b3dac2549b15378a0163b10c9372c77a986b5a501c2ea8723b39253a6",
+        provenance="e914f70ff63fc32ceae01f954fad0228c95f263a3fa0925fb3e3f718ce8a4567",
         data_role="physical_analysis_surface_data",
         provenance_role="physical_analysis_surface_provenance",
         contributing_mappings={
@@ -1724,8 +1724,7 @@ def packaged_variant_for_inputs(profile_id: str, files) -> str:
     # -- leaves the profile as named, and its own decode refuses with why.
     from gpuwm.netcdf_bridge import Dataset, NetcdfBridgeMissing, NetcdfDecodeError
     try:
-        from gpuwm.io.netcdf_serialization import netcdf4_session  # one thread in HDF5 at a time
-        with netcdf4_session(), Dataset(first) as dataset:
+        with Dataset(first) as dataset:
             names = [name for name in dataset.variables if name in dataset.dimensions]
             dataset.prefetch(names)
             coordinates = {name: {float(v) for v in dataset.variables[name][:].ravel().tolist()}

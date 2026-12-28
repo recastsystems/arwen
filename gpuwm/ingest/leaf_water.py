@@ -14,6 +14,8 @@ from __future__ import annotations
 
 import numpy as np
 
+from gpuwm.ingest import field_formula, host_arrays
+
 #: The field WPS makes as well, and the one only this package reads.
 WPS_FIELD, SOURCE_FIELD = "CANWAT", "CNWAT"
 FIELDS = (WPS_FIELD, SOURCE_FIELD)
@@ -23,7 +25,7 @@ _REPORTED: set = set()
 
 
 def _host(value):
-    return np.asarray(value.get() if hasattr(value, "get") else value, dtype=np.float64)
+    return host_arrays.contiguous(value.get() if hasattr(value, "get") else value)
 
 
 def _exact() -> bool:
@@ -34,8 +36,11 @@ def _exact() -> bool:
 
 def _area(field):
     """Leaf or stem area (m2 a m2), 0 where the start has none: WRF's undefined_value is no area."""
-    values = _host(field)
-    return np.where(np.isfinite(values) & (values > 0.0) & (values < 30.0), values, 0.0)
+    return field_formula.compute("where((area > 0.0) & (area < 30.0), area, 0.0)", area=_host(field))
+
+
+def _cover(field):
+    return field_formula.compute("clip(percent / 100.0, 0.0, 1.0)", percent=_host(field))
 
 
 def largest_store(driver, scheme: int):
@@ -45,27 +50,30 @@ def largest_store(driver, scheme: int):
     leaf and stem area, over the year's largest cover where DVEG takes that one.  Pleim-Xiu: 0.2 mm, SSiB: 0.1 mm a unit of leaf area.  Cells without plants hold none.
     """
     f = driver.fields
-    cover = np.clip(_host(f["vegfra"]) / 100.0, 0.0, 1.0)
+    cover = _cover(f["vegfra"])
     if scheme == 2:
         from gpuwm.core.noah import GEN
 
-        return np.where(cover > 0.0, 1000.0 * float(driver.noah_params.gen[GEN["cmcmax"]]), 0.0)
+        return field_formula.compute("where(cover > 0.0, most, 0.0)", cover=cover,
+                                     most=1000.0 * float(driver.noah_params.gen[GEN["cmcmax"]]))
     if scheme == 3:
-        return np.where(cover > 0.01, 0.5, 0.0)
+        return field_formula.compute("where(cover > 0.01, 0.5, 0.0)", cover=cover)
     leaves = _area(f["lai"])
     if scheme == 4:
         if int(driver.noahmp_params.land_options.get("dveg", 4)) in (4, 5, 9):
-            cover = np.clip(_host(f["shdmax"]) / 100.0, 0.0, 1.0)
-        kinds = _host(f["ivgtyp"]).astype(int)
-        holds = np.zeros(kinds.shape)
-        for kind in np.unique(kinds):
-            holds[kinds == kind] = float(driver.noahmp_params.veg_value("CH2OP", int(kind))) if kind > 0 else 0.0
-        return cover * holds * (leaves + _area(f["xsaixy"]))
+            cover = _cover(f["shdmax"])
+        kinds = field_formula.compute("int64(maximum(kind, 0))", kind=_host(f["ivgtyp"]))
+        most = int(field_formula.greatest("kinds", kinds=kinds)) if kinds.size else 0
+        holds = np.array([float(driver.noahmp_params.veg_value("CH2OP", kind))
+                          if kind and field_formula.count("kinds == kind", kinds=kinds, kind=kind) else 0.0
+                          for kind in range(most + 1)])
+        return field_formula.compute("cover * take(holds, kinds) * (leaves + stems)", cover=cover, holds=holds, kinds=kinds,
+                                     leaves=leaves, stems=_area(f["xsaixy"]))
     if scheme == 7:
         # PX spreads the cell's leaves over its plants, 8 deep at most (pxlsm.cu, "seasonal LAI").
-        return 0.2 * np.minimum(leaves, 8.0 * cover)
+        return field_formula.compute("0.2 * minimum(leaves, 8.0 * cover)", leaves=leaves, cover=cover)
     if scheme == 8:
-        return np.where(cover > 0.0, 0.1 * leaves, 0.0)
+        return field_formula.compute("where(cover > 0.0, 0.1 * leaves, 0.0)", leaves=leaves, cover=cover)
     return None
 
 
@@ -84,27 +92,29 @@ def seed(driver, cfg, met_fields) -> dict | None:
     water = _host(met_fields[name])
     if water.shape != tuple(store.shape):
         raise ValueError(f"source {name} has shape {water.shape}, expected {tuple(store.shape)}")
-    water = np.where(np.isfinite(water), water, 0.0)
-    if water.min() < -1.0e-3 or water.max() > _MOST_KG_M2:
-        raise ValueError(f"source {name} is not water on leaves in kg m-2: {water.min():.6g} to {water.max():.6g}")
-    land = (_host(driver.fields["xland"]) < 1.5) & (_host(driver.fields["xice"]) < 0.5)
-    water = np.where(land, np.maximum(water, 0.0), 0.0)
+    water = field_formula.compute("where(isfinite(water), water, 0.0)", water=water)
+    least, greatest = field_formula.smallest("water", water=water), field_formula.greatest("water", water=water)
+    if least < -1.0e-3 or greatest > _MOST_KG_M2:
+        raise ValueError(f"source {name} is not water on leaves in kg m-2: {least:.6g} to {greatest:.6g}")
+    land = field_formula.compute("(xland < 1.5) & (ice < 0.5)", xland=driver.fields["xland"], ice=driver.fields["xice"])
+    water = field_formula.compute("where(land, maximum(water, 0.0), 0.0)", land=land, water=water)
     held = 0
     if not exact:
         most = largest_store(driver, scheme)
         if most is None:
             return None
-        held = int(np.count_nonzero(water > most))
-        water = np.minimum(water, most)
+        held = field_formula.count("water > most", water=water, most=most)
+        water = field_formula.compute("minimum(water, most)", water=water, most=most)
     put = lambda field, values: field.__setitem__(Ellipsis, _like(field, values))
     put(store, water)
     if scheme == 4:
         # Water on leaves at or below freezing is ice (its store is larger, module_sf_noahmplsm.F CANWATER).
-        frozen = _host(driver.fields["tvxy"]) <= 273.16
-        put(driver.fields["canicexy"], np.where(frozen, water, 0.0))
-        put(driver.fields["canliqxy"], np.where(frozen, 0.0, water))
-    mean = float(water[land].mean()) if land.any() else 0.0
-    receipt = {"field": name, "mean_mm": mean, "largest_mm": float(water.max(initial=0.0)), "cells_held": held}
+        frozen = host_arrays.compare(_host(driver.fields["tvxy"]), "at most", 273.16)
+        put(driver.fields["canicexy"], field_formula.compute("where(frozen, water, 0.0)", frozen=frozen, water=water))
+        put(driver.fields["canliqxy"], field_formula.compute("where(frozen, 0.0, water)", frozen=frozen, water=water))
+    mean = host_arrays.flagged_range(water, land)[-1] or 0.0
+    receipt = {"field": name, "mean_mm": mean, "largest_mm": max(field_formula.greatest("water", water=water), 0.0),
+               "cells_held": held}
     line = (f"physics init: the leaves start with the source's water ({name}): {mean:.2f} mm on average over land, "
             f"{receipt['largest_mm']:.2f} at most")
     if line not in _REPORTED:
@@ -114,8 +124,9 @@ def seed(driver, cfg, met_fields) -> dict | None:
 
 
 def _like(field, values):
+    values = host_arrays.contiguous(values, field.dtype)
     if hasattr(field, "get"):
         import cupy as cp
 
-        return cp.asarray(values, dtype=field.dtype)
-    return np.asarray(values, dtype=field.dtype)
+        return cp.asarray(values)
+    return values

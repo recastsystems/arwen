@@ -14,6 +14,7 @@ from pathlib import Path
 import numpy as np
 
 from gpuwm.certify.kernel_manifest import record_module
+from gpuwm.io import npfiles
 
 #: Accumulated since the member's first frame (NaN when that frame was not the forecast start), and the type flags.
 TOTALS = ("snow_liquid_total", "snow_10to1_total", "snow_kuchera_total", "snow_nbm_total",
@@ -171,7 +172,7 @@ def nbm_ratio_plane(latitude, longitude, valid_time, directory=None):
         return None
     for step in index.get("steps", []):
         if step["period_start_unix"] < valid <= step["period_end_unix"]:
-            plane = np.fromfile(Path(directory) / step["file"], dtype="<f4")
+            plane = npfiles.fromfile(Path(directory) / step["file"], dtype="<f4")
             if plane.size != int(np.prod(shape)):
                 raise ValueError(f"{step['file']} holds {plane.size} values; the grid has {int(np.prod(shape))}")
             return plane.reshape(shape)

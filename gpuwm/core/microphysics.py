@@ -784,7 +784,16 @@ def _apply_thompson_default(
     # below reproduce every other operation of this adapter bit for bit on
     # every card, but the same p / P0 and powf compiled into the fused
     # kernel came out one ULP apart in 9 percent of cells on an RTX 5090.
-    pii[...] = cp.power(state.p / DTYPE(c.P0), DTYPE(c.RCP))
+    from gpuwm.core import regional_speed, thompson_f32, thompson_fast_pow
+    fused_entry = (closed_fall and getattr(state, "use_theta_m", 0)
+                   and regional_speed.fast_defaults_active()
+                   and thompson_closed.default_fix_holds()
+                   and thompson_f32.enabled() and thompson_fast_pow.enabled())
+    if fused_entry:
+        cp.divide(state.p, DTYPE(c.P0), out=pii)
+        cp.power(pii, DTYPE(c.RCP), out=pii)
+    else:
+        pii[...] = cp.power(state.p / DTYPE(c.P0), DTYPE(c.RCP))
     # One launch before any process (launch_adapter_prepare): theta,
     # temperature and the layer depths; the pre-microphysics full theta
     # parked in h_diabatic (save_pre_mp_theta); GRAUPELNCV reset (a
@@ -821,29 +830,35 @@ def _apply_thompson_default(
     # as WRF writes.
     micro_columns = state.scratch(surface_shape, "mp_thompson_micro_columns")
     moist_theta = bool(getattr(state, "use_theta_m", 0))
-    if moist_theta:
-        from gpuwm.core.theta_m_physics import save_vapour
-        save_vapour(state)
-    launch_adapter_prepare(
-        state.thb, state.thp, state.phb, state.php,
-        th, pii, temperature, dz, state.h_diabatic,
-        state.qc, state.qi, state.ni, state.qr, state.nr, state.qs,
-        state.qg, frozen_reference_temperature, graupel_melt_marker,
-        graupelncv, micro_columns,
-        **({"qv": state.qv} if moist_theta else {}))
-    if closed_fall:
-        launch_layer_air(temperature, state.p, state.qv, interface_scratch)
-    # On the rewritten entry state (launch_adapter_entry): the private
-    # graupel number, and WRF's column exit (:1646, :1827-1990, :2020): a
-    # column whose entry condensate is all at or below R1 and which is
-    # nowhere supersaturated over ice leaves mp_thompson before the source
-    # loop, and its vapour is not floored at 1.E-10 by the terminal apply
-    # (:3974).  The flag is read by the phase cleanup, which carries the
-    # floor.
-    launch_adapter_entry(
-        state.qc, state.qi, state.qr, state.qs, state.qg,
-        temperature, state.p, state.qv, graupel_number_shadow,
-        micro_columns)
+    if fused_entry:
+        thompson_f32.launch_moist_entry(
+            state, th, pii, temperature, dz, frozen_reference_temperature,
+            graupel_melt_marker, graupelncv, micro_columns,
+            graupel_number_shadow, interface_scratch)
+    else:
+        if moist_theta:
+            from gpuwm.core.theta_m_physics import save_vapour
+            save_vapour(state)
+        launch_adapter_prepare(
+            state.thb, state.thp, state.phb, state.php,
+            th, pii, temperature, dz, state.h_diabatic,
+            state.qc, state.qi, state.ni, state.qr, state.nr, state.qs,
+            state.qg, frozen_reference_temperature, graupel_melt_marker,
+            graupelncv, micro_columns,
+            **({"qv": state.qv} if moist_theta else {}))
+        if closed_fall:
+            launch_layer_air(temperature, state.p, state.qv, interface_scratch)
+        # On the rewritten entry state (launch_adapter_entry): the private
+        # graupel number, and WRF's column exit (:1646, :1827-1990, :2020): a
+        # column whose entry condensate is all at or below R1 and which is
+        # nowhere supersaturated over ice leaves mp_thompson before the source
+        # loop, and its vapour is not floored at 1.E-10 by the terminal apply
+        # (:3974).  The flag is read by the phase cleanup, which carries the
+        # floor.
+        launch_adapter_entry(
+            state.qc, state.qi, state.qr, state.qs, state.qg,
+            temperature, state.p, state.qv, graupel_number_shadow,
+            micro_columns)
     launch_frozen_vapor_network_from_owner(
         state.qi, state.ni, state.qs, state.qg, state.qr, state.nr,
         temperature, state.p, state.qv, table_owner, dt, qc=state.qc,

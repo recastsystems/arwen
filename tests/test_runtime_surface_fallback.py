@@ -9,6 +9,7 @@ no such record, not that a choice would be ambiguous.
 from __future__ import annotations
 
 import json
+import subprocess
 from datetime import datetime
 from pathlib import Path
 from types import SimpleNamespace
@@ -112,7 +113,7 @@ def test_zero_matches_are_absence_not_ambiguity(tmp_path, monkeypatch):
     monkeypatch.setattr(bridges, "find_bridge", lambda name: inventory)
     header = "index\tdiscipline\tcategory\tparameter\tlevel_type\tlevel_value\tpdt"
     calls = {"rows": [header, "1\t0\t0\t0\t1\t0\t0"]}
-    monkeypatch.setattr(rsf.subprocess, "run", lambda *a, **k: SimpleNamespace(
+    monkeypatch.setattr(subprocess, "run", lambda *a, **k: SimpleNamespace(
         stdout="\n".join(calls["rows"]) + "\n"))
     selector = (("discipline", 2), ("category", 0), ("parameter", 4),
                 ("level_type", 1), ("level_value", 0), ("pdt", 0))

@@ -5,6 +5,7 @@ import math
 import numpy as np
 from gpuwm.core.kernels import get_kernel
 from gpuwm.config import DEFAULT_COLUMN_CHUNK
+from gpuwm.io import npfiles
 
 _ROOT=Path(__file__).parent
 _LAYOUT=json.loads((_ROOT/'gfdleta_column_layout.json').read_text())
@@ -31,7 +32,7 @@ class GFDLTables:
         self.words=cp.zeros(_table_count,cp.uint32)
         def read(name):
             # These NPY assets were decoded and rounded by the Rust table tool.
-            return cp.asarray(np.load(root/name,allow_pickle=False),dtype=cp.float32)
+            return cp.asarray(npfiles.load(root/name,allow_pickle=False),dtype=cp.float32)
         ozone=read('ozone-coefficients.npy')
         sf=cp.ascontiguousarray(cp.asarray(sigma_full,dtype=cp.float32)).copy()
         sh=cp.ascontiguousarray(cp.asarray(sigma_half,dtype=cp.float32)).copy()
@@ -57,7 +58,7 @@ class GFDLTables:
                     raise ValueError('CONRAD table metadata must declare an integer layer count within 1..81')
                 if n!=file_levels:
                     raise ValueError(f'CONRAD co2_trans has {file_levels} layers, run has {n}; select co2tf=1 to compute transmission for this grid')
-                transmission=np.load(root/f'co2-trans-{file_levels}.npy',allow_pickle=False)
+                transmission=npfiles.load(root/f'co2-trans-{file_levels}.npy',allow_pickle=False)
             transmission=cp.ascontiguousarray(cp.asarray(transmission,dtype=cp.float32))
             expected=14*(n+1)+6*n+6*(n+1)*(n+1)
             if transmission.size!=expected:

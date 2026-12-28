@@ -15,6 +15,7 @@ from gpuwm.ingest.grib import Era5DecodeResult, Era5Snapshot
 from gpuwm.zarr_bridge import regular_netcdf_record
 from gpuwm.ingest.lake_temperature import LAKE_FIELD_UNITS, source_lake_fields
 from gpuwm.ingest.source_cloud import ERA5_CLOUD
+from gpuwm.io import npfiles
 
 REGULAR_SCHEMA = "arwen.regular-forcing.v1"
 REGULAR_FIELD_UNITS = {
@@ -52,8 +53,7 @@ def inspect_regular_netcdf_times(paths) -> tuple[datetime, ...]:
     """Read only the file metadata and native-decoded CF time coordinate."""
     times = []
     for path in paths:
-        from gpuwm.io.netcdf_serialization import netcdf4_session  # one thread in HDF5 at a time
-        with netcdf4_session(), Dataset(path) as dataset:
+        with Dataset(path) as dataset:
             _schema(dataset)
             times.extend(dataset.variables["time"].times())
     if len(times) != len(set(times)):
@@ -80,8 +80,7 @@ def decode_regular_netcdf_files(paths, *, valid_times=None,
     missing = {}
     for raw_path in paths:
         path = Path(raw_path).resolve()
-        from gpuwm.io.netcdf_serialization import netcdf4_session  # one thread in HDF5 at a time
-        with netcdf4_session(), Dataset(path) as dataset:
+        with Dataset(path) as dataset:
             _schema(dataset)
             times = dataset.variables["time"].times()
             if len(times) != len(set(times)) or times != tuple(sorted(times)):
@@ -123,7 +122,7 @@ def decode_regular_netcdf_files(paths, *, valid_times=None,
                         payload, shape = record[variable.name]
                         if shape != variable.shape[1:]:
                             raise ValueError(f"{path} field {variable.name} has an inconsistent record shape")
-                        values = np.fromfile(payload, dtype="<f8")
+                        values = npfiles.fromfile(payload, dtype="<f8")
                         return values.reshape(shape)
 
                     def items():

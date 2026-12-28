@@ -7,7 +7,7 @@ tempo-inner/runs/SEMI60-dt360-onecall-turbo32 (GFS 2024-05-21 00Z start); ice st
 import os
 import sys
 import numpy as np
-import netCDF4 as nc
+from gpuwm.io import ncdata as nc
 import eccodes
 sys.path.insert(0, "stage")
 from gpuwm.core import gfs_sice_ocean as G

@@ -209,3 +209,53 @@ def test_fused_column_coupling_is_bitwise_the_expressions(monkeypatch,
             assert launches == (["mass", "faces"] if momentum else ["mass"])
             _assert_same(fused, reference,
                          f"column {flags} keep={keep} momentum={momentum}")
+
+
+@pytest.mark.gpu
+@requires_gpu
+def test_fresh_mynn_stack_matches_both_ordered_additions(monkeypatch):
+    """Check every face, including extra east/north faces and mask/metric ties."""
+    cp = pytest.importorskip("cupy")
+    if getattr(cp.cuda.runtime, "is_hip", False):
+        pytest.skip("CUDA fresh-stack specialization")
+    from gpuwm.config import RunConfig
+    from gpuwm.core import physics, regional_speed, tendency_coupling as coupling
+
+    rng = np.random.default_rng(155)
+    nz, ny, nx = 8, 11, 13
+    state = _state(cp, rng, nz, ny, nx, True)
+    cfg = RunConfig(nx=nx, ny=ny, nz=nz, dx=300., dy=300., dt=1.2,
+                    ztop=18000., run_seconds=12., mp_physics=18, bl_pbl_physics=5,
+                    ra_physics=4, specified=True, bldt=0.)
+    monkeypatch.setattr(coupling, "WRF_EXACT", False)
+    monkeypatch.setattr(regional_speed, "fast_defaults_active", lambda *a, **k: True)
+    monkeypatch.setattr(regional_speed, "_adjoint_attached", lambda *a, **k: False)
+    monkeypatch.setattr(regional_speed, "_mode_now", lambda *a, **k: "fast")
+
+    def field(shape=(nz, ny, nx)):
+        return cp.asarray(_salted(rng, shape, 1.0e-3))
+
+    rates = {name: field() for name in ("du", "dv", "dtheta", "dqv", "dqc", "dqi")}
+    rad = physics.PhysicsTendencies(None, None, field(), field(), field())
+    cu = physics.PhysicsTendencies(field((nz, ny, nx + 1)), field((nz, ny + 1, nx)),
+                                    field(), field(), field())
+    driver = state.physics = SimpleNamespace(
+        state=state, fire_tendencies=None, radiation_active=True, cu_physics=0,
+        _wrf_rthraten=None, radiation_tendencies=rad, cumulus_tendencies=cu)
+    driver.pbl_tendencies = physics.couple_ysu_tendencies(state, cfg, rates)
+    physics.PhysicsDriver._compose_tendencies(driver, cfg)
+    expected = _bits(cp, driver.tendencies)
+    assert coupling.couple_fresh_pbl(driver, state, cfg, rates) is None
+
+    def compute(state, cfg):
+        driver.pbl_tendencies = coupling.couple_fresh_pbl(driver, state, cfg, rates)
+        assert driver.pbl_tendencies is not None
+        physics.PhysicsDriver._compose_tendencies(driver, cfg)
+        assert driver.tendencies is driver.pbl_tendencies
+        assert not coupling.take_composed(driver.tendencies)
+        return _bits(cp, driver.tendencies)
+
+    driver.compute = compute
+    for _ in range(2):
+        got = coupling.compute_before_acoustics(state, cfg)
+        _assert_same(got, expected, "MYNN fresh PBL")

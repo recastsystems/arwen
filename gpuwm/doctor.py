@@ -1733,6 +1733,11 @@ _IMPORT_NAME = {
     "nvidia-nvjitlink": "nvidia",
     # NVIDIA's toolkit package, named by an extra of CuPy's; its parts are the same nvidia namespace package.
     "cuda-toolkit": "nvidia",
+    # [fast-adjoint]: NVIDIA's nvcc, its backend and the headers it reads, run as a program (gpuwm/ad/samf_nvcc.py)
+    "nvidia-cuda-nvcc": "nvidia",
+    "nvidia-nvvm": "nvidia",
+    "nvidia-cuda-crt": "nvidia",
+    "nvidia-cuda-runtime": "nvidia",
     # The PyTorch front for the adjoints ([torch] and [torch-cu12], experimental, docs/ad-torch.md).
     "torch": "torch",
     "transformers": "transformers",
@@ -1748,6 +1753,7 @@ _IMPORT_NAME = {
     "pyproj": "pyproj",
     "numpy": "numpy",
     "netcdf4": "netCDF4",
+    "cftime": "cftime",
     "matplotlib": "matplotlib",
     "jsonschema": "jsonschema",
     "threadpoolctl": "threadpoolctl",
@@ -2009,6 +2015,13 @@ _EXTRA_FACTS: dict[str, _ExtraFacts] = {
         blocking=False, severity=SEVERITY_DEGRADED,
         deferred_to="py7zr (7z decoder)",
         expected_absent=True),
+    # The C NetCDF library's Python package and its calendars, for the old writers a user names.  Absent is
+    # normal: every file a run reads or writes goes through the Rust library in gpuwm-native.
+    "netcdf4": _ExtraFacts(
+        doors=("GPUWM_WRFOUT_WRITER=python", "GPUWM_WRFINPUT_WRITER=python", "GPUWM_OBS_GRID_WRITER=python",
+               "climate-model calendars in gpuwm.io.ncdata's time helpers"),
+        still_works="every forecast door: the default readers and writers are Rust",
+        blocking=False, severity=SEVERITY_DEGRADED, expected_absent=True),
     # The MCP server dependency (the Model Context Protocol SDK).  Absent
     # is the normal state of a forecasting install: only a machine that
     # SERVES agents needs it, and every CLI door works without it.  The
@@ -2058,6 +2071,11 @@ _EXTRA_FACTS: dict[str, _ExtraFacts] = {
         still_works="CUDA forecasts and every non-GPU door",
         blocking=True, severity=SEVERITY_UNREACHABLE,
         deferred_to="cupy (GPU runtime)", mutually_exclusive=True),
+    "fast-adjoint": _ExtraFacts(
+        doors=("GPUWM_GFS_V17_ANALYTICAL_AD=1 on a machine without a CUDA toolkit (the experimental fast GFS v17 "
+               "derivative: its convection kernels compile with nvcc)",),
+        still_works="every forecast, and the default GFS v17 derivative",
+        blocking=False, severity=SEVERITY_OPT_IN, expected_absent=True),
     # wrf-rust and pyshp gate DIFFERENT doors, which is why the old
     # single "render extra" line could not tell the truth about either:
     # wrf-rust is what `gpuwm enprod` and `gpuwm render --engine
@@ -5023,9 +5041,10 @@ def _ncwrite_check() -> Check:
     """
 
     name = "NetCDF writer (default wrfout and wrfinput engine)"
-    blocks = ("blocks every history write and every WRF-input export -- "
-              "gpuwm sim, gpuwm go, gpuwm prep, gpuwm-wrf-init, rw-wps, "
-              "the tilestream history path")
+    blocks = ("blocks every NetCDF file and every .npz cache, checkpoint and "
+              "table, read or written -- gpuwm go, gpuwm prep, gpuwm sim, "
+              "gpuwm downscale, gpuwm-wrf-init, rw-wps, the tilestream "
+              "history path")
     try:
         from gpuwm.io import nc_writer_bridge
     except ImportError as error:                 # pragma: no cover - partial
@@ -5047,10 +5066,22 @@ def _ncwrite_check() -> Check:
         "  # GPUWM_WRFINPUT_WRITER=python (the WRF input pair) select the\n"
         "  # netCDF4 writer as an explicit workaround, each onto its own\n"
         "  # HDF5 container (NETCDF4_CLASSIC / NETCDF4)")
-    return _library_check(
+    found = _library_check(
         name, nc_writer_bridge, resolve="resolve_ncwrite_bridge", abi="NCWRITE_ABI",
         remedy=remedy, consequence=blocks,
         brief="default history/WRF-input writes blocked")
+    if found.status == "missing":
+        return found
+    # A library from before the readers moved into it loads and writes, and
+    # every run then stops at its first NetCDF or .npz file.
+    from gpuwm.io import ncdata
+    try:
+        ncdata._library()
+    except Exception as error:
+        return Check(name, "missing", f"{error} -- {blocks}", remedy,
+                     brief="the NetCDF library is older than this gpuwm",
+                     group=_GROUP_ENGINES)
+    return found
 
 
 def _static_builder_check() -> Check:
@@ -5644,8 +5675,8 @@ def _nextgen_checks() -> list[Check]:
                     detail = f"{path} -- ABI {version}, required entrypoints present"
                 else:
                     path = Path(loaded)
-                    result = subprocess.run([str(path), "--version"], capture_output=True,
-                                            text=True, timeout=10, check=True)
+                    from gpuwm.prep_output import run_tool
+                    result = run_tool([str(path), "--version"], text=True, timeout=10)
                     marker = "nextgen-gauge-table-v1"
                     if marker not in result.stdout:
                         raise RuntimeError(f"{path}: --version lacks {marker}")
@@ -6496,9 +6527,20 @@ def _thompson_tables_check() -> Check:
     # never looked at here: an empty CCN_ACTIVATE.BIN reported "verified"
     # and failed the first aerosol-aware forecast at load.  Located the
     # way the mp=28 loader locates it, so its file override is honoured.
-    from gpuwm.core.thompson_aerosol_contract import (
-        AEROSOL_TABLE_ASSETS, AEROSOL_TABLE_PATH_ENV,
-        resolve_ccn_activation_path, validate_ccn_activation_asset)
+    try:
+        from gpuwm.core.thompson_aerosol_contract import (
+            AEROSOL_TABLE_ASSETS, AEROSOL_TABLE_PATH_ENV,
+            resolve_ccn_activation_path, validate_ccn_activation_asset)
+    except (OSError, RuntimeError, AttributeError) as error:
+        # Its constants are read by the NetCDF and array library, whose own
+        # row above says what to do when that is missing.
+        return Check(
+            "thompson tables", "missing",
+            f"{len(assets)} classic assets at {root} byte-validated; the "
+            f"aerosol table was not checked: {error}",
+            "  # see the NetCDF and array file library's row",
+            brief="aerosol table not checked: the array library is missing",
+            blocking=False, severity="degraded")
     try:
         aerosol = (validate_ccn_activation_asset(
             resolve_ccn_activation_path(None, root)),)

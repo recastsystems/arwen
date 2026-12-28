@@ -5738,12 +5738,11 @@ _OFFLINE_CHILD_ROWS: dict[int, dict] = {
     # P3 three-moment ice: the lane's map carries QZI -> qzi and its
     # transported-field helper names nc and qzi (gpuwm/offline_child.py).
     53: {"same_scheme": True, "refusal": None},
-    # TEMPO (named scheme, WOOF id 900): the offline-child lane has no
-    # wrfout map for its graupel volume yet, so a same-scheme child is
-    # refused by name rather than zero-filling volg.
-    900: {"same_scheme": False, "refusal": (
-        "the offline-child lane has no wrfout-to-state map for TEMPO's "
-        "graupel volume (QVGRAUPEL -> volg) yet")},
+    # TEMPO (named scheme, WOOF id 900): the lane's map reads its graupel
+    # volume QVGRAUPEL into ``volg`` and its nwfa2d emission into the child
+    # (gpuwm/offline_child.py ``_scheme_wrf_to_state``,
+    # ``_surface_emission_rows``); its other scalars are the generic map's.
+    900: {"same_scheme": True, "refusal": None},
     # SBU-YLin: the lane's transported-field helper carries the five-class
     # arm (qi, qs) and the generic wrfout map reads QICE/QSNOW; RIMI is a
     # scheme diagnostic the child's own first call rewrites.
@@ -5927,12 +5926,9 @@ _MOMENT_ROWS[38]["name"] = "Thompson graupel-hail"
 _MOMENT_ROWS[38]["mass_only"].remove("qg")
 _MOMENT_ROWS[38]["pairs"].append({"mass": "qg", "number": "ng", "species": "graupel"})
 _MOMENT_ROWS[38]["unpaired"].append("qvolg")
-_OFFLINE_CHILD_ROWS[38] = {
-    "same_scheme": False,
-    "refusal": "the offline archive reader has no Thompson graupel-hail "
-               "number and volume mapping; reading this parent would "
-               "discard the required ng and qvolg moments",
-}
+# Thompson graupel-hail reads mp=28's inventory plus QNGRAUPEL -> ng and
+# QVGRAUPEL -> qvolg (gpuwm/offline_child.py ``_scheme_wrf_to_state``).
+_OFFLINE_CHILD_ROWS[38] = {"same_scheme": True, "refusal": None}
 _RING_STATE_ROWS[38] = _RING_STATE_ROWS[28] + ["ng", "qvolg"]
 _RING_SURFACE_ROWS[38] = list(_RING_SURFACE_ROWS[28])
 _VERTICAL_BOUND_SOURCES["microphysics"]["thompson-graupel-hail-mp38"] = (
@@ -11189,6 +11185,11 @@ def build(registry: dict) -> dict:
         # field codes) when they were appended to PORTED_MP_PHYSICS.
         (4, "wsm5-mp4"),
         (106, "wsm6r-mp106"),
+        # Thompson graupel-hail and TEMPO joined when their graupel number
+        # and volume closure was written (gpuwm/core/microphysics_transition
+        # THOMPSON_FAMILY_EDGE_GRAUPEL_RELATIONS).
+        (38, "thompson-graupel-hail-mp38"),
+        (900, "tempo"),
     )
     # This table restates PORTED_MP_PHYSICS with option ids; when the two
     # drifted, WSM5 and WSM6R edges the resolver accepts were missing from
@@ -11271,10 +11272,37 @@ def build(registry: dict) -> dict:
     # sbu-ylin-mp13 rows did when those joined).  Their mp 4 and mp 106
     # entries in MYNN's F_QS table are not additive: both were there in
     # 3.0.9, so they keep binding every MYNN preparation.
-    for option_id in ("wsm5-mp4", "wsm6r-mp106"):
+    # Thompson graupel-hail's and TEMPO's rows (3.1.2) are additive the same
+    # way: a preparation selecting neither keeps the identity it had.
+    for option_id in ("wsm5-mp4", "wsm6r-mp106",
+                      "thompson-graupel-hail-mp38", "tempo"):
         registry["components"]["microphysics"]["options"][option_id][
             "physics_identity_extension"] = {
                 "transitions": True, "supplied_moisture_species": False}
+    # A preparation that selects one of those two was made when its nest under
+    # another scheme, and its downscaled child, were refused: these are the
+    # two rows as every release from 3.0.15 to 3.1.1 published them, so it
+    # still resolves (physics_compat.physics_selection_differences).
+    for option_id, moments, mp, name, offline in (
+            ("thompson-graupel-hail-mp38", "ng, qvolg", 38, "Thompson graupel-hail",
+             "the offline archive reader has no Thompson graupel-hail "
+             "number and volume mapping; reading this parent would "
+             "discard the required ng and qvolg moments"),
+            ("tempo", "nc, nr, ni, ng, volg, nwfa, nifa", 900, "TEMPO",
+             "the offline-child lane has no wrfout-to-state map for TEMPO's "
+             "graupel volume (QVGRAUPEL -> volg) yet")):
+        registry["components"]["microphysics"]["options"][option_id][
+            "compatible_previous_nest_edges"] = [{
+                "nest_transition": {
+                    "mixed_edge_ported": False, "mass_fields": None,
+                    "moment_fields": None,
+                    "refusal": (
+                        f"MP{mp} ({name}) is ported and runs, but it has no "
+                        "validated cross-scheme entry closure for its moments "
+                        f"({moments}); the reason is recorded at "
+                        "gpuwm.core.microphysics_transition."
+                        f"_UNVALIDATED_MIXED_EDGE_REASONS[{mp}]")},
+                "offline_child": {"same_scheme": False, "refusal": offline}}]
     registry["transitions"]["microphysics-one-way-v1"] = {
         "component_id": "microphysics",
         "cross_options": cross_options,

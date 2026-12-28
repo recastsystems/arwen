@@ -441,7 +441,7 @@ def _dimension_signature(dataset) -> dict[str, tuple[int, bool]]:
 def compare_d01_phase4_frame(candidate: str | Path, baseline: str | Path
                              ) -> dict[str, object]:
     """Closed Phase-4 comparator with exactly three named, asymmetric deltas."""
-    import netCDF4
+    from gpuwm.io import ncdata as netCDF4
 
     candidate, baseline = Path(candidate), Path(baseline)
     result: dict[str, object] = {

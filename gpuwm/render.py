@@ -148,22 +148,13 @@ DEFAULT_SOURCE_LABEL = "WOOF"
 
 
 
-#: netCDF4 over HDF5 is not thread safe, and netCDF4 1.7 releases the GIL
-#: around its library calls: two threads rendering in one process (two
-#: launches filed at once, as tests/test_render_georef_record.py races
-#: them) crashed the interpreter with an access violation inside a
-#: header read about one run in thirteen.  Every history read here holds
-#: the PROCESS lock for its whole open (a lock of its own excluded nobody else).
-from gpuwm.io.netcdf_serialization import NETCDF4_IO_LOCK as _NETCDF_LOCK  # noqa: E402
-
-
 @contextlib.contextmanager
 def _netcdf_read(path):
-    import netCDF4
+    from gpuwm.io.ncdata import Dataset
 
-    with _NETCDF_LOCK:
-        with netCDF4.Dataset(path) as dataset:
-            yield dataset
+    with Dataset(path) as dataset:
+        yield dataset
+
 
 def default_source_label() -> str:
     """``WOOF 1.8.7`` -- the brand plus the version that is EXECUTING.
@@ -1641,7 +1632,7 @@ def _history_series_identity(path: Path
     digest, lat min, lat max, lon min, lon max)``; it and the extent say
     whether two places share ground (:func:`_places_share_ground`).
     """
-    import netCDF4
+    from gpuwm.io import ncdata as netCDF4
 
     path = Path(path).resolve()
     try:
@@ -1667,6 +1658,7 @@ def _history_series_identity(path: Path
             digest.update(repr(sorted(dimensions)).encode("utf-8"))
             ground = hashlib.sha256()
             coordinates = {}
+            from gpuwm.ingest import host_arrays
             plane = _model_plane_coordinates(dataset)
             for name, coordinate in (("XLAT", "PLANE_NORTH_KM"), ("XLONG", "PLANE_EAST_KM")):
                 if plane is not None:
@@ -1680,18 +1672,17 @@ def _history_series_identity(path: Path
                     values = np.asarray(variable[:])
                     if variable.dimensions[0] == "Time":
                         first = values[0]
-                        if not all(np.array_equal(frame, first) for frame in values):
+                        if not all(host_arrays.same_values(frame, first) for frame in values):
                             raise ValueError(f"{name} changes within this file")
                     else:
                         first = values
-                if not np.isfinite(first).all():
+                if not host_arrays.all_finite(first):
                     raise ValueError(f"{name} contains nonfinite coordinates")
                 for hashed in (digest, ground):
                     hashed.update(name.encode("ascii"))
                     hashed.update(str(first.dtype).encode("ascii"))
-                    hashed.update(np.ascontiguousarray(first).tobytes())
-                coordinates["XLAT" if name in ("XLAT", "PLANE_NORTH_KM") else "XLONG"] = (
-                    np.asarray(first, dtype=np.float64))
+                    hashed.update(np.ascontiguousarray(first))
+                coordinates["XLAT" if name in ("XLAT", "PLANE_NORTH_KM") else "XLONG"] = first
             stamps =tuple(datetime.datetime.strptime(str(stamp), "%Y-%m-%d_%H:%M:%S")
                            for stamp in netCDF4.chartostring(dataset.variables["Times"][:]))
             if not stamps or any(left >= right for left, right in zip(stamps, stamps[1:])):
@@ -1708,11 +1699,7 @@ def _history_series_identity(path: Path
     # The ground the frame covers: its coordinates' digest, and their
     # latitude span and longitude span (unwrapped about the first cell, so
     # a grid across 180 degrees keeps one span).
-    lat, lon = coordinates["XLAT"], coordinates["XLONG"]
-    anchor = float(lon.flat[0])
-    lon = (lon - anchor + 180.0) % 360.0 - 180.0 + anchor
-    span = (ground.hexdigest(), float(lat.min()), float(lat.max()),
-            float(lon.min()), float(lon.max()))
+    span = (ground.hexdigest(), *host_arrays.coordinate_span(coordinates["XLAT"], coordinates["XLONG"]))
     return ((str(path.parent), episode, digest.hexdigest()),
             (str(path.parent), episode, nest.hexdigest(), place, extent, span), stamps)
 

@@ -59,9 +59,14 @@ def test_strip_matches_every_frame_and_exact_restart_hash(tmp_path):
                     assert a.value.tobytes() == b.value.tobytes()
                     assert a.tendency.tobytes() == b.tendency.tobytes()
         assert len(lazy.cache) == 2
-        assert lazy.setup_digest(hashlib.sha256()) == expected.hexdigest()
-        assert lazy.setup_digest(hashlib.sha256()) == expected.hexdigest()
-        assert lazy.setup_digest(hashlib.sha256(b"changed")) != expected.hexdigest()
+        # The digest over every table, which a checkpoint up to 3.1.1 holds.
+        walked = hashlib.sha256()
+        for interval in lazy:
+            _lateral_fingerprint_interval(walked, interval)
+        assert walked.hexdigest() == expected.hexdigest()
+        named = lazy.setup_digest(hashlib.sha256())
+        assert named == lazy.setup_digest(hashlib.sha256())
+        assert named != lazy.setup_digest(hashlib.sha256(b"changed"))
         assert report["served_fraction_of_source_by_side"]["nr"]["west"] == 1.
         assert report["served_fraction_of_source_by_side"]["qr"]["east"] is None
     finally:

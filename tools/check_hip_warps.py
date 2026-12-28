@@ -63,7 +63,7 @@ unsigned __shfl_xor(unsigned,int d,int w){return (lane/w)*w+((lane%w)^d);}
 }'''
  with tempfile.TemporaryDirectory(prefix='gpuwm-wave-model-') as d:
   source=Path(d)/'model.cpp';source.write_text(pre+'\n#include "'+str(header)+'"\n'+main)
-  subprocess.run(['c++','-O2','-std=c++17',str(source),'-o',d+'/model'],check=True,capture_output=True)
+  subprocess.run(['c++','-O2','-std=c++17',str(source),'-o',d+'/model'],check=True,stdout=subprocess.PIPE)
   subprocess.run([d+'/model'],check=True)
  return {'lanes':64,'checks':['upper ballot narrowing','masked ballot','shuffle width','up/down edges','xor grouping'],'physical_execution':False}
 
@@ -73,7 +73,7 @@ def main():
  hipcc,_=toolchain_identity();readelf=str(Path(hipcc).parent.parent/'llvm/bin/llvm-readelf')
  for target,extra,wave in [('gfx942',(),64),('gfx1100',(),32)]:
   image=a.output/(target+'-wave'+str(wave)+'.hsaco');blob,receipt=compile_aot(SOURCE,('-std=c++17',*extra),target,output=image)
-  notes=subprocess.run([readelf,'--notes',str(image)],check=True,capture_output=True,text=True).stdout
+  notes=subprocess.run([readelf,'--notes',str(image)],check=True,stdout=subprocess.PIPE,text=True).stdout
   image.with_suffix('.notes.txt').write_text(notes)
   sizes=list(map(int,re.findall(r'\.wavefront_size:\s*(\d+)',notes)))
   assert sizes and set(sizes)=={wave},sizes

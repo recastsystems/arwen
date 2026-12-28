@@ -11,6 +11,7 @@ The kernels are this module's _CUDA behind dycore.cu's own text.
 from __future__ import annotations
 
 import threading
+from functools import lru_cache
 
 import numpy as np
 
@@ -25,6 +26,138 @@ _BLOCK = (32, 8, 1)
 
 def enabled(cfg=None) -> bool:
     return arwen_plus.on(PART, cfg)
+
+
+@lru_cache(maxsize=16)
+def mapped_deformation(device):
+    """Compile just the mapped stencil with the checked signed index width."""
+    from gpuwm.core import dycore_fast, kernels
+    source = (kernels._preamble().replace("size_t", "int")
+              + "typedef int SmagIndex;\n"
+              + (dycore_fast._KDIR / "smag_deform_fast.cu").read_text(encoding="utf-8"))
+    module = kernels._load_module_preserving_subnormals(
+        "smag_deform_mapped", source, (*dycore_fast.FAST_UNIT_OPTIONS, "-DGPUWM_SMAG_MAPPED=1"))
+    return module.get_function("wrf_smag_deform_fast")
+
+
+def _bounded_coordinate_source():
+    """Specialize only the four dry writes, retaining the sealed diffusion arithmetic.
+
+    wrf_diff_opt1_value returns zero before touching an outer row. Its +/-1
+    stencil therefore stays inside. The U row can reach i=nx only in its
+    staggered field, and the V row can reach j=ny only in its staggered
+    field. Neither uses this index helper for that staggered coordinate.
+    """
+    from gpuwm.core import kernels
+    source = kernels.module_source("diff_opt1")
+    start = source.index('extern "C" __global__ void wrf_diff_opt1_horizontal(')
+    value = source.index("__device__ __forceinline__ float wrf_diff_opt1_value(")
+    end = source.index('extern "C" __global__ void wrf_diff_opt1_scalars_set(')
+    source = source[:start] + source[value:end]
+    edits = (
+        ("return boundary ? max(0,min(n,size-1)) : (n%size+size)%size;", "return n;"),
+        ("int stag,int bx,int by,int perturb)\n{",
+         "int stag,int,int,int perturb)\n{\n    constexpr int bx=1, by=1;"),
+    )
+    for old, new in edits:
+        if source.count(old) != 1:
+            raise RuntimeError(f"coordinate stencil changed at {old!r}")
+        source = source.replace(old, new)
+    return source
+
+
+@lru_cache(maxsize=16)
+def bounded_coordinate_kernel(device):
+    from gpuwm.core import kernels
+    module = kernels.compile_diffusion_source(
+        _bounded_coordinate_source(), "bounded_coordinate", kernels.DIFFUSION_OPTIONS)
+    return module.get_function("wrf_diff_opt1_horizontal_set")
+
+
+def _fresh_geopotential_source(source, prepare=False):
+    """Bounded order-five RK pass. The column owns [0,nz] including the lower lid."""
+    start = source.index("void slow_geopotential(")
+    brace = source.index("{", start)
+    end = source.index("\n}", brace)
+    header, body = source[start:brace], source[brace + 1:end]
+    constants = dict(boundary_x=1, boundary_y=1, has_msf=1, specified=2,
+                     order=5, add_vertical=1, base3d=1)
+    for name in constants:
+        anchor = f"int {name},"
+        if header.count(anchor) != 1:
+            raise RuntimeError(f"changed geopotential argument {name}")
+        header = header.replace(anchor, "int,")
+    init = "real tendency = (top && add_vertical) ? 0.0f : rph_t[ix];"
+    if body.count(init) != 2:
+        raise RuntimeError("changed geopotential tendency initialization")
+    body = body.replace(init, "real tendency = 0.0f;\n    if (k == 1) rph_t[c] = 0.0f;")
+    if prepare:
+        # The lower lid was explicitly written as +0 above. The remaining
+        # levels take the same final FTZ addition as add_interior_zero.
+        end_args = header.rindex(")")
+        header = header[:end_args] + ", int d" + header[end_args:]
+        store = "rph_t[ix] = tendency;"
+        if body.count(store) != 2:
+            raise RuntimeError("changed geopotential tendency store")
+        body = body.replace(store, """rph_t[ix] = i >= d && j >= d && i < nx - d && j < ny - d
+                  ? __fadd_rn(tendency, 0.0f) : tendency;""")
+    fixed = "".join(f"    constexpr int {k}={v};\n" for k, v in constants.items())
+    return source[:start] + header + "{\n" + fixed + body + source[end:]
+
+
+@lru_cache(maxsize=24)
+def _moist_unit(device, shape, rotation, fresh_phi=False, prepare=False):
+    """Compile the original stage equations with the domain pitches constant.
+
+    Do not pre-sum the pressure and rotation terms: their order relative to
+    advection matters. The checked 32-bit box includes the upper w face and
+    both redundant horizontal faces. The supplied thermal tendency has
+    already passed through theta_m_physics before the RK loop.
+    """
+    from gpuwm.core import dycore_fast, kernel_shape, kernels
+    name = "coriolis_map" if rotation else "dycore"
+    functions = ("coriolis_curvature",) if rotation else ("slow_pgf", "slow_geopotential")
+    source = kernels.module_source(name).replace("size_t", "int")
+    if rotation:
+        source = source.replace("int boundary_x, int boundary_y,",
+                                "int bx_arg, int by_arg,")
+        source = source.replace("int nyf = ny + 1, nxf = nx + 1;",
+                                "constexpr int boundary_x = 1, boundary_y = 1; "
+                                "int nyf = ny + 1, nxf = nx + 1;")
+    defines = tuple(zip(("GPUWM_SHAPE_NZ", "GPUWM_SHAPE_NY", "GPUWM_SHAPE_NX"), shape))
+    source = kernel_shape.specialize_source(name, source, defines, functions=functions)
+    if fresh_phi:
+        source = _fresh_geopotential_source(source, prepare)
+        name += "_relaxed_phi" if prepare else "_fresh_phi"
+    return kernels._load_module_preserving_subnormals(
+        name + "_moist_grid", source, dycore_fast.FAST_UNIT_OPTIONS)
+
+
+def relaxed_geopotential(shape):
+    import cupy as cp
+    return _moist_unit(int(cp.cuda.Device().id), shape, False, True, True).get_function("slow_geopotential")
+
+
+def moist_kernel(name, shape, *, fresh_phi=False):
+    import cupy as cp
+    return _moist_unit(int(cp.cuda.Device().id), shape, name == "coriolis_curvature", fresh_phi).get_function(name)
+
+
+@lru_cache(maxsize=16)
+def ordered_stage_init(device):
+    """Pointwise equivalent of the two ordinary stage initialization kernels.
+
+    The adjacent levels of ph_pp are recomputed in the thread that needs
+    them. Preserve the rounded pressure and mass expressions of
+    small_step_init_column and small_step_init_uv, even in fast mode.
+    The caller bounds the top and staggered faces before narrowing offsets.
+    """
+    from gpuwm.core import dycore_fast, kernels
+    source = dycore_fast.unit_source("dycore_slow_fast").replace("size_t", "int")
+    options = ("-std=c++17", "--ftz=false", "--fmad=false", "--prec-div=true",
+               "-DGPUWM_BLOCK_EDGES_NO_CONTRACTION=1")
+    module = kernels._load_module_preserving_subnormals("ordered_stage_init", source, options)
+    return module.get_function("small_step_init_3d_fast")
 
 
 def _module():
@@ -56,7 +189,7 @@ def slow_applies(state, cfg) -> bool:
     from gpuwm.core import dycore as _dy
     from gpuwm.core.regional_speed import note_slow_path
     why = ("no map factors" if not state.has_msf else
-           "use_theta_m = 1" if getattr(cfg, "use_theta_m", 0) else
+           "unsupported thermal coordinate" if getattr(cfg, "use_theta_m", 0) and not arwen_plus.moist_coordinates(cfg) else
            f"h_sca_adv_order = {cfg.h_sca_adv_order}" if int(cfg.h_sca_adv_order) != 5 else
            "open boundaries" if (cfg.open_x or cfg.open_y) and not _dy._boundary_forced(cfg) else None)
     if why:
@@ -71,7 +204,7 @@ def prefold_applies(state, cfg, physics_tendencies) -> bool:
     from gpuwm.core.regional_speed import note_slow_path
     if _dy.WRF_EXACT:
         return False
-    why = ("use_theta_m = 1" if getattr(cfg, "use_theta_m", 0) else
+    why = ("unsupported thermal coordinate" if getattr(cfg, "use_theta_m", 0) and not arwen_plus.moist_coordinates(cfg) else
            "the digital filter's diagnostics are being gathered"
            if getattr(state, "_dfi_diagnostics", None) is not None else
            f"held tendencies of type {type(physics_tendencies).__name__}"
@@ -97,6 +230,10 @@ def prefold_dry_fixed(state, cfg, physics_tendencies):
     nz, ny, nx = state.p.shape
     has_smag = bool(_dy.wrf_mixing_package_active(cfg) or cfg.diff_6th_opt > 0 or cfg.obs_nudge_opt)
 
+    # The state transports theta_m on the coordinate suite. dycore.step
+    # has already converted a private copy of rtheta using the pre-save
+    # thermal value and the time-t vapour. smag_rth is in the prognostic
+    # basis too. Applying either conversion here would double-count it.
     phy_ru = getattr(physics_tendencies, "ru", None) if physics_tendencies is not None else None
     phy_rv = getattr(physics_tendencies, "rv", None) if physics_tendencies is not None else None
     phy_rw = getattr(physics_tendencies, "rw", None) if physics_tendencies is not None else None
@@ -114,6 +251,24 @@ def prefold_dry_fixed(state, cfg, physics_tendencies):
 
     if mask == 0:
         return state.ru_t, state.rv_t, state.rw_t, state.rth_t, False
+
+    if (has_smag and arwen_plus.moist_coordinates(cfg) and not cfg.obs_nudge_opt
+            and _dy.coordinate_rows_overwrite(cfg)):
+        # These four dry rows are private to the RK step. No later consumer
+        # needs the separate mixing rate, and the next coordinate step writes
+        # every word (including edges). Moisture uses *different* slots.
+        # Avoid four extra full-domain copies and the four persistent planes.
+        from gpuwm.core.bandwidth_glue import prepare_add_arrays
+        held = (state.scratch(state.u.shape, "smag_ru"), state.scratch(state.v.shape, "smag_rv"),
+                state.scratch(state.w.shape, "smag_rw"), state.scratch(state.thp.shape, "smag_rth"))
+        pairs = [(src, dst) for src, dst in zip((phy_ru, phy_rv, phy_rw, phy_rth), held) if src is not None]
+        add = prepare_add_arrays(state, pairs)
+        if add is not None:
+            add()
+        else:
+            for src, dst in pairs:
+                dst += src
+        return (*held, True)
 
     out_ru = state.scratch(state.u.shape, "arwen_plus_fix_ru")
     out_rv = state.scratch(state.v.shape, "arwen_plus_fix_rv")
@@ -163,6 +318,35 @@ def seed_stage_tendencies(state, cfg, prefolded, *, add: bool = False) -> None:
     )
 
 
+@lru_cache(maxsize=16)
+def _mapped_forcing(device, shape):
+    """Specialize only the 3-D, mapped, rotating MP8 case with cqw loading.
+
+    Keep the no-contraction option: adjacent blocks compute shared edges
+    independently. Each 32-bit offset includes the top plane and extra
+    staggered faces in the caller's size check.
+    """
+    from gpuwm.core import dycore_fast, kernels
+    name = "arwen_plus_slow_pgf_buoy_cor"
+    source = kernels.module_source("dycore") + "\n" + _CUDA
+    start = source.index("void " + name + "(")
+    body = source.index("{", start)
+    end = source.index("void arwen_plus_small_step_finish_3d", body)
+    header = source[start:body]
+    values = dict(use_cq=1, buoy_mode=-1, do_coriolis=1, has_msf=1,
+                  boundary_x=1, boundary_y=1, base3d=1)
+    if shape:
+        values.update(zip(("nz", "ny", "nx"), shape))
+    for key in values:
+        header = header.replace("int " + key, "int arg_" + key)
+    constants = "".join(f"constexpr int {key}={value};\n" for key, value in values.items())
+    code = (source[:start] + header + "{\n" + constants
+            + source[body + 1:end].replace("size_t", "int") + source[end:])
+    options = (*dycore_fast.FAST_UNIT_OPTIONS, "-fmad=false", "-DGPUWM_BLOCK_EDGES_NO_CONTRACTION=1")
+    module = kernels._load_module_preserving_subnormals("mapped_slow_forcing", code, options)
+    return module.get_function(name)
+
+
 def launch_slow_forcing_fused(state, cfg, ww, ru, rv, cq) -> None:
     """Pressure gradient, buoyancy, Coriolis and curvature in one launch, then the geopotential forcing."""
     from gpuwm.core import dycore as _dy, dycore_fast as _df
@@ -177,9 +361,18 @@ def launch_slow_forcing_fused(state, cfg, ww, ru, rv, cq) -> None:
     f_arr, e_arr, sa_arr, ca_arr = (
         (state.f, state.e, state.sina, state.cosa) if rotate else (state.msft,) * 4
     )
+    # Pressure comes from the stage EOS in the chosen thermal basis.
+    # Buoyancy independently needs the full water loading, including
+    # NSSL hail. Only use cqw when it represents that same species set.
     mode, qv, qc, qr, qi, qs, qg, qh = _df._buoyancy_species(state, cfg, bool(use_cq))
 
-    get_kernel("arwen_plus_slow_pgf_buoy_cor")(
+    if (mode == -1 and use_cq and base3d and bx and by and rotate and state.has_msf
+            and arwen_plus.moist_coordinates(cfg) and (nz + 1) * (ny + 1) * (nx + 1) < 2**30):
+        import cupy as cp
+        forcing = _mapped_forcing(int(cp.cuda.Device().id), (nz, ny, nx))
+    else:
+        forcing = get_kernel("arwen_plus_slow_pgf_buoy_cor")
+    forcing(
         ((nx + 31) // 32, (ny + 7) // 8, nz + 1), _BLOCK,
         (state.ru_t, state.rv_t, state.rw_t,
          ru, rv, state.u, state.v, state.w,
@@ -216,7 +409,14 @@ def prepare_small_step_finish_fused(state, cfg, hdiab_dt: float = 0.0):
     """Bind the finish of one stage: winds, w, theta and geopotential in one sweep, then the column mass."""
     from gpuwm.core import dycore as _dy
     nz, ny, nx = state.p.shape
-    grid_3d = ((nx + 32) // 32, (ny + 8) // 8, nz + 1)
+    # Cycle through the levels of one row while its map factors and
+    # masses are hot. Retain the original layout beyond grid.z's range.
+    if ny < 65535:
+        grid_3d = ((nx + 256) // 256, nz + 1, ny + 1)
+        block = (256, 1, 1)
+    else:
+        grid_3d = ((nx + 32) // 32, (ny + 8) // 8, nz + 1)
+        block = _BLOCK
     st = ny * nx
     grid_2d = ((st + 255) // 256,)
     k_3d = get_kernel("arwen_plus_small_step_finish_3d")
@@ -236,7 +436,7 @@ def prepare_small_step_finish_fused(state, cfg, hdiab_dt: float = 0.0):
     args_mup = (state.mup, state.mu_pp, np.uint64(st))
 
     def launch() -> None:
-        k_3d(grid_3d, _BLOCK, args_3d)
+        k_3d(grid_3d, block, args_3d)
         k_mup(grid_2d, (256,), args_mup)
 
     return launch
@@ -684,9 +884,9 @@ void arwen_plus_small_step_finish_3d(
     int has_msf, int base3d, int bx, int by,
     int nz, int ny, int nx)
 {
-    int i = blockIdx.x * 32 + threadIdx.x;
-    int j = blockIdx.y * 8 + threadIdx.y;
-    int k = blockIdx.z;
+    int i = blockIdx.x * blockDim.x + threadIdx.x;
+    int j = blockDim.y == 1 ? blockIdx.z : blockIdx.y * 8 + threadIdx.y;
+    int k = blockDim.y == 1 ? blockIdx.y : blockIdx.z;
     if (i > nx || j > ny || k > nz) return;
 
     const size_t st = (size_t)ny * nx;

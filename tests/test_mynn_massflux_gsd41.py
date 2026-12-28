@@ -110,13 +110,17 @@ def test_gsd41_transport_matches_clear_fork_columns():
 
 def test_fork_workspace_prices_ten_plume_classes_without_changing_default():
     from gpuwm.core.mynn_pbl_scratch import (
-        mynn_pbl_scratch_shapes, SLOT_PLUME_WORK, SLOT_PLUME_SCRATCH)
+        mynn_pbl_scratch_shapes, SLOT_PLUME_WORK, SLOT_PLUME_SCRATCH, SLOT_STAGE_DX)
     before = mynn_pbl_scratch_shapes(32, 50)
     after = mynn_pbl_scratch_shapes(32, 50, bl_mynn_version="gsd_41")
     assert before[SLOT_PLUME_WORK] == (64 * 32 * 51,)
     assert after[SLOT_PLUME_WORK] == (80 * 32 * 51,)
     assert after[SLOT_PLUME_SCRATCH] == (13 * 32 * 50,)
-    for slot in before.keys() - {SLOT_PLUME_WORK, SLOT_PLUME_SCRATCH}:
+    # GSD carries the warm cloud fields. Only WRF 4.6.1 can reuse
+    # their staging space instead of reserving an aligned address table.
+    assert before[SLOT_STAGE_DX] == (32,)
+    assert after[SLOT_STAGE_DX] == (32 + 32 * 8 // 4,)
+    for slot in before.keys() - {SLOT_PLUME_WORK, SLOT_PLUME_SCRATCH, SLOT_STAGE_DX}:
         assert after[slot] == before[slot]
     # The generation's own working sets exist only under the key.
     assert set(after) - set(before) == {

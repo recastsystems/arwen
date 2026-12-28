@@ -3,6 +3,8 @@ from __future__ import annotations
 import datetime
 import numpy as np
 
+from gpuwm.io import npfiles
+
 MONTHLY_FIELDS = ('AEROMCU','AEROPCU')
 
 
@@ -23,7 +25,7 @@ def load_native_monthly_aerosol(raw, source_directory):
         work=Path(work)
         np.concatenate([latitude.ravel(),longitude.ravel()]).astype('<f4').tofile(work/'grid.bin')
         subprocess.run([str(provider),str(asset),str(work/'grid.bin'),str(work/'monthly.bin')],check=True)
-        values=np.fromfile(work/'monthly.bin','<f4').reshape((11,12,30)+latitude.shape)
+        values=npfiles.fromfile(work/'monthly.bin','<f4').reshape((11,12,30)+latitude.shape)
     return {**raw,'AEROPCU':values[0],'AEROMCU':values[1:],'AEROSOL_FORCING_RECEIPT':receipt}
 
 

@@ -355,10 +355,11 @@ RESOLVED: dict[str, tuple[str, str]] = {
     # the registry now cites :1683 and :1782.  Anchors unchanged.)
     # (3.0.20, after the merges of 21 Dec: d7c794c0e4 re-cites them at :1699 and :1798.  Anchors unchanged.)
     # (3.1, WENO transport and the diffusive layer with every closure: :1756 and :1858.  Anchors unchanged.)
-    "gpuwm/core/dycore.py:1756": (
+    # (3.1.3 speed cut: the two diffusive closure docstrings moved together. Anchors unchanged.)
+    "gpuwm/core/dycore.py:1864": (
         "gpuwm/core/dycore.py",
         "WRF v4.6.1 km_opt=2:"),
-    "gpuwm/core/dycore.py:1858": (
+    "gpuwm/core/dycore.py:1966": (
         "gpuwm/core/dycore.py",
         "WRF v4.6.1 km_opt=3:"),
 }

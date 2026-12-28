@@ -45,6 +45,8 @@ import tempfile
 
 import numpy as np
 
+from gpuwm.io import npfiles
+
 SCHEMA = "gpuwm.roster.v1"
 ANOMALY_SCHEMA = "gpuwm.member-anomaly.v1"
 DONOR_SCHEMA = "gpuwm.donor-fields.v1"
@@ -69,13 +71,20 @@ ANOMALY_CAPS = {"TT": 5.0, "SPFH": 0.005, "UU": 15.0, "VV": 15.0, "GHT": 200.0,
                 "PSFC": 2000.0, "T2": 5.0, "Q2": 0.005, "U10": 15.0, "V10": 15.0}
 #: A member whose anomaly is capped at more than this share of the points of
 #: any field is refused: so many capped points name a donor or alignment
-#: fault, not a perturbation.
-REFUSE_SHARE = 0.005
+#: fault, not a perturbation.  THE BREAKAGE 5 % PREVENTS (it was 0.5 % at the
+#: start until 24 Dec 2026): air cooled by rain under one member's storm is
+#: more than 5 K colder at 2 m than the GEFS mean, so on ten summer days of
+#: 2026 a storm-scale run over the Plains starting at 00 UTC refused 31 of
+#: 100 sound members (22 of 30 on 14 June) and went on without its
+#: large-scale pair.  The largest share of a sound member in those cases was
+#: 4.9 %; a file in Celsius or upside down is over 5 % in every case.  A file
+#: of another hour is not (31 to 92 % of them are caught), so each GEFS
+#: file's own member number and hour are read instead (check_gefs_identity).
+REFUSE_SHARE = 0.05
 #: The same rule at an edge time after the start.  The member's anomaly grows
 #: with the donor's lead: on the first proof case the GEFS 06Z p20 anomaly
 #: reached 26 m/s in v at f42 and 0.53 % of v points were capped at 15 m/s
-#: (0.0004 % at f24), the donor's real spread, not a fault; a misaligned donor
-#: shows at the start, where this 0.5 % rule still holds.
+#: (0.0004 % at f24), the donor's real spread, not a fault.
 BOUNDARY_REFUSE_SHARE = 0.05
 #: Moisture is kept within [0, saturation] (liquid above 0 C, ice below) and
 #: every clipped point is reported per level.  A member is refused when the
@@ -604,6 +613,33 @@ def _b_records():
             if (name, f"{level} mb") not in a}
 
 
+#: The GEFS member grammar gpuwm's own member preparation reads (gpuwm/authorities).
+GEFS_MEMBER_GRAMMAR = "gefs-ensemble-grib2-members-v1"
+
+
+def check_gefs_identity(path, *, cycle, member, lead):
+    """Refuse a GEFS file whose own headers name another member, cycle or forecast hour.
+
+    The Rust inventory reads the headers of every record; no weather value is unpacked.
+    THE BREAKAGE THIS PREVENTS: the size of a field catches only 31 to 92 % of files of an hour 6 h off, and none of
+    another member's, and either would enter the run as this member's pattern.
+    """
+    from gpuwm.member_grammar import load_member_grammar
+    from gpuwm.member_prep import member_inventory_rows, verify_member_rows
+    from gpuwm.source_authorities import packaged_member_grammar
+    grammar = load_member_grammar(packaged_member_grammar(GEFS_MEMBER_GRAMMAR))
+    rows = member_inventory_rows(Path(path))
+    verify_member_rows(grammar, grammar.member(member), rows, source_label=str(path), source_path=Path(path))
+    wanted = (f"{cycle:%Y-%m-%d %H}:00:00", "1", str(int(lead)))
+    # An average or a sum over some hours (template 11) carries the hour it begins at; the donor asks for none.
+    for row in (row for row in rows if row["pdt"] == "1"):
+        found = (row["reference_time"], row["forecast_unit"], row["forecast_time"])
+        if found != wanted:
+            raise ValueError(f"{path} was asked for as GEFS {cycle:%Y-%m-%dT%H}Z {member} f{int(lead):03d}, but record "
+                             f"{row['index']} is from the run of {found[0]} at forecast time {found[2]} (unit {found[1]}, "
+                             "1 is hours); delete the file and fetch it again")
+
+
 def _decode_member(files, box):
     """One member-lead's store planes (float32) on the cropped donor grid, and the grid axes."""
     from gpuwm.grib2_stack import stack_grib2
@@ -695,7 +731,14 @@ def _sha256(path):
         return hashlib.file_digest(stream, "sha256").hexdigest()
 
 
-def donor_leads(first, last, step_hours=6):
+#: GEFS half-degree files are published every 3 h to 240 h and every 6 h after that.
+GEFS_STEP_HOURS = 3
+#: The hours the leading patterns are chosen on: every 6 h, whatever hours the store holds between them, so the
+#: members a roster names do not change with the store's step.
+SELECT_STEP_HOURS = 6
+
+
+def donor_leads(first, last, step_hours=GEFS_STEP_HOURS):
     """The GEFS forecast hours whose knots hold every hour from ``first`` to ``last``.
 
     GEFS publishes each third hour to 240 and each sixth after it, so both ends move out to an hour it has; between
@@ -712,13 +755,19 @@ def donor_leads(first, last, step_hours=6):
 
 
 def prepare_gefs_donor(roster, out_dir, *, donor="gefs", extra_hours=0, members=GEFS_MEMBERS,
-                       workers=16, download_root=None, step_hours=6, log=print):
+                       workers=16, download_root=None, step_hours=GEFS_STEP_HOURS, log=print):
     """Fetch, decode and crop the GEFS donor the roster declares, with its mean, as a donor field store.
 
     The knots run from the donor's ``validAt`` (the roster cycle) to the end of
     the longest perturbed row (plus ``extra_hours``), every ``step_hours``, at
     hours GEFS publishes (:func:`donor_leads`).
     Returns the store's ``donor.json`` path.
+
+    Every 3 h, as GEFS is published.  THE BREAKAGE THIS PREVENTS (it was 6 h
+    until 24 Dec 2026): the regional edges are renewed every 3 h, and half way
+    between two 6-hourly files the straight line between them held 75 to 83 %
+    of the wind change's size, and little of the member's own pattern of that
+    hour.  It doubles the GEFS download.
     """
     table = roster.document["donors"][donor]
     cycle, valid = roster.time(table["cycle"]), roster.time(table["validAt"])
@@ -813,13 +862,15 @@ DONOR_FETCH_WORKERS = 48
 DONOR_DECODE_WORKERS = 32
 
 
-def _decode_to(files, box, target):
-    """Decode one member-lead's two GRIB2 parts and save its stack: the donor's per-file step, in a worker process."""
+def _decode_to(files, box, target, identity):
+    """Check and decode one member-lead's two GRIB2 parts and save its stack: the per-file step, in a worker process."""
+    for path in files.values():
+        check_gefs_identity(path, **identity)
     planes, axes = _decode_member({key: Path(value) for key, value in files.items()}, box)
     stack = _assemble(planes)
     target = Path(target)
     target.parent.mkdir(parents=True, exist_ok=True)
-    np.save(target, stack)
+    npfiles.save(target, stack)
     return axes
 
 
@@ -871,21 +922,25 @@ def _build_gefs_donor(roster, out_dir, raw_root, *, donor, cycle, leads, box, me
                 for member, lead, files, fetched in pool.map(fetch, jobs):
                     records.extend(fetched)
                     target = out_dir / member / f"f{lead:03d}.npy"
+                    identity = {"cycle": cycle, "member": member, "lead": lead}
                     try:
-                        pending.append((files, target, decoders.submit(_decode_to, files, box, target)))
+                        pending.append((files, target, identity,
+                                        decoders.submit(_decode_to, files, box, target, identity)))
                     except BrokenProcessPool:
-                        pending.append((files, target, None))
-                for files, target, future in pending:
+                        pending.append((files, target, identity, None))
+                for files, target, identity, future in pending:
                     # A worker process that could not start or died (a parent with no importable main, a
                     # killed child) leaves its file to this process: the same decode, the same bytes.
                     try:
-                        results.append(future.result() if future is not None else _decode_to(files, box, target))
+                        results.append(future.result() if future is not None else
+                                       _decode_to(files, box, target, identity))
                     except BrokenProcessPool:
-                        results.append(_decode_to(files, box, target))
+                        results.append(_decode_to(files, box, target, identity))
         else:
             for member, lead, files, fetched in pool.map(fetch, jobs):
                 records.extend(fetched)
-                results.append(_decode_to(files, box, out_dir / member / f"f{lead:03d}.npy"))
+                results.append(_decode_to(files, box, out_dir / member / f"f{lead:03d}.npy",
+                                          {"cycle": cycle, "member": member, "lead": lead}))
     for member_axes in results:
         if axes is None:
             axes = member_axes
@@ -895,13 +950,13 @@ def _build_gefs_donor(roster, out_dir, raw_root, *, donor, cycle, leads, box, me
     for lead in leads:
         total = None
         for member in members:
-            array = np.load(out_dir / member / f"f{lead:03d}.npy").astype(np.float64)
+            array = npfiles.load(out_dir / member / f"f{lead:03d}.npy").astype(np.float64)
             total = array if total is None else total + array
             files[f"{member}/f{lead:03d}.npy"] = _sha256(out_dir / member / f"f{lead:03d}.npy")
         mean = (total / len(members)).astype(np.float32)
         target = out_dir / "mean" / f"f{lead:03d}.npy"
         target.parent.mkdir(parents=True, exist_ok=True)
-        np.save(target, mean)
+        npfiles.save(target, mean)
         files[f"mean/f{lead:03d}.npy"] = _sha256(target)
     document = {
         "schema": DONOR_SCHEMA, "source": "gefs", "cycle": cycle.strftime("%Y-%m-%dT%H"),
@@ -955,7 +1010,7 @@ class DonorStore:
             if _sha256(self.root / name) != self.document["files"][name]:
                 raise ValueError(f"donor store file {name} differs from its recorded sha256")
             self._verified.add(name)
-        return np.load(self.root / name, mmap_mode="r")
+        return npfiles.load(self.root / name, mmap_mode="r")
 
     def field(self, member, lead, key):
         return self.array(member, lead)[self.planes[key]]
@@ -1050,7 +1105,8 @@ def roster_selection(roster, donor_path, *, donor="gefs", k=2):
     store = DonorStore(donor_path)
     offset = int((roster.time(table["validAt"]) - roster.time(table["cycle"])).total_seconds() // 3600)
     first, last = select["leadsHours"]
-    leads = tuple(lead for lead in store.leads if first + offset <= lead <= last + offset)
+    chosen = set(donor_leads(store.leads[0], store.leads[-1], SELECT_STEP_HOURS))
+    leads = tuple(lead for lead in store.leads if first + offset <= lead <= last + offset and lead in chosen)
     return select_members(store, roster.regional_box(), select["fields"], leads, k=k)
 
 

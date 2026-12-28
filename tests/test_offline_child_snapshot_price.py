@@ -228,12 +228,14 @@ def child_cfg(tmp_path_factory):
     return resolve_child_run_config(path)
 
 
-def _card(free_gib=15.24):
+def _card(free_gib=15.24, host_gib=64):
     from gpuwm import downscale_pricing as dp
     machine = dp.declared_machine(free_bytes=int(free_gib * GIB), name="declared 16 GB card")
     # The host's memory is declared with the card's: on a 16 GB machine (the public CPU job's) the host budget refused
     # these children before the card's did.
-    return replace(machine, host_bytes=64 * GIB, host_source="declared")
+    # Its page-locking limit too: a computer described by its size alone keeps the share of Windows and WSL2.
+    from tilestream.autoplan import PINNED_FRACTION
+    return replace(machine, host_bytes=int(host_gib * GIB), host_source="declared", pinned_fraction=PINNED_FRACTION)
 
 
 def _auto():
@@ -288,14 +290,50 @@ def test_the_old_choice_is_priced_above_the_card_only_beside_the_snapshot(child_
 
 
 def test_a_child_that_cannot_fit_is_refused_with_the_largest_that_does(child_cfg):
+    """900 x 840 was refused here for its build; its store and the build beside it fit 64 GiB of RAM and not 24."""
     from gpuwm import downscale_pricing as dp
     from tilestream.autoplan import CannotPlan
     big = replace(child_cfg, nx=900, ny=840)
+    assert dp.price_child(big, _auto(), machine=_card(), basis=dp.DECLARED_BASIS).decision.stream
+    small_host = _card(host_gib=24)
     with pytest.raises(CannotPlan) as refused:
-        dp.price_child(big, _auto(), machine=_card(), basis=dp.DECLARED_BASIS)
+        dp.price_child(big, _auto(), machine=small_host, basis=dp.DECLARED_BASIS)
+    assert refused.value.resource == "host"
     nx, ny = refused.value.detail["largest_child"]
     assert 600 < nx < 900 and 560 < ny < 840
     assert f"--child-size {nx},{ny}" in str(refused.value)
+    fits = dp.price_child(replace(child_cfg, nx=nx, ny=ny), _auto(), machine=small_host, basis=dp.DECLARED_BASIS)
+    assert fits.decision.stream
+
+
+def test_a_pinned_tiling_short_of_host_memory_runs_when_the_gate_is_skipped(child_cfg, monkeypatch, capsys):
+    """The build's host share is a price: refused with the switch named, and one warning under the switch."""
+    from gpuwm import downscale_pricing as dp
+    from gpuwm.core import streaming
+    from tilestream.autoplan import CannotPlan
+    monkeypatch.delenv("GPUWM_NO_MEMORY_GATE", raising=False)
+    big = replace(child_cfg, nx=900, ny=840)
+    pinned = streaming.StreamingOptions.from_mapping(
+        {"mode": "on", "tile_nx": 233, "tile_ny": 150, "nbuffers": 2})
+    machine = _card(host_gib=24)
+
+    def price(options):
+        return dp.price_child(big, options, machine=machine, basis=dp.MEASURED_BASIS)
+
+    with pytest.raises(CannotPlan, match="--no-memory-gate") as refused:
+        price(pinned)
+    assert refused.value.resource == "host"
+    monkeypatch.setenv("GPUWM_NO_MEMORY_GATE", "1")
+    pricing = price(pinned)
+    assert pricing.decision.stream and pricing.decision.detail["child_build"]["host_bytes"] > 0
+    capsys.readouterr()
+    streaming.admit_pinned_road(big, pricing.options, pricing.decision, machine=machine,
+                                resident_estimate=pricing.estimate)
+    warned = capsys.readouterr().err
+    assert warned.count("pinned host RAM at once") == 1 and "--no-memory-gate skips that check" in warned
+    # A card budget written in the file is a limit, not a price.
+    with pytest.raises(CannotPlan):
+        price(replace(pinned, vram_budget_bytes=12 * GIB))
 
 
 def test_other_routes_carry_no_snapshot():

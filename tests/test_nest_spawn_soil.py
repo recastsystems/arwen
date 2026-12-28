@@ -338,17 +338,35 @@ def test_the_sea_ice_family_is_keyed_on_isice_and_the_rest_on_iswater():
     assert "xice" not in by_flag["iswater"]["fields"]
 
 
+def test_the_newborns_ice_is_as_thick_as_the_parents_ice_not_its_open_water():
+    """The parent's open water holds the start's 1 m, which is no ice: the
+    newborn's edge of a 0.3 m pack was born up to 1 m thick."""
+    water = _parent_landuse(water=True)
+    ice = np.zeros((_PNY, _PNX), np.float32)
+    ice[:, :7] = 0.8
+    fields = {**_driver_fields(), "xice": ice,
+              "ice_thickness": np.where(ice > 0, 0.3, 1.0).astype(np.float32)}
+    born = _spawn_land(parent_lu=water, child_lu=_child_landuse(ISWATER),
+                       fields=fields)["fields"]
+    has = born["xice"] > 0
+    assert has.any() and not has.all()
+    np.testing.assert_allclose(born["ice_thickness"][has], 0.3, rtol=1e-6)
+    # 0 is "no ice here": the driver starts such a column at its own prior.
+    assert (born["ice_thickness"][~has] == 0).all()
+
+
 def test_the_land_class_conflicts_are_counted_not_swallowed():
     """A child whose finer statics resolve land where the parent said sea
     has cells with no same-class donor.  They are reported, with a number.
     """
     all_sea = _parent_landuse(water=True)
-    conflicted = _spawn_land(parent_lu=all_sea)["receipt"]
+    fields = {**_driver_fields(), "xice": np.zeros((_PNY, _PNX), np.float32)}
+    conflicted = _spawn_land(parent_lu=all_sea, fields=fields)["receipt"]
     assert conflicted["land_class_conflict_cells"] > 0
     assert (conflicted["by_mask_flag"]["iswater"]["counts"]
             ["opposite_class_bilinear"] == _CNY * _CNX)
     # Control: same child over a parent that agrees with it has none.
-    agreed = _spawn_land(parent_lu=_parent_landuse())["receipt"]
+    agreed = _spawn_land(parent_lu=_parent_landuse(), fields=fields)["receipt"]
     assert agreed["land_class_conflict_cells"] == 0
     assert (agreed["by_mask_flag"]["iswater"]["counts"]
             ["same_class_bilinear"] == _CNY * _CNX)
@@ -418,6 +436,49 @@ def test_the_interpolated_state_is_the_parents_where_they_agree():
     assert np.all(product["fields"]["tsk"] == np.float32(291.25))
 
 
+@pytest.mark.parametrize("exact", (False, True))
+def test_a_newborns_land_takes_land_and_its_lakes_take_water(monkeypatch, exact):
+    """Breakage: the mask knew ISWATER alone, so land beside a lake was born with the lake's soil moisture (1.0) and
+    temperature, and a lake with the skin temperature of the land around it.  Against a plain loop over random maps."""
+    from gpuwm import wrf_exact
+    monkeypatch.setattr(wrf_exact, "ENABLED", exact)
+    rng, sea, lake, seen = np.random.default_rng(6), ISWATER, _ATTRS["ISLAKE"], set()
+    kinds, window = [int(LAND_CAT), int(LAND_CAT), sea, lake, lake], (slice(2, 7), slice(1, 6))
+    (cj, dy), (ci, dx) = mask_donor_index(_CNY, _RATIO, 4), mask_donor_index(_CNX, _RATIO, 6)
+    for _ in range(6):
+        parent, child = rng.choice(kinds, (_PNY, _PNX)), rng.choice(kinds, (_CNY, _CNX))
+        fields = _driver_fields()
+        ice = np.where((parent != LAND_CAT) & (rng.random(parent.shape) < 0.4), np.float32(0.8), np.float32(0))
+        fields["xice"] = ice
+        statics = dict(static_fields={"LU_INDEX": child, "LANDMASK": child == LAND_CAT},
+                       parent_static_fields={"LU_INDEX": parent}, landuse_attrs=_ATTRS)
+        born, part = (spawn_land_state_from_parent(_child_dc(), _parent_node(fields), window=part, **statics)["fields"]
+                      for part in (None, window))
+        for name, value in born.items():
+            np.testing.assert_array_equal(part[name], value[(..., *window)], err_msg=name)
+        for j, i in np.ndindex(child.shape):
+            around = [(cj[j] + b, ci[i] + a) for b in (0, 1) for a in (0, 1)]
+            weight = [(dy[j] if b else 1 - dy[j]) * (dx[i] if a else 1 - dx[i]) for b in (0, 1) for a in (0, 1)]
+            at_sea = [at for at in around if parent[at] == sea]
+            not_sea = [at for at in around if parent[at] != sea]
+            water = [at for at in around if parent[at] != LAND_CAT and not (exact and ice[at] > 0)]
+            land = [at for at in not_sea if parent[at] == LAND_CAT or exact and ice[at] > 0]
+            for name in ("tsk", "tslb", "smois", "snow", "xice", "psfc"):
+                own = {int(LAND_CAT): land, sea: at_sea, lake: water or not_sea}[child[j, i]]
+                if name == "xice":
+                    own = {int(LAND_CAT): [at for at in around if ice[at] == 0], sea: around, lake: water}[child[j, i]]
+                if name == "psfc":              # a pressure does not know what lies under it
+                    own = at_sea if child[j, i] == sea else not_sea
+                value = [fields[name][(..., *at)].astype(float) for at in around]
+                want = (sum(w * v for w, v in zip(weight, value)) if len(own) in (0, 4) else
+                        sum(v for v, at in zip(value, around) if at in own) / len(own))
+                if name == "xice" and child[j, i] == LAND_CAT and not exact:
+                    want = 0.0
+                np.testing.assert_allclose(born[name][..., j, i], want, rtol=2e-6, atol=1e-6, err_msg=f"{name} {j} {i}")
+            seen.add((int(child[j, i]), min(len(water), 1), min(len(land), 1)))
+    assert {(int(LAND_CAT), 1, 1), (int(LAND_CAT), 1, 0), (lake, 1, 1), (lake, 0, 1), (sea, 1, 1)} <= seen
+
+
 # ---------------------------------------------------------------------------
 # The birth certificate: the land accounting must reach the receipt
 # ---------------------------------------------------------------------------
@@ -480,6 +541,7 @@ def test_the_newborns_driver_comes_up_on_the_card_carrying_parent_soil():
         np.where(plu == ISWATER, 274.0 + k, 299.0 + k) for k in range(4)
     ]).astype(np.float32)
     fields["tsk"] = np.where(plu == ISWATER, 274.0, 299.0).astype(np.float32)
+    fields["xice"] = np.zeros_like(fields["xice"])
     product = _spawn_land(parent_lu=plu, fields=fields)
     masked = product["fields"]
     assert product["receipt"]["by_mask_flag"]["iswater"]["counts"][

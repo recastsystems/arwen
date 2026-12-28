@@ -8,6 +8,7 @@ import time
 def reduce_set(root, receipt):
     import cupy as cp
     import numpy as np
+    from gpuwm.io import npfiles
     from gpuwm import rustwx
     from gpuwm.ensemble.batch_products import (FieldProducts, prepare_product_frame,
         write_product_frame, apply_member_weights, default_product_requests)
@@ -61,7 +62,7 @@ def reduce_set(root, receipt):
     from gpuwm.ingest.cpu_backend import available_cpu_count
     reader_count = available_cpu_count()
     def load(path):
-        with np.load(path, allow_pickle=False) as archive:
+        with npfiles.load(path, allow_pickle=False) as archive:
             return {key: archive[key] for key in archive.files}
     # Each map is one Rust renderer process on one core (~0.6 s); a 20-member
     # 9 h set draws ~1,000 of them, so they run side by side on every core

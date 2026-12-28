@@ -1230,7 +1230,9 @@ def run_groups(args, roster, groups, *, log=print, launch=None, visible=None, po
         f"{p['group']} ({', '.join(p['rows'])})" for p in plans))
 
     def start_child(plan_row, assigned):
-        env = dict(os.environ)
+        # One lake analysis for the whole roster, whichever card a member runs on (lake_state.acquire_field).
+        from gpuwm.ingest import lake_state
+        env = {lake_state.RUN_ENV: str(Path(root).absolute() / "lake-analysis"), **os.environ}
         if assigned is not None:
             env["CUDA_VISIBLE_DEVICES"] = ",".join(visible[c] for c in assigned)
         plan_row["cards"] = None if assigned is None else [visible[c] for c in assigned]

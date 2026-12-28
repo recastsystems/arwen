@@ -222,10 +222,14 @@ class ScratchArena:
     """
 
     def __init__(self, slot_shapes: Mapping[str, tuple[int, ...]], *,
-                 slot_aliases: Mapping[str, str] | None = None):
+                 slot_aliases: Mapping[str, str] | None = None,
+                 lazy: bool = False):
         cuda = _forecast_array_module()
+        self._cuda = cuda
+        self._lazy = bool(lazy)
         self._slot_shapes: dict[str, tuple[int, ...]] = {}
         self._buffers: dict[str, cp.ndarray] = {}
+        self._aliases: dict[str, str] = {}
         aliases = dict(slot_aliases or {})
         for slot, raw_shape in slot_shapes.items():
             shape = tuple(int(extent) for extent in raw_shape)
@@ -233,7 +237,7 @@ class ScratchArena:
                 raise ValueError(f"invalid scratch-arena shape for {slot!r}: "
                                  f"{shape}")
             self._slot_shapes[slot] = shape
-            if slot not in aliases:
+            if slot not in aliases and not self._lazy:
                 # DomainState.scratch has always zero-allocated every slot.
                 # The arena preserves that initialization exactly; the audit
                 # admits only slots overwritten before their first read.
@@ -241,18 +245,38 @@ class ScratchArena:
         for slot, target in aliases.items():
             if slot not in self._slot_shapes:
                 raise KeyError(f"scratch-arena alias {slot!r} has no shape")
-            if target not in self._buffers:
+            if target not in self._slot_shapes or target in aliases:
                 raise KeyError(
                     f"scratch-arena alias target {target!r} is unavailable")
             requested = math.prod(self._slot_shapes[slot])
-            if requested > self._buffers[target].size:
+            target_size = math.prod(self._slot_shapes[target])
+            if requested > target_size:
                 raise ValueError(
                     f"scratch-arena alias {slot!r} needs {requested} values, "
-                    f"but target {target!r} has {self._buffers[target].size}")
-            self._buffers[slot] = self._buffers[target]
+                    f"but target {target!r} has {target_size}")
+            self._aliases[slot] = target
+            if not self._lazy:
+                self._buffers[slot] = self._buffers[target]
 
     def has_slot(self, slot: str) -> bool:
-        return slot in self._buffers
+        return slot in self._slot_shapes
+
+    def borrow_or_view(self, state, shape, slot: str, dtype=None) -> cp.ndarray:
+        """Share a lazy arena slot while preserving intra-step step_scratch aliasing."""
+        shape = tuple(shape) if isinstance(shape, (tuple, list)) else (shape,)
+        shape = tuple(int(extent) for extent in shape)
+        requested_dtype = np.dtype(DTYPE if dtype is None else dtype)
+        if slot in self._buffers:
+            return self.view(shape, slot, requested_dtype)
+        # Only borrow when the state itself is NOT host-setup and the target
+        # backing (shared scratch or shared dycore workspace) is shared too.
+        if not getattr(state, "_host_setup_state", False):
+            from gpuwm.core.step_scratch import borrow_step_scratch
+            borrowed = borrow_step_scratch(state, slot, shape, requested_dtype)
+            if borrowed is not None:
+                self._buffers[slot] = borrowed
+                return borrowed
+        return self.view(shape, slot, requested_dtype)
 
     def view(self, shape, slot: str, dtype=None) -> cp.ndarray:
         """Return a shaped prefix view of the slot's max-sized backing."""
@@ -268,11 +292,16 @@ class ScratchArena:
                 f"-byte elements, requested {requested_dtype} "
                 f"({requested_dtype.itemsize}-byte); request a dtype of the "
                 "same width, or keep the slot off the shared arena")
-        try:
-            backing = self._buffers[slot]
-        except KeyError as exc:
-            raise KeyError(f"scratch slot {slot!r} is not in this arena") \
-                from exc
+        backing = self._buffers.get(slot)
+        if backing is None:
+            if slot not in self._slot_shapes:
+                raise KeyError(f"scratch slot {slot!r} is not in this arena")
+            target = self._aliases.get(slot, slot)
+            backing = self._buffers.get(target)
+            if backing is None:
+                backing = self._cuda.zeros(self._slot_shapes[target], dtype=DTYPE)
+                self._buffers[target] = backing
+            self._buffers[slot] = backing
         requested = math.prod(shape)
         if requested > backing.size:
             raise ValueError(
@@ -386,14 +415,37 @@ def refresh_model_time(state, clock, *, kernel_launch: bool = False,
         state._history_window = clock.history_window()
 
 
+def set_model_seconds(state, seconds, stepper=None) -> None:
+    """Put a domain at the exact end of a step, in a loop that is not the executor's.
+
+    ``dycore.step`` adds ``cfg.dt`` to ``elapsed_seconds`` in floating point.
+    A step of 1.2 s is no binary fraction, so 45 of them add up to
+    54.00000000000004: a checkpoint carried that time and ``--restart``
+    refused it as no whole number of steps.  ``execute_experiment`` replaces
+    the sum after every step (:func:`refresh_model_time`); the loops that
+    step one domain themselves call this with step count times exact step.
+    A tiled domain keeps its time with its ``stepper``, not on the state.
+    """
+    seconds = float(seconds)
+    impose = getattr(stepper, "impose_clock", None)
+    if impose is not None:
+        impose(seconds)
+    from gpuwm.core.sfire_clock import bind_state_clock
+    bind_state_clock(state, seconds)
+    state.elapsed_seconds = seconds
+
+
 def _height_half_from_phb(phb: np.ndarray) -> np.ndarray:
     """Return the host half-level heights using the established FP64 tree."""
-    return 0.5 * (phb[:-1] + phb[1:]) / c.G
+    if phb.ndim == 1:       # a flat base state is one column of numbers
+        return 0.5 * (phb[:-1] + phb[1:]) / c.G
+    from gpuwm.ingest.host_arrays import half_heights
+    return half_heights(phb, c.G)
 
 
 def _copy_setup_float32(target, source, xp, native_host=False):
     """Fill a large explicit host state without a second cast array."""
-    if native_host and xp is np and target.size >= 16_384:
+    if xp is np and target.ndim > 1:
         from gpuwm.ingest.host_arrays import copy_float32
         if copy_float32(target, source):
             return
@@ -1360,6 +1412,7 @@ class DomainState:
                      "c1h", "c2h", "c1f", "c2f", "c3h", "c4h", "c3f", "c4f"):
             getattr(self, name)[...] = xp.asarray(getattr(coord, name),
                                                   dtype=np.float32)
+        self._holds_wrf_theta = False   # thb is a base again (adopt_wrf_theta_carrier)
         for name in ("thb", "pb", "alb"):
             dev = getattr(self, name)
             host = np.asarray(getattr(base, name), dtype=np.float64)
@@ -1450,10 +1503,17 @@ class DomainState:
                 "broadcast one column's geopotential across the domain, "
                 "and dphb_resid would then describe a profile no cell "
                 "has")
-        if native_host and xp is np and host.size >= 16_384:
+        if xp is np and host.ndim > 1:
             from gpuwm.ingest.host_arrays import geopotential_cache
             if geopotential_cache(self, host, c.G):
                 return
+        if xp is not np and host.ndim > 1:
+            # The card takes the stored profile and its correction as Rust formed them on the host.
+            from gpuwm.ingest.host_arrays import geopotential_parts
+            stored, residual, self._phb_host, self._dz_min = geopotential_parts(host, c.G)
+            self.phb[...] = xp.asarray(stored)
+            self.dphb_resid[...] = xp.asarray(residual)
+            return
         stored = np.asarray(host, dtype=np.float32)
         self.phb[...] = xp.asarray(stored)
         # np.diff on the float32 view is the kernel's own subtraction.
@@ -1491,32 +1551,38 @@ class DomainState:
                 if val is not None and bool((np.asarray(val) != identity).any()):
                     raise ValueError("umove/vmove with Coriolis or map curvature would change acceleration without a shifted geostrophic balance")
         xp = _state_array_module(self)
+        from gpuwm.ingest import field_formula, host_arrays
+
         for name, val in (("msft", msft), ("msfu", msfu), ("msfv", msfv),
                           ("f", f), ("e", e), ("sina", sina), ("cosa", cosa)):
             if val is None:
                 continue
             dev = getattr(self, name)
-            host = np.asarray(val, dtype=np.float64)
+            host = np.asarray(val)
             if host.shape != dev.shape:
                 raise ValueError(f"{name} must have shape {dev.shape}, "
                                  f"got {host.shape}")
-            dev[...] = xp.asarray(host, dtype=np.float32)
+            dev[...] = xp.asarray(host_arrays.contiguous(host, np.float32))
         # WRF reads MF_VX_INV from wrfinput. It is an independent stored
         # word, not necessarily fl(1 / MAPFAC_VX): an input writer may have
         # formed its inverse before rounding the map factor to float32.
         if msfv_inv is not None:
-            inverse = np.asarray(msfv_inv, dtype=np.float32)
+            inverse = host_arrays.contiguous(msfv_inv, np.float32)
             if inverse.shape != self.msfv.shape:
                 raise ValueError(f"msfv_inv must have shape {self.msfv.shape}, got {inverse.shape}")
             self.msfv_inv[...] = xp.asarray(inverse)
         elif msfv is not None:
-            self.msfv_inv[...] = np.float32(1.0) / self.msfv
-        self.has_msf = bool((self.msft != 1.0).any()
-                            or (self.msfu != 1.0).any()
-                            or (self.msfv != 1.0).any()
-                            or (self.msfv_inv != 1.0).any())
-        self.rotational = bool(self.has_msf or (self.f != 0.0).any()
-                               or (self.e != 0.0).any())
+            if xp is np:
+                field_formula.compute("1.0 / factor", factor=self.msfv, dtype=self.msfv_inv.dtype, into=self.msfv_inv)
+            else:
+                self.msfv_inv[...] = np.float32(1.0) / self.msfv
+
+        def other_than(value, *names):
+            return any(field_formula.count("field != value", field=getattr(self, name), value=value) if xp is np
+                       else bool((getattr(self, name) != value).any()) for name in names)
+
+        self.has_msf = other_than(1.0, "msft", "msfu", "msfv", "msfv_inv")
+        self.rotational = self.has_msf or other_than(0.0, "f", "e")
 
     def transient_block(self):
         """The device bytes scheme-local workspaces of disjoint lifetimes
@@ -1547,10 +1613,19 @@ class DomainState:
         if buf is None:
             arena = getattr(self, "_scratch_arena", None)
             if arena is not None and arena.has_slot(slot):
-                buf = arena.view(shape, slot, requested_dtype)
+                if getattr(arena, "_lazy", False):
+                    buf = arena.borrow_or_view(self, shape, slot, requested_dtype)
+                else:
+                    buf = arena.view(shape, slot, requested_dtype)
             else:
-                xp = _state_array_module(self)
-                buf = xp.zeros(shape, dtype=requested_dtype)
+                # Only an unshared forecast may borrow earlier stage scratch.
+                # A nested arena already makes its own lifetime assignments.
+                if arena is None and not getattr(self, "_host_setup_state", False):
+                    from gpuwm.core.step_scratch import borrow_step_scratch
+                    buf = borrow_step_scratch(self, slot, shape, requested_dtype)
+                if buf is None:
+                    xp = _state_array_module(self)
+                    buf = xp.zeros(shape, dtype=requested_dtype)
             self._scratch[slot] = buf
         elif buf.shape != shape:
             raise ValueError(f"scratch slot {slot!r} has shape {buf.shape}, "
@@ -1573,6 +1648,9 @@ class DomainState:
     def prognostic_theta(self) -> cp.ndarray:
         """Full selected thermal variable: dry theta at 0, moist theta at 1."""
         thb = self.thb
+        if isinstance(thb, np.ndarray) and thb.ndim == 3 and thb.shape == self.thp.shape:
+            from gpuwm.ingest.host_arrays import plus
+            return plus(thb, self.thp)
         return (thb if thb.ndim == 3 else thb[:, None, None]) + self.thp
 
     @_ad_seam('state.DomainState.total_theta')
@@ -1583,10 +1661,22 @@ class DomainState:
             theta = theta / (np.float32(1.0) + np.float32(c.RVOVRD) * self.qv)
         return theta
 
+    def theta_perturbation(self) -> cp.ndarray:
+        """``thp`` beside the domain's own base, whatever form strict mode holds it in."""
+        base = getattr(self, "_setup_thb", None)
+        if base is None:
+            return self.thp
+        base = _state_array_module(self).asarray(base)
+        return self.prognostic_theta() - (base if base.ndim == 3 else base[:, None, None])
+
     @_ad_seam('state.DomainState.total_mu')
     def total_mu(self) -> cp.ndarray:
         """Total dry column mass mub + mu' as a ``(ny, nx)`` device array
         (``mub2d`` is the scalar broadcast for flat terrain)."""
+        if isinstance(self.mup, np.ndarray):
+            from gpuwm.ingest import field_formula
+
+            return field_formula.compute("base + part", base=self.mub2d, part=self.mup)
         return self.mub2d + self.mup
 
     def cell_area_weight(self) -> cp.ndarray:
@@ -1655,16 +1745,23 @@ def adopt_wrf_theta_carrier(state) -> None:
     writes as history ``T``, and ``thb = 300``.
 
     Outside strict mode, or when ``thb`` already is 300 everywhere (the
-    wrfinput door), nothing changes.  The preparation's ``thb`` is kept on
-    the host as ``_setup_thb`` so the setup fingerprint
+    wrfinput door), nothing changes.  ``_holds_wrf_theta`` marks the state
+    once it is in this form, so it is never converted twice and later calls
+    cost no device read; ``load_base``, which puts a base into ``thb``,
+    takes the mark away.  Every domain passes here at its first pressure
+    (gpuwm.core.diagnostics.update_diagnostics) or, without one, at its
+    first step; the doors that need the form earlier call it themselves.
+    The preparation's ``thb`` is kept on the host as ``_setup_thb`` so the
+    setup fingerprint
     (gpuwm/state_serialization_contract.py) still binds the prepared base
     the cache recorded, not the mode's re-expression of it.
     """
     from gpuwm.wrf_exact import ENABLED
-    if not ENABLED:
+    if not ENABLED or getattr(state, "_holds_wrf_theta", False):
         return
     t0 = np.float32(c.T0)
     thb = state.thb
+    state._holds_wrf_theta = True
     if bool((thb == t0).all()):
         return
     state._setup_thb = np.array(thb.get() if hasattr(thb, "get") else thb,

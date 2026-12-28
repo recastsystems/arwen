@@ -251,6 +251,11 @@ def execute_request(request):
         raise ValueError("product worker totals_since must be text")
     # The run's totals' start, as the parent's spool holds it: the maps name their period from it.
     spool.totals_since = totals_since
+    # The domain's projection, written into the hour's file as the parent would.
+    map_attributes = request.get("map_attributes") or {}
+    if not isinstance(map_attributes, dict) or any(not isinstance(v, (str, int, float)) for v in map_attributes.values()):
+        raise ValueError("product worker map_attributes must be plain numbers and text")
+    spool.map_attributes = map_attributes
     # The members asked for, when the hour is drawn from fewer (the maps say "9 of 10 members").
     members_planned = request.get("members_planned")
     if members_planned is not None and (type(members_planned) is not int or members_planned <= len(order)):

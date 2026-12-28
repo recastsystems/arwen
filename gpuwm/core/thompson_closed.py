@@ -146,4 +146,28 @@ def patched(file_name: str, source: str) -> str:
     if speed_name is not None:
         out = micro_w30.apply_unified_diff(out, (_DIR / speed_name).read_text(encoding="utf-8"),
                                            label=speed_name[:-len(".diff")], directory="closed", switch=ENV)
+    if file_name == "thompson.cu":
+        from gpuwm.core import regional_speed
+        if regional_speed.fast_defaults_active() and default_fix_holds():
+            out = _avoid_zero_stores(out)
     return out
+
+
+def _avoid_zero_stores(source: str) -> str:
+    """Avoid rewriting canonical zeros in the moist and dry adapter entry.
+
+    A nonzero number paired with sub-threshold mass must still be cleared.
+    Test bits so negative zeros and subnormals still get canonicalized.
+    """
+    start = source.index("void thompson_adapter_prepare(")
+    end = source.index("\n}", start)
+    entry = source[start:end]
+    for mass in ("qc", "qr", "qi", "qs", "qg"):
+        gate = f"if (!({mass}[idx] > 1.0e-12f))"
+        if entry.count(gate) != 1:
+            raise RuntimeError(f"Thompson entry gate changed for {mass}")
+        test = f"__float_as_uint({mass}[idx])"
+        if mass in ("qr", "qi"):
+            test = f"({test} | __float_as_uint(n{mass[1]}[idx]))"
+        entry = entry.replace(gate, f"if ({test} && !({mass}[idx] > 1.0e-12f))")
+    return source[:start] + entry + source[end:]

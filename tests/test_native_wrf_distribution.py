@@ -23,11 +23,13 @@ from gpuwm.native_wrf_distribution import (
     BRIDGE_WORKSPACES,
     BUNDLED_BRIDGES,
     CPU_BACKEND_LIBRARY,
+    NETCDF_LIBRARY,
     CUDA_KERNEL_SOURCES,
     HRRR_HELPERS,
     PYTHON_DISTRIBUTION,
     RUNTIME_SCHEMA,
     WINDOWS_CPU_BACKEND_LIBRARY,
+    WINDOWS_NETCDF_LIBRARY,
     _BRIDGE_ABI_MARKERS,
     _BRIDGE_USAGE_MARKERS,
     _cpu_backend_self_test,
@@ -324,9 +326,9 @@ def test_native_wrf_contract_is_versioned_and_explicit():
     assert "vert_interp.cu" in CUDA_KERNEL_SOURCES
     assert "thompson.cu" not in CUDA_KERNEL_SOURCES
     assert "dycore.cu" not in CUDA_KERNEL_SOURCES
-    assert contract["bundled_native_libraries"] == [CPU_BACKEND_LIBRARY]
+    assert contract["bundled_native_libraries"] == [CPU_BACKEND_LIBRARY, NETCDF_LIBRARY]
     assert windows_contract["bundled_native_libraries"] == [
-        WINDOWS_CPU_BACKEND_LIBRARY]
+        WINDOWS_CPU_BACKEND_LIBRARY, WINDOWS_NETCDF_LIBRARY]
     assert contract["bundled_native_libraries_by_platform"][
         "windows-x86_64"] == WINDOWS_CPU_BACKEND_LIBRARY
     assert contract["supported_platforms"]["windows-x86_64"][

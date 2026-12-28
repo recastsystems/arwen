@@ -3914,15 +3914,14 @@ def _gfs_file_levels(path: Path, source: str) -> tuple[tuple[float, ...], dict]:
     """
     import csv
     import io
-    import subprocess
     from gpuwm.bridges import find_bridge, bridge_remedy
+    from gpuwm.prep_output import run_tool
 
     executable = find_bridge("grib2_inventory")
     if executable is None:
         raise RuntimeError(bridge_remedy("grib2_inventory"))
     started = time.perf_counter()
-    result = subprocess.run([str(executable), str(path)], capture_output=True,
-                            text=True, check=True)
+    result = run_tool([str(executable), str(path)], about=path, text=True)
     # GRIB2 discipline/category/parameter codes, not display-name aliases.
     required = {(0, 3, 5), (0, 0, 0), (0, 1, 0 if source == "gdas" else 1),
                 (0, 2, 2), (0, 2, 3)}

@@ -35,6 +35,10 @@ Explicit differences from the Fortran implementation:
 
 WRF namelist defaults here are reference parameters, not calibrated defaults.
 No source adapter, timestep or executor calls these primitives implicitly.
+
+The member runs differ from WRF in one more place unless the run is strict
+(``GPUWM_WRF_EXACT=1``): SPPT fades to nothing over the lowest 500 m
+(:func:`sppt_level_weights`).
 """
 
 from __future__ import annotations
@@ -409,13 +413,56 @@ class WrfSkebs:
         self.theta.restore(state["theta"])
 
 
+#: Height above the ground from which SPPT acts in full; it grows from nothing at the ground.
+SPPT_FULL_HEIGHT_M = 500.0
+
+
+def sppt_level_weights(znu, p_top: float, *, full_at_m: float = SPPT_FULL_HEIGHT_M):
+    """Weight of the SPPT pattern by mass level, 0 at the ground to 1 at ``full_at_m``; None on a strict WRF run.
+
+    THE BREAKAGE THIS PREVENTS (23 Dec 2026): the factor scaled friction in the lowest levels, down to nothing in places.
+    In the Florida case of 18 Nov 2026 nine members that drew low friction over the state had a 10 m wind error of
+    3.09 m/s in hours 31 to 48, against 2.10 without SPPT.  gpuwm-hex keeps the pattern off the ground layer.
+    WRF (module_stoch.F perturb_physics_tend) does not, so a strict run keeps the full factor at every level.
+    Heights are those of a standard 288 K column over a surface at 1000 hPa, the same for every window of a tiled run.
+    """
+    from gpuwm import wrf_exact
+    if wrf_exact.ENABLED or not full_at_m > 0.0:
+        return None
+    pressure = float(p_top) + np.asarray(znu, dtype=np.float64) * (1.0e5 - float(p_top))
+    height = 287.0 * 288.0 / 9.81 * np.log(1.0e5 / pressure)
+    return np.clip(height / full_at_m, 0.0, 1.0).astype(np.float32)
+
+
+_LEVEL_FACTOR = None
+
+
+def _times_factor(values, pattern, weights):
+    """``values * (1 + pattern)``, or with level ``weights`` ``values * (1 + weight * pattern)``.
+
+    One launch into the result, so the weights ask for no further volume of card memory; a weight of 1 gives the
+    bits of the plain product.
+    """
+    if weights is None:
+        return values * (np.float32(1.0) + pattern)
+    if len(weights) != values.shape[0]:
+        raise ValueError("SPPT level weights must name every mass level of the tendency")
+    import cupy as cp
+    global _LEVEL_FACTOR
+    if _LEVEL_FACTOR is None:
+        _LEVEL_FACTOR = cp.ElementwiseKernel("float32 v, float32 p, float32 w", "float32 out",
+                                             "const float f = 1.0f + w * p; out = v * f;", "gpuwm_sppt_level_factor")
+    return _LEVEL_FACTOR(values, pattern, cp.asarray(weights, dtype=cp.float32)[:, None, None])
+
+
 def apply_nonmicrophysics_sppt(pattern, tendencies: Mapping, *,
-                              tendency_scope: str) -> dict:
+                              tendency_scope: str, level_weights=None) -> dict:
     """WRF perturb_physics_tend:1013-1087 on active tendency views.
 
     Inputs are physical tendencies, before microphysics, for keys u, v,
     theta and qv. Horizontal shape can include staggered edges and must fit
-    the full pattern. All vertical levels use the same factor. Return new
+    the full pattern. All vertical levels use the same factor unless
+    ``level_weights`` fades it in above the ground. Return new
     arrays, leaving callers' deterministic and microphysics terms intact.
     """
     if tendency_scope != "nonmicrophysics":
@@ -435,12 +482,12 @@ def apply_nonmicrophysics_sppt(pattern, tendencies: Mapping, *,
                 or any(v > p for v, p in zip(values.shape[-2:], pattern.shape))):
             raise ValueError(f"{name} tendency must be a float32 CUDA volume within the pattern grid")
         ny, nx = values.shape[-2:]
-        result[name] = values * (np.float32(1.0) + pattern[:ny, :nx])
+        result[name] = _times_factor(values, pattern[:ny, :nx], level_weights)
     return result
 
 
 def apply_nonmicrophysics_sppt_components(patterns: Mapping, tendencies: Mapping, *,
-                                         tendency_scope: str) -> dict:
+                                         tendency_scope: str, level_weights=None) -> dict:
     """Apply windowed samples of one full-domain pattern at each stagger."""
     if tendency_scope != "nonmicrophysics" or set(patterns) != {"u", "v", "theta", "qv"} or set(tendencies) != set(patterns):
         raise ValueError("windowed SPPT needs every original nonmicrophysics component")
@@ -455,7 +502,7 @@ def apply_nonmicrophysics_sppt_components(patterns: Mapping, tendencies: Mapping
             raise ValueError("windowed SPPT component does not match its actual tendency shape/device")
         if not bool(cp.all(cp.isfinite(pattern) & (cp.abs(pattern) <= 1.0)).item()):
             raise ValueError("windowed SPPT pattern must retain the full-domain finite bound")
-        result[name] = values * (np.float32(1.0) + pattern)
+        result[name] = _times_factor(values, pattern, level_weights)
     return result
 
 
@@ -529,6 +576,8 @@ class StochasticTimestepHook:
         self.spp = {}
         self.parameter_patterns = {}
         self._pattern = self._forcing = None
+        #: Weight of the SPPT pattern by level (``sppt_level_weights``); None acts in full down to the ground.
+        self.sppt_level_weights = None
         if self.enabled:
             from gpuwm.ensemble.stochastic_seeds import normalize_wrf_seed_labels, process_seed
             self.wrf_seed_labels = normalize_wrf_seed_labels(wrf_seed_labels)
@@ -642,11 +691,11 @@ class StochasticTimestepHook:
                     forcing = forcing * factor
                 result[name] = values + forcing
         if sppt_patterns is not None:
-            result = apply_nonmicrophysics_sppt_components(sppt_patterns, result,
-                                                          tendency_scope=tendency_scope)
+            result = apply_nonmicrophysics_sppt_components(sppt_patterns, result, tendency_scope=tendency_scope,
+                                                          level_weights=self.sppt_level_weights)
         elif self._pattern is not None:
-            result = apply_nonmicrophysics_sppt(self._pattern, result,
-                                               tendency_scope=tendency_scope)
+            result = apply_nonmicrophysics_sppt(self._pattern, result, tendency_scope=tendency_scope,
+                                               level_weights=self.sppt_level_weights)
         return result
 
     def complete_timestep(self) -> None:

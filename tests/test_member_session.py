@@ -44,6 +44,17 @@ def test_a_poisoned_session_refuses_every_member():
         session._member(1)
 
 
+def test_a_members_file_between_two_seconds_is_found_under_its_name(tmp_path):
+    from datetime import datetime
+
+    session = ms.MemberSession(synchronize=lambda: None)
+    session.members[2] = SimpleNamespace(
+        inputs=SimpleNamespace(experiment=SimpleNamespace(start_time=datetime(2026, 7, 28))),
+        model=SimpleNamespace(schedule=SimpleNamespace(clock=SimpleNamespace(tick_den=2))),
+        spec=SimpleNamespace(output_directory=tmp_path))
+    assert session.history_path(2, 243).name == "wrfout_d01_2026-07-28_00_02_01"
+
+
 def test_the_plan_folder_is_its_valid_time():
     assert ms._stamp_of_plan({"valid_time": "2022-06-13_23:05:00"}) == "20220613230500"
 

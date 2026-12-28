@@ -213,7 +213,7 @@ def _d04_source_orography(case_data) -> SourceOrography:
 
 
 def _orography_horizontal_shape(artifact: SourceOrography) -> tuple[int, int]:
-    import netCDF4
+    from gpuwm.io import ncdata as netCDF4
 
     with netCDF4.Dataset(artifact.path) as dataset:
         if artifact.variable not in dataset.variables:
@@ -253,7 +253,7 @@ def _cropped_corner_coordinates(source) -> tuple[np.ndarray, np.ndarray] | None:
 
 def _crop_d04_netcdf(source_path: Path, output_path: Path) -> None:
     """Copy a d04 NetCDF while cropping every mass/staggered horizontal axis."""
-    import netCDF4
+    from gpuwm.io import ncdata as netCDF4
 
     source_path, output_path = source_path.resolve(), output_path.resolve()
     if output_path.exists():

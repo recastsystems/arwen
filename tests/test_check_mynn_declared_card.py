@@ -77,13 +77,14 @@ def test_the_narrowest_width_is_priced_when_the_walked_one_does_not_fit(
     # No card capacity declared and no card read: the walked width is the
     # 98,304-column cap, which this budget does not hold.  (15.25 GiB holds
     # it since MYNN and the legacy engines share one transient block,
-    # perf/308-hrrr-suite-memory; 13.5 does not, and the narrowest fits.)
-    code, report = _check(monkeypatch, capsys, None, "--free-gib", "13.5")
+    # perf/308-hrrr-suite-memory, and 13 since the whole MYNN work space may
+    # lie in that block; 12.5 does not, and the narrowest fits.)
+    code, report = _check(monkeypatch, capsys, None, "--free-gib", "12.5")
     width = report["mynn_column_width"]
     assert width["walked_width_columns"] == scratch.MYNN_PBL_COLUMN_CHUNK_DEFAULT
     assert width["priced_width_columns"] == scratch.MYNN_PBL_COLUMN_CHUNK_MINIMUM
     assert pf.MYNN_NARROWED_NOTE in report["phase_verdict"]
-    assert "fits the 13.00 GiB budget" in report["phase_verdict"]
+    assert "fits the 12.00 GiB budget" in report["phase_verdict"]
     assert report["memory_verdict"] != "fail"
     assert code == 0
 

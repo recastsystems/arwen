@@ -16,7 +16,6 @@ import json
 import os
 from pathlib import Path
 import shutil
-import subprocess
 import sys
 import tempfile
 import warnings
@@ -138,8 +137,8 @@ def _execute(source, directory, identity=None):
         elif identity is None:
             # Unsupported cache API: a fresh interpreter selects the cold
             # directory before CuPy imports, exactly as ordinary doctor does.
-            child = subprocess.run([sys.executable, "-c", source],
-                                   capture_output=True, text=True, check=True)
+            from gpuwm.prep_output import run_tool
+            child = run_tool([sys.executable, "-c", source], text=True)
             return json.loads(child.stdout)
         else:
             raise ValueError("unbound CuPy disk-cache selection API")

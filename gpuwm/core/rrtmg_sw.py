@@ -88,6 +88,8 @@ mapping (GSW, SWCF, RTHRATENSW = swhr/86400/pi3d, ...) is provided by
 from __future__ import annotations
 
 import numpy as np
+
+from gpuwm.io import npfiles
 # numpy >= 2 is essential for the FP32 max_ulp-0 discipline in this
 # module: NEP-50 weak promotion keeps float32 op python-scalar in
 # float32, while numpy 1.x would silently widen those chains to float64
@@ -2514,7 +2516,7 @@ def load_sw_tables(path=None, *, aer_opt=0, data_dir=None) -> SWTables:
             raise CorruptTableAssets(f"aer_opt=1 climatology manifest hash mismatch: {error}") from error
         if asset.stat().st_size != manifest["asset_size"] or hashlib.sha256(asset.read_bytes()).hexdigest() != manifest["asset_sha256"]:
             raise ValueError("aer_opt=1 climatology manifest hash mismatch; altered aerosol values would change AODTOT and shortwave")
-        with np.load(asset, allow_pickle=False) as source:
+        with npfiles.load(asset, allow_pickle=False) as source:
             tables.aer1_climatology = {
                 name: (decode_aer1_climatology(source["climatology_xz"],
                                                manifest["arrays"][name]["shape"])

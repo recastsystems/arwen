@@ -13,6 +13,7 @@ import argparse
 import contextlib
 from dataclasses import dataclass, replace
 from datetime import timedelta
+from fractions import Fraction
 import hashlib
 import json
 import math
@@ -25,9 +26,13 @@ from typing import Mapping
 
 import numpy as np
 
-from gpuwm.io.netcdf_serialization import netCDF4  # first use only (D-10)
+from gpuwm.ingest import host_arrays
+
+from gpuwm.io import ncdata as netCDF4
 from gpuwm import downscale_pricing
 from gpuwm.core import streaming
+from gpuwm.core.build_spill import GIB, BuildSpill, available_host_bytes
+from tilestream.hoststore import HostStoreError
 from gpuwm.aerosol_source_receipt import aerosol_source_report_entry
 from gpuwm.config import (
     load_history_selection,
@@ -64,6 +69,8 @@ from gpuwm.offline_child import (
     require_runnable_child_radiation_from_archive,
     reserve_output_root,
     resolve_child_run_config,
+    child_mixing_config,
+    child_mixing_operator,
     resolve_child_streaming_options,
     validate_parent_history,
 )
@@ -342,6 +349,7 @@ class _ChildProgress:
 
     def __init__(self) -> None:
         self.events = None
+        self.checkpoints = None
         self.manifest_path = None
         self.run_id = None
         self.outdir = None
@@ -707,7 +715,8 @@ class _ChildProgress:
                 if not columns_enabled():
                     return
                 self._columns = LiveColumns(Path(self.outdir) / "columns", warn=self.warn,
-                                            frames=self.columns_frames)
+                                            frames=self.columns_frames,
+                                            say=lambda line: print(f"gpuwm downscale: {line}", flush=True))
             if self._columns is not None:
                 self._columns.frame_committed(domain=int(fields["domain"]), valid_time=fields["valid_time"],
                                               path=fields["path"])
@@ -1153,27 +1162,78 @@ def _sha256(path: Path) -> str:
     return digest.hexdigest()
 
 
-def _file_receipt(path: Path) -> dict[str, object]:
+def _file_receipt(path: Path, *, initial=False, final=False) -> dict[str, object]:
     resolved = path.resolve(strict=True)
     if not resolved.is_file():
         raise OfflineChildContractError(
             f"offline-child input is not a regular file: {resolved}")
+    size = resolved.stat().st_size
+    digest = None
+    if initial or final:
+        from gpuwm.child_inputs import take_digest
+        digest = take_digest(resolved, final=final)
     return {
         "path": str(resolved),
-        "bytes": resolved.stat().st_size,
-        "sha256": _sha256(resolved),
+        "bytes": size,
+        "sha256": digest or _sha256(resolved),
     }
+
+
+def _file_receipts(paths, *, expected=None, label=None, initial=False, final=False):
+    """Read independent files concurrently, keeping manifest and error order."""
+    from concurrent.futures import ThreadPoolExecutor
+
+    def read(index):
+        path = paths[index]
+        observed = _file_receipt(path, initial=initial, final=final)
+        if expected is not None:
+            receipt = expected[index]
+            if (observed["bytes"] != receipt["bytes"]
+                    or observed["sha256"] != receipt["sha256"]):
+                raise OfflineChildContractError(
+                    f"{label} changed while the offline child was running: {path}")
+        return observed
+
+    indices = range(len(paths))
+    if len(paths) < 2:
+        return [read(i) for i in indices]
+    # hashlib releases the GIL for each 1 MiB block. Only one such block
+    # per worker is needed. Consume in history order, including failures.
+    try:
+        with ThreadPoolExecutor(max_workers=3, thread_name_prefix="child-hash") as pool:
+            if initial or final:
+                from contextvars import copy_context
+                # The checkpoint is last in the report but usually the largest
+                # file, so start it first. Keep result and failure order.
+                order = reversed(indices) if final and expected is None else indices
+                reads = {i: pool.submit(copy_context().run, read, i) for i in order}
+                return [reads[i].result() for i in indices]
+            return list(pool.map(read, indices))
+    except (MemoryError, OSError, RuntimeError) as exc:
+        from gpuwm.child_inputs import resource_refusal
+        if not resource_refusal(exc):
+            raise
+    # Retry after all readers have joined and exception frames are gone.
+    return [read(i) for i in indices]
 
 
 def _verify_file_receipts(
         receipts: list[dict[str, object]], *, label: str) -> None:
-    for receipt in receipts:
-        path = Path(str(receipt["path"]))
-        observed = _file_receipt(path)
-        if observed["bytes"] != receipt["bytes"] or (
-                observed["sha256"] != receipt["sha256"]):
-            raise OfflineChildContractError(
-                f"{label} changed while the offline child was running: {path}")
+    _file_receipts([Path(str(row["path"])) for row in receipts],
+                   expected=receipts, label=label, final=True)
+
+
+def _start_final_receipts(parents, surfaces, outputs):
+    """Fresh reads beside the last frame. Validate file stamps again at exit."""
+    from gpuwm.child_inputs import start_digest
+
+    # Begin with a large strip. No reuse of the initial digest, even if
+    # its file was untouched. The last history and checkpoint are still
+    # unpublished here and will be read at the usual check.
+    for row in sorted([*parents, *surfaces], key=lambda r: -r["bytes"]):
+        start_digest(row["path"], final=True)
+    for path in outputs:
+        start_digest(path, final=True)
 
 
 def _exact_steps(seconds: float, dt: float, label: str) -> int:
@@ -1300,6 +1360,7 @@ class ChildCheckpoints:
         self._prepare = prepare
         self._landed = landed
         self._publisher = _CheckpointPublisher()
+        self._publishing = None
         self.written: list[Path] = []
         self.retired: list[Path] = []
 
@@ -1324,30 +1385,79 @@ class ChildCheckpoints:
         idle.  The set before this one is joined first, so one write is in
         flight at most, and superseded sets go only after this one is whole.
         """
+        from concurrent.futures import Future
+
         from gpuwm.io.restart import restart_filename
         from gpuwm.resume import retire_superseded_checkpoints
 
         self.wait()
+        publishing = Future()
         publish, deferrable = self._prepare(self.outdir / restart_filename(
             valid_time, domain=f"d{self.grid_id:02d}"))
 
         def write():
-            written = publish()
-            self.written.append(Path(getattr(written, "path", written)))
+            # A stop can interrupt Thread.start after launch but before
+            # the worker claims the payload. Only one side may release it.
+            if not publishing.set_running_or_notify_cancel():
+                return
+            try:
+                written = publish()
+                self.written.append(Path(getattr(written, "path", written)))
+            except BaseException as error:
+                publishing.set_exception(error)
+                raise
+            else:
+                publishing.set_result(None)
 
         def retire():
+            if self._publishing is None:
+                return  # Aborting. Keep the last known good set, too.
             retired = retire_superseded_checkpoints(self.outdir, self.keep or 0)
             self.retired.extend(retired)
             if self._landed is not None:
                 self._landed(self.written[-1], retired)
 
-        self._publisher.submit(write, then=retire)
+        try:
+            self._publishing = publishing
+            self._publisher.submit(write, then=retire)
+        except BaseException as error:
+            with _stop_signals_held():
+                if publishing.cancel():
+                    release = getattr(publish, "release", None)
+                    if release is not None:
+                        try:
+                            release()
+                        except BaseException as cleanup:
+                            error.add_note(f"Checkpoint release also failed: {cleanup}")
+            raise
         if not deferrable:
             self.wait()
 
     def wait(self) -> None:
         """Join the write in flight; a write that failed is raised here."""
         self._publisher.wait()
+        self._publishing = None
+
+    def finish_after_error(self, error):
+        """Fence a previous good set before the stop report or ownership release.
+
+        The publisher drops its thread handle before join. If a stop broke
+        that join, only the worker's own completion still proves publication
+        has ended. Its history dependency is serviced by a different thread.
+        """
+        publishing, self._publishing = self._publishing, None
+        if publishing is None:
+            return
+        # Future.exception waits for the writer even after an interrupted
+        # Thread.join. Also let the publisher clear its callback and failure.
+        cleanup = None if publishing.cancelled() else publishing.exception()
+        try:
+            self._publisher.wait()
+        except BaseException as other:
+            if cleanup is None:
+                cleanup = other
+        if cleanup is not None and cleanup is not error and cleanup is not error.__cause__:
+            error.add_note(f"Checkpoint publication also failed: {cleanup}")
 
     @property
     def last(self) -> Path | None:
@@ -1429,6 +1539,48 @@ def _memory_snapshot(cp) -> dict[str, int]:
     }
 
 
+def _child_sweep_policy(stepper, cfg, *, detached, strips, boundary_upload):
+    """Keep the absolute step on every duplex sweep, even with a reader."""
+    run = getattr(stepper, "_run", None) if detached else None
+    if not getattr(run, "_duplex_on", False):
+        return None, False
+    may_defer = (run.deferred_seam and strips is None
+                 and boundary_upload is None and not getattr(cfg, "ifire", 0)
+                 and not getattr(stepper, "_smoke_ledger", None)
+                 and not getattr(stepper, "_spotting_owner", None))
+    return run, may_defer
+
+
+@dataclass
+class _ChildSweep:
+    """State before a single ordinary solve. Two generations can overlap."""
+
+    clock: object
+    child: object
+    stepper: object
+    samples: list
+    ticks: int
+    step_count: int
+    dtbc: object
+    steps: int
+    n_samples: int
+
+    @classmethod
+    def before(cls, clock, child, stepper, samples):
+        return cls(clock, child, stepper, samples, clock.ticks, clock.step_count,
+                   clock.dtbc_fp32, stepper.steps, len(samples))
+
+    def reject(self, error):
+        error.step = error.failed_step = self.step_count + 1
+        self.clock.ticks = self.ticks
+        self.clock.step_count = self.step_count
+        self.clock.dtbc_fp32 = self.dtbc
+        self.stepper.steps = self.steps
+        del self.samples[self.n_samples:]
+        from gpuwm.core.state import set_model_seconds
+        set_model_seconds(self.child, self.clock.elapsed_seconds, self.stepper)
+
+
 def _child_boundary_clock(cfg, *, lbc_interval_seconds: float, steps: int,
                           output_steps: int, exact_step=None):
     """One bound DomainClock for the standalone child (Davies bind era).
@@ -1441,7 +1593,6 @@ def _child_boundary_clock(cfg, *, lbc_interval_seconds: float, steps: int,
     proven parent cadence; the runner drives the executor's exact
     per-step recurrence (seam reset -> prepare_step -> solve -> advance).
     """
-    from fractions import Fraction
     import math
 
     from gpuwm.core.clock import DomainClock, DomainTicks
@@ -1488,6 +1639,7 @@ def _initialize_child_physics(child, cfg, initial, surface, start_time, *,
     are never fabricated from scalar defaults on a real-data child.
     """
     from gpuwm.core.physics import initialize_physics
+    from gpuwm.ingest import field_formula
     from gpuwm.static.orographic import required_static_fields
     from gpuwm.ingest.ruc_mosaic import ruc_mosaic_physics_inputs
     from gpuwm.ingest.lake_physics import lake_physics_inputs
@@ -1517,11 +1669,9 @@ def _initialize_child_physics(child, cfg, initial, surface, start_time, *,
         return initialize_physics(child, cfg, **drag_kwargs)
 
     if surface is not None and "XLAT" in surface.fields:
-        lat = np.asarray(surface.fields["XLAT"], dtype=np.float64)
-        lon = np.asarray(surface.fields["XLONG"], dtype=np.float64)
+        lat, lon = (host_arrays.contiguous(surface.fields[name]) for name in ("XLAT", "XLONG"))
     else:
-        lat = np.asarray(initial.fields["XLAT"], dtype=np.float64)
-        lon = np.asarray(initial.fields["XLONG"], dtype=np.float64)
+        lat, lon = (host_arrays.contiguous(initial.fields[name]) for name in ("XLAT", "XLONG"))
 
     radiation = None
     gsfc_setup = ({"radiation_center_lat": radiation_center_lat}
@@ -1605,7 +1755,7 @@ def _initialize_child_physics(child, cfg, initial, surface, start_time, *,
         fields["LU_INDEX"], soil_type=fields["ISLTYP"],
         urban_legend=int(getattr(cfg, "sf_urban_physics", 0)) > 0,
         landmask=fields["LANDMASK"], snow=fields["SNOW"], xice=xice,
-        valid_time=start_time, cen_lat=float(np.mean(lat)),
+        valid_time=start_time, cen_lat=field_formula.mean(lat),
         mminlu=str(identity["MMINLU"]), iswater=int(identity["ISWATER"]),
         islake=int(identity["ISLAKE"]), isice=int(identity["ISICE"]),
         isoilwater=int(identity["ISOILWATER"]),
@@ -1641,6 +1791,11 @@ def _initialize_child_physics(child, cfg, initial, surface, start_time, *,
         **lake_physics_inputs(
             cfg, fields if terrain_drag_static is None else terrain_drag_static),
         **drag_kwargs)
+    if int(cfg.sf_surface_physics) == 4:
+        from gpuwm.wrf_exact import ENABLED as WRF_EXACT
+        if not WRF_EXACT:  # WRF starts canopy and ground at 273.15 K under any trace of snow or hail
+            from gpuwm.core.noahmp_runtime import start_warm_under_trace_of_ice
+            start_warm_under_trace_of_ice(driver.fields)
     # Seed time-zero surface diagnostics from the child-grid source; the
     # first model step replaces them through SFCLAY/LSM/PBL in WRF
     # ordering (same convention as the experiment path's warm seed).
@@ -1679,16 +1834,40 @@ def _initialize_child_physics(child, cfg, initial, surface, start_time, *,
                 fields["SNOALB"], np.rint(fields["LU_INDEX"]).astype(np.int64),
                 noah_params, rdmaxalb=cfg.rdmaxalb),
             dtype=cp.float32)
-    for source_name, field_name in (
-            ("PSFC", "psfc"), ("T2", "t2"), ("Q2", "q2"), ("TH2", "th2"),
-            ("U10", "u10"), ("V10", "v10"), ("UST", "ust")):
-        value = fields.get(source_name)
-        if value is not None and field_name in driver.fields:
-            driver.fields[field_name][...] = cp.asarray(
-                value, dtype=cp.float32)
+    seed_surface(driver.fields, fields, cp)
     if mosaic_landuse is not None:
         _attach_child_mosaic(driver, cfg, mosaic_landuse)
     return driver
+
+
+def seed_surface(held, fields, xp) -> None:
+    """The parent's surface at the start, into the driver's own fields.
+
+    The last four are there for a followed nest alone
+    (:func:`takes_parent_ground`): RUC's first step keeps a ground vapour
+    between 0 and 0.1 and otherwise takes saturated ground.
+    """
+    for source_name, field_name in (
+            ("PSFC", "psfc"), ("T2", "t2"), ("Q2", "q2"), ("TH2", "th2"),
+            ("U10", "u10"), ("V10", "v10"), ("UST", "ust"),
+            ("QVG", "qvg"), ("QCG", "qcg"), ("SOILT1", "soilt1"),
+            ("CANWAT", "canwat")):
+        value = fields.get(source_name)
+        if value is not None and field_name in held:
+            held[field_name][...] = xp.asarray(value, dtype=xp.float32)
+
+
+def takes_parent_ground(args, cfg) -> bool:
+    """Whether this child starts with its parent's ground vapour and leaf water.
+
+    A followed nest with RUC does: it starts its land model anew at every
+    move.  Any other child, and every one under ``GPUWM_WRF_EXACT=1``, starts
+    as WRF's land model does on its own.
+    """
+    from gpuwm import wrf_exact
+
+    return (bool(getattr(args, "moving_child", False)) and int(cfg.sf_surface_physics) == 3
+            and not wrf_exact.ENABLED)
 
 
 def _attach_child_mosaic(driver, cfg, mosaic_landuse):
@@ -2436,24 +2615,20 @@ def _history_refl_10cm(state, cfg, ticks):
     return None
 
 
-def _static_output_fields(state) -> dict[str, np.ndarray]:
+def _static_output_fields(state, *, device=False) -> dict[str, np.ndarray]:
     """The child's static map rows every frame carries, as host arrays."""
     import cupy as cp
 
-    return {
-        "MAPFAC_M": cp.asnumpy(state.msft),
-        "MAPFAC_U": cp.asnumpy(state.msfu),
-        "MAPFAC_V": cp.asnumpy(state.msfv),
-        "F": cp.asnumpy(state.f),
-        "E": cp.asnumpy(state.e),
-        "SINALPHA": cp.asnumpy(state.sina),
-        "COSALPHA": cp.asnumpy(state.cosa),
+    arrays = {
+        "MAPFAC_M": state.msft, "MAPFAC_U": state.msfu, "MAPFAC_V": state.msfv,
+        "F": state.f, "E": state.e, "SINALPHA": state.sina, "COSALPHA": state.cosa,
     }
+    return arrays if device else {name: cp.asnumpy(a) for name, a in arrays.items()}
 
 
 def _output_fields(state, initial, refl_field=None,
                    surface=None, store_frame=None,
-                   statics=None) -> dict[str, np.ndarray]:
+                   statics=None, device=False) -> dict:
     import cupy as cp
     from gpuwm.io.wrfout import state_frame
 
@@ -2467,6 +2642,12 @@ def _output_fields(state, initial, refl_field=None,
             result["REFL_10CM"] = cp.asnumpy(refl_field)
         result.update({name: np.array(value, copy=True)
                        for name, value in statics.items()})
+    elif device:
+        from gpuwm.io.wrfout import _device_state_frame
+        result = _device_state_frame(state, include_diagnostic_pressure=True)
+        if refl_field is not None:
+            result["REFL_10CM"] = refl_field
+        result.update(_static_output_fields(state, device=True))
     else:
         result = state_frame(state, include_diagnostic_pressure=True)
         if refl_field is not None:
@@ -2493,15 +2674,66 @@ def _output_fields(state, initial, refl_field=None,
     return result
 
 
+def _own_centre(lat, lon, projection_attrs, dx, dy) -> tuple[float, float]:
+    """This grid's own centre, as WRF gives a nest (dyn_em/start_em.F:385-502).
+
+    The middle mass point, or the mean of the two or four around the middle.
+    A mean of latitudes is off the projection's centre by the bend of the
+    parallels, 1.4e-5 degree at 9 km, which is more than
+    :data:`gpuwm.obs.target_grid.GEOREF_TOLERANCE_DEG`; the projection takes
+    that bend out.  Longitudes are averaged as differences from one of them,
+    so a child over the date line is not centred on the other side of the
+    earth.
+    """
+    from gpuwm.static.projection import WPS_MAP_PROJ_NAMES, projection_class
+
+    def mean(lat, lon):
+        first = lon[0, 0]
+        return (float(np.mean(lat)),
+                float(first + np.mean((lon - first + 180.0) % 360.0 - 180.0)))
+
+    ny, nx = np.shape(lat)
+    middle = np.ix_(sorted({(ny - 1) // 2, ny // 2}),
+                    sorted({(nx - 1) // 2, nx // 2}))
+    lat, lon = (np.asarray(np.asarray(value)[middle], dtype=np.float64) for value in (lat, lon))
+    centre_lat, centre_lon = mean(lat, lon)
+    kind = WPS_MAP_PROJ_NAMES.get(int(projection_attrs.get("MAP_PROJ", -1)))
+    if lat.size > 1 and kind is not None and all(
+            name in projection_attrs
+            for name in ("TRUELAT1", "TRUELAT2", "STAND_LON")):
+        there_lat, there_lon = mean(*projection_class(kind)(
+            ref_lat=centre_lat, ref_lon=centre_lon,
+            truelat1=float(projection_attrs["TRUELAT1"]),
+            truelat2=float(projection_attrs["TRUELAT2"]),
+            stand_lon=float(projection_attrs["STAND_LON"]),
+            dx=float(dx), dy=float(dy),
+            e_we=lat.shape[1] + 1, e_sn=lat.shape[0] + 1).latlon_mass())
+        centre_lat += centre_lat - there_lat
+        centre_lon += (centre_lon - there_lon + 180.0) % 360.0 - 180.0
+    return centre_lat, (centre_lon + 180.0) % 360.0 - 180.0
+
+
 def _write_frame(path: Path, state, cfg, initial, valid_time,
                  projection_attrs: dict[str, object], placement,
                  refl_field=None, surface=None,
                  history_selection=None, simulation_start=None,
                  history_parent_start=None, store_frame=None,
-                 statics=None) -> None:
-    from gpuwm.io.wrfout import WrfoutWriter
+                 statics=None, history=None, landed=None,
+                 store_checkpoint=False, snapshot_clock=None, store_order=None) -> None:
+    from gpuwm.io.child_history import HistoryFile
+    from gpuwm.io.wrfout import severe_attrs
 
     attrs = dict(projection_attrs)
+    # The projection is the parent's; the centre is not.  ndown copies the
+    # parent's CEN_LAT/CEN_LON into its child, and a reader that places a
+    # grid by them (WPS intermediate files, observation grids) put the
+    # child's data over the parent's centre.  MOAD_CEN_LAT stays the mother
+    # domain's.
+    centre_lat, centre_lon = _own_centre(
+        initial.fields["XLAT"], initial.fields["XLONG"], projection_attrs,
+        cfg.dx, cfg.dy)
+    attrs["CEN_LAT"] = np.float32(centre_lat)
+    attrs["CEN_LON"] = np.float32(centre_lon)
     # A segment of a moving step-down (gpuwm.moving_downscale) writes the
     # history of ONE moving nest: the forecast's start, and the segment's
     # place on its parent's lattice rather than in the cropped window it
@@ -2548,9 +2780,18 @@ def _write_frame(path: Path, state, cfg, initial, valid_time,
         "SIMULATION_START_DATE": start.strftime("%Y-%m-%d_%H:%M:%S"),
         "GPUWM_OFFLINE_CHILD": np.int32(1),
     })
+    if int(getattr(cfg, "use_theta_m", 0)):
+        # THM beside this is moist theta, said as every other history writer
+        # says it (gpuwm.io.wrfout).  Written only with a perimeter strip
+        # before, so a child's frames were refused as the parent of the next
+        # child: "requires parent archive USE_THETA_M=1 and native THM".
+        attrs["USE_THETA_M"] = np.int32(cfg.use_theta_m)
+    # From when the severe weather maxima count, as in the files of every other domain: without it their
+    # first zeros read as "no storm".  Counted from START_DATE above, a following child's segments too.
+    attrs.update(severe_attrs(cfg))
     frame = _output_fields(state, initial, refl_field=refl_field,
                            surface=surface, store_frame=store_frame,
-                           statics=statics)
+                           statics=statics, device=history is not None)
     # The child's own [output] selection, from its own child config.  A
     # refined child at a fraction of the parent's spacing is exactly the
     # domain whose history fills a disk, and `gpuwm downscale` is the one
@@ -2558,17 +2799,45 @@ def _write_frame(path: Path, state, cfg, initial, valid_time,
     # here rather than validated-and-ignored.  ``None`` -- and the FULL
     # default -- leaves the frame and the header byte-identical.
     if history_selection is not None:
-        frame, history_attrs = history_selection.apply(frame)
+        # A whole file every full_history_interval_s and the light set in
+        # between, by the rule every other history writer uses.  Counted from
+        # the forecast's start, so a segment of a moving child keeps the pace.
+        history_selection = history_selection.for_lead((valid_time - start).total_seconds())
+        if store_order is None:
+            frame, history_attrs = history_selection.apply(frame)
+        else:
+            # The host worker already omitted unselected store rows.
+            # The header must still describe the complete offered set.
+            produced = tuple(dict.fromkeys((*store_order, *frame)))
+            frame = {name: frame[name] for name in history_selection.select(produced)}
+            history_attrs = history_selection.wrfout_attrs(produced)
         attrs.update(history_attrs)
-    path.parent.mkdir(parents=True, exist_ok=True)
-    with WrfoutWriter(
-            path, nx=cfg.nx, ny=cfg.ny, nz=cfg.nz,
-            dx=cfg.dx, dy=cfg.dy,
-            title="gpuwm native standalone offline child",
-            global_attrs=attrs,
-            # The soil axis is the selected LSM's geometry, not a constant.
-            soil_layers=soil_layer_count(cfg)) as writer:
-        writer.write_frame(valid_time.strftime("%Y-%m-%d_%H:%M:%S"), frame)
+
+    # A WRF Times record has only whole seconds. Freeze the clock rows
+    # after selection and before hand-off, in the order the writer appends
+    # them. A moving segment counts from the file's original START_DATE.
+    if snapshot_clock is not None and start == initial.valid_time:
+        elapsed, step = snapshot_clock
+        frame["XTIME"] = np.asarray(elapsed / 60.0, dtype=np.float32)
+        frame["ITIMESTEP"] = np.asarray(step, dtype=np.int32)
+    elif valid_time.microsecond:
+        from gpuwm.io.wrfout import between_seconds_stamp
+        frame.update(between_seconds_stamp(valid_time, attrs))
+
+    write = HistoryFile(
+        path, valid_time.strftime("%Y-%m-%d_%H:%M:%S"),
+        dict(nx=cfg.nx, ny=cfg.ny, nz=cfg.nz, dx=cfg.dx, dy=cfg.dy,
+             title="gpuwm native standalone offline child", global_attrs=attrs,
+             soil_layers=soil_layer_count(cfg)))
+    if history is None:
+        write(frame)
+        if landed is not None:
+            landed()
+    elif store_checkpoint:
+        if not history.submit_host_snapshot(frame, write, landed):
+            history.submit_store(frame, write, landed)
+    else:
+        history.submit(frame, write, landed)
 
 
 def run(args: argparse.Namespace) -> dict[str, object]:
@@ -2595,7 +2864,8 @@ def run(args: argparse.Namespace) -> dict[str, object]:
         # A stop is a way this run ends, recorded like the others: SIGTERM
         # raises where the child is, as SIGINT always has, and both reach
         # the stop path below (:func:`stop_on_signal`).
-        with stop_on_signal():
+        from gpuwm.core import arwen_plus
+        with arwen_plus.offline_child_scope(), stop_on_signal():
             return _run_with_receipts(args)
     finally:
         held_after = None if owner_path is None else ownership.held_claim(owner_path)
@@ -2603,10 +2873,29 @@ def run(args: argparse.Namespace) -> dict[str, object]:
             held_after.release()
 
 
+def _chain_seconds(args, start_time) -> float:
+    """How long a following child had run when this segment of it starts; 0 for a child of its own."""
+    chain_start = getattr(args, "simulation_start", None)
+    return 0.0 if chain_start is None else (start_time - chain_start).total_seconds()
+
+
 def _run_with_receipts(args: argparse.Namespace) -> dict[str, object]:
     progress = _ChildProgress()
     try:
-        report = _run(args, progress)
+        from gpuwm.io.child_history import ChildHistory
+
+        with ChildHistory() as progress.history:
+            try:
+                report = _run(args, progress)
+            except BaseException as error:
+                if progress.checkpoints is not None:
+                    with _stop_signals_held():
+                        progress.checkpoints.finish_after_error(error)
+                raise
+            finally:
+                progress.checkpoints = None
+                from gpuwm.core.severe_diagnostics import ran_before
+                ran_before(0.0)
     except BaseException as error:
         if _stopped_by_user(error):
             # A STOP IS NOT A FAILURE.  It was published as one -- event
@@ -3199,7 +3488,7 @@ def _say_missing(progress, undrawn) -> None:
 _NON_SPECIES_Q = frozenset({"Q2", "QFX", "QSFC", "QKE", "QKE_ADV"})
 
 
-def _interpolation_price(contract, placement, cfg):
+def _interpolation_price(contract, placement, cfg, *, own_terrain=False):
     """The device price of interpolating this parent onto this child."""
     from gpuwm.ingest.preparation_price import price_downscale_interpolation
 
@@ -3210,7 +3499,81 @@ def _interpolation_price(contract, placement, cfg):
     return price_downscale_interpolation(
         parent_nx=int(placement.parent_nx), parent_ny=int(placement.parent_ny),
         parent_nz=int(dimensions.get("bottom_top", cfg.nz)),
-        parent_fields=8 + species, child_cfg=cfg)
+        parent_fields=8 + species, child_cfg=cfg, own_terrain=own_terrain,
+        converts=int(cfg.mp_physics) != int(contract.source_mp_physics))
+
+
+def _price_on_cold_card(args, cfg, tiles, devices, parent_top_pa):
+    """The child priced and its ``[tiles]`` decided on the card as it is now.
+
+    ``(card, pricing, machine)``: the card read before this process allocates
+    on it, bounded by a declared capacity, the price and the decision taken
+    on it, and the machine the run is admitted on.
+    """
+    from tilestream.autoplan import CannotPlan
+
+    try:
+        card = downscale_pricing.cold_card(tiles, cfg=cfg)
+        # A capacity the door declared (``gpuwm downscale --vram-gib`` or
+        # ``--card``) bounds the card the child is decided and admitted on:
+        # the figure the review priced.  Nothing declared leaves it whole.
+        card, card_basis = downscale_pricing.declared_card(
+            card, getattr(args, "declared_vram_gib", None) if tiles.enabled else None)
+        # The estimator's default forcing model, as the fitted sizing and
+        # the review price it: the child's boundary intervals are streamed
+        # from the host one at a time, so counting every archived interval
+        # as retained on the device would price this child a third above
+        # what it holds and stream a child that fits.
+        pricing = downscale_pricing.price_child(
+            cfg, tiles, machine=card.machine, profile=card.profile,
+            basis=card_basis, parent_top_pa=parent_top_pa,
+            restoring=getattr(args, "restart", None) is not None,
+            rejoin_rates=downscale_pricing.verified_zero_rates(
+                cfg, getattr(args, "restart", None), getattr(args, "outdir", None)),
+            choose_road=not devices.enabled)
+    except CannotPlan as error:
+        raise OfflineChildContractError(str(error)) from error
+    return card, pricing, streaming.cold_admission_machine(
+        card.machine, options=pricing.options)
+
+
+def admit_child_memory(cfg, pricing, machine) -> None:
+    """Refuse, by name, a priced child this card or this computer cannot hold.
+
+    ONE QUESTION, ASKED AT THREE PLACES: by ``gpuwm downscale``'s review,
+    whose dry run has to answer as the run does; by the run before it fetches
+    the child's land data; and by the run again on the memory that is free
+    when the preparation starts.
+    """
+    from tilestream.autoplan import CannotPlan
+
+    decision = pricing.decision
+    try:
+        # A pinned tiling, priced on this card before its buffers exist.
+        streaming.admit_pinned_road(cfg, pricing.options, decision,
+                                    machine=machine,
+                                    resident_estimate=pricing.estimate)
+    except CannotPlan as error:
+        raise OfflineChildContractError(str(error)) from error
+    if ("child_build" in (getattr(decision, "detail", None) or {})
+            and decision.stream and str(decision.store) == "host"):
+        # A child whose build the card holds is only warned about, by the run.
+        try:
+            streaming.require_store_room(
+                pricing.pinned_host_bytes(cfg, machine), "this child")
+        except HostStoreError as error:
+            raise HostStoreError(
+                f"{error}. {downscale_pricing.analysis_host_note(cfg)}") from error
+    if pricing.estimate is not None:
+        # THE RESIDENT CHILD, ADMITTED BEFORE ITS FIRST ALLOCATION.  With
+        # [tiles] off the decision admits nothing, so the child state and
+        # the physics driver attached after it (_initialize_child_physics)
+        # went onto the card unpriced and a child too big for it died in
+        # CUDA after interpolation.  The same estimate the plan review
+        # printed, weighed against the card the decision was read on.
+        streaming.admit_resident_road(
+            None, decision, machine=machine, estimate=pricing.estimate,
+            what="this downscaled child, held resident on the card")
 
 
 @streaming.tile_pool_scope()
@@ -3276,6 +3639,9 @@ def _run(args: argparse.Namespace,
     # ladder reaches this door with the same answer the review printed.
     cfg = resolve_child_run_config(
         args.child_config, child_levels=getattr(args, "child_levels", None))
+    cfg, _ = child_mixing_config(
+        cfg, args.child_config, args.parent_history[0] if args.parent_history else None)
+    child_mixing_operator(cfg, args.child_config)
     # Read at ADMISSION, beside the config it belongs to, and before any
     # parent frame is opened: mode = 'on' streams unconditionally and needs
     # no card to be knowable, so a malformed block fails here rather than
@@ -3308,7 +3674,9 @@ def _run(args: argparse.Namespace,
     # WHICH GEOGRAPHY the child is built on, resolved at admission through
     # the one function plan review resolved it with, so the two doors
     # cannot answer differently; an own-geography child whose WPS_GEOG
-    # tree is not there is refused HERE, before a parent frame is opened.
+    # tree was named and is not there is refused HERE, before a parent frame
+    # is opened.  Tiles the default tree lacks are fetched once the child's
+    # place is known (stage_child_geography).
     from gpuwm.offline_child_geography import (
         ChildGeographyError, build_child_geography,
         load_child_static_policy, require_geog_tree,
@@ -3327,7 +3695,7 @@ def _run(args: argparse.Namespace,
                 surface_from, child_ny=int(cfg.ny), child_nx=int(cfg.nx),
                 num_soil_layers=soil_layer_count(cfg),
                 mosaic=bool(cfg.sf_surface_mosaic))
-        if supplied is None or not supplied.geogrid:
+        if (supplied is None or not supplied.geogrid) and not static_policy.may_fetch:
             require_geog_tree(static_policy, cfg=cfg)
     except (ChildGeographyError, ValueError) as error:
         raise OfflineChildContractError(str(error)) from error
@@ -3335,8 +3703,9 @@ def _run(args: argparse.Namespace,
     # the direct runner door, which no plan review stands in front of --
     # and asked BEFORE the archive is opened for interpolation rather than
     # after the whole of it has been read.
-    require_runnable_child_radiation_from_archive(
-        cfg, (args.parent_history[0] if args.parent_history else None))
+    parent_top_pa = require_runnable_child_radiation_from_archive(
+        cfg, (args.parent_history[0] if args.parent_history else None),
+        return_top=True)
     # How many checkpoint sets this child keeps, settled once: the door
     # hands its own answer on, and the runner door reads the same knob.
     keep_checkpoints = child_checkpoint_retention(
@@ -3357,13 +3726,16 @@ def _run(args: argparse.Namespace,
             max_boundary_interval_seconds=max(args.max_boundary_interval_seconds,
                                               getattr(args, "history_interval_seconds", 0)),
             physics_binding=binding)
+    # A segment of a following child counts its severe weather maxima from the
+    # start of the whole chain, not from its own first step.
+    from gpuwm.core import severe_diagnostics
+    severe_diagnostics.ran_before(_chain_seconds(args, contract.start_time))
     from gpuwm.offline_child import child_edge_config, child_lake_config, serve_child_edge
     cfg = child_edge_config(cfg, args.child_config, contract.interval_seconds,
                             edge_hold=getattr(args, "edge_hold", None))
     cfg = child_lake_config(cfg, lake_state=getattr(args, "lake_state", None),
                             lake_state_path=getattr(args, "lake_state_path", None))
-    parent_file_receipts = [
-        _file_receipt(frame.path) for frame in contract.frames]
+    parent_file_receipts = _file_receipts([frame.path for frame in contract.frames], initial=True)
     dims = contract.frames[0].dimensions
     # A child at a DIFFERENT level count than its parent is now built by the
     # conservative vertical remap (gpuwm/vertical_remap.py), which requires
@@ -3406,7 +3778,7 @@ def _run(args: argparse.Namespace,
         strip, cfg, contract.interval_seconds, child_transport(args, args.child_config),
         source_mp=contract.source_mp_physics, announce=True)
     if strip is not None and not strip.header.get("live"):
-        parent_file_receipts.append(_file_receipt(strip.path))
+        parent_file_receipts.append(_file_receipt(strip.path, initial=True))
     parent_dx, parent_dy, projection_attrs = _parent_grid_metadata(
         contract.frames[0].path)
     expected_dx = parent_dx / placement.parent_grid_ratio
@@ -3426,6 +3798,8 @@ def _run(args: argparse.Namespace,
     cfg, acoustic = adapt_child_acoustics(
         cfg, child_config_path=args.child_config,
         frame_path=contract.frames[0].path, placement=placement)
+    from gpuwm.core import arwen_plus, regional_speed
+    arwen_plus.settle_child(cfg)
     _log("child_acoustics", **acoustic.receipt())
     # The child's clock, checked by the same function the plan review
     # checked it with (child_cadence), so a cadence that is not a whole
@@ -3456,11 +3830,16 @@ def _run(args: argparse.Namespace,
         # whole child (the ranked road writes it through
         # refresh_streamed_state), it is restored into the child built whole
         # on the first card below, and the slabs are cut from that.
+        from gpuwm.io.child_checkpoint_read import ChildCheckpointRead
+
+        checkpoint_read = ChildCheckpointRead()
         restart_path, restart_skipped = locate_child_checkpoint(
-            outdir, restart_spec, grid_id=int(cfg.grid_id))
+            outdir, restart_spec, grid_id=int(cfg.grid_id),
+            validate=checkpoint_read.validate)
         child_restart = admit_child_checkpoint(
             restart_path, cfg, steps=cadence.steps, exact_step=exact_step,
-            requested=str(restart_spec), skipped=restart_skipped)
+            requested=str(restart_spec), skipped=restart_skipped,
+            checkpoint_read=checkpoint_read)
         restart_frames = kept_frames(
             outdir, start=contract.start_time, grid_id=int(cfg.grid_id),
             output_steps=cadence.output_steps, dt=float(cfg.dt),
@@ -3504,6 +3883,33 @@ def _run(args: argparse.Namespace,
     output_steps = cadence.output_steps
     health_steps = cadence.health_steps
     checkpoint_due = cadence.checkpoint_due
+    from gpuwm.core.resident_admission import memory_gate_overridden
+    if (static_policy.own and not memory_gate_overridden()
+            and not (supplied is not None and supplied.geogrid)):
+        # MEMORY BEFORE LAND DATA.  The first child at a place downloads its
+        # terrain, land use and soil below, and one too big for the card was
+        # refused only after the 3 minutes that took (28 Dec 2026).  Asked
+        # again below, on the memory that is free when the work starts.
+        _, asked, asked_machine = _price_on_cold_card(
+            args, cfg, tiles, devices, parent_top_pa)
+        try:
+            admit_child_memory(cfg, asked, asked_machine)
+        except HostStoreError as error:
+            raise OfflineChildContractError(str(error)) from error
+    # Only this route asks for exactly the same fields, including THM
+    # and the parent's aerosol records. Strip updates copy writable data.
+    from gpuwm.offline_child import InitialDonors
+    initial_donors = None
+    if (strip is not None and static_policy.own
+            and bool(strip.header["moist"]) == bool(cfg.use_theta_m)):
+        initial_donors = InitialDonors(contract.frames[0].path)
+        # This is lookahead, before the live host admission check. Keep the
+        # child analysis allowance free while also decoding the parent.
+        parent_cells = placement.parent_nx * placement.parent_ny * cfg.nz
+        if (available_host_bytes() > downscale_pricing.analysis_host_bytes(cfg)
+                + parent_cells * downscale_pricing.ANALYSIS_BYTES_PER_CELL):
+            initial_donors.start(contract.frames[0].path, contract.source_mp_physics,
+                                 int(cfg.use_theta_m))
     surface = supplied
     geography = None
     land_geography = None
@@ -3522,12 +3928,25 @@ def _run(args: argparse.Namespace,
         # is interpolated, so a footprint the static sources cannot cover
         # refuses before the minutes of preparation are spent.
         try:
-            geography = build_child_geography(
-                contract.frames[0].path, placement, cfg, static_policy,
-                valid_time=contract.start_time)
+            def build_geography():
+                return build_child_geography(
+                    contract.frames[0].path, placement, cfg, static_policy,
+                    valid_time=contract.start_time)
+
+            try:
+                geography = build_geography()
+            except (MemoryError, OSError, RuntimeError) as exc:
+                from gpuwm.child_inputs import resource_refusal
+                if (initial_donors is None or not resource_refusal(exc)
+                        or not initial_donors.discard_read()):
+                    raise
+                geography = None
+            if geography is None:
+                geography = build_geography()
         except ChildGeographyError as error:
             raise OfflineChildContractError(str(error)) from error
         _log("child_geography", **_jsonable(dict(geography.receipt)))
+        static_policy = geography.policy    # with the tree it was read from
         land_geography = geography
     if (supplied is None and geography is None
             and child_surface_requirement(cfg) is not None):
@@ -3543,7 +3962,8 @@ def _run(args: argparse.Namespace,
         try:
             surface = derive_child_surface_from_parent(
                 contract.frames[0].path, placement=placement,
-                num_soil_layers=soil_layer_count(cfg))
+                num_soil_layers=soil_layer_count(cfg),
+                ground_water=takes_parent_ground(args, cfg))
         except OfflineChildContractError as error:
             raise OfflineChildContractError(
                 f"{child_surface_requirement(cfg)}\n"
@@ -3587,54 +4007,46 @@ def _run(args: argparse.Namespace,
     # carried an envelope larger than the card the child then ran on
     # (17,033,346,128 B for a 552x552x49 child on a 15.47 GiB card that the
     # review and a --tiles=auto run both priced at 14,922,267,728 B).
-    from tilestream.autoplan import CannotPlan
-
-    try:
-        card = downscale_pricing.cold_card(tiles, cfg=cfg)
-        # A capacity the door declared (``gpuwm downscale --vram-gib`` or
-        # ``--card``) bounds the card the child is decided and admitted on:
-        # the figure the review priced.  Nothing declared leaves it whole.
-        card, card_basis = downscale_pricing.declared_card(
-            card, getattr(args, "declared_vram_gib", None) if tiles.enabled else None)
-        # The estimator's default forcing model, as the fitted sizing and
-        # the review price it: the child's boundary intervals are streamed
-        # from the host one at a time, so counting every archived interval
-        # as retained on the device would price this child a third above
-        # what it holds and stream a child that fits.
-        pricing = downscale_pricing.price_child(
-            cfg, tiles, machine=card.machine, profile=card.profile,
-            basis=card_basis)
-    except CannotPlan as error:
-        raise OfflineChildContractError(str(error)) from error
+    card, pricing, admission_machine = _price_on_cold_card(
+        args, cfg, tiles, devices, parent_top_pa)
     tiles = pricing.options
     streaming_decision = pricing.decision
+    in_tiles = streaming.tiles_in_plain_words(
+        {int(cfg.grid_id): streaming_decision})
+    if in_tiles and in_tiles != getattr(args, "tiles_said", None):
+        print(f"gpuwm downscale: {in_tiles}", flush=True)
     _log("child_streaming_decision", **pricing.plan_entry())
     pool_options = tiles
     if getattr(args, "declared_vram_gib", None) is not None and card.machine is not None:
         pool_options = streaming.with_vram_budget(tiles, int(card.machine.vram_bytes))
     streaming.limit_tile_pool(pool_options, streaming_decision)
-    admission_machine = streaming.cold_admission_machine(card.machine,
-                                                         options=tiles)
     try:
-        # A pinned tiling, priced on this card before its buffers exist.
-        streaming.admit_pinned_road(cfg, tiles, streaming_decision,
-                                    machine=admission_machine,
-                                    resident_estimate=pricing.estimate)
-    except CannotPlan as error:
+        try:
+            admit_child_memory(cfg, pricing, admission_machine)
+        except HostStoreError:
+            if initial_donors is None or not initial_donors.discard_read():
+                raise
+            admit_child_memory(cfg, pricing, admission_machine)
+    except HostStoreError as error:
         raise OfflineChildContractError(str(error)) from error
-    if pricing.estimate is not None:
-        # THE RESIDENT CHILD, ADMITTED BEFORE ITS FIRST ALLOCATION.  With
-        # [tiles] off the decision above admits nothing, so the child state
-        # and the physics driver attached after it (_initialize_child_physics
-        # below) went onto the card unpriced and a child too big for it died
-        # in CUDA after interpolation.  The same estimate the plan review
-        # printed, weighed against the card the decision was read on.
-        streaming.admit_resident_road(
-            None, streaming_decision, machine=admission_machine,
-            estimate=pricing.estimate,
-            what="this downscaled child, held resident on the card")
+    detached = (not devices.enabled and bool(getattr(streaming_decision, "stream", False))
+                and str(getattr(streaming_decision, "store", "")) == "host")
+    if detached:
+        # Other programs may hold some of the computer's memory.  A child
+        # whose build the card holds is only warned about.
+        if "child_build" not in (streaming_decision.detail or {}):
+            streaming.require_store_room(
+                pricing.pinned_host_bytes(cfg, admission_machine), "this child",
+                refuse=False)
+        analysis, room = downscale_pricing.analysis_host_bytes(cfg), available_host_bytes()
+        if analysis > room:
+            warn(f"preparing this child takes about {analysis / GIB:.1f} GiB of host memory "
+                 f"and {room / GIB:.1f} GiB is free",
+                 why="The computer may swap while the parent is interpolated. "
+                     "Close other programs, or run a smaller child.")
 
     def publish_start() -> None:
+        args.run_accepted = True
         progress.start(
             outdir=outdir, child_config=Path(args.child_config),
             ratio=int(placement.parent_grid_ratio),
@@ -3672,15 +4084,29 @@ def _run(args: argparse.Namespace,
     if child_restart is None:
         publish_start()
 
+    # THE HOST-STORE [tiles] ROAD GIVES THE CARD BACK.  The child is built
+    # whole; frame zero is written from it before switching to a host view
+    # of the store, and both the domain and its driver are dropped before
+    # the tile buffers are allocated.  Later frames and checkpoints read the
+    # store directly.  What of the interpolation and the build the card
+    # cannot hold overflows into host memory (gpuwm.core.build_spill), so a
+    # child is limited by its tiles and its store, not by what the card
+    # holds once.
+    if detached:
+        spill = BuildSpill(refuse=OfflineChildContractError)
+        streaming.at_pool_scope_exit(spill.close)
+        spill.open()
     # WHERE THE INTERPOLATION RUNS, PRICED BEFORE IT ALLOCATES.  The
     # boundary interpolation holds every parent field on the PARENT's
-    # extent and levels, which a child-sized price cannot see.  auto (the
-    # default) interpolates on the CPU when that does not fit the card's
-    # free memory; an explicit cuda that cannot fit is refused by name
-    # (A65).  The child state itself is the forecast's, on the card either
-    # way, and was priced above.
+    # extent and levels, which a child-sized price cannot see.  On the
+    # host-store road above, the card always takes it.  On the others, one
+    # that does not fit the card's free memory waits for it, and one larger
+    # than the card is refused by name (A65).  The child state itself is
+    # the forecast's, on the card either way, and was priced above.
     preprocess_backend, preprocess_selection = decide_preparation_device(
-        args.preprocess_backend, _interpolation_price(contract, placement, cfg))
+        args.preprocess_backend,
+        _interpolation_price(contract, placement, cfg, own_terrain=geography is not None),
+        overflows=detached)
     if preprocess_selection is not None:
         _log("preprocess_backend_selection", **preprocess_selection)
 
@@ -3689,7 +4115,7 @@ def _run(args: argparse.Namespace,
         physics_binding=binding, target_mp_physics=cfg.mp_physics,
         backend=preprocess_backend,
         child_eta_levels=cfg.eta_levels, child_cfg=cfg,
-        geography=geography)
+        geography=geography, _initial_donors=initial_donors)
     if geography is not None:
         _log("child_terrain", **_jsonable(dict(initial.receipt["terrain"])))
     if (surface is None and land_geography is not None
@@ -3698,7 +4124,8 @@ def _run(args: argparse.Namespace,
             contract.frames[0].path, placement=placement,
             geography=land_geography, num_soil_layers=soil_layer_count(cfg),
             valid_time=contract.start_time, terrain_child=initial.fields["HGT"],
-            psfc=initial.fields["PSFC"])
+            psfc=initial.fields["PSFC"],
+            ground_water=takes_parent_ground(args, cfg))
         surface_file_receipts.append(_file_receipt(surface.path))
     # Noah mosaic's land-use fractions, from the source the child's
     # dominant category came from; None when mosaic is off.
@@ -3728,9 +4155,11 @@ def _run(args: argparse.Namespace,
     if strip is None:
         prepared = build_offline_lateral_boundaries(
             contract, placement, edge_plan=edge, spec_bdy_width=cfg.spec_bdy_width,
-            spec_zone=cfg.spec_zone, relax_zone=cfg.relax_zone, **boundary_options)
+            spec_zone=cfg.spec_zone, relax_zone=cfg.relax_zone,
+            initial_state=initial, **boundary_options)
     else:
-        prepared, edge_report = strip_boundaries(strip, contract, placement, **boundary_options)
+        prepared, edge_report = strip_boundaries(
+            strip, contract, placement, initial_donors=initial_donors, **boundary_options)
     # A float32 SINT of a number moment can round across zero.  When it
     # does, say so with the numbers: the cells touched, the tolerance and
     # the most negative value are what tell a reader whether they watched
@@ -3741,7 +4170,16 @@ def _run(args: argparse.Namespace,
         _log("initial_positive_definite_clamp",
              fields={name: dict(account)
                      for name, account in initial_clamp.items()})
+    if detached and spill.spilled:
+        # The interpolation is over: the build starts from an empty host pool.
+        spill.host.free_all_blocks()
     child = build_offline_child_domain_state(initial, cfg)
+    # The domain owns the initialized fields now. Keep only what physics
+    # setup, output, strip capture and the final report still read. Holding
+    # the full host analysis through restore and the final checkpoint can
+    # keep several GiB live alongside the checkpoint buffers.
+    initial = replace(initial, microphysics={}, fields={
+        key: initial.fields[key] for key in ("XLAT", "XLONG")})
     if strip is None:
         edge_report = prepared.edge_receipt
         if edge_report is None:
@@ -3766,6 +4204,7 @@ def _run(args: argparse.Namespace,
     # Davies clock bind (production semantics): boundary consumers take
     # WRF's post-increment dtbc recurrence from a bound integer-tick
     # clock, exactly like the experiment tree's root.
+    from gpuwm.core.state import set_model_seconds
     clock = _child_boundary_clock(
         cfg, lbc_interval_seconds=edge_seconds if strip is None else strip.interval,
         steps=steps, output_steps=output_steps, exact_step=exact_step)
@@ -3795,6 +4234,13 @@ def _run(args: argparse.Namespace,
                                                or cfg.usemonalb
                                                or cfg.rdlai2d) else {}))
     ozone_routing = _child_ozone_routing(driver)
+    # From here through the last file, only the coordinates, clock and
+    # receipts are read from the interpolated fields. Release the large
+    # initial volumes before reserving host storage for forecast frames.
+    from gpuwm.offline_child import InterpolatedInitialState
+    if isinstance(initial, InterpolatedInitialState):
+        initial = replace(initial, microphysics={}, fields={
+            name: initial.fields[name] for name in ("XLAT", "XLONG")})
     # A WARM START (gpuwm.offline_child_warm): an earlier child of this one,
     # at a nearby placement, carries what it integrated over the ground both
     # share.  Applied here -- after the cold-start child and its driver are
@@ -3808,10 +4254,23 @@ def _run(args: argparse.Namespace,
         try:
             warm_receipt = apply_warm_start(
                 child, cfg, driver, checkpoint=warm["checkpoint"],
-                shift=warm["shift"], strip=warm.get("strip"))
+                shift=warm["shift"], strip=warm.get("strip"),
+                ground=takes_parent_ground(args, cfg))
         except WarmStartRefusal as error:
             raise OfflineChildContractError(str(error)) from error
         _log("child_warm_start", **_jsonable(warm_receipt))
+    # A resumed run has no analysis frame to prime history staging. Start
+    # the host reservation alongside validation/restoration. This leaves
+    # the stepping thread out of page faulting and registration.
+    from gpuwm.core.regional_speed import strict_requested
+    history = getattr(progress, "history", None)
+    can_reserve = (not detached and not devices.enabled
+                   and not getattr(child, "_moving_frame_velocity", None)
+                   and not strict_requested()
+                   and os.environ.get("GPUWM_FAST_DEFAULTS", "").strip() != "0")
+    if (history is not None and can_reserve and child_restart is not None
+            and (child_restart.step // output_steps + 1) * output_steps < steps):
+        history.prepare_download(cfg, history_selection)
     if child_restart is not None:
         # THE RESTART, restored into the child just prepared -- after its
         # driver is attached and before the stepper fills any store, so a
@@ -3825,10 +4284,11 @@ def _run(args: argparse.Namespace,
         # refused here with the reason and the child is untouched.
         from gpuwm.io.restart import (RestartManifestError,
                                       RestartMismatchError, restore_restart)
-        from gpuwm.offline_child_resume import seek_child_clock
+        from gpuwm.offline_child_resume import checkpoint_step, seek_child_clock
 
         try:
-            restore_restart(child_restart.path, child, cfg)
+            with checkpoint_read.restoring(child_restart.path):
+                restore_restart(child_restart.path, child, cfg)
         except (RestartMismatchError, RestartManifestError) as error:
             raise OfflineChildContractError(
                 f"--restart {child_restart.path} does not belong to this "
@@ -3839,15 +4299,38 @@ def _run(args: argparse.Namespace,
         mark_restored([driver], checkpoint=child_restart.path)
         seek_child_clock(clock, child_restart.step)
         if (clock.ticks != child_restart.step * clock.spec.step_ticks
-                or float(child.elapsed_seconds) != float(clock.elapsed_seconds)):
+                or checkpoint_step(child.elapsed_seconds,
+                                   Fraction(clock.spec.step_ticks, clock.tick_den))
+                != child_restart.step):
             raise OfflineChildContractError(
                 f"--restart {child_restart.path}: the restored child is at "
                 f"model second {float(child.elapsed_seconds):g} and its "
                 f"boundary clock at {float(clock.elapsed_seconds):g}")
+        # A checkpoint of an older version carries the sum of its steps.
+        set_model_seconds(child, clock.elapsed_seconds)
+        # The ordinary checkpoint reader has restored every independent
+        # rate. Wait until it finishes writing before sharing any views.
+        if (not devices.enabled and not streaming_decision.stream
+                and cfg.bl_pbl_physics == 11
+                and getattr(pricing.estimate, "private_rate_bytes", None) == 0):
+            from gpuwm.core.child_memory import rejoin_held_rates
+
+            if not rejoin_held_rates(driver, cfg, cp):
+                raise OfflineChildContractError(
+                    "The restored child's inactive rates differ from its memory "
+                    "review. Keep the same checkpoint through restore or use tiles.")
+            cp.get_default_memory_pool().free_all_blocks()
         _log("child_restart", **child_restart.receipt(),
              frames_kept=[str(path) for path in restart_frames])
         publish_start()
+    # Read here for the report: a host-store child's driver is given back
+    # with its state, long before the report is written.
+    lake_receipt = getattr(driver, "lake_initialization_receipt", None)
     cp.cuda.runtime.deviceSynchronize()
+    resident_nssl = False
+    if not devices.enabled and not streaming_decision.stream and cfg.mp_physics == 18:
+        from gpuwm.core.step_scratch import prepare_resident_nssl
+        resident_nssl = prepare_resident_nssl(child, cfg)
     # ``[tiles]``, wired exactly the way the prepared front doors wire it
     # (gpuwm.prepared_single_domain_forecast: decide ONCE, hand the decision
     # to make_stepper, record it).  With no block this is
@@ -3861,13 +4344,6 @@ def _run(args: argparse.Namespace,
     # every tile buffer with the domain's own physics selectors, so a
     # stepper made against a bare DomainState would carry a different
     # inventory than the domain it is meant to be.
-    #
-    # THE HOST-STORE [tiles] ROAD GIVES THE CARD BACK.  The child was built
-    # whole on the card. Write frame zero before switching to a host view
-    # of the store. Drop both the domain and its driver before allocating
-    # the tile buffers. Later frames and checkpoints read the store directly.
-    detached = (not devices.enabled and bool(getattr(streaming_decision, "stream", False))
-                and str(getattr(streaming_decision, "store", "")) == "host")
     if devices.enabled:
         # THE RANKED ROAD (experimental, [devices] count > 1): the child was
         # built whole on the first card exactly as above, its carriers and
@@ -3933,40 +4409,91 @@ def _run(args: argparse.Namespace,
     child_statics = None
     released_uploads = 0
 
-    def emit_output() -> None:
-        valid = initial.valid_time + timedelta(
-            seconds=float(clock.elapsed_seconds))
+    def emit_output() -> bool:
+        if history is not None:
+            history.wait()
+        elapsed, step = clock.elapsed_seconds, clock.step_count
+        before_checkpoint = step in checkpoint_due
+        valid = initial.valid_time + timedelta(seconds=elapsed)
         # THE HISTORY CADENCE, which is where StreamedDomain.refresh_state
         # says this belongs.  A streamed domain's forecast is in the pinned
         # host store and this DomainState is the snapshot that filled it, so
         # without the copy every frame after the cold-start one would be the
         # initial condition under a later timestamp -- correct inventory,
         # correct Times, no forecast.  Zero and a getattr when resident.
-        store_frame = None
+        # A resident analysis frame can use the same device-side surface
+        # fill as later frames. Stage it now so the pool holds the first
+        # pinned slab before steady-state output begins. The detached
+        # builder needs the original allocation back immediately.
+        from gpuwm.core.regional_speed import strict_requested
+        synchronous = ((not clock.ticks and detached) or strict_requested()
+                       or os.environ.get("GPUWM_FAST_DEFAULTS", "").strip() == "0"
+                       or getattr(child, "_moving_frame_velocity", None))
+        store_frame = frozen = None
         if detached and stepper is not None:
-            store_frame = stepper.history_fields()
+            if (history is not None and not synchronous and not before_checkpoint
+                    and clock.ticks):
+                refl = _history_refl_10cm(child, cfg, clock.ticks)
+                began = getattr(args, "simulation_start", None) or initial.valid_time
+                frozen = history.freeze_store(
+                    stepper, cfg, refl,
+                    history_selection.for_lead((valid - began).total_seconds()))
+                if frozen is None:
+                    store_frame = stepper.history_fields()
+            else:
+                store_frame = stepper.history_fields()
+                refl = _history_refl_10cm(child, cfg, clock.ticks)
         else:
             streaming.refresh_streamed_state(stepper, child)
-        refl = _history_refl_10cm(child, cfg, clock.ticks)
-        path = outdir / wrfout_filename(valid, domain_id=cfg.grid_id)
-        _write_frame(path, child, cfg, initial, valid,
-                     projection_attrs, placement, refl_field=refl,
-                     surface=surface, history_selection=history_selection,
-                     simulation_start=getattr(args, "simulation_start", None),
-                     history_parent_start=getattr(args, "history_parent_start",
-                                                  None),
-                     store_frame=store_frame, statics=child_statics)
-        output_paths.append(path)
-        # History-interval reset of the UP_HELI_MAX window (no-op unless
-        # the child config enables nwp_diagnostics; the synchronous
-        # writer above snapshotted the accumulator already).
+            refl = _history_refl_10cm(child, cfg, clock.ticks)
+        if (not clock.ticks and cfg.bl_pbl_physics == 11
+                and not devices.enabled and not streaming_decision.stream
+                and getattr(pricing.estimate, "offline_workspace", False)):
+            # Only the analysis frame calls state_reflectivity.diagnose.
+            # analysis_refl_10cm handed off an independent copy, and the
+            # two DA scratch volumes will not be read by any later step.
+            # Release them on the same stream, before coupling and RK.
+            child._scratch.pop("da_nssl_rho", None)
+            child._scratch.pop("da_nssl_t", None)
+        named = valid.replace(microsecond=0)
+        path = outdir / wrfout_filename(named, domain_id=cfg.grid_id)
+        if valid.microsecond and path in output_paths:
+            raise OfflineChildContractError(f"history frame already published at {path}")
+
+        def landed():
+            output_paths.append(path)
+            size = path.stat().st_size
+            _log("child_output", elapsed_seconds=elapsed, path=str(path), bytes=size)
+            progress.output_committed(
+                domain=int(cfg.grid_id), valid_time=valid.strftime("%Y-%m-%dT%H:%M:%SZ"),
+                path=str(path), bytes=size)
+
+        store_checkpoint = (before_checkpoint and history is not None
+                            and not synchronous and store_frame is not None
+                            and getattr(stepper, "host_store", False)
+                            and not getattr(stepper, "ranked", False))
+        if before_checkpoint and store_frame is not None and not store_checkpoint:
+            synchronous = True
+        options = dict(surface=surface, history_selection=history_selection,
+                       simulation_start=getattr(args, "simulation_start", None),
+                       history_parent_start=getattr(args, "history_parent_start", None),
+                       statics=child_statics, snapshot_clock=(elapsed, step))
+        if frozen is not None:
+            def publish():
+                _write_frame(path, None, cfg, initial, valid, projection_attrs,
+                             placement, store_frame=frozen(),
+                             store_order=frozen.produced, **options)
+            history.submit_frozen(publish, landed)
+        else:
+            _write_frame(path, child, cfg, initial, valid, projection_attrs,
+                         placement, refl_field=refl, store_frame=store_frame,
+                         history=None if synchronous else history, landed=landed,
+                         store_checkpoint=store_checkpoint, **options)
+        # Copies precede the reset on the solver stream. A host store's
+        # mutable views have already been copied or consumed by the writer.
         from gpuwm.core.uh_diag import reset_up_heli_max
         reset_up_heli_max(child)
-        _log("child_output", elapsed_seconds=float(clock.elapsed_seconds),
-             path=str(path), bytes=path.stat().st_size)
-        progress.output_committed(domain=int(cfg.grid_id),
-                                  valid_time=valid.strftime("%Y-%m-%dT%H:%M:%SZ"),
-                                  path=str(path), bytes=path.stat().st_size)
+        return store_checkpoint
 
     # A DISCOVERABLE set (gpuwm.io.restart.restart_filename's instant
     # naming, the one gpuwm.resume.discover_checkpoint_sets recognises), so
@@ -3989,18 +4516,63 @@ def _run(args: argparse.Namespace,
             (int(cfg.grid_id),) if child_epssm_is_auto(args.child_config)
             else ())}
     def checkpoint_landed(path, retired) -> None:
+        if history is not None:
+            # Publication has fenced the right frame. A newer one may
+            # have started before we retire this set. Never wait for it.
+            history.poll()
         _log("child_checkpoint", elapsed_seconds=checkpoint_seconds[path],
              path=str(path), bytes=path.stat().st_size,
              retired=[str(old) for old in retired])
 
     checkpoint_seconds: dict[Path, float] = {}
-    checkpoints = ChildCheckpoints(
+
+    store_checkpoint = False
+
+    def snapshot_checkpoint(path):
+        if detached:
+            buffer = None
+            if history is not None and step_index != steps:
+                buffer = history.take_store_checkpoint(
+                    last=step_index == last_store_checkpoint)
+
+            def prepare(destination):
+                if buffer is not None:
+                    from gpuwm.io import child_store_checkpoint
+                    write = child_store_checkpoint.prepare(
+                        stepper, destination, cfg, restart_header or None, buffer.data)
+                    if write is not None:
+                        return history.after_history(write), True
+                if history is not None and not store_checkpoint:
+                    history.wait()
+                return stepper.prepare_restart(
+                    destination, cfg, tree_header=restart_header or None)
+
+            if store_checkpoint:
+                return history.beside_checkpoint(path, prepare)
+            return prepare(path)
+        # Copy on the current stream before the next step. A reserved
+        # checkpoint may share a boundary with an unpublished history.
+        # Its storage remains independent of that frame.
+        from gpuwm.io.checkpoint_staging import StagedSnapshot
+        buffer = history.checkpoint_buffer() if history is not None else None
+        staging = StagedSnapshot(reserved=buffer)
+        try:
+            publish = prepare_restart(path, child, cfg, tree_header=restart_header or None,
+                                      staging=staging)
+        except BaseException:
+            staging.release()
+            raise
+        if buffer is not None:
+            # Drop device array references as soon as the stream copy
+            # completes. They must not survive the wait for NetCDF. The
+            # ordinary writer still owns all its host views until release.
+            staging.wait()
+            publish = history.after_history(publish)
+        return publish, True
+
+    progress.checkpoints = checkpoints = ChildCheckpoints(
         outdir, grid_id=cfg.grid_id, keep=keep_checkpoints,
-        prepare=lambda path: (
-            stepper.prepare_restart(path, cfg, tree_header=restart_header or None)
-            if detached else
-            (prepare_restart(path, child, cfg, tree_header=restart_header or None), True)),
-        landed=checkpoint_landed)
+        prepare=snapshot_checkpoint, landed=checkpoint_landed)
     carriers_refreshed = 0
 
     def emit_checkpoint() -> None:
@@ -4017,12 +4589,25 @@ def _run(args: argparse.Namespace,
         from gpuwm.io.restart import restart_filename
         checkpoint_seconds[outdir / restart_filename(
             valid, domain=f"d{int(cfg.grid_id):02d}")] = float(clock.elapsed_seconds)
-        checkpoints.start(valid)
+        try:
+            checkpoints.start(valid)
+        except Exception:
+            # A failed frame also fails its checkpoint's publication gate.
+            # Surface the original history/tool exception, with its details,
+            # rather than just the checkpoint worker's wrapper.
+            if store_checkpoint:
+                history.wait()
+            raise
 
     progress.emit("stage_started", stage="forecast", phase="integrate")
+    boundary_upload = None
     if strip is not None:
-        boundaries.intervals.start_prefetch()
-    from fractions import Fraction
+        # start() also starts the ordinary strip producer for streamed
+        # children. Only a resident child can upload the extra lookahead.
+        from gpuwm.core import strip_prefetch
+        resident_child = (None if devices.enabled or getattr(streaming_decision, "stream", False)
+                          else child)
+        boundary_upload = strip_prefetch.start(resident_child, boundaries.intervals, cfg)
     strip_cfg = replace(cfg, dt=Fraction(clock.spec.step_ticks, clock.tick_den))
     strips = strip_output(outdir, strip_cfg, initial.valid_time,
                           lambda: (initial.fields["XLAT"], initial.fields["XLONG"]),
@@ -4051,19 +4636,30 @@ def _run(args: argparse.Namespace,
         initial_health = stability_report(
             child, cfg,
             boundary_width=int(getattr(cfg, "spec_bdy_width", 0) or 0) or None)
-        bundle = streaming.resident_store_bundle(
-            child, cfg, boundaries=prepared.boundaries)
         import gc
 
         setup_thb = getattr(child, "_setup_thb", None)
         pool = cp.get_default_memory_pool()
         before = int(pool.used_bytes())
         released_uploads = lateral_boundary_reload_count(child)
-        child = streaming.canonical_store_state(bundle, cfg)
+        # Drop the caller's extra reference to driver so resident_store_bundle
+        # can release non-carrier workspaces before allocating the pinned store.
         del driver
+        try:
+            bundle = streaming.resident_store_bundle(
+                child, cfg, boundaries=prepared.boundaries, release_source=True)
+        except HostStoreError as error:
+            raise OfflineChildContractError(str(error)) from error
+        child = streaming.canonical_store_state(bundle, cfg)
+        if strip is not None and boundaries.intervals.pending is not None:
+            # The prefetch thread allocates too: let its interval finish.
+            # One that failed for want of memory is made again when it is due.
+            if boundaries.intervals.pending[1].exception() is not None:
+                boundaries.intervals.pending = None
         gc.collect()
         cp.cuda.runtime.deviceSynchronize()
         pool.free_all_blocks()
+        spill_report = spill.settle()
         released = dict(pool_used_before=before, pool_used_after=int(pool.used_bytes()),
                         pool_held_after=int(pool.total_bytes()))
         stepper = streaming.make_stepper(
@@ -4081,6 +4677,28 @@ def _run(args: argparse.Namespace,
         del bundle
         _log("child_snapshot_released", **released,
              template_rows=1, memory=_memory_snapshot(cp))
+        if spill.spilled:
+            _log("child_build_spill", **spill_report)
+        # The report states what the build held beside what it was priced at.
+        streaming_report["child_build_held"] = spill_report
+    if (history is not None and can_reserve and not detached and cfg.mp_physics == 18
+            and any(first_step <= due < steps for due in checkpoint_due)):
+        history.prepare_checkpoint(cfg)
+    mirror_tile_time = (cfg.mp_physics == 18 and not devices.enabled
+                        and streaming.is_streaming(stepper) and not strict_requested()
+                        and os.environ.get("GPUWM_FAST_DEFAULTS", "").strip() != "0")
+    if (history is not None and detached and mirror_tile_time and stepper.template is not None
+            and not getattr(child, "_moving_frame_velocity", None)
+            and any(i not in checkpoint_due for i in range(
+                (first_step + output_steps - 1) // output_steps * output_steps,
+                steps, output_steps))):
+        history.prepare_store(cfg, history_selection)
+    last_store_checkpoint = max(
+        (i for i in checkpoint_due if first_step <= i < steps), default=None)
+    if (last_store_checkpoint is not None and history is not None
+            and detached and mirror_tile_time
+            and not getattr(child, "_moving_frame_velocity", None)):
+        history.prepare_store_checkpoint(stepper)
     step_seconds = []
     child_health = (initial_health if detached else
                     _read_child_health(child_stability, child, cfg))
@@ -4093,99 +4711,153 @@ def _run(args: argparse.Namespace,
     trend: list[dict] = []
     trend_depth = nonfinite_trend_checks(
         None if health_steps is None else health_steps * float(cfg.dt))
-    for step_index in range(first_step, steps + 1):
-        # The executor's exact per-step recurrence (core/clock.py
-        # execute_schedule): dtbc zeroes at every external interval seam
-        # including t=0, prepare_step applies WRF's post-increment
-        # ``grid%dtbc = grid%dtbc + grid%dt`` before the solve, and the
-        # calendar advances after it.
-        if clock.lbc_reset_due():
-            clock.mark_force()
-        clock.prepare_step()
-        output_due = step_index % output_steps == 0 or step_index == steps
-        step_started = time.perf_counter()
-        stepper(child, cfg, refl_10cm_due=output_due)
-        cp.cuda.runtime.deviceSynchronize()
-        step_seconds.append(time.perf_counter() - step_started)
-        clock.advance()
-        if strips is not None:
-            strips.capture(step_index, child, stepper)
-        if step_index % health_steps == 0 or step_index == steps:
-            child_health = _read_child_health(child_stability, child, cfg)
-            health_fields = child_health_log_fields(child_health)
-            # Both readings in the carrying shape the health decoder
-            # produced them in, state words included, and WHERE the |w|
-            # maximum was: the row goes into the capsule and from there
-            # into report.json, a number that went is null with its state
-            # beside it, and the last measured maximum's place is the one
-            # location the capsule can offer as near an origin.
-            health_row = child_health_trend_row(
-                step=step_index, model_seconds=clock.elapsed_seconds,
-                record=child_health, cfg=cfg)
-            trend.append(health_row)
-            del trend[:-(trend_depth + 1)]
-            memory = _memory_snapshot(cp)
-            child_pool_reserved_peak = max(
-                child_pool_reserved_peak, memory["pool_reserved_bytes"])
-            _log("child_step", step=step_index, total_steps=steps,
-                 elapsed_seconds=float(clock.elapsed_seconds),
-                 **health_fields,
-                 w_max_cell=health_row["w_max_cell"],
-                 w_max_edge=health_row["w_max_edge"],
-                 boundary_device_reload_count=released_uploads + lateral_boundary_reload_count(child),
-                 memory=memory,
-                 wall_seconds=time.perf_counter() - started)
-            progress.emit("model_progress", domain=int(cfg.grid_id),
-                          model_seconds=float(clock.elapsed_seconds),
-                          run_seconds=float(cfg.run_seconds),
-                          outer_step=int(step_index), total_steps=int(steps),
-                          wall_seconds=time.perf_counter() - started,
-                          # The reader that offers "downscale from this
-                          # run" takes its checkpoint directory from here,
-                          # as it does for every other route.
-                          **({"last_checkpoint": str(checkpoints.last)}
-                             if checkpoints.last is not None else {}))
-            if child_health["nan"]:
-                # WHICH field, WHERE, and the climb that got there -- the
-                # survey taken once, here, on the way out.  A streamed
-                # child's forecast lives in the pinned host store and this
-                # DomainState is the snapshot that filled it, so the
-                # refresh comes first for exactly the reason the history
-                # writer does it: without it the survey would read the
-                # initial condition and report a perfectly finite field
-                # over a run that had just gone non-finite.
-                survey = (_survey_nonfinite_store(stepper) if detached else
-                          _survey_nonfinite_child(streaming, stepper, child))
-                raise OfflineChildNonFinite(describe_nonfinite_child(
-                    step=step_index, total_steps=steps,
-                    model_seconds=float(clock.elapsed_seconds),
-                    run_seconds=float(cfg.run_seconds),
-                    cadence_seconds=(None if health_steps is None
-                                     else health_steps * float(cfg.dt)),
-                    trend=trend, survey=survey,
-                    regime=les_child_regime(
-                        cfg,
-                        inherits_parent_levels=child_inherits_parent_levels(
-                            cfg,
-                            child_levels_spec=getattr(
-                                args, "child_levels", None),
-                            parent_levels=parent_levels),
-                        parent_levels=parent_levels),
-                    render_command=(
-                        None if progress.render_plan is None
-                        else _render_command_text(progress.render_plan))))
-        if output_due:
-            emit_output()
-        if step_index in checkpoint_due:
-            # The final step is always due, so the run's last checkpoint
-            # is the instant-named set the next downscale discovers.  The
-            # refresh inside emit_checkpoint is what keeps a streamed
-            # child's checkpoint from being the analysis under a later
-            # clock, stated there rather than inferred from the output
-            # cadence happening to coincide.
+    from contextlib import nullcontext
+    radiation_scope = nullcontext
+    if not devices.enabled and not streaming_decision.stream and cfg.mp_physics == 18:
+        from gpuwm.core.rrtmgp import resident_step
+        radiation_scope = resident_step
+    # Only permit lookahead with no reader or publication on this step.
+    # A health row includes progress and the trend used by a failure report.
+    flags_run, may_defer = _child_sweep_policy(
+        stepper, cfg, detached=detached, strips=strips, boundary_upload=boundary_upload)
+    try:
+        for step_index in range(first_step, steps + 1):
+            if flags_run is not None:
+                # After a restart the local sweep count starts again at one.
+                flags_run._child_step = step_index
+                ordinary = (may_defer and step_index < steps and step_index % health_steps
+                            and step_index % output_steps and step_index not in checkpoint_due)
+                flags_run._defer_check = (
+                    _ChildSweep.before(clock, child, stepper, step_seconds) if ordinary else False)
+            # The executor's exact per-step recurrence (core/clock.py
+            # execute_schedule): dtbc zeroes at every external interval seam
+            # including t=0, prepare_step applies WRF's post-increment
+            # ``grid%dtbc = grid%dtbc + grid%dt`` before the solve, and the
+            # calendar advances after it.
+            if clock.lbc_reset_due():
+                clock.mark_force()
+            if history is not None:
+                history.poll()
+            clock.prepare_step()
+            output_due = step_index % output_steps == 0 or step_index == steps
+            step_started = time.perf_counter()
+            if boundary_upload is not None:
+                boundary_upload.enter(child, clock.elapsed_seconds)
+            with radiation_scope(child):
+                if streaming.is_streaming(stepper):
+                    stepper(child, cfg, refl_10cm_due=output_due,
+                            _defer_ephemeral_outputs=(not output_due
+                                                      # A failed health check surveys the store.
+                                                      and step_index % health_steps != 0
+                                                      and step_index not in checkpoint_due
+                                                      and strips is None
+                                                      and step_index < steps))
+                else:
+                    stepper(child, cfg, refl_10cm_due=output_due)
+            if not (streaming.is_streaming(stepper)
+                    and getattr(getattr(stepper, "_run", None), "deferred_seam", False)
+                    and boundary_upload is None
+                    and step_index < steps):
+                cp.cuda.runtime.deviceSynchronize()
+            if boundary_upload is not None:
+                boundary_upload.schedule()
+            step_seconds.append(time.perf_counter() - step_started)
+            clock.advance()
+            set_model_seconds(child, clock.elapsed_seconds, stepper)
             if strips is not None:
-                strips.flush()
-            emit_checkpoint()
+                strips.capture(step_index, child, stepper)
+            if step_index % health_steps == 0 or step_index == steps:
+                child_health = _read_child_health(child_stability, child, cfg)
+                health_fields = child_health_log_fields(child_health)
+                # Both readings in the carrying shape the health decoder
+                # produced them in, state words included, and WHERE the |w|
+                # maximum was: the row goes into the capsule and from there
+                # into report.json, a number that went is null with its state
+                # beside it, and the last measured maximum's place is the one
+                # location the capsule can offer as near an origin.
+                health_row = child_health_trend_row(
+                    step=step_index, model_seconds=clock.elapsed_seconds,
+                    record=child_health, cfg=cfg)
+                trend.append(health_row)
+                del trend[:-(trend_depth + 1)]
+                memory = _memory_snapshot(cp)
+                child_pool_reserved_peak = max(
+                    child_pool_reserved_peak, memory["pool_reserved_bytes"])
+                _log("child_step", step=step_index, total_steps=steps,
+                     elapsed_seconds=float(clock.elapsed_seconds),
+                     **health_fields,
+                     w_max_cell=health_row["w_max_cell"],
+                     w_max_edge=health_row["w_max_edge"],
+                     boundary_device_reload_count=released_uploads + lateral_boundary_reload_count(child),
+                     memory=memory,
+                     wall_seconds=time.perf_counter() - started)
+                progress.emit("model_progress", domain=int(cfg.grid_id),
+                              model_seconds=float(clock.elapsed_seconds),
+                              run_seconds=float(cfg.run_seconds),
+                              outer_step=int(step_index), total_steps=int(steps),
+                              wall_seconds=time.perf_counter() - started,
+                              # The reader that offers "downscale from this
+                              # run" takes its checkpoint directory from here,
+                              # as it does for every other route.
+                              **({"last_checkpoint": str(checkpoints.last)}
+                                 if checkpoints.last is not None else {}))
+                if child_health["nan"]:
+                    # WHICH field, WHERE, and the climb that got there -- the
+                    # survey taken once, here, on the way out.  A streamed
+                    # child's forecast lives in the pinned host store and this
+                    # DomainState is the snapshot that filled it, so the
+                    # refresh comes first for exactly the reason the history
+                    # writer does it: without it the survey would read the
+                    # initial condition and report a perfectly finite field
+                    # over a run that had just gone non-finite.
+                    survey = (_survey_nonfinite_store(stepper) if detached else
+                              _survey_nonfinite_child(streaming, stepper, child))
+                    raise OfflineChildNonFinite(describe_nonfinite_child(
+                        step=step_index, total_steps=steps,
+                        model_seconds=float(clock.elapsed_seconds),
+                        run_seconds=float(cfg.run_seconds),
+                        cadence_seconds=(None if health_steps is None
+                                         else health_steps * float(cfg.dt)),
+                        trend=trend, survey=survey,
+                        regime=les_child_regime(
+                            cfg,
+                            inherits_parent_levels=child_inherits_parent_levels(
+                                cfg,
+                                child_levels_spec=getattr(
+                                    args, "child_levels", None),
+                                parent_levels=parent_levels),
+                            parent_levels=parent_levels),
+                        render_command=(
+                            None if progress.render_plan is None
+                            else _render_command_text(progress.render_plan))))
+            if step_index == steps:
+                _start_final_receipts(parent_file_receipts, surface_file_receipts, output_paths)
+            store_checkpoint = False
+            if output_due:
+                store_checkpoint = emit_output()
+            if step_index in checkpoint_due:
+                # The final step is always due, so the run's last checkpoint
+                # is the instant-named set the next downscale discovers.  The
+                # refresh inside emit_checkpoint is what keeps a streamed
+                # child's checkpoint from being the analysis under a later
+                # clock, stated there rather than inferred from the output
+                # cadence happening to coincide.
+                if strips is not None:
+                    strips.flush()
+                # Checkpoint steps read their flags in the sweep. Freeze
+                # the post-reset store here, before the next sweep. An
+                # owned checkpoint fences its own history on the worker.
+                if (history is not None and not store_checkpoint
+                        and (step_index == steps or history.checkpoint_buffer() is None)):
+                    history.wait()
+                emit_checkpoint()
+    finally:
+        # A signal, writer failure, clock error or allocation refusal may
+        # arrive before the next sweep even starts. An older refusal wins.
+        if flags_run is not None:
+            flags_run._defer_check = False
+            flags_run._child_step = None
+            flags_run.finish_pending_checks()
     checkpoints.wait()
     restart = checkpoints.last
     sample = np.asarray(step_seconds, dtype=np.float64)
@@ -4200,7 +4872,11 @@ def _run(args: argparse.Namespace,
         parent_file_receipts, label="parent history input")
     _verify_file_receipts(
         surface_file_receipts, label="child surface source")
+    # All files have landed. Both restart fields describe the same bytes.
+    files = _file_receipts([*output_paths, restart], final=True)
+    final_receipt = files.pop()
     report = {
+        **regional_speed.report_fields(),
         "result": "PASS" if not child_health["nan"] else "FAIL",
         "pipeline": CHILD_REPORT_PIPELINE,
         "online_parent_present_during_child": False,
@@ -4320,10 +4996,10 @@ def _run(args: argparse.Namespace,
         "child_pool_reserved_peak_bytes": child_pool_reserved_peak,
         "child_health": child_health,
         "outputs": [str(path) for path in output_paths],
-        "output_receipts": [_file_receipt(path) for path in output_paths],
+        "output_receipts": files,
         "final_restart": str(restart),
-        "final_restart_sha256": _sha256(restart),
-        "final_restart_receipt": _file_receipt(restart),
+        "final_restart_sha256": final_receipt["sha256"],
+        "final_restart_receipt": final_receipt,
         "wall_seconds": time.perf_counter() - started,
     }
     # THE AEROSOL SOURCE, on the one route that cannot name a dataset.
@@ -4353,8 +5029,8 @@ def _run(args: argparse.Namespace,
         report["restart"] = dict(
             child_restart.receipt(),
             frames_kept=[str(path) for path in restart_frames])
-    if getattr(driver, "lake_initialization_receipt", None) is not None:
-        report["lake_initialization"] = dict(driver.lake_initialization_receipt)
+    if lake_receipt is not None:
+        report["lake_initialization"] = dict(lake_receipt)
     _publish_report(report, outdir)
     _log("complete", **report)
     return report
@@ -4398,7 +5074,7 @@ def _parser() -> argparse.ArgumentParser:
                         help="the WPS_GEOG tree the child's own static "
                              "geography is built from (default: the child "
                              "config's [static] geog_root, else the staged "
-                             "tree)")
+                             "tree, and the tiles it lacks are fetched)")
     parser.add_argument("--highres-cache", type=Path, default=None,
                         help="the folder the child's high-resolution terrain "
                              "tiles and land-cover rasters are read from and "

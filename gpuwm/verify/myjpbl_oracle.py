@@ -27,6 +27,7 @@ from pathlib import Path
 import numpy as np
 
 from gpuwm.core.fp32_ulp import fp32_ulp_distance
+from gpuwm.io import npfiles
 
 FIXTURE = (Path(__file__).resolve().parents[2] / "tests" / "data"
            / "oracles" / "myjpbl" / "myjpbl-wrf461.npz")
@@ -41,7 +42,7 @@ STATE = ("thz0", "qz0", "qsfc", "ct")
 
 def load(path: Path | str = FIXTURE) -> dict[str, dict[str, np.ndarray]]:
     """The fixture as ``{case: {record: array}}``."""
-    archive = np.load(path)
+    archive = npfiles.load(path)
     cases: dict[str, dict[str, np.ndarray]] = {}
     for key in archive.files:
         case, name = key.split("/", 1)

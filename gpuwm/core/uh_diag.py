@@ -171,7 +171,8 @@ def declared_follower_slots(domains):
     """
     result = {}
     for dc in sorted(domains, key=lambda row: int(row.grid_id)):
-        if dc.follow is not None:
+        # A nest on its own list of moves watches no storm: no window.
+        if dc.follow is not None and not getattr(dc.follow, "scheduled", False):
             result.setdefault(int(dc.parent_id), []).append(follow_window_slot(dc.grid_id))
     return {gid: tuple(slots) for gid, slots in result.items()}
 
@@ -626,6 +627,8 @@ def reset_up_heli_max(state) -> None:
         _zero_domain_slot(state, UP_HELI_MAX_SLOT)
     from gpuwm.core.uh_layers import reset as reset_uh_layers
     reset_uh_layers(state)
+    from gpuwm.core.severe_diagnostics import reset as reset_severe
+    reset_severe(state)
     from gpuwm.core.hail import reset_window
     reset_window(state)
     from gpuwm.core.avgflx import history_written

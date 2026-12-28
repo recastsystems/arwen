@@ -331,8 +331,11 @@ class NativeDiagnosticSpool:
                  unavailable_products=(), tile_rows=32, events=None,
                  member_order=None, member_metadata=(), export_coordinates=False,
                  gpu_replay=False, resume=False, source_label=None, member_pool=None, totals_since=None,
-                 percentile_unavailable=None, gust_unavailable=None, severe_unavailable=None, starts=()):
+                 percentile_unavailable=None, gust_unavailable=None, severe_unavailable=None, starts=(),
+                 map_attributes=None):
         from gpuwm.ensemble.batch_products import _positive_int
+        # The map projection of the members' own files (domain_map_attributes), written into every combined file.
+        self.map_attributes = dict(map_attributes or {})
         # What the members started from (start_labels.start_label_attrs rows), kept in each member's pool folder.
         self.starts = tuple(starts)
         self.root = Path(root)
@@ -737,7 +740,8 @@ class NativeDiagnosticSpool:
                                 member_ids=ids, valid_time=valid, requests=self.requests,
                                 latitude=self.latitude, longitude=self.longitude, domain=self.domain,
                                 starts=self.starts, terrain=self.terrain,
-                                **({"maxima_since": maxima_since} if maxima_since else {}))
+                                **({"maxima_since": maxima_since} if maxima_since else {}),
+                                **({"map_attributes": self.map_attributes} if getattr(self, "map_attributes", None) else {}))
         if maxima_since:
             from gpuwm.ensemble.maxima_periods import merged
             frame["maxima_since"] = merged(frame.get("maxima_since"), maxima_since)
@@ -1082,6 +1086,8 @@ class NativeDiagnosticSpool:
         totals_since = getattr(self, "totals_since", None)
         if totals_since is not None:
             event_attrs["totals_since"] = totals_since
+        event_attrs.update({name: np.float32(value) if isinstance(value, float) else value
+                            for name, value in (getattr(self, "map_attributes", None) or {}).items()})
         # When each running maximum began (rotation, hail, lightning): the frame's own record, so the isolated worker,
         # a resumed run and this process title them alike.
         from gpuwm.ensemble.maxima_periods import attribute as maxima_attribute
@@ -1227,6 +1233,8 @@ class NativeDiagnosticSpool:
             if getattr(self, "totals_since", None) is not None:
                 # The isolated worker titles the totals with their period as the parent would.
                 request["totals_since"] = self.totals_since
+            if getattr(self, "map_attributes", None):
+                request["map_attributes"] = self.map_attributes
             if getattr(self, "members_planned", None) is not None:
                 request["members_planned"] = self.members_planned
             if getattr(self, "percentile_unavailable", None) is not None:
@@ -2294,6 +2302,7 @@ class HeadlineDiagnosticCollector:
         Without this sample an ordinary ensemble starts at its first step,
         shortening exposure by that step and omitting analysis extrema.
         """
+        self._take_map_attributes(model)
         if self.cyclone_request is None:
             return
         from gpuwm.ensemble.runtime_context import current_capture
@@ -2302,6 +2311,19 @@ class HeadlineDiagnosticCollector:
         for node in model.walk_parent_first():
             if getattr(node, '_started', True):
                 self.committed_step(node=node, model=model)
+
+    def _take_map_attributes(self, model):
+        """Each domain's map projection, off the first member's model, for every combined file of that domain (the spools
+        a restart had already rebuilt take it too). A model without a tree of domains names no projection."""
+        held = self.__dict__.setdefault("map_attributes", {})
+        for node in getattr(model, "walk_parent_first", tuple)():
+            grid = int(node.cfg.grid_id)
+            rows = domain_map_attributes(getattr(node, "grid", None), getattr(node.cfg, "run", None))
+            if rows and grid not in held:
+                held[grid] = rows
+                for (domain, _), spool in self.spools.items():
+                    if domain.split("-", 1)[0] == f"d{grid:02d}":
+                        spool.map_attributes = dict(rows)
 
     def committed_step(self, *, node, model):
         """Keep each original member's extrema before its nest can move."""
@@ -2516,6 +2538,7 @@ class HeadlineDiagnosticCollector:
                    if getattr(self, "gust_unavailable", None) is not None else {}),
                 **({"severe_unavailable": self.severe_unavailable}
                    if getattr(self, "severe_unavailable", None) is not None else {}),
+                map_attributes=getattr(self, "map_attributes", {}).get(index(grid_id)),
                 tile_rows=self.tile_rows, events={name: [{"field": c.field, "units": c.units,
                     "threshold": c.threshold, "comparison": c.comparison} for c in conditions]
                     for name, conditions in self.events.items()})
@@ -2775,3 +2798,19 @@ class HeadlineDiagnosticCollector:
 #: rain_relocations rows for a parent whose totals a two-way nest move replaced (gpuwm.core.nest_rain_relocation).
 #: Defined last so the CUDA compile sites above keep the lines the rounding audit names.
 TWO_WAY_MOVE = "two-way feedback window after a nest move"
+
+
+def domain_map_attributes(grid, run):
+    """A domain's projection and spacing as its own wrfout names them (io.wrfout), in plain numbers; {} for a grid without
+    a Lambert, polar or Mercator projection (the drawer keeps its own reading of those coordinates)."""
+    code = getattr(grid, "wrf_map_proj", 1)
+    if code not in (1, 2, 3) or any(getattr(grid, name, None) is None for name in ("truelat1", "truelat2", "stand_lon")):
+        return {}
+    rows = {"MAP_PROJ": int(code), "MAP_PROJ_CHAR": str(getattr(grid, "map_proj_char", "")),
+            "TRUELAT1": float(grid.truelat1), "TRUELAT2": float(grid.truelat2), "STAND_LON": float(grid.stand_lon)}
+    centre = getattr(grid, "moad_cen_lat", getattr(grid, "ref_lat", None))
+    if centre is not None:
+        rows["MOAD_CEN_LAT"] = float(centre)
+    if run is not None:
+        rows.update(DX=float(run.dx), DY=float(run.dy))
+    return {name: value for name, value in rows.items() if value != ""}

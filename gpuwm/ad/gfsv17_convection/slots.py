@@ -14,6 +14,7 @@ regularized cloud-base mass-flux-held mode (off by default, exact linear transpo
 from __future__ import annotations
 
 from gpuwm.ad.gfs_v17.interstitials import SlotTwin
+from gpuwm.ad.gfs_v17.step import _is_analytical_fast
 from gpuwm.ad.samf_twin import Cnvc90Twin, SamfChainTwin
 from gpuwm.core import gfs_v17_bind as B
 from gpuwm.core import samf_ccpp as S
@@ -56,6 +57,13 @@ def _dv(pool, std):
         return None
 
 
+def _check_fast_compiler():
+    """Refuse before recording a trajectory whose fast SAMF or cnvc90 pass would fail to launch nvcc."""
+    if _is_analytical_fast():
+        from gpuwm.ad.samf_nvcc import require_samf_nvcc
+        require_samf_nvcc()
+
+
 class SamfChainSlotTwin(SlotTwin):
     slot = "samfdeepcnv"
     forward = (
@@ -80,6 +88,7 @@ class SamfChainSlotTwin(SlotTwin):
     held_inputs = (S.STANDARD_NAMES["psp"], S.STANDARD_NAMES["hpbl"], S.STANDARD_NAMES["dot"])
 
     def __init__(self, *, held_massflux: bool | None = None, stabilize_policy=None):
+        _check_fast_compiler()
         if held_massflux is None:
             if stabilize_policy is None:
                 from gpuwm.ad.gfs_v17.stabilize import AdStabilizationPolicy
@@ -96,8 +105,7 @@ class SamfChainSlotTwin(SlotTwin):
         return int(t.shape[0]), int(t.shape[1])
 
     def _twin(self, mode, km, ncol):
-        import os
-        use_an = os.environ.get("GPUWM_GFS_V17_ANALYTICAL_AD", "0").strip().lower() in ("1", "true", "yes", "on")
+        use_an = _is_analytical_fast()
         cache = getattr(self, "_twin_cache", None)
         if cache is None:
             cache = self._twin_cache = {}
@@ -337,6 +345,7 @@ class Cnvc90SlotTwin(SlotTwin):
         return B.local_to_standard("cnvc90")
 
     def __init__(self):
+        _check_fast_compiler()
         self._tl = None
         self._ad = None
 
@@ -377,8 +386,7 @@ class Cnvc90SlotTwin(SlotTwin):
         return int(prsi.shape[0]) - 1, int(prsi.shape[1])
 
     def _twin(self, mode, km, ncol):
-        import os
-        use_an = os.environ.get("GPUWM_GFS_V17_ANALYTICAL_AD", "0").strip().lower() in ("1", "true", "yes", "on")
+        use_an = _is_analytical_fast()
         cache = getattr(self, "_twin_cache", None)
         if cache is None:
             cache = self._twin_cache = {}

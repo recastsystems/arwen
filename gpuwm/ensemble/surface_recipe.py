@@ -221,7 +221,16 @@ def apply_surface_recipe(state, *, value, member_id, seed, domain_id=None,
         if previous["identity"] != identity:
             raise ValueError("surface-state domain was already initialized for another member, seed or recipe")
         return previous["receipt"]
+    # Sea temperature updated through the run (sst_update) loads whole records: the member's offset goes with them,
+    # and a continued member sets it again.
+    updated_sea = (getattr(getattr(state, "physics", None), "surface_analysis", None)
+                   if options.get("sst_offset_k", 0.0) != 0.0 else None)
     if _advanced(state) and not at_checkpoint_branch:
+        if updated_sea is not None:
+            if array_module is None:
+                import cupy as array_module
+            updated_sea.carry_member_offset((realize_surface_recipe(options, seed=seed, array_module=array_module)
+                                             if realization is None else realization)[0][1:2])
         return {**surface_recipe_descriptor(options, seed=seed), "member_id": member_id,
                 "domain_id": domain_id, "applied": False,
                 "reason": "continued or reconstructed domains retain their advanced surface state"}
@@ -327,6 +336,8 @@ def apply_surface_recipe(state, *, value, member_id, seed, domain_id=None,
         module.get_function("surface_offset_sst")(((columns + 255) // 256,), (256,),
             (temperature, land, lake, ice, parameters, np.uint64(columns), bad, np.int32(1)))
         launches.append({"operation": "sst-offset", "field": name, "cells": columns})
+    if updated_sea is not None:
+        updated_sea.carry_member_offset(parameters[1:2])
     xp.cuda.get_current_stream().synchronize()
     after = hash_state_arrays((name, fields[name]) for name in changed_names)
     receipt = {**descriptor, "member_id": member_id, "domain_id": domain_id,

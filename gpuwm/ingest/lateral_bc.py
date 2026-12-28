@@ -1,6 +1,8 @@
 """WRF specified/relaxation lateral-boundary arrays and GPU application."""
 
 from __future__ import annotations
+import os
+from gpuwm.ingest import host_arrays
 from gpuwm.core.ad_seams import seam as _ad_seam
 
 from contextlib import contextmanager
@@ -79,7 +81,7 @@ _THETA_OFFSET_K = np.float32(300.0)
 def _host(value):
     if hasattr(value, "get"):
         value = value.get()
-    return np.asarray(value, dtype=np.float64)
+    return host_arrays.contiguous(value)
 
 
 def _frozen_boundary_view(array) -> bool:
@@ -161,9 +163,10 @@ class RationalTimeLaw:
     denominator_rate: np.ndarray
 
     def __post_init__(self):
+        from gpuwm.ingest import host_arrays
         for name in ("quadratic", "denominator_rate"):
             array = _immutable_boundary_array(getattr(self, name))
-            if not np.all(np.isfinite(array)):
+            if not host_arrays.all_finite(array):
                 raise ValueError(f"boundary time law {name} must be finite")
             object.__setattr__(self, name, array)
 
@@ -173,18 +176,15 @@ def evaluate_boundary_side(side, seconds):
     t = float(seconds)
     if not np.isfinite(t):
         raise ValueError("boundary evaluation time must be finite")
-    value = np.asarray(side.value, dtype=np.float64)
-    tendency = np.asarray(side.tendency, dtype=np.float64)
+    from gpuwm.ingest import host_arrays
+    value, tendency = host_arrays.contiguous(side.value), host_arrays.contiguous(side.tendency)
     law = getattr(side, "time_law", None)
     if law is None:
-        return value + t*tendency, tendency
-    q = np.asarray(law.quadratic, dtype=np.float64)
-    d = np.asarray(law.denominator_rate, dtype=np.float64)
-    denominator = 1.0 + t*d
-    if np.any(denominator <= 0.0):
+        return host_arrays.table_at(side.value, side.tendency, t), tendency
+    pair = host_arrays.time_law(value, tendency, law.quadratic, law.denominator_rate, t)
+    if pair is None:
         raise ValueError("boundary time-law denominator must stay positive")
-    return (value + t*(tendency+t*q)/denominator,
-            (tendency+2.0*t*q+t*t*q*d)/(denominator*denominator))
+    return pair
 
 
 @dataclass(frozen=True)
@@ -1021,49 +1021,7 @@ def ring_cell_radius(cfg) -> int:
     return max(1, int(np.ceil(0.5 * scale_m / dx)))
 
 
-def _median_along_edge(a, side, radius, xp):
-    """Median over ``radius`` columns either way ALONG the edge.
-
-    West/east tables are ``(..., nz, ny, width)``, south/north
-    ``(..., nz, width, nx)``; the window is clipped at the ends, and the
-    median is that of the columns it holds (the mean of the middle two
-    where their number is even).  Rows with no mass are not searched.
-
-    The forecast waits for this at every new boundary interval, so the rows
-    are searched on the host's threads, a few MB of windows at a time: one
-    thread took 3 s an interval on a 1799 x 1059 x 50 domain at 3 km and
-    10 s on 1500 x 1500 x 60 at 1 km, with the card idle.
-    """
-    axis = a.ndim - 2 if side in ("west", "east") else a.ndim - 1
-    last = xp.moveaxis(a, axis, -1)
-    n, radius = last.shape[-1], int(radius)
-    width = 2 * radius + 1
-    result = xp.zeros_like(last)
-    rows = xp.any(last > 0, axis=-1)
-
-    def medians(part):
-        out = xp.empty_like(part)
-        if n >= width:
-            windows = xp.lib.stride_tricks.sliding_window_view(part, width, axis=-1)
-            out[:, radius:n - radius] = xp.partition(windows, radius, axis=-1)[..., radius]
-        for j in (*range(min(radius, n)), *range(max(radius, n - radius), n)):
-            held = part[:, max(0, j - radius):j + radius + 1]
-            low, high = (held.shape[-1] - 1) // 2, held.shape[-1] // 2
-            held = xp.partition(held, sorted({low, high}), axis=-1)
-            out[:, j] = 0.5 * (held[:, low] + held[:, high])
-        return out
-
-    if bool(rows.any()):
-        from gpuwm.ingest.host_parallel import map_ordered
-        searched = last[rows]
-        block = max(1, 2**22 // (n * width * searched.itemsize))
-        parts = [searched[k:k + block] for k in range(0, len(searched), block)]
-        result[rows] = xp.concatenate(map_ordered(
-            medians, parts, workers=None if xp is np else 1))
-    return xp.moveaxis(result, -1, axis)
-
-
-def hold_hydrometeor_ring_envelope(get, names, duration, radius, xp) -> int:
+def hold_hydrometeor_ring_envelope(get, names, duration, radius, xp=np) -> int:
     """Serve each ring hydrometeor mass at no more than its stretch's median.
 
     THE DEFECT IT PREVENTS.  A source's hydrometeor masses ride the root's
@@ -1114,12 +1072,18 @@ def hold_hydrometeor_ring_envelope(get, names, duration, radius, xp) -> int:
     from gpuwm.boundary_fields import BOUNDARY_HYDROMETEOR_MASSES
     from gpuwm.ingest.handover_numbers import PAIRED_NUMBER_OF_MASS
 
+    if xp is not np:
+        raise TypeError("the ring's hydrometeors are held on the host's tables")
     duration = float(duration)
     if not (np.isfinite(duration) and duration > 0.0):
         return 0
     names = set(names)
     span = np.float32(duration)
-    graupel = _unheld_graupel(get, names, span, xp)
+
+    volume = _ring_graupel_volume(names)
+    sides = ("west", "east", "south", "north")
+    graupel = {} if volume is None else {
+        side: tuple(get("qg", side, item).copy() for item in ("value", "tendency")) for side in sides}
     held = 0
     for mass in BOUNDARY_HYDROMETEOR_MASSES:
         if mass not in names:
@@ -1127,27 +1091,22 @@ def hold_hydrometeor_ring_envelope(get, names, duration, radius, xp) -> int:
         number = PAIRED_NUMBER_OF_MASS.get(mass)
         if number not in names:
             number = None
-        for side in ("west", "east", "south", "north"):
+        for side in sides:
             value, tendency = get(mass, side, "value"), get(mass, side, "tendency")
-            frames = (xp.maximum(value, 0), xp.maximum(value + tendency * span, 0))
-            cap = _median_along_edge(
-                0.5 * (frames[0].astype(xp.float64) + frames[1]), side, radius,
-                xp).astype(value.dtype)
-            served = tuple(xp.minimum(frame, cap) for frame in frames)
+            rows = [((value, tendency), host_arrays.hold_ring(value, tendency, side, radius, span))]
             if number is not None:
-                n_value = get(number, side, "value")
-                n_tendency = get(number, side, "tendency")
-                numbers = (n_value, n_value + n_tendency * span)
-                n_served = tuple(
-                    xp.where(frame > 0, xp.maximum(count, 0)
-                             * (kept / xp.where(frame > 0, frame, 1)), 0)
-                    for count, kept, frame in zip(numbers, served, frames))
-                n_tendency[...] = (n_served[1] - n_served[0]) / span
-                n_value[...] = n_served[0]
-            tendency[...] = (served[1] - served[0]) / span
-            value[...] = served[0]
+                moment = get(number, side, "value"), get(number, side, "tendency")
+                rows.append((moment, host_arrays.hold_ring(value, tendency, side, radius, span, *moment)))
+            for tables, served in rows:
+                for table, new in zip(tables, served):
+                    table[...] = new
         held += 1
-    _hold_graupel_volume(get, graupel, _ring_graupel_volume(names), span, xp)
+    for side, before in graupel.items():
+        # Graupel volume at its own frame's density: in each frame it is cut
+        # as its mass was, so the hold cannot make graupel lighter.
+        after, own = ((get(name, side, "value"), get(name, side, "tendency")) for name in ("qg", volume))
+        for table, new in zip(own, host_arrays.ring_volume(before, after, own, span)):
+            table[...] = new
     return held
 
 
@@ -1158,34 +1117,6 @@ def _ring_graupel_volume(names) -> str | None:
     if not {"qg", "ng"} <= set(names):
         return None
     return next((name for name in ("volg", "qvolg") if name in names), None)
-
-
-def _unheld_graupel(get, names, span, xp) -> dict:
-    """The two frames of ring graupel mass before the hold, by side, where
-    the ring also carries its volume."""
-    if _ring_graupel_volume(names) is None:
-        return {}
-    frames = {}
-    for side in ("west", "east", "south", "north"):
-        value, tendency = get("qg", side, "value"), get("qg", side, "tendency")
-        frames[side] = (xp.maximum(value, 0), xp.maximum(value + tendency * span, 0))
-    return frames
-
-
-def _hold_graupel_volume(get, graupel, name, span, xp) -> None:
-    """Graupel volume served at its own frame's density: in each frame the
-    volume is cut as its mass was, so the hold cannot make graupel lighter."""
-    for side, before in graupel.items():
-        value, tendency = get("qg", side, "value"), get("qg", side, "tendency")
-        after = (value, value + tendency * span)
-        volume, volume_tendency = get(name, side, "value"), get(name, side, "tendency")
-        served = tuple(
-            xp.where(mass > 0, xp.maximum(own, 0)
-                     * (kept / xp.where(mass > 0, mass, 1)), 0)
-            for own, kept, mass in zip(
-                (volume, volume + volume_tendency * span), after, before))
-        volume_tendency[...] = (served[1] - served[0]) / span
-        volume[...] = served[0]
 
 
 #: Every table :func:`hold_hydrometeor_ring_envelope` may rewrite: the five
@@ -1224,6 +1155,7 @@ def hold_ring_tables(tables, names, duration, radius, *, include_sides=False):
     condensate the ring serves.
     """
     from gpuwm.boundary_fields import BOUNDARY_HYDROMETEOR_MASSES
+    from gpuwm.ingest import field_formula
 
     span = np.float32(duration)
     parent = {}
@@ -1234,10 +1166,10 @@ def hold_ring_tables(tables, names, duration, radius, *, include_sides=False):
         total = 0.0
         for side in ("west", "east", "south", "north"):
             value = _outermost_row(tables[(mass, side, "value")], side)
-            end = value + _outermost_row(tables[(mass, side, "tendency")], side) * span
-            source_rows[mass, side] = 0.5 * float(
-                np.maximum(value, 0).sum(dtype=np.float64)
-                + np.maximum(end, 0).sum(dtype=np.float64))
+            rate = _outermost_row(tables[(mass, side, "tendency")], side)
+            source_rows[mass, side] = 0.5 * (
+                field_formula.total("maximum(value, 0)", value=value)
+                + field_formula.total("maximum(value + rate * span, 0)", value=value, rate=rate, span=span))
             total += source_rows[mass, side]
         parent[mass] = total
     if int(radius) > 0:
@@ -1251,9 +1183,9 @@ def hold_ring_tables(tables, names, duration, radius, *, include_sides=False):
             row = source_rows[mass, side]
             if int(radius) > 0:
                 value = _outermost_row(tables[(mass, side, "value")], side)
-                end = value + _outermost_row(tables[(mass, side, "tendency")], side) * span
-                row = 0.5 * float(np.maximum(value, 0).sum(dtype=np.float64)
-                                  + np.maximum(end, 0).sum(dtype=np.float64))
+                rate = _outermost_row(tables[(mass, side, "tendency")], side)
+                row = 0.5 * (field_formula.total("maximum(value, 0)", value=value)
+                             + field_formula.total("maximum(value + rate * span, 0)", value=value, rate=rate, span=span))
             if include_sides:
                 result[mass, side] = (row, source_rows[mass, side])
             served += row
@@ -1269,6 +1201,14 @@ def hold_ring_tables(tables, names, duration, radius, *, include_sides=False):
 #: (:func:`reset_hydrometeor_ring_ledger`).
 _RING_LEDGER: ContextVar[dict] = ContextVar("hydrometeor_ring_ledger")
 _RING_LEDGER_LOCK = Lock()
+
+
+class _MovedRow(dict):
+    """A ledger row of an interval whose ring was moved in ``pieces`` pieces."""
+
+    def __init__(self, row, pieces):
+        super().__init__(row)
+        self.pieces = int(pieces)
 
 
 def hydrometeor_ring_ledger() -> dict:
@@ -1301,9 +1241,12 @@ def hydrometeor_ring_checkpoint() -> list:
 
     Keeping rows, not a running sum, lets a resume inside an interval
     replace its contribution and preserves the receipt's summation order.
+    A row of a moved ring (:class:`RingMotion`) has its pieces as a fourth
+    word.
     """
     return [[start, end, {_ring_row_name(name): list(pair)
-                          for name, pair in sorted(row.items(), key=_ring_row_order)}]
+                          for name, pair in sorted(row.items(), key=_ring_row_order)},
+             *([row.pieces] if isinstance(row, _MovedRow) else [])]
             for (start, end), row in sorted(_RING_LEDGER.get({}).items())]
 
 
@@ -1345,7 +1288,7 @@ def reset_hydrometeor_ring_ledger(checkpoint=None) -> None:
     restored = {}
     if checkpoint is not None:
         try:
-            for start, end, row in checkpoint:
+            for start, end, row, *moved in checkpoint:
                 if not (np.isfinite(start) and np.isfinite(end) and start < end
                         and (start, end) not in restored and isinstance(row, dict)):
                     raise ValueError
@@ -1355,7 +1298,9 @@ def reset_hydrometeor_ring_ledger(checkpoint=None) -> None:
                             and np.isfinite(parent) and parent >= 0):
                         raise ValueError
                     masses[_ring_row_key(name)] = (served, parent)
-                restored[start, end] = masses
+                if moved and (len(moved) > 1 or type(moved[0]) is not int or moved[0] < 2):
+                    raise ValueError
+                restored[start, end] = _MovedRow(masses, moved[0]) if moved else masses
         except (TypeError, ValueError) as exc:
             raise ValueError("Invalid hydrometeor ring checkpoint") from exc
     _RING_LEDGER.set(restored)
@@ -1441,14 +1386,26 @@ def hydrometeor_ring_receipt(cfg, boundary_fields=(), *, ledger=None) -> dict | 
         fractions[m][s] = total / source if source else None
     served_total = sum(value[0] for value in sums.values())
     parent_total = sum(value[1] for value in sums.values())
+    held_rule = ("linear table as prepared (envelope 0)" if radius == 0 else
+                 "each bracketing frame capped at the median, over "
+                 f"{radius} columns either way along the edge, of the two frames' "
+                 "mean; linear between them")
+    moved = sum(isinstance(entry, _MovedRow) for _, entry in rows)
+    moved_rule = ("moved with the wind between the two frames: each frame's "
+                  f"{RING_MOTION_BAND_KM:g} km band inward from the edge, sampled "
+                  "upwind in the earlier frame and downwind in the later, piecewise "
+                  f"linear in pieces of at most {RING_MOTION_PIECE_SECONDS / 60:g} "
+                  "minutes; no cap")
+    if moved and moved < len(rows):
+        rule = f"{moved_rule} ({moved} intervals); the others {held_rule}"
+    else:
+        rule = moved_rule if moved else held_rule
     return {
         "key": "lbc_hydrometeor_envelope_km",
         "envelope_km": km,
         "radius_columns": radius,
-        "rule": ("linear table as prepared (envelope 0)" if radius == 0 else
-                 "each bracketing frame capped at the median, over "
-                 f"{radius} columns either way along the edge, of the two frames' "
-                 "mean; linear between them"),
+        "rule": rule,
+        "moved_intervals": moved,
         "masses": masses,
         "intervals_served": len(rows),
         "served_fraction_of_source_by_side": fractions,
@@ -1522,7 +1479,11 @@ def hydrometeor_ring_plan(cfg, species, interval_seconds=None) -> dict | None:
     radius = ring_cell_radius(cfg)
     cadence = ("" if not interval_seconds else
                f" ({float(interval_seconds) / 3600.0:g} h apart)")
-    if radius == 0:
+    if radius and ring_motion_off_reason(cfg) is None:
+        sentence = (f"boundary hydrometeors ({' '.join(species)}): the wind carries them "
+                    f"through the ring between its forcing frames{cadence}, read from the "
+                    f"{RING_MOTION_BAND_KM:g} km inside each edge; the run record states the fraction served")
+    elif radius == 0:
         sentence = (f"boundary hydrometeors ({' '.join(species)}): the ring is "
                     f"fed the linear table between its forcing frames{cadence} as prepared "
                     "(lbc_hydrometeor_envelope_km = 0)")
@@ -1534,6 +1495,329 @@ def hydrometeor_ring_plan(cfg, species, interval_seconds=None) -> dict | None:
                     "linear table; the run record states the fraction served")
     return {"key": "lbc_hydrometeor_envelope_km", "envelope_km": km,
             "radius_columns": radius, "masses": species, "sentence": sentence}
+
+
+# ---------------------------------------------------- the ring moved with the wind
+
+#: How far inward, in km, the root's ring reads each forcing frame's
+#: hydrometeors and winds: an hour of a 20 m/s wind, 24 columns at 3 km.  A
+#: cell that crosses the ring between two hourly frames is inside this band
+#: in at least one of them.  A wind that carries a cell further in one
+#: interval reads the band's inner edge.
+RING_MOTION_BAND_KM = 72.0
+#: The longest piece, in seconds, of the ring's piecewise-linear hydrometeor
+#: law between two frames: ten minutes, six pieces to an hourly interval.
+RING_MOTION_PIECE_SECONDS = 600.0
+
+
+@dataclass(frozen=True)
+class RingMotionPlan:
+    """What :class:`StateBoundaryFrames` keeps to move the ring: ``columns``
+    of each frame inward from every edge, at grid spacing ``dx`` (m), of
+    frames ``interval_seconds`` apart (what an interval is priced with)."""
+
+    columns: int
+    dx: float
+    interval_seconds: float = 3600.0
+
+
+@dataclass(frozen=True)
+class RingMotion:
+    """One interval's hydrometeor ring, moved with the wind between its frames.
+
+    THE DEFECT IT REPLACES.  Hourly frames catch a convective cell at an
+    edge point for minutes.  Served linear in time, the cell stood at that
+    point for the hour and streamed in as a straight band; the 25 km median
+    cap that stopped the bands (:func:`hold_hydrometeor_ring_envelope`)
+    also cut every cell narrower than half the stretch and thinned broken
+    cloud, about 40% of HRRR's cloud at a 3 km edge.
+
+    THE RULE.  Each frame keeps a band of :data:`RING_MOTION_BAND_KM` inward
+    from every edge, with its winds.  Between the frames the ring takes, at
+    ``pieces - 1`` interior times, what the wind carries to each ring point:
+    the earlier frame sampled upwind and the later one downwind along the
+    band's mean wind at that level and point, weighted by time where both
+    are inside the domain, and the one inside where the other is beyond the
+    edge (air coming in is read from the later frame, air going out from
+    the earlier).  A cell that crosses the edge in the hour passes through
+    the ring when the wind brings it; a cell an hourly frame caught at the
+    edge moves on.  Nothing is capped: the source's own cloud comes in.
+
+    ``knots[(name, side)]`` is ``(pieces - 1, *table shape)``; the interval's
+    value and ``value + duration * tendency`` are the two ends.  A
+    ``(name, side)`` not in ``knots`` is served linear: its band held none.
+    """
+
+    pieces: int
+    knots: Mapping
+
+    def piece_at(self, seconds, duration) -> int:
+        duration = float(duration)
+        if not (np.isfinite(duration) and duration > 0.0):
+            return 0
+        piece = int(np.floor(float(seconds) * self.pieces / duration))
+        return min(max(piece, 0), self.pieces - 1)
+
+
+def ring_motion_off_reason(cfg) -> str | None:
+    """Why ``cfg``'s ring is held rather than moved; ``None`` when it moves.
+
+    Strict numerics and WRF-exact runs keep the held ring byte for byte;
+    ``lbc_hydrometeor_envelope_km = 0`` asks for the linear table as it is;
+    ``GPUWM_RING_MOTION=off`` turns the motion off."""
+    if os.environ.get("GPUWM_RING_MOTION", "").strip().lower() in ("off", "0", "false", "no"):
+        return "GPUWM_RING_MOTION=off"
+    from gpuwm import numerics
+    if WRF_EXACT or numerics.peek() == "strict":
+        return "strict numerics"
+    if ring_envelope_km(cfg) == 0.0:
+        return "lbc_hydrometeor_envelope_km = 0 serves the linear table"
+    return None
+
+
+def ring_motion_plan(cfg, times=()) -> RingMotionPlan | None:
+    """The band a root's boundary builder keeps, or ``None`` (held ring).
+    ``times`` are the forcing times, for the price of an interval."""
+    if ring_motion_off_reason(cfg) is not None:
+        return None
+    dx = float(getattr(cfg, "dx", 0.0) or 0.0)
+    if not (np.isfinite(dx) and dx > 0.0):
+        return None
+    width = int(getattr(cfg, "spec_bdy_width", 5) or 5)
+    seconds = [float(value) for value in _seconds(times)] if len(times) > 1 else (0.0, 3600.0)
+    return RingMotionPlan(
+        max(width, int(np.ceil(1000.0 * RING_MOTION_BAND_KM / dx))), dx,
+        max(after - before for before, after in zip(seconds, seconds[1:])))
+
+
+def ring_knot_bytes(tables, pieces) -> int:
+    """Host bytes of the knots one interval's moved ring holds at most, from
+    ``(field, values)`` of its side tables."""
+    return (max(int(pieces), 1) - 1) * np.dtype(np.float32).itemsize * sum(
+        int(size) for name, size in tables if name in _HYDROMETEOR_RING_FIELDS)
+
+
+def _oriented(table, side):
+    """``(levels, along the edge, inward)`` view of a side table."""
+    return table if side in ("west", "east") else np.swapaxes(table, -1, -2)
+
+
+def _band_rates(u, v, msft, columns, dx, sides=None):
+    """``{side: (inward, along)}``, each ``(levels, along the edge)``: the
+    band's mean wind toward the interior and along the edge (increasing
+    index), in columns per second, from the physical staggered winds
+    ``u`` and ``v`` and the mass-point map factor ``msft`` (``None``: 1)."""
+    rates = {}
+    for side in (_RING_SIDES if sides is None else sides):
+        def band(field, depth):
+            # Cut on the owner's side first, so only the band leaves a card.
+            if side in ("west", "east"):
+                field = field[..., :depth] if side == "west" else field[..., -depth:][..., ::-1]
+            else:
+                field = field[..., :depth, :] if side == "south" else field[..., -depth:, :][..., ::-1, :]
+            return _oriented(_host(field), side)
+
+        normal, tangent = (u, v) if side in ("west", "east") else (v, u)
+        rates[side] = host_arrays.ring_band_wind(
+            band(normal, columns + 1), band(tangent, columns),
+            None if msft is None else band(msft, columns), dx, -1.0 if side in ("east", "north") else 1.0)
+    return rates
+
+
+def _band_columns(state, plan, width) -> int:
+    ny, nx = (int(n) for n in state.mup.shape[-2:])
+    return max(int(width), min(int(plan.columns), ny // 2 - 1, nx // 2 - 1))
+
+
+def _frame_winds(state, plan, columns):
+    u, v = state.u, state.v
+    if getattr(state, "_moving_frame_velocity", None):
+        from gpuwm.moving_frame import ground_relative_winds
+        u, v = ground_relative_winds(state)
+    msft = state.msft if getattr(state, "has_msf", False) else None
+    return _band_rates(u, v, msft, columns, plan.dx)
+
+
+def ring_motion_band_columns(cfg, ny, nx) -> int | None:
+    """The band, in columns, a root of ``ny`` x ``nx`` keeps for its moved
+    ring, or ``None`` when its ring is held (:func:`ring_motion_plan`)."""
+    plan = ring_motion_plan(cfg)
+    if plan is None:
+        return None
+    width = int(getattr(cfg, "spec_bdy_width", 5) or 5)
+    columns = max(width, min(int(plan.columns), int(ny) // 2 - 1, int(nx) // 2 - 1))
+    return columns if columns > width else None
+
+
+def ring_bands(coupled, state, columns, dx, sides=None):
+    """``{side: (bands, rates)}`` for :func:`ring_motion_knots` from a coupled
+    snapshot (whole domain, or one side's strip at least ``columns`` deep)
+    and the physical winds of ``state`` on the same grid."""
+    sides = tuple(_RING_SIDES if sides is None else sides)
+    bands = {side: {} for side in _RING_SIDES}
+    for name in sorted(coupled):
+        if name in _HYDROMETEOR_RING_FIELDS:
+            _hydrometeor_bands(name, coupled[name], columns, bands, sides)
+    if not any(bands[side] for side in sides):
+        return None
+    u, v = state.u, state.v
+    if getattr(state, "_moving_frame_velocity", None):
+        from gpuwm.moving_frame import ground_relative_winds
+        u, v = ground_relative_winds(state)
+    msft = state.msft if getattr(state, "has_msf", False) else None
+    rates = _band_rates(u, v, msft, columns, dx, sides)
+    return {side: (bands[side], rates[side]) for side in sides}
+
+
+def attach_moved_ring(interval, first, second, width):
+    """Attach the moved ring built from two frames' :func:`ring_bands` (each
+    ``None`` when the frame has none) and return ``interval``."""
+    if first is None or second is None:
+        return interval
+    duration = float(interval.end_seconds) - float(interval.start_seconds)
+    pieces = ring_motion_pieces(duration)
+    if pieces < 2:
+        return interval
+    return attach_ring_motion(interval, RingMotion(pieces, MappingProxyType(
+        ring_motion_knots(first, second, duration, int(width), pieces))))
+
+
+def _hydrometeor_bands(name, value, columns, bands, sides=None):
+    """Add field ``name``'s band on every side to ``bands`` (``None`` if dry)."""
+    from gpuwm.ingest.field_formula import greatest
+
+    for side in (_RING_SIDES if sides is None else sides):
+        band = extract_lateral_side({name: value}, side, columns)[name]
+        band = host_arrays.contiguous(_oriented(band, side), np.float32)
+        bands[side][name] = None if greatest("abs(band)", band=band) == 0.0 else band
+
+
+def ring_motion_knots(first, second, duration, width, pieces):
+    """The moved ring's interior knots of one interval (see :class:`RingMotion`).
+
+    ``first`` and ``second`` are the two frames' ``{side: (bands, (inward,
+    along))}``: ``bands`` maps a field to its ``(levels, along, inward)``
+    band or ``None`` (dry), and the rates are :func:`_band_rates`'s.  Each
+    knot is computed in tools/grib1_bridge/src/ring_motion.rs."""
+    knots = {}
+    for side in _RING_SIDES:
+        (bands0, winds0), (bands1, winds1) = first[side], second[side]
+        for name in sorted(set(bands0) | set(bands1)):
+            a, b = bands0.get(name), bands1.get(name)
+            if a is not None or b is not None:
+                knots[(name, side)] = host_arrays.ring_knots(
+                    a, b, (*winds0, *winds1), side, duration, width, pieces)
+    return knots
+
+
+def ring_motion_pieces(seconds) -> int:
+    """How many pieces the ring's law has over an interval of ``seconds``."""
+    return max(1, int(np.ceil(float(seconds) / RING_MOTION_PIECE_SECONDS - 1e-9)))
+
+
+def interval_ring_motion(interval):
+    """The :class:`RingMotion` ``interval`` carries, or ``None``."""
+    return getattr(interval, "ring_motion", None)
+
+
+def attach_ring_motion(interval, motion):
+    """Give ``interval`` its moved ring (an attribute, as ``ring_window`` is:
+    the interval's tables, digests and forcing rows are unchanged)."""
+    object.__setattr__(interval, "ring_motion", motion)
+    return interval
+
+
+#: The last moved piece's served tables (every tile and rank of a step
+#: serves the same piece of the same domain interval).
+_MOVED_HOST_CACHE: dict = {}
+
+
+def _served_ring_motion(state, cfg, interval):
+    """The moved ring ``interval`` serves ``state``, or ``None`` (held).
+
+    A digital filter's passes serve the held ring: they read the first
+    interval's line backward past its start, up to an hour of it, or its
+    start value with no tendency (``dfi_constant_bc``), and a ten-minute
+    piece's line means nothing at either."""
+    motion = interval_ring_motion(interval)
+    if (motion is None or getattr(state, "_dfi_boundary_start", None) is not None
+            or ring_motion_off_reason(cfg) is not None):
+        return None
+    return motion
+
+
+def _moving_host_sides(interval, piece):
+    """``{(name, side, item): float32}``: the hydrometeor ring tables that
+    serve ``piece`` of ``interval``'s moved ring.  ``value + t * tendency``
+    (``t`` from the interval start, as every boundary kernel reads it) is
+    the straight line between the piece's two knots."""
+    from gpuwm.ingest.field_formula import compute
+
+    motion = interval.ring_motion
+    key = (id(interval), int(piece))
+    entry = _MOVED_HOST_CACHE.get("entry")
+    if entry is not None and entry[0] == key and entry[1] is interval:
+        # A forecast that cleared the ledger still records what it serves.
+        _record_ring_interval(interval, entry[3])
+        return entry[2]
+    duration = float(interval.end_seconds) - float(interval.start_seconds)
+    span = duration / motion.pieces
+    tables = {}
+    for name in interval.fields:
+        if name not in _HYDROMETEOR_RING_FIELDS:
+            continue
+        for side in _RING_SIDES:
+            table = getattr(interval.fields[name], side)
+            value = host_arrays.contiguous(table.value, np.float32)
+            tendency = host_arrays.contiguous(table.tendency, np.float32)
+            knots = motion.knots.get((name, side))
+            if knots is not None:
+                last = piece == motion.pieces - 1
+                begin = value if piece == 0 else knots[piece - 1]
+                slope = compute("(float64(value) + duration * float64(tendency) - float64(begin)) / span" if last else
+                                "(float64(end) - float64(begin)) / span", begin=begin, span=span,
+                                **(dict(value=value, tendency=tendency, duration=duration) if last else
+                                   dict(end=knots[piece])))
+                value = compute("float64(begin) - start * slope", begin=begin, slope=slope,
+                                start=piece * span, dtype=np.float32)
+                tendency = host_arrays.contiguous(slope, np.float32)
+            tables[(name, side, "value")], tables[(name, side, "tendency")] = value, tendency
+    served = _moved_interval_row(interval, motion)
+    _record_ring_interval(interval, served)
+    _MOVED_HOST_CACHE["entry"] = (key, interval, tables, served)
+    return tables
+
+
+def _moved_interval_row(interval, motion):
+    """The ledger row of a moved interval: per mass and per mass and edge,
+    the outermost row's time mean served against the two frames' mean."""
+    from gpuwm.boundary_fields import BOUNDARY_HYDROMETEOR_MASSES
+    from gpuwm.ingest.field_formula import total
+
+    entry = _MOVED_HOST_CACHE.get("entry")
+    if entry is not None and entry[1] is interval:
+        return entry[3]   # another piece of the same interval
+    duration = float(interval.end_seconds) - float(interval.start_seconds)
+    served = {}
+    for mass in BOUNDARY_HYDROMETEOR_MASSES:
+        if mass not in interval.fields:
+            continue
+        whole = source = 0.0
+        for side in _RING_SIDES:
+            table = getattr(interval.fields[mass], side)
+            value = _outermost_row(np.asarray(table.value, np.float32), side)
+            rate = _outermost_row(np.asarray(table.tendency, np.float32), side)
+            parent = 0.5 * (total("maximum(float64(value), 0.0)", value=value)
+                            + total("maximum(float64(value) + duration * float64(rate), 0.0)",
+                                    value=value, rate=rate, duration=duration))
+            knots = motion.knots.get((mass, side))
+            row = parent if knots is None else (parent + total(
+                "float64(knots)", knots=_outermost_row(knots, side))) / motion.pieces
+            served[(mass, side)] = (row, parent)
+            whole += row
+            source += parent
+        served[mass] = (whole, source)
+    return _MovedRow(served, motion.pieces)
 
 
 def _held_host_sides(interval, radius):
@@ -1569,8 +1853,9 @@ def _held_host_sides_served(interval, radius):
         raise RuntimeError(
             "a hydrometeor ring table carries a nonlinear time law; its two "
             "frames cannot be read off value + tendency * duration")
-    tables = {(name, side, item): np.array(getattr(getattr(interval.fields[name], side), item),
-                                           dtype=np.float32)
+    from gpuwm.ingest import host_arrays
+    tables = {(name, side, item): host_arrays.owned(
+        np.asarray(getattr(getattr(interval.fields[name], side), item)), np.float32)
               for name in names for side in ("west", "east", "south", "north")
               for item in ("value", "tendency")}
     served = hold_ring_tables(
@@ -1582,6 +1867,65 @@ def _held_host_sides_served(interval, radius):
 
 
 def _held_resident_interval(state, cfg, interval):
+    r = getattr(state, "_lateral_boundary_device", None)
+    cell = getattr(r, "_forcing_cell", None)
+    if (cell is None or WRF_EXACT or r.packed_forcing is None
+            or getattr(state, "_host_setup_state", False)
+            or (cell[1] is not None and r.active_host_interval_id == id(interval))
+            or not hasattr(interval, "ring_window")
+            or hasattr(state, "_dfi_boundary_start")
+            or getattr(state, "_moving_frame_velocity", None)
+            or getattr(state, "_spectral_nudging_interval", None) is not None):
+        return _held_original(state, cfg, interval)
+    import cupy as cp
+    from gpuwm.core import regional_speed as rs
+    s = cp.cuda.get_current_stream()
+    live = r.packed_forcing
+    saved, owner, old_radius, stream_ptr = cell
+    if (not rs.fast_defaults_active() or rs._adjoint_attached()
+            or not s.ptr or s.is_capturing()
+            or stream_ptr not in (None, s.ptr)
+            or live.shape != saved.shape
+            or live.dtype != saved.dtype
+            or not live.flags.c_contiguous):
+        return _held_original(state, cfg, interval)
+    src = interval.ring_window[0]
+    hold = (not getattr(src, "ring_prepared", False)
+            and not _HYDROMETEOR_RING_FIELDS.isdisjoint(src.fields))
+    motion = _served_ring_motion(state, cfg, src) if hold else None
+    piece = None if motion is None else _ring_piece(state, r, src, motion)
+    # What the saved copy holds: the held ring at a radius, or one piece of
+    # the moved ring, which another tile's turn must not bring back later.
+    radius = (None if not hold else ring_cell_radius(cfg) if motion is None else ("moved", piece))
+    if owner is not src or radius != old_radius:
+        result = _held_original(state, cfg, interval)
+        cp.copyto(saved, live)
+        cell[1:] = [src, radius, s.ptr]
+        return result
+    if motion is not None:
+        _moving_host_sides(src, piece)
+    elif hold:
+        _held_host_sides(src, radius)
+    cp.copyto(live, saved)
+    r.active_host_interval_id = id(interval)
+    r.external_reload_count += 1
+    r._cache_hits = getattr(r, "_cache_hits", 0) + 1
+    r.ring_held.clear()
+    if hold:
+        r.ring_held.add((id(interval), r.external_reload_count)
+                        + (() if motion is None else (piece,)))
+    return r.intervals[0]
+
+
+def _ring_piece(state, resident, source, motion) -> int:
+    """The piece of ``source``'s moved ring the state's clock is in."""
+    elapsed = (state.elapsed_seconds if resident.clock is None
+               else resident.clock.elapsed_seconds)
+    start = float(source.start_seconds)
+    return motion.piece_at(float(elapsed) - start, float(source.end_seconds) - start)
+
+
+def _held_original(state, cfg, interval):
     """The resident tables of ``interval``, its hydrometeor ring held.
 
     Written over the uploaded tables once per upload (the eager tables once,
@@ -1594,19 +1938,28 @@ def _held_resident_interval(state, cfg, interval):
     if not any(name in _HYDROMETEOR_RING_FIELDS for name in device.fields):
         return device
     resident = state._lateral_boundary_device
-    key = (id(interval), resident.external_reload_count)
-    if key in resident.ring_held:
-        return device
     window = getattr(interval, "ring_window", None)
     source, owned = (interval, None) if window is None else window
+    motion = _served_ring_motion(state, cfg, source)
+    key = (id(interval), resident.external_reload_count)
+    if motion is not None:
+        # The moved ring (RingMotion) is served one piece at a time: the
+        # piece the clock is in is written over the tables, so every kernel
+        # that reads value + dtbc * tendency reads that piece's line.
+        key = key + (_ring_piece(state, resident, source, motion),)
+    if key in resident.ring_held:
+        return device
     if getattr(source, "ring_prepared", False):
         return device
-    radius = ring_cell_radius(cfg)
-    held = _held_host_sides(source, radius)
-    if radius == 0:
-        # lbc_hydrometeor_envelope_km = 0: the uploaded linear tables are
-        # what is served; _held_host_sides only measured them for the record.
-        held = {}
+    if motion is not None:
+        held = _moving_host_sides(source, key[2])
+    else:
+        radius = ring_cell_radius(cfg)
+        held = _held_host_sides(source, radius)
+        if radius == 0:
+            # lbc_hydrometeor_envelope_km = 0: the uploaded linear tables are
+            # what is served; _held_host_sides only measured them for the record.
+            held = {}
     if getattr(state, "_host_setup_state", False):
         xp = np
     else:
@@ -1627,6 +1980,11 @@ def _held_resident_interval(state, cfg, interval):
         target[...] = xp.asarray(table)
     if resident.streaming_external:
         resident.ring_held.clear()
+    else:
+        # Only what was written last stands on the tables: one piece of the
+        # moved ring, or the held ring.
+        resident.ring_held.difference_update(
+            [held_key for held_key in resident.ring_held if held_key[:2] == key[:2]])
     resident.ring_held.add(key)
     return device
 
@@ -1730,7 +2088,8 @@ def _upload_weights_pinned(resident, packed, fcx, gcx) -> bool:
     the current stream, where the stock row copies ran, so the boundary
     kernels that read ``packed`` stay ordered after it.
 
-    Returns False, and the caller keeps the stock uploads, when ``packed`` is
+    Returns False, and the caller keeps the stock uploads, if either pin
+    is refused (before any upload has been queued), when ``packed`` is
     not a C-contiguous float32 CuPy array (the CPU shims in the tests), when
     ``cupy`` has no streams (tools/health_field_census.py binds it to NumPy,
     whose arrays pass the type check) or when the current stream is capturing
@@ -1758,9 +2117,15 @@ def _upload_weights_pinned(resident, packed, fcx, gcx) -> bool:
         stagings = resident._weight_staging = {}
     staging = stagings.get(width)
     if staging is None:
+        from gpuwm.core.optional_pinned import try_pinned
+
         buffers = []
         for _ in range(2):
-            memory = cp.cuda.alloc_pinned_memory(2 * width * 4)
+            memory = try_pinned(cp, 2 * width * 4,
+                                "Could not lock boundary weight memory. "
+                                "Separate row uploads may slow boundary updates.")
+            if memory is None:
+                return False
             buffers.append((memory, np.frombuffer(memory, np.float32, 2 * width)
                             .reshape(2, width)))
         staging = {"buffers": buffers, "next": 0, "events": [None, None]}
@@ -2023,6 +2388,67 @@ def _launch_state_relaxation(state, field_name, tendency, boundary, *,
         divide_msf=divide_msf, add_held=(add_held is not None))
 
 
+# The zero held tendency changes just a few words. Do the same FP32
+# addition as CuPy and check the frame bounds only for changed words.
+_INTERIOR_ZERO = r"""
+extern "C" __global__
+void add_interior_zero(float* x, int n, int nx, int ny, int d) {
+    int tid = blockIdx.x * blockDim.x + threadIdx.x;
+    if (tid >= n) return;
+    float v = x[tid];
+    float rounded = __fadd_rn(v, 0.0f);
+    if (__float_as_uint(rounded) != __float_as_uint(v)) {
+        int i = tid % nx;
+        int j = (tid / nx) % ny;
+        if (i >= d && i < nx - d && j >= d && j < ny - d)
+            x[tid] = rounded;
+    }
+}
+"""
+
+
+@lru_cache(maxsize=8)
+def _interior_zero_kernel(device):
+    from gpuwm.core.kernels import _load_module_preserving_subnormals
+    module = _load_module_preserving_subnormals(
+        "lbc_interior_zero", _INTERIOR_ZERO, ("-std=c++17", "-ftz=true"))
+    return module.get_function("add_interior_zero")
+
+
+_PREPARED_INTERIOR = ContextVar("lbc_prepared_interior", default=None)
+
+
+def dry_interior_width(state, cfg):
+    """Pair the five last RK writers only with the fast one-pass relaxation."""
+    if not (specified_relaxes_w(cfg) and cfg.w_damping == 1
+            and fused_relaxation_enabled() and state.lateral_boundaries is not None):
+        return 0
+    width = max(cfg.spec_zone, cfg.relax_zone)
+    if width <= 0 or 2 * width >= min(state.mup.shape):
+        return 0
+    if any(getattr(state, key, None) is None for key in
+           ("u0", "v0", "w0", "thp0", "php0", "mup0")):
+        return 0
+    if not all(_fast_boundary_array(a) for a in
+               (state.ru_t, state.rv_t, state.rw_t, state.rth_t, state.rph_t)):
+        return 0
+    return width
+
+
+def apply_prepared_dry_boundaries(state, cfg, rk_stage, width):
+    """Scope the exemption to the exact five outputs and this invocation.
+
+    The relaxation frame still sees the original words. In particular an
+    outflow-only theta restore still adds zero to the unrelaxed frame word.
+    """
+    outputs = (state.ru_t, state.rv_t, state.rw_t, state.rth_t, state.rph_t)
+    token = _PREPARED_INTERIOR.set((width, outputs))
+    try:
+        apply_state_lateral_boundaries(state, cfg, rk_stage=rk_stage)
+    finally:
+        _PREPARED_INTERIOR.reset(token)
+
+
 def _add_interior_zero(tendency, active_width) -> None:
     """``tendency += +0`` outside the frame: what adding a zero held interior does.
 
@@ -2031,11 +2457,22 @@ def _add_interior_zero(tendency, active_width) -> None:
     """
     import cupy as cp
 
+    prepared = _PREPARED_INTERIOR.get()
+    if prepared is not None and prepared[0] == active_width and any(
+            tendency is output for output in prepared[1]):
+        return
     ny, nx = tendency.shape[-2:]
     interior = tendency[:, active_width:ny - active_width,
                         active_width:nx - active_width]
-    if interior.size:
-        cp.add(interior, cp.float32(0.0), out=interior)
+    if not interior.size:
+        return
+    if _fast_boundary_array(tendency):
+        kernel = _interior_zero_kernel(int(cp.cuda.Device().id))
+        n = tendency.size
+        kernel(((n + 255) // 256,), (256,), (
+            tendency, np.int32(n), np.int32(nx), np.int32(ny), np.int32(active_width)))
+        return
+    cp.add(interior, cp.float32(0.0), out=interior)
 
 
 def keep_outflow_theta_unrelaxed(state, cfg, tendency, before) -> None:
@@ -2378,7 +2815,8 @@ def extract_lateral_side(snapshot: Mapping[str, object], side: str,
             selected = value[..., :width, :]
         else:
             selected = value[..., -width:, :][..., ::-1, :]
-        result[name] = np.ascontiguousarray(_host(selected))
+        selected = _host(selected)
+        result[name] = host_arrays.contiguous(selected, selected.dtype)
     if not result:
         raise ValueError("boundary snapshot field inventory is empty")
     return MappingProxyType(result)
@@ -2417,7 +2855,7 @@ def build_lateral_interval_from_sides(
                     f"boundary side {side}/{name} shapes differ")
             packed[side] = SideBoundary(
                 np.ascontiguousarray(before),
-                np.ascontiguousarray((after - before) / duration))
+                host_arrays.boundary_tendency(before, after, duration))
             ends[name][side] = after
         fields[name] = FieldBoundary(**packed)
     # The frame the tendency was built toward is ``second`` itself, which
@@ -2519,7 +2957,7 @@ class StateBoundaryFrames:
     """
 
     def __init__(self, *, spec_bdy_width: int = 5, spec_zone: int = 1,
-                 relax_zone: int = 4):
+                 relax_zone: int = 4, motion: RingMotionPlan | None = None):
         if spec_zone < 1 or relax_zone < 2:
             raise ValueError("spec_zone must be >=1 and relax_zone >=2")
         if spec_bdy_width < spec_zone + relax_zone:
@@ -2538,6 +2976,10 @@ class StateBoundaryFrames:
         self._released: set[int] = set()
         #: Intervals already built, whose start frame can no longer change.
         self._built: set[int] = set()
+        #: The moved ring's plan (:func:`ring_motion_plan`), ``None`` for a
+        #: held ring, and each frame's hydrometeor bands and band winds.
+        self._motion = motion
+        self._bands: dict[int, Mapping] = {}
 
     def __len__(self) -> int:
         return len(self._frames)
@@ -2552,10 +2994,14 @@ class StateBoundaryFrames:
     @property
     def retained_bytes(self) -> int:
         """Host bytes the accumulated perimeter frames occupy."""
-        return sum(int(array.nbytes)
-                   for frame in self._frames.values()
-                   for side in frame.values()
-                   for array in side.values())
+        bands = sum(int(array.nbytes)
+                    for frame in self._bands.values()
+                    for held, rates in frame.values()
+                    for array in (*held.values(), *rates) if array is not None)
+        return bands + sum(int(array.nbytes)
+                           for frame in self._frames.values()
+                           for side in frame.values()
+                           for array in side.values())
 
     @property
     def interval_host_bytes(self) -> int:
@@ -2563,15 +3009,18 @@ class StateBoundaryFrames:
 
         Its value and its tendency, each a float64 copy of one frame's
         four sides, which is also what a reader of the written interval
-        holds.  Needs one frame held, the start time's in a chained
-        preparation.
+        holds, and the knots of its moved ring.  Needs one frame held, the
+        start time's in a chained preparation.
         """
         if not self._frames:
             raise ValueError("no boundary frame is held to price an interval")
         frame = next(iter(self._frames.values()))
-        return 2 * sum(int(array.size) * np.dtype(np.float64).itemsize
-                       for side in frame.values()
-                       for array in side.values())
+        knots = 0 if self._motion is None else ring_knot_bytes(
+            ((name, array.size) for side in frame.values() for name, array in side.items()),
+            ring_motion_pieces(self._motion.interval_seconds))
+        return knots + 2 * sum(int(array.size) * np.dtype(np.float64).itemsize
+                               for side in frame.values()
+                               for array in side.values())
 
     def _position(self, index: int | None) -> int:
         """Where this frame belongs in the forcing sequence.
@@ -2633,6 +3082,7 @@ class StateBoundaryFrames:
             side: extract_lateral_side(snapshot, side, width)
             for side in ("west", "east", "south", "north")
         })
+        self._bands.pop(position, None)   # no winds: its intervals are held
 
     def add_state(self, state, *, index: int | None = None) -> None:
         """Retain one initialized :class:`DomainState`'s perimeter frames.
@@ -2658,6 +3108,9 @@ class StateBoundaryFrames:
         width = self.spec_bdy_width
         sides = ("west", "east", "south", "north")
         frames = {side: {} for side in sides}
+        columns = (None if self._motion is None
+                   else _band_columns(state, self._motion, width))
+        bands = {side: {} for side in sides}
         for name, value in _coupled_device_field_items(state):
             if value.ndim not in (2, 3):
                 raise ValueError(
@@ -2667,12 +3120,23 @@ class StateBoundaryFrames:
                     "domain is too small for the requested boundary width")
             for side in sides:
                 frames[side].update(extract_lateral_side({name: value}, side, width))
+            if columns is not None and name in _HYDROMETEOR_RING_FIELDS:
+                _hydrometeor_bands(name, value, columns, bands)
             del value
         position = self._position(index)
         self._frames[position] = MappingProxyType({
             side: {name: frames[side][name] for name in sorted(frames[side])}
             for side in sides
         })
+        self._keep_bands(position, state, columns, bands)
+
+    def _keep_bands(self, position, state, columns, bands) -> None:
+        if columns is None or not any(bands[side] for side in bands):
+            self._bands.pop(position, None)
+            return
+        winds = _frame_winds(state, self._motion, columns)
+        self._bands[position] = MappingProxyType({
+            side: (bands[side], winds[side]) for side in bands})
 
     def replace_start_state(self, state, *, index: int = 0) -> None:
         """Make frame ``index`` the coupling of the state the run starts from.
@@ -2720,6 +3184,14 @@ class StateBoundaryFrames:
             side: extract_lateral_side(snapshot, side, self.spec_bdy_width)
             for side in ("west", "east", "south", "north")
         })
+        columns = (None if self._motion is None
+                   else _band_columns(state, self._motion, self.spec_bdy_width))
+        bands = {side: {} for side in _RING_SIDES}
+        if columns is not None:
+            for name in sorted(snapshot):
+                if name in _HYDROMETEOR_RING_FIELDS:
+                    _hydrometeor_bands(name, snapshot[name], columns, bands)
+        self._keep_bands(index, state, columns, bands)
 
     def replace_snapshot(self, snapshot: Mapping[str, object], *,
                          index: int) -> None:
@@ -2754,6 +3226,7 @@ class StateBoundaryFrames:
             side: extract_lateral_side(snapshot, side, self.spec_bdy_width)
             for side in ("west", "east", "south", "north")
         })
+        self._bands.pop(position, None)   # no winds: its intervals are held
 
     def build(self, times: Sequence[datetime | float]) -> LateralBoundaries:
         """Assemble the intervals from the accumulated perimeter frames."""
@@ -2807,6 +3280,8 @@ class StateBoundaryFrames:
             self._frames[index], self._frames[index + 1],
             start_seconds=float(seconds[index]),
             end_seconds=float(seconds[index + 1]))
+        attach_moved_ring(result, self._bands.get(index), self._bands.get(index + 1),
+                          self.spec_bdy_width)
         self._built.add(index)
         if len(self._built) == len(seconds) - 1:
             self._setup.close()
@@ -2819,6 +3294,7 @@ class StateBoundaryFrames:
         them.  The position stays taken, so it cannot be added again.
         """
         index = int(index)
+        self._bands.pop(index, None)
         if self._frames.pop(index, None) is not None:
             self._released.add(index)
 
@@ -3204,7 +3680,14 @@ def bind_state_clock(state, cfg) -> None:
 
 
 def enter_step(state) -> None:
-    """Set a :class:`StateClock` to the step that starts (every other clock is moved by its own driver)."""
+    """Set a :class:`StateClock` to the step that starts (every other clock is moved by its own driver).
+
+    Strict mode's theta form is taken here too: an idealized case works out
+    no pressure before its first step, where every other domain takes it.
+    """
+    from gpuwm.core.state import adopt_wrf_theta_carrier
+
+    adopt_wrf_theta_carrier(state)
     clock = getattr(getattr(state, "_lateral_boundary_device", None), "clock", None)
     if type(clock) is StateClock:
         clock.enter_step(state)
@@ -3692,6 +4175,69 @@ def _launch_mu_boundary_values(state, boundary, dtbc, spec_zone):
     return old_frame
 
 
+def _fast_boundary_array(a):
+    """Allow the mapped fast kernels only on contiguous, signed-index volumes."""
+    from gpuwm.core import arwen_plus, launch_observer
+    return (not WRF_EXACT and launch_observer.OBSERVER is None
+            and arwen_plus.on("ARWEN_PLUS_ACOUSTIC")
+            and a.ndim == 3 and a.dtype == np.float32 and a.flags.c_contiguous
+            and 0 < a.size <= 0x7fffffff)
+
+
+_SCALAR_FINAL = r"""
+{
+    int rem = blockIdx.x * blockDim.x + threadIdx.x;
+    if (rem >= ny * nx) return;
+    int k = blockIdx.y, tid = k * ny * nx + rem;
+    int j = rem / nx, i = rem - j * nx;
+    // Only the installed ring changes column mass. Within that ring
+    // the boundary value completely replaces the old coupled scalar.
+    real h = __fadd_rn(__fmul_rn(c1h[k], __fadd_rn(mub2d[rem], mup[rem])), c2h[k]);
+    real coupled;
+    real initial = target[tid];
+    if (!boundary_index(k, j, i, ny, nx, spec_zone, width,
+                        west, west_t, east, east_t, south, south_t,
+                        north, north_t, dtbc, &coupled, true))
+        coupled = __fmul_rn(h, initial);
+    real result = __fdiv_rn(coupled, h);
+    if (!isnan(result)) result = fmaxf(result, 0.0f);
+    // This compare must distinguish both signs of zero.
+    if (__float_as_uint(initial) != __float_as_uint(result)) target[tid] = result;
+}
+"""
+
+
+@lru_cache(maxsize=8)
+def _finalize_kernels(device):
+    """Specialize the existing field arithmetic, leaving the observed unit unchanged."""
+    from gpuwm.core.kernels import _load_module_preserving_subnormals, module_source
+    source = module_source("lbc_state")
+    start = source.index('extern "C" __global__\nvoid finalize_state_field(')
+    body = source.index("    int tid =", start)
+    arithmetic = source.index("#if GPUWM_WRF_EXACT\n    // WRF spec_bdy_final", body)
+    end = source.index("\n}", arithmetic) + 2
+    head = source[start:body].replace("int kind, int nz", "int runtime_kind, int nz")
+    # qv and the other scalars have the same clamp and mass factors.
+    kinds = (0, 1, 2, 3, 6, 7)
+    variants = [source[:start]]
+    for kind in kinds:
+        signature = head.replace("void finalize_state_field(", f"void finalize_{kind}(")
+        if kind == 7:
+            variants.append(signature[:signature.index("{")] + _SCALAR_FINAL)
+            continue
+        variants.append(signature + f"""
+    constexpr int kind = {kind};
+    int i = blockIdx.x * blockDim.x + threadIdx.x;
+    int j = blockIdx.y;
+    int k = blockIdx.z;
+    if (i >= nx) return;
+    int tid = (k * ny + j) * nx + i;
+""" + source[arithmetic:end])
+    module = _load_module_preserving_subnormals(
+        "lbc_finalize", "\n".join(variants), ("-std=c++17", "-ftz=true"))
+    return {kind: module.get_function(f"finalize_{kind}") for kind in kinds}
+
+
 def _launch_finalize_field(state, name, boundary, old_mup_frame, dtbc,
                            spec_zone):
     """Fused exact old-couple/install/new-uncouple transformation."""
@@ -3708,8 +4254,18 @@ def _launch_finalize_field(state, name, boundary, old_mup_frame, dtbc,
     scalar = target
     kind = {"u": 0, "v": 1, "theta": 2, "phi": 3,
             "qv": 5, "w": 6}.get(name, 7)
-    kernel = get_kernel("lbc_state", "finalize_state_field")
-    kernel(((count + _THREADS - 1) // _THREADS,), (_THREADS,), (
+    if _fast_boundary_array(target) and max(ny, nz) <= 65535:
+        kernel = _finalize_kernels(int(cp.cuda.Device().id))[7 if kind == 5 else kind]
+        block = (128,)
+        if kind in (5, 7):
+            grid = ((ny * nx + block[0] - 1) // block[0], nz)
+        else:
+            grid = ((nx + block[0] - 1) // block[0], ny, nz)
+    else:
+        kernel = get_kernel("lbc_state", "finalize_state_field")
+        block = (_THREADS,)
+        grid = ((count + _THREADS - 1) // _THREADS,)
+    kernel(grid, block, (
         target, old_mup_frame, state.mub2d, state.mup,
         state.thb, scalar, state.c1h, state.c2h, state.c1f, state.c2f,
         state.msft, state.msfu, state.msfv, *sides, cp.float32(dtbc),

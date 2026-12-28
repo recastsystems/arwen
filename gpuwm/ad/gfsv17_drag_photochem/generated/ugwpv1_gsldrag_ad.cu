@@ -24,6 +24,73 @@ typedef ad_scalar_t real;
 __device__ inline ad_t fmaxr(ad_t a, ad_t b) { return (a > b) ? a : b; }
 __device__ inline ad_t fminr(ad_t a, ad_t b) { return (a < b) ? a : b; }
 
+#ifdef AD_PURE_FP32
+template<class A> __device__ __forceinline__ A richardson_expr(A t0, A q0, A z0, A t1, A q1, A z1, A du, A dv, double g, double cp, double fv, double rcl, double dw2min) {
+    const auto rdz = g / (z1 - z0);
+    const auto dw2 = rcl * (du*du + dv*dv);
+    const auto shear = (dw2 > dw2min ? dw2 : A(dw2min)) * rdz*rdz;
+    const auto jump = t1*(1. + fv*q1) - t0*(1. + fv*q0);
+    return (2.*g / (t0+t1)) * (g/cp + rdz*jump) / shear;
+}
+__device__ __forceinline__ ad_t richardson(ad_t t0, ad_t q0, ad_t z0, ad_t t1, ad_t q1, ad_t z1, ad_t du, ad_t dv, ad_scalar_t g, ad_scalar_t cp, ad_scalar_t fv, ad_scalar_t rcl, ad_scalar_t dw2min) {
+    ad_t result(0.f);
+    const auto partial_t0 = richardson_expr(ad::Dual<double>(t0.v, 1.), ad::Dual<double>(q0.v, 0.), ad::Dual<double>(z0.v, 0.), ad::Dual<double>(t1.v, 0.), ad::Dual<double>(q1.v, 0.), ad::Dual<double>(z1.v, 0.), ad::Dual<double>(du.v, 0.), ad::Dual<double>(dv.v, 0.), g, cp, fv, rcl, dw2min);
+    result = ad::rev_binary(result, t0, float(partial_t0.v), 1.f, float(partial_t0.d));
+    const auto partial_q0 = richardson_expr(ad::Dual<double>(t0.v, 0.), ad::Dual<double>(q0.v, 1.), ad::Dual<double>(z0.v, 0.), ad::Dual<double>(t1.v, 0.), ad::Dual<double>(q1.v, 0.), ad::Dual<double>(z1.v, 0.), ad::Dual<double>(du.v, 0.), ad::Dual<double>(dv.v, 0.), g, cp, fv, rcl, dw2min);
+    result = ad::rev_binary(result, q0, float(partial_q0.v), 1.f, float(partial_q0.d));
+    const auto partial_z0 = richardson_expr(ad::Dual<double>(t0.v, 0.), ad::Dual<double>(q0.v, 0.), ad::Dual<double>(z0.v, 1.), ad::Dual<double>(t1.v, 0.), ad::Dual<double>(q1.v, 0.), ad::Dual<double>(z1.v, 0.), ad::Dual<double>(du.v, 0.), ad::Dual<double>(dv.v, 0.), g, cp, fv, rcl, dw2min);
+    result = ad::rev_binary(result, z0, float(partial_z0.v), 1.f, float(partial_z0.d));
+    const auto partial_t1 = richardson_expr(ad::Dual<double>(t0.v, 0.), ad::Dual<double>(q0.v, 0.), ad::Dual<double>(z0.v, 0.), ad::Dual<double>(t1.v, 1.), ad::Dual<double>(q1.v, 0.), ad::Dual<double>(z1.v, 0.), ad::Dual<double>(du.v, 0.), ad::Dual<double>(dv.v, 0.), g, cp, fv, rcl, dw2min);
+    result = ad::rev_binary(result, t1, float(partial_t1.v), 1.f, float(partial_t1.d));
+    const auto partial_q1 = richardson_expr(ad::Dual<double>(t0.v, 0.), ad::Dual<double>(q0.v, 0.), ad::Dual<double>(z0.v, 0.), ad::Dual<double>(t1.v, 0.), ad::Dual<double>(q1.v, 1.), ad::Dual<double>(z1.v, 0.), ad::Dual<double>(du.v, 0.), ad::Dual<double>(dv.v, 0.), g, cp, fv, rcl, dw2min);
+    result = ad::rev_binary(result, q1, float(partial_q1.v), 1.f, float(partial_q1.d));
+    const auto partial_z1 = richardson_expr(ad::Dual<double>(t0.v, 0.), ad::Dual<double>(q0.v, 0.), ad::Dual<double>(z0.v, 0.), ad::Dual<double>(t1.v, 0.), ad::Dual<double>(q1.v, 0.), ad::Dual<double>(z1.v, 1.), ad::Dual<double>(du.v, 0.), ad::Dual<double>(dv.v, 0.), g, cp, fv, rcl, dw2min);
+    result = ad::rev_binary(result, z1, float(partial_z1.v), 1.f, float(partial_z1.d));
+    const auto partial_du = richardson_expr(ad::Dual<double>(t0.v, 0.), ad::Dual<double>(q0.v, 0.), ad::Dual<double>(z0.v, 0.), ad::Dual<double>(t1.v, 0.), ad::Dual<double>(q1.v, 0.), ad::Dual<double>(z1.v, 0.), ad::Dual<double>(du.v, 1.), ad::Dual<double>(dv.v, 0.), g, cp, fv, rcl, dw2min);
+    result = ad::rev_binary(result, du, float(partial_du.v), 1.f, float(partial_du.d));
+    const auto partial_dv = richardson_expr(ad::Dual<double>(t0.v, 0.), ad::Dual<double>(q0.v, 0.), ad::Dual<double>(z0.v, 0.), ad::Dual<double>(t1.v, 0.), ad::Dual<double>(q1.v, 0.), ad::Dual<double>(z1.v, 0.), ad::Dual<double>(du.v, 0.), ad::Dual<double>(dv.v, 1.), g, cp, fv, rcl, dw2min);
+    result = ad::rev_binary(result, dv, float(partial_dv.v), 1.f, float(partial_dv.d));
+    return result;
+}
+template<class A> __device__ __forceinline__ A stratification_expr(A t0, A q0, A e0, A t1, A q1, A e1, A depth, double g, double fv) {
+    const auto a = (t0/e0)*(1. + fv*q0);
+    const auto b = (t1/e1)*(1. + fv*q1);
+    return (2.*g / depth) * (b-a)/(b+a);
+}
+__device__ __forceinline__ ad_t stratification(ad_t t0, ad_t q0, ad_t e0, ad_t t1, ad_t q1, ad_t e1, ad_t depth, ad_scalar_t g, ad_scalar_t fv) {
+    ad_t result(0.f);
+    const auto partial_t0 = stratification_expr(ad::Dual<double>(t0.v, 1.), ad::Dual<double>(q0.v, 0.), ad::Dual<double>(e0.v, 0.), ad::Dual<double>(t1.v, 0.), ad::Dual<double>(q1.v, 0.), ad::Dual<double>(e1.v, 0.), ad::Dual<double>(depth.v, 0.), g, fv);
+    result = ad::rev_binary(result, t0, float(partial_t0.v), 1.f, float(partial_t0.d));
+    const auto partial_q0 = stratification_expr(ad::Dual<double>(t0.v, 0.), ad::Dual<double>(q0.v, 1.), ad::Dual<double>(e0.v, 0.), ad::Dual<double>(t1.v, 0.), ad::Dual<double>(q1.v, 0.), ad::Dual<double>(e1.v, 0.), ad::Dual<double>(depth.v, 0.), g, fv);
+    result = ad::rev_binary(result, q0, float(partial_q0.v), 1.f, float(partial_q0.d));
+    const auto partial_e0 = stratification_expr(ad::Dual<double>(t0.v, 0.), ad::Dual<double>(q0.v, 0.), ad::Dual<double>(e0.v, 1.), ad::Dual<double>(t1.v, 0.), ad::Dual<double>(q1.v, 0.), ad::Dual<double>(e1.v, 0.), ad::Dual<double>(depth.v, 0.), g, fv);
+    result = ad::rev_binary(result, e0, float(partial_e0.v), 1.f, float(partial_e0.d));
+    const auto partial_t1 = stratification_expr(ad::Dual<double>(t0.v, 0.), ad::Dual<double>(q0.v, 0.), ad::Dual<double>(e0.v, 0.), ad::Dual<double>(t1.v, 1.), ad::Dual<double>(q1.v, 0.), ad::Dual<double>(e1.v, 0.), ad::Dual<double>(depth.v, 0.), g, fv);
+    result = ad::rev_binary(result, t1, float(partial_t1.v), 1.f, float(partial_t1.d));
+    const auto partial_q1 = stratification_expr(ad::Dual<double>(t0.v, 0.), ad::Dual<double>(q0.v, 0.), ad::Dual<double>(e0.v, 0.), ad::Dual<double>(t1.v, 0.), ad::Dual<double>(q1.v, 1.), ad::Dual<double>(e1.v, 0.), ad::Dual<double>(depth.v, 0.), g, fv);
+    result = ad::rev_binary(result, q1, float(partial_q1.v), 1.f, float(partial_q1.d));
+    const auto partial_e1 = stratification_expr(ad::Dual<double>(t0.v, 0.), ad::Dual<double>(q0.v, 0.), ad::Dual<double>(e0.v, 0.), ad::Dual<double>(t1.v, 0.), ad::Dual<double>(q1.v, 0.), ad::Dual<double>(e1.v, 1.), ad::Dual<double>(depth.v, 0.), g, fv);
+    result = ad::rev_binary(result, e1, float(partial_e1.v), 1.f, float(partial_e1.d));
+    const auto partial_depth = stratification_expr(ad::Dual<double>(t0.v, 0.), ad::Dual<double>(q0.v, 0.), ad::Dual<double>(e0.v, 0.), ad::Dual<double>(t1.v, 0.), ad::Dual<double>(q1.v, 0.), ad::Dual<double>(e1.v, 0.), ad::Dual<double>(depth.v, 1.), g, fv);
+    result = ad::rev_binary(result, depth, float(partial_depth.v), 1.f, float(partial_depth.d));
+    return result;
+}
+template<class A> __device__ __forceinline__ A breaking_height_expr(A ri, A speed, A bn) {
+    const auto c = 2. + 1./sqrt(ri);
+    return speed * (2.*sqrt(c)-c) / bn;
+}
+__device__ __forceinline__ ad_t breaking_height(ad_t ri, ad_t speed, ad_t bn) {
+    ad_t result(0.f);
+    const auto partial_ri = breaking_height_expr(ad::Dual<double>(ri.v, 1.), ad::Dual<double>(speed.v, 0.), ad::Dual<double>(bn.v, 0.));
+    result = ad::rev_binary(result, ri, float(partial_ri.v), 1.f, float(partial_ri.d));
+    const auto partial_speed = breaking_height_expr(ad::Dual<double>(ri.v, 0.), ad::Dual<double>(speed.v, 1.), ad::Dual<double>(bn.v, 0.));
+    result = ad::rev_binary(result, speed, float(partial_speed.v), 1.f, float(partial_speed.d));
+    const auto partial_bn = breaking_height_expr(ad::Dual<double>(ri.v, 0.), ad::Dual<double>(speed.v, 0.), ad::Dual<double>(bn.v, 1.));
+    result = ad::rev_binary(result, bn, float(partial_bn.v), 1.f, float(partial_bn.d));
+    return result;
+}
+#endif
+
 struct NgwConst {
     ad_scalar_t grav, rgrav, cpd, rd, fv, rdi, rcpd, gor, rcpdl, grav2cpd, omega2, pi, deg_to_rad;
     ad_scalar_t bnv2min, bnv2max, dw2min, rhp, rh4, mkzmin, mkz2min;
@@ -270,8 +337,12 @@ void gfs_drag_suite_psl_ad(
             P_ZL(k) = phil[idx_k] * g_inv;
             P_DEL(k) = prsi[idx_k] - prsi[(size_t)k * nc + c];
             const ad_t vtj = t1[idx_k] * (R(1.) + fv * q1[idx_k]);
+#ifndef AD_PURE_FP32
             P_VTJ(k) = vtj;
+#endif
+#ifndef AD_PURE_FP32
             P_VTK(k) = vtj / prslk[idx_k];
+#endif
             P_RO(k) = rd_inv * prsl[idx_k] / vtj;
             USQJ(k) = ad_t(R(0.0));
             BNV2(k) = ad_t(R(0.0));
@@ -358,15 +429,33 @@ void gfs_drag_suite_psl_ad(
             for (int k = kts; k <= km - 1; ++k) {
                 const size_t ik = (size_t)(k - 1) * nc + c;
                 const size_t ik1 = (size_t)k * nc + c;
+#ifndef AD_PURE_FP32
                 const ad_t ti = R(2.0) / (t1[ik] + t1[ik1]);
+#endif
+#ifndef AD_PURE_FP32
                 const ad_t rdz = R(1.) / (P_ZL(k + 1) - P_ZL(k));
+#endif
                 const ad_t tem1 = u1[ik] - u1[ik1];
                 const ad_t tem2 = v1[ik] - v1[ik1];
+#ifndef AD_PURE_FP32
                 const ad_t dw2 = rcl * (tem1 * tem1 + tem2 * tem2);
+#endif
+#ifndef AD_PURE_FP32
                 const ad_t shr2 = fmaxr(dw2, dw2min) * rdz * rdz;
+#endif
+#ifndef AD_PURE_FP32
                 const ad_t bvf2 = g * (g_cp + rdz * (P_VTJ(k + 1) - P_VTJ(k))) * ti;
+#endif
+#ifdef AD_PURE_FP32
+                USQJ(k) = fmaxr(richardson(t1[(size_t)((k)-1)*nc+c], q1[(size_t)((k)-1)*nc+c], phil[(size_t)((k)-1)*nc+c], t1[(size_t)((k+1)-1)*nc+c], q1[(size_t)((k+1)-1)*nc+c], phil[(size_t)((k+1)-1)*nc+c], tem1, tem2, g, cp, fv, rcl, dw2min), rimin);
+#else
                 USQJ(k) = fmaxr(bvf2 / shr2, rimin);
+#endif
+#ifdef AD_PURE_FP32
+                const ad_t b2 = stratification(t1[(size_t)((k)-1)*nc+c], q1[(size_t)((k)-1)*nc+c], prslk[(size_t)((k)-1)*nc+c], t1[(size_t)((k+1)-1)*nc+c], q1[(size_t)((k+1)-1)*nc+c], prslk[(size_t)((k+1)-1)*nc+c], (phil[(size_t)((k+1)-1)*nc+c] - phil[(size_t)((k)-1)*nc+c]), g*g, fv);
+#else
                 const ad_t b2 = R(2.0) * g * rdz * (P_VTK(k + 1) - P_VTK(k)) / (P_VTK(k + 1) + P_VTK(k));
+#endif
                 BNV2(k) = fmaxr(b2, bnv2min);
             }
             ulow = fmaxr(sqrt(ubar * ubar + vbar * vbar), ad_t(R(1.0)));
@@ -438,12 +527,22 @@ void gfs_drag_suite_psl_ad(
             }
             bool wave = false;
             if ((xland - R(1.5)) <= R(0.) && R(2.) * varss_stoch <= _ad_v_hpbl[c]) {
+#ifdef AD_PURE_FP32
+                if (_ad_v_br1[c] > R(0.) && ((double(_ad_v_t1[(size_t)((kpbl2)-1)*nc+c]) / _ad_v_prslk[(size_t)((kpbl2)-1)*nc+c]) * (1. + double(fv) * _ad_v_q1[(size_t)((kpbl2)-1)*nc+c])) > ((double(_ad_v_t1[(size_t)((kts)-1)*nc+c]) / _ad_v_prslk[(size_t)((kts)-1)*nc+c]) * (1. + double(fv) * _ad_v_q1[(size_t)((kts)-1)*nc+c]))) {
+#else
                 if (_ad_v_br1[c] > R(0.) && P_VTK(kpbl2).v - P_VTK(kts).v > R(0.)) {
+#endif
                     wave = true;
                     const ad_scalar_t coefm_ss = pow(R(1.) + olss, oass + R(1.));
                     xlinv = coefm_ss / cleff_ss;
+#ifndef AD_PURE_FP32
                     const ad_t govrth = g / (R(0.5) * (P_VTK(kpbl2) + P_VTK(kts)));
+#endif
+#ifdef AD_PURE_FP32
+                    const ad_t XNBV = sqrt(stratification(t1[(size_t)((kts)-1)*nc+c], q1[(size_t)((kts)-1)*nc+c], prslk[(size_t)((kts)-1)*nc+c], t1[(size_t)((kpbl2)-1)*nc+c], q1[(size_t)((kpbl2)-1)*nc+c], prslk[(size_t)((kpbl2)-1)*nc+c], hpbl2, g, fv));
+#else
                     const ad_t XNBV = sqrt(govrth * (P_VTK(kpbl2) - P_VTK(kts)) / hpbl2);
+#endif
                     const ad_scalar_t var_temp = varss_stoch;
                     if (fabs(XNBV.v / _ad_v_u1[(size_t)(kpbl2 - 1) * nc + c]) > xlinv) {
                         const ad_t vt2 = R(0.5) * XNBV * xlinv * ((R(2.) * var_temp) * (R(2.) * var_temp)) * P_RO(kvar);
@@ -490,8 +589,14 @@ void gfs_drag_suite_psl_ad(
                         const ad_t tem = R(1.) + tem2 * fro;
                         const ad_t rim = USQJ(k) * (R(1.) - fro) / (tem * tem);
                         if (rim.v <= ric) {
+#ifndef AD_PURE_FP32
                             const ad_t temc = R(2.0) + R(1.0) / tem2;
+#endif
+#ifdef AD_PURE_FP32
+                            hd = breaking_height(USQJ(k), VELCO(k), brvf);
+#else
                             hd = VELCO(k) * (R(2.) * sqrt(temc) - temc) / brvf;
+#endif
                             TAUP(kp1) = tem1 * hd * hd;
                         } else {
                             TAUP(kp1) = TAUP(k);
@@ -547,6 +652,10 @@ void gfs_drag_suite_psl_ad(
                     break;
                 }
             }
+#ifdef AD_PURE_FP32
+            ad_t flux_sum = ad_t(R(0.0)), prev_ls_weight = ad_t(R(0.0));
+            ad_scalar_t prev_bl_weight = R(0.0);
+#endif
             for (int k = kts; k <= km; ++k) {
                 ad_t dtfac_meso = ad_t(R(1.0));
                 if (_ad_v_prsl[(size_t)(k - 1) * nc + c] <= plolevmeso) {
@@ -563,9 +672,27 @@ void gfs_drag_suite_psl_ad(
                 const ad_t dtauyb = TAUD_BL(k) * yn;
                 P_DUDT(k) = dtaux + dtauxb + P_DUDT(k);
                 P_DVDT(k) = dtauy + dtauyb + P_DVDT(k);
+#ifdef AD_PURE_FP32
+                // Sum the pressure-weighted flux divergence by parts on the reverse tape.
+                // DEL cancels the divisor in TAUD. Adjacent levels share the same flux,
+                // so apply their weight difference before accumulating its cotangent.
+                const ad_scalar_t cap = k >= lcap ? factop : R(1.);
+                const ad_t ls_weight = cap * dtfac_meso;
+                flux_sum += TAUP(k) * (prev_ls_weight - ls_weight)
+                          + TAUFB(k) * (prev_bl_weight - cap);
+                prev_ls_weight = ls_weight;
+                prev_bl_weight = cap;
+#else
                 dusfc_c = dusfc_c + (dtaux + dtauxb) * P_DEL(k);
                 dvsfc_c = dvsfc_c + (dtauy + dtauyb) * P_DEL(k);
+#endif
             }
+#ifdef AD_PURE_FP32
+            flux_sum += TAUP(km + 1) * prev_ls_weight + TAUFB(km + 1) * prev_bl_weight;
+            const ad_t stress = csg * dtfac * ls_taper * (R(1.) - rstoch) * flux_sum;
+            dusfc_c += xn * stress;
+            dvsfc_c += yn * stress;
+#endif
             dusfc_c = -invgrcs * dusfc_c;
             dvsfc_c = -invgrcs * dvsfc_c;
         }
@@ -1294,6 +1421,53 @@ void gfs_ugwpv1_ngw_ad(
         // =====================================================================
         // PHASE 3b FORWARD: Explicit nstab diffusion (passive ad_scalar_t, 0 tape nodes!)
         // =====================================================================
+#ifdef AD_PURE_FP32
+
+#define RAW(k) raw[(size_t)((k)-1)*nc+j]
+#define CURRENT(k) DIFF_CUR(comp, k)
+#define UPDATED(k) DIFF_NADJ(comp, k)
+#define OLD(k) S1(A_UOLD+comp, k)
+#define NEW(k) S1(A_UNEW+comp, k)
+#define ALO(k) ADIF(k)
+#define AHI(k) CDIF(k)
+#define TEND(k) (comp==0 ? L_PDUDT(k) : comp==1 ? L_PDVDT(k) : L_PDTDT(k))
+
+#define BASE(k) input[(size_t)((k)-1)*nc+j]
+        for (int comp = 0; comp < 3; ++comp) {
+            const auto input = comp==0 ? um : comp==1 ? vm : tm;
+
+            const auto raw = comp==0 ? _ad_v_um : comp==1 ? _ad_v_vm : _ad_v_tm;
+            const auto step = comp==2 ? dtdif_v * KC_IPR_KTGW : dtdif_v;
+            const int dstep = 1 + (nstab - 1) / 8;
+            auto advance = [&]() {
+
+        UPDATED(km1) = CURRENT(km1);
+        for (int k = ksrc; k < levs; ++k) {
+            const auto lower = (RAW(k-1) - RAW(k)) + (CURRENT(k-1) - CURRENT(k));
+            const auto upper = (RAW(k+1) - RAW(k)) + (CURRENT(k+1) - CURRENT(k));
+            UPDATED(k) = CURRENT(k) + step * (ALO(k).v * lower + AHI(k).v * upper);
+        }
+        UPDATED(levs) = UPDATED(levs-1) + (RAW(levs-1) - RAW(levs));
+
+                for (int k = ksrc; k <= levs; ++k) DIFF_CUR(comp, k) = DIFF_NADJ(comp, k);
+            };
+            for (int k = km1; k <= levs; ++k) DIFF_CUR(comp,k) = TEND(k).v * dtp;
+            for (int ist = 0; ist < nstab; ++ist) {
+                if (ist % dstep == 0)
+                    for (int k = km1; k <= levs; ++k) DIFF_CKPT(ist/dstep,comp,k) = DIFF_CUR(comp,k);
+                advance();
+            }
+        }
+#undef RAW
+#undef CURRENT
+#undef UPDATED
+#undef BASE
+#undef OLD
+#undef NEW
+#undef ALO
+#undef AHI
+#undef TEND
+#else
         for (int k = km2; k <= levs; ++k) {
             DIFF_U0(0, k) = UOLD(k).v; DIFF_CUR(0, k) = UOLD(k).v;
             DIFF_U0(1, k) = VOLD(k).v; DIFF_CUR(1, k) = VOLD(k).v;
@@ -1334,6 +1508,7 @@ void gfs_ugwpv1_ngw_ad(
         }
 
         // =====================================================================
+#endif
         // PHASE 3c FORWARD + REVERSE: Final tendencies (on tape above mark3a)
         // =====================================================================
         for (int k = km1; k <= levs; ++k) {
@@ -1341,6 +1516,28 @@ void gfs_ugwpv1_ngw_ad(
             VNEW(k) = drag_ad_ckpt::ckpt_var(_ad_tape, DIFF_CUR(1, k));
             TNEW(k) = drag_ad_ckpt::ckpt_var(_ad_tape, DIFF_CUR(2, k));
         }
+#ifdef AD_PURE_FP32
+        for (int k = ksrc; k <= levs - 1; ++k) {
+            const size_t ik = (size_t)(k - 1) * nc + j;
+            ad_t ze2 = rdtp * UNEW(k);
+            ad_t ze1 = rdtp * VNEW(k);
+            ad_t tfin = rdtp * TNEW(k);
+            if (fabs(tfin.v) >= KC_MAXDTDT) tfin = copysign(ad_t(KC_MAXDTDT), tfin);
+            if (fabs(ze1.v) >= KC_MAXDUDT) ze1 = copysign(ad_t(KC_MAXDUDT), ze1);
+            if (fabs(ze2.v) >= KC_MAXDUDT) ze2 = copysign(ad_t(KC_MAXDUDT), ze2);
+            const ad_t uz = (um[(size_t)((k + 1) - 1) * nc + j] - um[(size_t)((k - 1) - 1) * nc + j]) + (UNEW(k + 1) - UNEW(k - 1));
+            const ad_t vz = (vm[(size_t)((k + 1) - 1) * nc + j] - vm[(size_t)((k - 1) - 1) * nc + j]) + (VNEW(k + 1) - VNEW(k - 1));
+            const ad_t zz = R(1.) / (DZ_MET(k + 1) + DZ_MET(k));
+            const ad_t mf_diss_heat = KC_RCPD * KVINT(k) * (uz * uz + vz * vz) * zz * zz;
+            tfin = tfin + mf_diss_heat;
+            if (_ad_v_pdudt) _ad_v_pdudt[ik] = ze2.v;
+            if (_ad_v_pdvdt) _ad_v_pdvdt[ik] = ze1.v;
+            if (_ad_v_pdtdt) _ad_v_pdtdt[ik] = tfin.v;
+            if (_ad_gy_pdudt) _ad_tape.seed(ze2.idx, _ad_gy_pdudt[ik]);
+            if (_ad_gy_pdvdt) _ad_tape.seed(ze1.idx, _ad_gy_pdvdt[ik]);
+            if (_ad_gy_pdtdt) _ad_tape.seed(tfin.idx, _ad_gy_pdtdt[ik]);
+        }
+#else
         for (int k = ksrc; k <= levs - 1; ++k) {
             const size_t ik = (size_t)(k - 1) * nc + j;
             ad_t ze2 = rdtp * (UNEW(k) - um[ik]);
@@ -1361,6 +1558,7 @@ void gfs_ugwpv1_ngw_ad(
             if (_ad_gy_pdvdt) _ad_tape.seed(ze1.idx, _ad_gy_pdvdt[ik]);
             if (_ad_gy_pdtdt) _ad_tape.seed(tfin.idx, _ad_gy_pdtdt[ik]);
         }
+#endif
         __syncwarp(_wmask); drag_ad_ckpt::sweep_to(_ad_tape, mark3a, _ad_grad_inputs, _ad_use_atomic == 1, _local_peak);
         DIFF_ADJ(0, km2) = R(0.0); DIFF_ADJ(1, km2) = R(0.0); DIFF_ADJ(2, km2) = R(0.0);
         for (int k = km1; k <= levs; ++k) {
@@ -1373,6 +1571,72 @@ void gfs_ugwpv1_ngw_ad(
         // =====================================================================
         // PHASE 3b REVERSE: Analytical exact transpose of nstab diffusion (0 tape nodes!)
         // =====================================================================
+#ifdef AD_PURE_FP32
+
+#define RAW(k) raw[(size_t)((k)-1)*nc+j]
+#define CURRENT(k) DIFF_CUR(comp, k)
+#define UPDATED(k) DIFF_NADJ(comp, k)
+#define OLD(k) S1(A_UOLD+comp, k)
+#define NEW(k) S1(A_UNEW+comp, k)
+#define ALO(k) ADIF(k)
+#define AHI(k) CDIF(k)
+#define TEND(k) (comp==0 ? L_PDUDT(k) : comp==1 ? L_PDVDT(k) : L_PDTDT(k))
+
+#define BASE(k) input[(size_t)((k)-1)*nc+j]
+        for (int comp = 0; comp < 3; ++comp) {
+            const auto input = comp==0 ? um : comp==1 ? vm : tm;
+            const auto raw = comp==0 ? _ad_v_um : comp==1 ? _ad_v_vm : _ad_v_tm;
+            const auto step = comp==2 ? dtdif_v * KC_IPR_KTGW : dtdif_v;
+            const int dstep = 1 + (nstab - 1) / 8;
+            for (int ist = nstab-1; ist >= 0; --ist) {
+                const int slot = ist/dstep;
+                for (int k = km1; k <= levs; ++k) DIFF_CUR(comp,k) = DIFF_CKPT(slot,comp,k);
+                for (int r = slot*dstep; r < ist; ++r) {
+
+        UPDATED(km1) = CURRENT(km1);
+        for (int k = ksrc; k < levs; ++k) {
+            const auto lower = (RAW(k-1) - RAW(k)) + (CURRENT(k-1) - CURRENT(k));
+            const auto upper = (RAW(k+1) - RAW(k)) + (CURRENT(k+1) - CURRENT(k));
+            UPDATED(k) = CURRENT(k) + step * (ALO(k).v * lower + AHI(k).v * upper);
+        }
+        UPDATED(levs) = UPDATED(levs-1) + (RAW(levs-1) - RAW(levs));
+
+                    for (int k = ksrc; k <= levs; ++k) DIFF_CUR(comp,k) = DIFF_NADJ(comp,k);
+                }
+                for (int k = km1; k <= levs; ++k)
+                    OLD(k) = drag_ad_ckpt::ckpt_var(_ad_tape, DIFF_CUR(comp,k));
+
+        NEW(km1) = OLD(km1);
+        for (int k = ksrc; k < levs; ++k) {
+            const auto lower = (BASE(k-1) - BASE(k)) + (OLD(k-1) - OLD(k));
+            const auto upper = (BASE(k+1) - BASE(k)) + (OLD(k+1) - OLD(k));
+            NEW(k) = OLD(k) + step * (ALO(k) * lower + AHI(k) * upper);
+        }
+        NEW(levs) = NEW(levs-1) + (BASE(levs-1) - BASE(levs));
+
+                for (int k = km1; k <= levs; ++k) _ad_tape.seed(NEW(k).idx, DIFF_ADJ(comp,k));
+                drag_ad_ckpt::sweep_to(_ad_tape, mark3a, _ad_grad_inputs, _ad_use_atomic == 1, _local_peak);
+                for (int k = km1; k <= levs; ++k)
+                    DIFF_ADJ(comp,k) = drag_ad_ckpt::read_adj(_ad_tape, OLD(k).idx);
+                _ad_tape.n_nodes = mark3a;
+            }
+            for (int k = km1; k <= levs; ++k) {
+                const ad_t increment = TEND(k) * dtp;
+                _ad_tape.seed(increment.idx, DIFF_ADJ(comp,k));
+            }
+            drag_ad_ckpt::sweep_to(_ad_tape, mark3a, _ad_grad_inputs, _ad_use_atomic == 1, _local_peak);
+            _ad_tape.n_nodes = mark3a;
+        }
+#undef RAW
+#undef CURRENT
+#undef UPDATED
+#undef BASE
+#undef OLD
+#undef NEW
+#undef ALO
+#undef AHI
+#undef TEND
+#else
         for (int k = ksrc; k <= levs - 1; ++k) {
             DIFF_GC(0, k) = R(0.0); DIFF_GC(1, k) = R(0.0); DIFF_GC(2, k) = R(0.0);
         }
@@ -1443,6 +1707,7 @@ void gfs_ugwpv1_ngw_ad(
         }
 
         // =====================================================================
+#endif
         // PHASE 3a REVERSE: Seed remaining outputs (dked[1..levs], pd*dt[levs]) & sweep to mark1
         // =====================================================================
         for (int k = 1; k <= levs; ++k) {

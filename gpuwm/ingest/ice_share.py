@@ -95,31 +95,13 @@ def onto(share, thickness, latitude, longitude):
     The four around a place, weighted by nearness; where none of them has ice, the nearest of the sixteen around it.
     Open water beside the ice does not thin it: the source has drawn that edge already, on its own finer grid.
     """
-    rows, columns = share.shape
-    step = 360.0 / columns
-    y = (90.0 - np.asarray(latitude, dtype=np.float64)) / step
-    x = (np.asarray(longitude, dtype=np.float64) % 360.0) / step
-    y0, x0 = np.floor(y).astype(np.int64), np.floor(x).astype(np.int64)
-    total, near = np.zeros(y.shape), np.full(y.shape, np.inf)
-    sums, nearest = [np.zeros(y.shape) for _ in range(2)], [np.zeros(y.shape) for _ in range(2)]
-    ice = np.isfinite(share) & (share > 0.0) & (share <= 1.0)
-    for dy in range(-1, 3):
-        for dx in range(-1, 3):
-            j, i = np.clip(y0 + dy, 0, rows - 1), (x0 + dx) % columns
-            has = ice[j, i]
-            weight = np.where(has, np.maximum(1.0 - np.abs(y - y0 - dy), 0.0)
-                              * np.maximum(1.0 - np.abs(x - x0 - dx), 0.0), 0.0)
-            far = np.where(has, np.hypot(y - y0 - dy, (x - x0 - dx) * np.cos(np.radians(latitude))), np.inf)
-            closer = far < near
-            near = np.minimum(near, far)
-            total += weight
-            for k, values in enumerate((share, thickness)):
-                here = np.nan_to_num(values[j, i])
-                sums[k] += weight * here
-                nearest[k] = np.where(closer, here, nearest[k])
-    inside = total > 1e-6
-    out = [np.where(inside, s / np.where(inside, total, 1.0), n) for s, n in zip(sums, nearest)]
-    return out[0], out[1], np.isfinite(near)
+    from gpuwm.ingest import field_formula, host_arrays
+
+    step = 360.0 / share.shape[1]
+    return host_arrays.ice_onto(
+        share, thickness, field_formula.compute("(90.0 - float64(latitude)) / step", latitude=latitude, step=step),
+        field_formula.compute("(float64(longitude) % 360.0) / step", longitude=longitude, step=step),
+        field_formula.compute("cosine_of_degrees(latitude)", latitude=latitude))
 
 
 def given(met, grid, cfg, *, source, lake, land, policy=None, cache_dir=None, receipt=None):
@@ -128,6 +110,7 @@ def given(met, grid, cfg, *, source, lake, land, policy=None, cache_dir=None, re
     ``source`` is the mapping's name (:data:`HRRR_NATIVE` for HRRR's native files).  ``met`` itself is returned where
     nothing changes: no sea ice, a source that has its own share, strict numerics.
     """
+    from gpuwm.ingest import field_formula, host_arrays
     from gpuwm.ingest.ice_snow import THICKNESS
     from gpuwm.ingest.open_water import beyond_wps
     from gpuwm.wrf_exact import ENABLED as wrf_exact
@@ -141,8 +124,10 @@ def given(met, grid, cfg, *, source, lake, land, policy=None, cache_dir=None, re
         return np.asarray(value.get() if hasattr(value, "get") else value)
 
     old = host(met.fields[name])
-    sea = (old > 0.0) & (old <= 1.0) & ~np.asarray(host(land), dtype=bool) & ~np.asarray(host(lake), dtype=bool)
-    if not sea.any():
+    sea = field_formula.compute("(old > 0.0) & (old <= 1.0) & ~land & ~lake", old=old, land=field_formula.flags(land),
+                                lake=field_formula.flags(lake))
+    cells = host_arrays.flagged(sea)
+    if not cells:
         return met
     from gpuwm.ingest.start_air import _cache_root
     found, failures, offline, root = None, [], False, _cache_root(cache_dir)
@@ -159,49 +144,52 @@ def given(met, grid, cfg, *, source, lake, land, policy=None, cache_dir=None, re
                                   and not isinstance(error, HTTPError))
     if found is None:
         why = "; ".join(failures) or f"the archive begins on {row['valid_from'][:10]}"
-        print(f"warning: sea ice: {int(sea.sum()):,} sea cells start wholly covered with ice, as {row['source_label']} "
+        print(f"warning: sea ice: {cells:,} sea cells start wholly covered with ice, as {row['source_label']} "
               f"publishes them (yes or no); their share of ice was not read ({row['id']}: {why})", file=sys.stderr, flush=True)
         if receipt is not None:
-            receipt["sea_ice_share"] = {"analysis": None, "why": why, "sea_ice_cells": int(sea.sum())}
+            receipt["sea_ice_share"] = {"analysis": None, "why": why, "sea_ice_cells": cells}
         return met
     when, share, thickness = found
-    latitude, longitude = (np.asarray(host(value), dtype=np.float64)[sea] for value in grid.latlon_mass())
-    part, thick, near = onto(np.asarray(share, dtype=np.float64), np.asarray(thickness, dtype=np.float64),
-                             latitude, longitude)
+    latitude, longitude = (host_arrays.take_flagged(host_arrays.contiguous(host(value)), sea) for value in grid.latlon_mass())
+    part, thick, near = onto(host_arrays.contiguous(share), host_arrays.contiguous(thickness), latitude, longitude)
     fractional = int(getattr(cfg, "fractional_seaice", 0)) == 1
     # A cell stays ice: the source has said that it is (real.exe drops a share under 0.02).
-    part = np.where(near, np.clip(part, 0.02, 1.0), 1.0) if fractional else np.ones(near.shape)
-    fields, ones = dict(met.fields), old[sea]
+    part = (field_formula.compute("where(near, clip(part, 0.02, 1.0), 1.0)", near=near, part=part) if fractional
+            else np.ones(near.shape))
+    fields, ones = dict(met.fields), host_arrays.take_flagged(old, sea)
 
     def put(field, values, start=None):
         like = met.fields[name]
-        new = np.array(host(met.fields[field]) if start is None else start, dtype=np.float32, copy=True)
-        new[sea] = values
+        new = host_arrays.owned(host(met.fields[field]) if start is None else start, np.float32)
+        host_arrays.put_flagged(new, sea, values)
         if hasattr(like, "get"):
             import cupy as cp
             new = cp.asarray(new)
         fields[field] = new
 
-    put(name, (ones * part).astype(np.float32))
-    put(THICKNESS, np.where(near, thick, 0.0).astype(np.float32), start=np.zeros(old.shape, dtype=np.float32))
+    put(name, field_formula.compute("ones * part", ones=ones, part=part, dtype=np.float32))
+    put(THICKNESS, field_formula.compute("where(near, thick, 0.0)", near=near, thick=thick, dtype=np.float32),
+        start=np.zeros(old.shape, dtype=np.float32))
     if fractional and int(getattr(cfg, "sf_surface_physics", 0)) != 3 and "SKINTEMP" in fields:
         # The source's skin is its ice's.  A land model other than RUC (whose start mixes the two itself) takes a cell's
         # skin as ice and water together, and would read ice far colder than it is out of the ice's own.
-        skin = host(met.fields["SKINTEMP"])[sea]
-        put("SKINTEMP", part * np.minimum(skin, _SEA_K) + (1.0 - part) * _SEA_K)
-    note = {"analysis": row["id"], "valid_time": f"{when:%Y-%m-%dT%H:00:00Z}", "sea_ice_cells": int(sea.sum()),
-            "cells_with_ice_in_the_analysis": int(near.sum()),
-            "mean_share": round(float(part[near].mean()), 3) if fractional and near.any() else None,
-            "mean_thickness_m": round(float(thick[near].mean()), 3) if near.any() else None}
+        put("SKINTEMP", field_formula.compute(
+            "part * minimum(skin, sea) + (1.0 - part) * sea", part=part, sea=_SEA_K,
+            skin=host_arrays.take_flagged(host(met.fields["SKINTEMP"]), sea)))
+    found = host_arrays.flagged(near)
+    note = {"analysis": row["id"], "valid_time": f"{when:%Y-%m-%dT%H:00:00Z}", "sea_ice_cells": cells,
+            "cells_with_ice_in_the_analysis": found,
+            "mean_share": round(host_arrays.flagged_range(part, near)[-1], 3) if fractional and found else None,
+            "mean_thickness_m": round(host_arrays.flagged_range(thick, near)[-1], 3) if found else None}
     if receipt is not None:
         receipt["sea_ice_share"] = note
     key = (old.shape, when)
     if key not in _SAID:
         _SAID.add(key)
-        rest = int((~near).sum())
+        rest = cells - found
         what = [] if note["mean_share"] is None else [f"ice on {100.0 * note['mean_share']:.0f} % of a cell on average"]
         what += [] if note["mean_thickness_m"] is None else [f"{note['mean_thickness_m']:.2f} m thick"]
         kept = f"; {rest:,} with no ice near them there keep the source's whole cover" if rest else ""
-        print(f"note: sea ice: {row['source_label']} says only yes or no; {int(near.sum()):,} of {int(sea.sum()):,} sea cells take "
+        print(f"note: sea ice: {row['source_label']} says only yes or no; {found:,} of {cells:,} sea cells take "
               f"the GFS analysis of {when:%Y-%m-%d %H}Z{': ' * bool(what)}{', '.join(what)}{kept}", file=sys.stderr, flush=True)
     return dataclasses.replace(met, fields=fields)

@@ -130,7 +130,7 @@ def refuse_unstreamable(exp) -> None:
 
 #: ``--tiles`` on the met_em door: the modes ``gpuwm downscale --tiles``
 #: takes.  Absent means no ``[tiles]`` table, which is the run as before.
-METEM_TILES_MODES = ("on", "auto")
+METEM_TILES_MODES = ("off", "auto", "on")
 
 
 def with_tiles_table(text: str, mode: str | None, *, vram_gib: float | None = None) -> str:

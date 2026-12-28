@@ -13,7 +13,8 @@ def inventory():
     error=None
     try:
         command=[*__import__('gpuwm.gpu_smi', fromlist=['command']).command(),"--query-gpu=index,uuid,name,memory.total","--format=csv,noheader,nounits"]
-        output=subprocess.run(command,text=True,capture_output=True,check=True,timeout=15).stdout
+        from gpuwm.prep_output import run_tool
+        output=run_tool(command,text=True,timeout=15).stdout
         for line in output.splitlines():
             index,uuid,name,memory=[part.strip() for part in line.split(",")]
             devices.append(dict(index=int(index),uuid=uuid,name=name,memory_total_bytes=int(memory)*1048576))

@@ -199,13 +199,20 @@ def test_a_store_past_the_room_under_its_limit_is_refused_naming_it(
 
 def test_the_fraction_gate_takes_the_limit_not_the_host(tmp_path, monkeypatch):
     """A 1.5 GiB store inside a 2 GiB scope clears the room (1.625 GiB) but
-    is over 47% of the limit, so it is refused; against the host's 512 GiB
-    MemTotal it cleared both gates."""
+    is over 47% of the limit, so WSL2, which stops page-locking at half,
+    refuses it; against the host's 512 GiB MemTotal it cleared both gates.
+    Plain Linux has no such stop and admits it."""
     case = next(case for case in _HOST_MEMORY_CASES
                 if case["name"].startswith("cgroup v2 limit on the process's own scope"))
     _stand_in(tmp_path, monkeypatch, case)
     request = 3 * HS.GIB // 2
     assert request < HS.host_memory()["available"]
+    from tilestream import host_limit
+
+    monkeypatch.delenv(HS.PINNED_CEILING_ENV, raising=False)
+    monkeypatch.setattr(host_limit, "half_wall_system", lambda: False)
+    HS.check_allocatable(request, reserve_bytes=0)
+    monkeypatch.setattr(host_limit, "half_wall_system", lambda: True)
     with pytest.raises(HS.HostMemoryExhausted) as excinfo:
         HS.check_allocatable(request, reserve_bytes=0)
     assert "of the machine's 2.00 GiB under this process's 2.00 GiB" in str(

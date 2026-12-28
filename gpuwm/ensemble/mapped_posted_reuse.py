@@ -170,8 +170,10 @@ def prepare_posted_mapped_member(provider, member_index, *, posted_plan,
     map_factors = (grid.mapfac_m(), grid.mapfac_u(), grid.mapfac_v())
     coriolis = grid.coriolis_m()
     rotation = grid.rotation_m()
+    from gpuwm.ingest.lateral_bc import ring_motion_plan
     forcing = StateBoundaryFrames(spec_bdy_width=cfg.spec_bdy_width,
-        spec_zone=cfg.spec_zone, relax_zone=cfg.relax_zone)
+        spec_zone=cfg.spec_zone, relax_zone=cfg.relax_zone,
+        motion=ring_motion_plan(cfg, times))
 
     def build(index):
         frame, receipt = provider.resolve(member_index, times[index])

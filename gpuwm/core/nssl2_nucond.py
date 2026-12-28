@@ -65,7 +65,7 @@ def launch_nucond(
         predicted_ccn: bool = True,
         nssl_cccn: float = 0.5e9,
         validate_values: bool = True,
-        frozen=None, shapes=DEFAULT_SHAPES) -> None:
+        frozen=None, shapes=DEFAULT_SHAPES, _kernel=None, _prepared_ss=None) -> None:
     """Advance the exact default MP18 warm ``NUCOND`` stage in place.
 
     Cell fields use contiguous FP32 ``(nz, ny, nx)`` storage.  ``w_interface``
@@ -199,10 +199,12 @@ def launch_nucond(
         defines = (("NSSL2_GRAUPEL_INTERCEPT", 1),)
         frozen_kernel_args = (frozen_args[0], frozen_args[2], frozen_args[4])
     blocks = (size + _TPB - 1) // _TPB
-    shape_kernel("nssl2_nucond", "nssl2_nucond_supersaturation", shapes)(
-        (blocks,), (_TPB,),
-        (full_theta, pressure_pa, exner, qv, supersaturation_scratch,
-         np.int32(size)))
+    # Only accept the snapshot if GS populated this very buffer.
+    if _prepared_ss is not supersaturation_scratch:
+        shape_kernel("nssl2_nucond", "nssl2_nucond_supersaturation", shapes)(
+            (blocks,), (_TPB,),
+            (full_theta, pressure_pa, exner, qv, supersaturation_scratch,
+             np.int32(size)))
     coefficient = nssl2_cccn_concentration(nssl_cccn)
     # The default ABI keeps literal constants so fast CUDA retains its
     # established contraction and rounding. Only an override takes scalars.
@@ -210,8 +212,14 @@ def launch_nucond(
     if coefficient != np.float32(0.5e9):
         defines += (("NSSL2_VARIABLE_CCCN", 1),)
         coefficient_args = (background_ccn_per_kg, coefficient)
-    kernel = shape_kernel(
-        "nssl2_nucond", "nssl2_nucond_default", shapes, defines)
+    # The production caller can supply a per-step kernel to consume the
+    # final concentration values. Keep validation even with a supplied snapshot.
+    kernel = _kernel
+    if (kernel is None or not concentration_space or not predicted_ccn
+            or shapes != DEFAULT_SHAPES or ENABLED
+            or defines != (("NSSL2_GRAUPEL_INTERCEPT", 1),)):
+        kernel = shape_kernel(
+            "nssl2_nucond", "nssl2_nucond_default", shapes, defines)
     kernel(
         (blocks,), (_TPB,),
         (full_theta, air_density, pressure_pa, exner, w_interface,

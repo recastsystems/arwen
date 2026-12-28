@@ -147,7 +147,9 @@ def test_every_column_pool_returns_its_threads_freed_memory(monkeypatch):
     threaded, _ = _analyzed_hrrr_real_init(
         8, shape=(7, 5), init_kwargs={"column_workers": 3})
     # One return per pool as it closes, and one as the forcing time ends.
-    assert pools and len(trims) == len(pools) + 1
+    # The column helpers run on the preparation library's own workers, whose
+    # scratch is freed with them, so a time may open no pool at all.
+    assert len(trims) == len(pools) + 1
     _assert_same_state(serial, threaded)
 
 

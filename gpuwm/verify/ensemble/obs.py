@@ -17,6 +17,7 @@ import numpy as np
 
 from . import grib, native
 from .ndbc_anemometers import HEIGHTS_M
+from gpuwm.io import npfiles
 
 KT = 0.514444
 # Observation error standard deviations (added to spread in quadrature and to members for the rank histogram).
@@ -347,8 +348,7 @@ def glm(lattice, valids, satellite, work: Path):
     THE BREAKAGE THIS PREVENTS: an hour without files was an hour without lightning, so every forecast of lightning in it
     was scored as a false alarm. GOES-19 has one file in the 47 hours from 15 July 2026 20Z, and none before 15 January 2025.
     """
-    import netCDF4
-    from gpuwm.io.netcdf_serialization import netcdf4_session
+    from gpuwm.io import ncdata as netCDF4
     lat0, lat1, lon0, lon1 = lattice.box(0.2)
     rows = []
     files_seen = 0
@@ -386,7 +386,7 @@ def glm(lattice, valids, satellite, work: Path):
             hours[n]["files"] += 1
             if not data:
                 continue
-            with netcdf4_session(), netCDF4.Dataset("glm", memory=data) as d:
+            with netCDF4.Dataset("glm", memory=data) as d:
                 la = np.asarray(d.variables["flash_lat"][:], np.float64)
                 lo = np.asarray(d.variables["flash_lon"][:], np.float64)
             keep = (la >= lat0) & (la <= lat1) & (lo >= lon0) & (lo <= lon1)
@@ -397,7 +397,7 @@ def glm(lattice, valids, satellite, work: Path):
     grid = work / "glm-counts.f32"
     info = json.loads(native.run("bin", lattice.lat_path, lattice.lon_path, lattice.ny, lattice.nx, len(valids), pts,
                                  grid, lattice.dx_km))
-    counts = np.fromfile(grid, "<f4").reshape(len(valids), lattice.ny, lattice.nx)
+    counts = npfiles.fromfile(grid, "<f4").reshape(len(valids), lattice.ny, lattice.nx)
     for n, hour in enumerate(hours):
         if hour["files"] < GLM_HOUR_FILES:
             counts[n] = np.nan

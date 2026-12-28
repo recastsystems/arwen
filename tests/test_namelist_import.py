@@ -1218,6 +1218,19 @@ def test_theta_m_outside_wrfs_two_values_is_still_refused(tmp_path):
         import_namelists(*_pair(tmp_path, inp=inp))
 
 
+def test_storm_diagnostics_of_time_control_reach_every_run_config(tmp_path):
+    given = (" restart = .false.,\n nwp_diagnostics = 1,\n uh_layers = 1,\n enable_severe_diagnostics = .true.,\n"
+             " severe_diagnostics_start_minutes = 5,")
+    toml_text, report = import_namelists(*_pair(tmp_path, inp=INPUT_TEXT.replace(" restart = .false.,", given)))
+    runs = [dc.run for dc in _load(tmp_path, toml_text).domains]
+    assert [(r.uh_layers, r.enable_severe_diagnostics, r.severe_diagnostics_start_minutes) for r in runs] == [(1, True, 5.0)] * 2
+    translated = {(t.section, t.key) for t in report.translated}
+    assert {("time_control", "uh_layers"), ("time_control", "enable_severe_diagnostics")} <= translated
+    for wrong in ("uh_layers = 2,", "enable_severe_diagnostics = 1,", "severe_diagnostics_start_minutes = -1,"):
+        with pytest.raises(ValueError, match=wrong.split()[0]):
+            import_namelists(*_pair(tmp_path, inp=INPUT_TEXT.replace(" restart = .false.,", f" restart = .false.,\n {wrong}")))
+
+
 def test_nwp_diagnostics_maps_and_reaches_every_run_config(tmp_path):
     """The formerly pinned &time_control diagnostic knob now translates:
     = 1 lands on every per-domain RunConfig (the gate gpuwm/core/dycore.py

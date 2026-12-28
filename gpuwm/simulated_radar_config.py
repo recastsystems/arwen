@@ -22,6 +22,38 @@ COLOR_TABLES = ("standard", "classic")
 REQUEST_SCHEMA = "simulated-radar.request/v1"
 MANIFEST_SCHEMA = "simulated-radar.manifest/v1"
 BAND_WAVELENGTHS_MM = {"S": 107.068735, "C": 53.5, "X": 33.3}
+#: ``ideal`` samples the model with the beam and adds nothing; ``wsr88d`` adds
+#: what that radar's receiver does (docs/simulated-radar.md), on the card.
+RECEIVERS = ("ideal", "wsr88d")
+#: P3 (50-53) and ISHMAEL (55); every other scheme's rain, snow, graupel and
+#: hail are the categories the receiver scatters from.
+RECEIVER_REFUSED_MICROPHYSICS = frozenset((50, 51, 52, 53, 55))
+
+
+def receiver_refusal(options) -> str | None:
+    """Why ``receiver = "wsr88d"`` cannot scan with these options, or None.
+
+    The native says the same sentences (``validate_receiver`` in request.rs);
+    here they are said before a forecast starts.
+    """
+    if options.receiver != "wsr88d":
+        return None
+    if (options.scan_strategy != "vcp212" or options.gate_spacing_m != 250.0
+            or options.azimuth_step_deg != 1.0):
+        return ("receiver wsr88d scans VCP 212 with that radar's own rays and gates (0.5 or 1 degree, "
+                "250 m); leave scan_strategy, gate_spacing_m and azimuth_step_deg out, or use receiver ideal")
+    if options.timing != "history":
+        return ("receiver wsr88d scans one saved history; use timing history, or receiver ideal for "
+                "timing scan")
+    bands = [radar_band(options.band, options.wavelength_mm)]
+    if not isinstance(options.sites, str):
+        bands += [site.band for site in options.sites if isinstance(site, RadarSite)]
+    if any(band not in (None, "S") for band in bands):
+        return "receiver wsr88d is an S-band radar; C and X band use receiver ideal"
+    if not isinstance(options.fields, str) and "kdp" in options.fields:
+        return ("receiver wsr88d writes the moments that radar sends (reflectivity, velocity, "
+                "spectrum_width, zdr, rhohv, phidp); kdp is derived from phidp by the display")
+    return None
 
 
 def radar_band(band=None, wavelength_mm=None):
@@ -122,6 +154,7 @@ class SimulatedRadarOptions:
     color_tables: str = "standard"
     band: str | None = None
     wavelength_mm: float | None = None
+    receiver: str = "ideal"
 
     @classmethod
     def from_mapping(cls, value, *, source="configuration"):
@@ -230,9 +263,16 @@ class SimulatedRadarOptions:
                     for site in sites):
                 raise ValueError("custom IDs beginning T trigger a fixed station lookup in Py-ART; use another ID or omit level2")
         band = radar_band(value.get("band"), value.get("wavelength_mm"))
-        return cls(enabled=enabled, sites=sites, scan_strategy=strategy, band=band,
-                   elevations_deg=elevations, formats=tuple(formats), timing=timing,
-                   fields=fields, color_tables=color_tables, **checked)
+        receiver = value.get("receiver", "ideal")
+        if receiver not in RECEIVERS:
+            raise ValueError(f"receiver must be one of {RECEIVERS}; got {receiver!r}")
+        options = cls(enabled=enabled, sites=sites, scan_strategy=strategy, band=band,
+                      elevations_deg=elevations, formats=tuple(formats), timing=timing,
+                      fields=fields, color_tables=color_tables, receiver=receiver, **checked)
+        refusal = receiver_refusal(options)
+        if refusal:
+            raise ValueError(f"[simulated_radar] {refusal}")
+        return options
 
     def to_mapping(self):
         result = asdict(self)
@@ -248,6 +288,8 @@ class SimulatedRadarOptions:
             del result["color_tables"]
         if result["band"] is None:
             del result["band"]
+        if result["receiver"] == "ideal":
+            del result["receiver"]
         # The band is the canonical identity of these exact wavelength tables.
         del result["wavelength_mm"]
         return result
@@ -263,11 +305,12 @@ def declared_key_rows():
     defaults["color_tables"] = "standard"
     defaults["band"] = None
     defaults["wavelength_mm"] = None
+    defaults["receiver"] = "ideal"
     types = {"enabled": "boolean", "sites": ("string", "array"),
              "scan_strategy": "string", "elevations_deg": "array", "formats": "array",
              "timing": "string", "fields": ("string", "array"),
              "color_tables": "string", "band": "string",
-             "wavelength_mm": "number"}
+             "wavelength_mm": "number", "receiver": "string"}
     descriptions = {
         "enabled": "Write simulated radar volumes and PPI images from saved history.",
         "sites": "Automatic coverage selection, site IDs or custom coordinates and antenna height.",
@@ -282,6 +325,8 @@ def declared_key_rows():
         "volume_duration_s": "Custom volume duration in seconds.",
         "color_tables": "PPI colour tables: standard, or classic for the reflectivity and velocity colours before 2.8.5.",
         "band": "Override the site band with S, C or X; omitted uses the site metadata.",
+        "receiver": "ideal samples the model with the beam; wsr88d adds that radar's noise, attenuation and "
+                    "range and velocity folding, on the card.",
         "wavelength_mm": "Select legacy S at 107.068735 mm or a C/X table at 53.5 or 33.3 mm.",
     }
     return {name: KeyRow(name, types.get(name, "number"), default, descriptions[name])
@@ -368,6 +413,14 @@ def door_refusals(experiment) -> tuple[tuple[str, str], ...]:
     options = getattr(experiment, "simulated_radar", None)
     if options is None or not options.enabled:
         return ()
+    if options.receiver == "wsr88d":
+        schemes = sorted({int(getattr(domain.run, "mp_physics", 0)) for domain in experiment.domains}
+                         & RECEIVER_REFUSED_MICROPHYSICS)
+        if schemes:
+            return ((REFUSAL_LABEL, (
+                f"receiver wsr88d has no scattering for mp_physics {schemes[0]}: P3 and ISHMAEL predict one ice "
+                "category whose particles it cannot tell apart. Next: use receiver ideal, or another "
+                "microphysics scheme.")),)
     from pathlib import Path
 
     from gpuwm import rustwx

@@ -130,8 +130,10 @@ class CamOzoneState:
         if self.mode not in (ROUTING_ROOT_CLIMATOLOGY, "legacy-root",
                              ROUTING_PARENT_INTERPOLATED):
             raise ValueError("unknown CAM ozone producer mode")
-        self.latitude_deg = np.ascontiguousarray(_host(self.latitude_deg), dtype=np.float32)
-        self.longitude_deg = np.ascontiguousarray(_host(self.longitude_deg), dtype=np.float32)
+        from gpuwm.ingest import host_arrays
+
+        self.latitude_deg = host_arrays.contiguous(_host(self.latitude_deg), np.float32)
+        self.longitude_deg = host_arrays.contiguous(_host(self.longitude_deg), np.float32)
         if (self.latitude_deg.ndim != 2
                 or self.latitude_deg.shape != self.longitude_deg.shape):
             raise ValueError("CAM ozone geography must share one 2-D grid")

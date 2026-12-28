@@ -124,6 +124,9 @@ COMPILED_IMAGE_FILES = ("gpuwm-kernels/gpuwm_kernels/data/kernel-pack-cuda12.jso
 OPTION_LIST_FILES = ("tools/firstrun_doors.json",
                      "tools/cuda_rounding_baseline.json")
 
+#: Tables of names, not prose: an airport code spells the pattern, and the table is one line of 700,000 characters.
+NAME_TABLE_FILES = ("gpuwm/data/stations/world-stations.v1.json",)
+
 #: Files whose FTZ mention motivates shipped behaviour rather than describing
 #: it.  They are REGISTERED here and left untouched: revisiting any of them
 #: changes numbers and breaks bitwise gates, which is [D-36], not this work.
@@ -164,7 +167,7 @@ def release_exclusions(root: Path) -> list[str]:
 
 def is_excluded(relpath: str, globs: list[str]) -> bool:
     if relpath.startswith(VENDOR_PREFIXES) or relpath.startswith(
-            SELF_PREFIXES) or relpath in COMPILED_IMAGE_FILES + OPTION_LIST_FILES:
+            SELF_PREFIXES) or relpath in COMPILED_IMAGE_FILES + OPTION_LIST_FILES + NAME_TABLE_FILES:
         return True
     for pattern in globs:
         if fnmatch.fnmatch(relpath, pattern):
@@ -186,7 +189,7 @@ def public_files(root: Path) -> list[str]:
     # with the file it was read from.  Measured on this repo: 3 rows
     # conflicted, 1 clean.
     out = subprocess.run(["git", "ls-files"], cwd=str(root),
-                         capture_output=True, text=True, check=True)
+                         stdout=subprocess.PIPE, text=True, check=True)
     globs = release_exclusions(root)
     return sorted({path for path in out.stdout.splitlines()
                    if path.strip() and not is_excluded(path, globs)})

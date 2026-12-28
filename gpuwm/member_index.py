@@ -132,15 +132,15 @@ row's selection keeps (JSON-lines member indexes only).
             object_bytes = int(response.headers["Content-Length"])
             initial_etag = response.headers.get("ETag")
         from gpuwm.mapped_engine_bridge import require_engine
-        import subprocess
+        from gpuwm.prep_output import run_tool
         import tempfile
         dest.parent.mkdir(parents=True, exist_ok=True)
         with tempfile.NamedTemporaryFile(dir=dest.parent, suffix=".idx") as sidecar:
             sidecar.write(index)
             sidecar.flush()
-            result = subprocess.run([str(require_engine()), "index-ranges", sidecar.name,
-                                     str(forecast_hour), str(object_bytes)],
-                                    capture_output=True, text=True, check=True, timeout=60.0)
+            result = run_tool([str(require_engine()), "index-ranges", sidecar.name,
+                               str(forecast_hour), str(object_bytes)],
+                              about=f"the index of {url}", text=True, timeout=60.0)
         selected = json.loads(result.stdout)
         ranges = tuple(tuple(row) for row in selected["ranges"])
     else:

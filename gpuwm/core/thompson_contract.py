@@ -554,6 +554,7 @@ def load_validated_classic_tables(
             f"no Thompson table set for thompson_version={version!r}; "
             f"known: {sorted(TABLE_SETS_BY_VERSION)}") from None
     assets = _as_held(root, assets)
+    from gpuwm.ingest import host_arrays
 
     def parse(asset: TableAsset) -> dict[str, np.ndarray]:
         data = read_validated_table_asset(root, asset)
@@ -563,7 +564,7 @@ def load_validated_classic_tables(
         current = read_sequential_records(
             root / asset.filename, records, data=data)
         for name, array in current.items():
-            if not np.isfinite(array).all():
+            if not host_arrays.all_finite(array.T):
                 raise ValueError(
                     f"Thompson table {name} contains non-finite values")
             array.flags.writeable = False

@@ -108,7 +108,7 @@ class WindowBatch:
             with cp.cuda.Device(dev):
                 self.rank_buffers.append(cp.empty(nbytes, cp.uint8))
                 self.events.append(cp.cuda.Event(disable_timing=True))
-        self.host = gather.pinned_empty((host_bytes,), np.uint8) if host_bytes else None
+        self.host = gather.pinned_empty((host_bytes,), np.uint8, require_pinned=True) if host_bytes else None
         self.upload = cp.empty(device_bytes, cp.uint8)
         # These arrays came from the caller's pool, where a block its queued
         # kernels still write (the parent's step runs just before FORCE reads

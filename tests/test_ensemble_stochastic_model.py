@@ -97,6 +97,28 @@ def test_default_provider_does_not_add_spp_constructor_keyword(monkeypatch):
     assert "spp_configs" not in called[0]
 
 
+def test_sppt_leaves_the_friction_of_the_ground_layer_alone(monkeypatch):
+    """THE BREAKAGE THIS PREVENTS (24 Dec 2026): SPPT scaled friction down to the ground, to nothing in places; ten-metre
+    wind error 3.09 against 2.10 m/s in hours 31 to 48 of the Florida case of 18 Nov 2026."""
+    import numpy as np
+    from gpuwm import wrf_exact
+    import gpuwm.ensemble.stochastic_model as implementation
+    monkeypatch.setattr(implementation, "StochasticTimestepHook", lambda *args, **kwargs:
+        SimpleNamespace(enabled=True, parameter_patterns={}, sppt_level_weights=None))
+    height = np.array([8.0, 40.0, 125.0, 250.0, 400.0, 600.0, 3000.0])      # m above the ground, standard column
+    p_top = 5000.0
+    znu = (1.0e5 * np.exp(-9.81 * height / (287.0 * 288.0)) - p_top) / (1.0e5 - p_top)
+    weights = {}
+    for strict in (False, True):
+        monkeypatch.setattr(wrf_exact, "ENABLED", strict)
+        state = SimpleNamespace(znu=znu.astype(np.float32), p_top=p_top)
+        StochasticModelProvider(sppt=True).bind_state(state=state, cfg=config(), member_id=0, seed=19)
+        weights[strict] = state._ensemble_stochastic.hook.sppt_level_weights
+    assert np.allclose(weights[False], np.minimum(height / 500.0, 1.0), atol=2e-3) and weights[False].dtype == np.float32
+    assert np.all(weights[False][-2:] == 1.0)                               # nothing changes from 500 m up
+    assert weights[True] is None                                            # a strict WRF run keeps WRF's factor
+
+
 def existing_owner():
     from gpuwm.ensemble.stochastic import StochasticConfig
     cfg = replace(config(), bl_pbl_physics=5, sf_sfclay_physics=5, spp_pbl=1)

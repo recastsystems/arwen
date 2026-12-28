@@ -624,7 +624,8 @@ def geography_inventory(obj, names=None) -> dict:
     return out
 
 
-def geography_store(source, *, host: bool | None = None) -> dict:
+def geography_store(source, *, host: bool | None = None,
+                    empty=_gather.pinned_empty) -> dict:
     """A domain-side copy of ``source``'s geography, ready to gather from.
 
     ``host=None`` keeps each array's own memory class (device stays device,
@@ -634,7 +635,8 @@ def geography_store(source, *, host: bool | None = None) -> dict:
     VRAM.  Both directions are legal for every field: the transport is
     ``cudaMemcpy3DAsync`` and the tile side is a mixture whatever the store
     is (RRTMGP's grid is device, Noah-MP's is host), so the copies are a mix
-    of H2D, D2H and H2H by construction rather than by accident.
+    of H2D, D2H and H2H by construction rather than by accident.  ``empty``
+    allocates the pinned arrays.
     """
     import cupy as cp
 
@@ -642,7 +644,7 @@ def geography_store(source, *, host: bool | None = None) -> dict:
     for key, array in geography_inventory(source).items():
         if host is True or (host is None
                             and not _gather.is_device_array(array)):
-            out[key] = _gather.pinned_copy(_as_host(array))
+            out[key] = _gather.pinned_copy(_as_host(array), empty)
         else:
             out[key] = cp.asarray(array)
     return out
@@ -701,6 +703,7 @@ def _pin_scheme_geography(state) -> None:
             value = getattr(scheme, field, None)
             if (isinstance(value, np.ndarray)
                     and not _gather.is_device_array(value)
+                    and not _gather.pageable_fallback(value)
                     and not _gather.is_pinned(value)):
                 setattr(scheme, field, _gather.pinned_copy(value))
 
@@ -1581,6 +1584,9 @@ class TiledRun:
     if ``write_mode="inplace"`` is selected -- see the module docstring.
     """
 
+    #: True when a run over several cards steps the domain clock itself (:mod:`tilestream.cards`).
+    _outer_domain_step = False
+
     def __init__(self, store, cfg, tile_nx, tile_ny, halo: int = 16,
                  nbuffers: int = 2, *, periodic: bool = True,
                  periodic_x: bool | None = None,
@@ -1603,7 +1609,10 @@ class TiledRun:
                  graph_key: str = "cadence", graph_scalars: bool = True,
                  graph_verify_host: bool = True,
                  graph_verify_topology: bool = False,
-                 on_sweep=None, global_keys=()) -> None:
+                 on_sweep=None, global_keys=(), balance_edges=False,
+                 host_duplex=False, tile_indices=None,
+                 copy_back: bool = True,
+                 outer_domain_step: bool = False) -> None:
         import cupy as cp
 
         # Every tile buffer and stream belongs to the construction card.
@@ -1699,8 +1708,41 @@ class TiledRun:
 
         specs = _spec.plan_tiles(nx, ny, int(tile_nx), int(tile_ny),
                                  int(halo), periodic,
-                                 periodic_x=periodic_x, periodic_y=periodic_y)
+                                 periodic_x=periodic_x, periodic_y=periodic_y,
+                                 balance_edges=balance_edges)
         _spec.validate_plan(specs, ny, nx)
+        # THE TILES THIS RUN SWEEPS, as indices into the domain's plan.
+        # Several cards streaming one domain (tilestream.cards) each sweep
+        # their own share of one plan from one host store; every hook,
+        # observer and fold is handed the PLAN index, so the lateral tables,
+        # the stability rows and the ozone windows of tile k are tile k's
+        # whichever card stepped it.  A part of the plan reads its
+        # neighbours' windows at time t, which only a whole second store
+        # keeps: a ring saves only the bands its own run overwrites.
+        plan_size = len(specs)
+        if tile_indices is None:
+            owned = tuple(range(plan_size))
+        else:
+            owned = tuple(int(i) for i in tile_indices)
+            if (not owned or len(set(owned)) != len(owned)
+                    or min(owned) < 0 or max(owned) >= plan_size):
+                raise TiledRunError(
+                    f"tile_indices {list(owned)[:8]} must name distinct tiles "
+                    f"of this {plan_size}-tile plan")
+            if len(owned) < plan_size and write_mode != "shadow":
+                raise TiledRunError(
+                    "a run that sweeps part of a plan reads the other parts' "
+                    "windows at time t from the store while another card "
+                    "writes them; only write_mode='shadow' keeps time t there")
+            specs = [specs[i] for i in owned]
+        if not copy_back and write_mode != "shadow":
+            raise TiledRunError("copy_back=False defers the shadow store's copy "
+                                "home; it means nothing without write_mode='shadow'")
+        self.owned_tiles = owned
+        # The plan index of each tile this run sweeps, for the hooks (a name
+        # the sweep's stream loops do not rebind).
+        plan_of = owned
+        self.plan_size = plan_size
         # A buffer beyond the tile count is never selected: ``b = itile %
         # nbuffers`` cannot reach it and the sweep's clock epilogue already
         # slices to ``min(nbuffers, len(specs))``.  Building it costs a whole
@@ -1849,8 +1891,11 @@ class TiledRun:
                     sf_urban_physics=int(getattr(cfg, "sf_urban_physics", 0))):
                 noahmp_footprints[b] = params
 
+        depth = nbuffers - 1 if (pipeline == "prefetch"
+                                 and write_mode != "inplace") else 0
         ring = None
         fire_shadow = None
+        fenced = False
         if write_mode == "inplace":
             warnings.warn(
                 "write_mode='inplace' feeds each tile's NEW interior into the "
@@ -1874,11 +1919,21 @@ class TiledRun:
                 fire_shadow = _empty_like_store(fire_home, poison=False)
             kinds = sorted({k for _n, k, _d, _i
                             in _rings.field_geometry(ring_home, nz=nz)})
-            ring_plan = _rings.build_ring_plan(specs, kinds,
-                                               margin_mode=ring_margin)
+            # A prefetched neighbour already reads time t before we
+            # submit this tile's scatter. Fence that read on copy-out
+            # instead of making two narrow PCIe copies via the ring.
+            # Only the event-chained path waits for prefetched readers.
+            fenced = (overlap == "on" and ring_margin == "exact"
+                      and not _gather.is_device_array(next(iter(ring_home.values()))))
+            ring_plan = _rings.build_ring_plan(
+                specs, kinds, margin_mode=ring_margin,
+                prefetch_depth=depth if fenced else 0)
             ring = _rings.RingArena(ring_plan, ring_home, tiles, nz=nz, names=names,
                                     inventory_fn=inventory_fn,
-                                    allow_pageable=allow_pageable)
+                                    allow_pageable=allow_pageable,
+                                    defer_device=(nbuffers == 1 and _gather.is_device_array(
+                                        next(iter(ring_home.values())))),
+                                    device_arena=bool(host_duplex and fenced))
         else:
             other = shadow if shadow is not None else _empty_like_store(
                 {name: arr for name, arr in home.items() if name not in global_keys}, poison=poison)
@@ -2022,6 +2077,79 @@ class TiledRun:
             ev_ready = [_ev() for _ in specs]
             ev_stepped = [_ev() for _ in specs]
             ev_scatter = [_ev() for _ in specs]
+        duplex_on = bool(host_duplex and chained and fenced and depth == 1 and nbuffers == 2 and sched is not None)
+        _skip_wt = None
+        if duplex_on and hasattr(take, "likely_skipped_keys"):
+            _skip_wt = take.likely_skipped_keys(cfg)
+        duplex_groups = ev_released = None
+        if duplex_on:
+            duplex_groups, ev_released = _overlap.duplex_resources(
+                home, specs, _ev, tile_inv=take(tiles[0], names), skip_weight=_skip_wt)
+            duplex_on = ev_released is not None
+        # Fast direct inventory lookup for tiles & cached home base dict:
+        # avoids walking streaming_manifest / restart manifests 18x per sweep.
+        _home_base = dict(take(home, names))
+        _tile_locators = None
+        if hasattr(tiles[0], "physics") and getattr(tiles[0], "physics", None) is not None:
+            from tilestream.physics_inventory import carrier_locators
+            _t0_inv = take(tiles[0], names)
+            _locs, _unloc = carrier_locators(tiles[0], _t0_inv)
+            if not _unloc and _locs:
+                _ok = True
+                for _t in tiles[1:]:
+                    _ti = take(_t, names)
+                    if len(_ti) != len(_locs) or any(_rd(_t) is not _ti.get(_k) for _k, _rd in _locs.items()):
+                        _ok = False
+                        break
+                if _ok:
+                    _tile_locators = tuple(_locs.items())
+        def _take_home(obj):
+            if obj is home:
+                return dict(_home_base)
+            return take(obj, names)
+        def _take_tile(tile):
+            if _tile_locators is not None:
+                out = {}
+                for _k, _rd in _tile_locators:
+                    _v = _rd(tile)
+                    if _v is not None:
+                        out[_k] = _v
+                return out
+            return take(tile, names)
+        _geo_dst_cache = (
+            [geography_inventory(t, geography_names) for t in tiles]
+            if geo_home is not None else None
+        )
+        _geo_plan_cache = {}
+        _carrier_plan_cache = {}
+        duplex_parts_cache = {}
+        last_scatter_spans = [None] * nbuffers
+        def _get_duplex_parts(plan):
+            pts = duplex_parts_cache.get(plan)
+            if pts is None:
+                pts = _overlap.host_parts(plan, duplex_groups, 16)
+                duplex_parts_cache[plan] = pts
+            return pts
+        ring_fields_set = (frozenset(n for n, _, _ in ring.fields)
+                           if duplex_on and ring is not None and ring_margin == "exact"
+                           and not _gather.is_device_array(next(iter(home.values())))
+                           and not getattr(cfg, "periodic_x", False)
+                           and not getattr(cfg, "periodic_y", False)
+                           and fire_shadow is None
+                           else frozenset())
+        trimmed_gather_cache = {}
+        def _maybe_trim_gather(plan, g_src, g_dst, itile):
+            if not ring_fields_set or ring is None:
+                return plan
+            ops = ring.plan.patches[itile]
+            if not ops:
+                return plan
+            tkey = (plan, itile)
+            tplan = trimmed_gather_cache.get(tkey)
+            if tplan is None:
+                tplan = _gather._trim_host_gather(plan, g_src, g_dst, ops, ring_fields_set)
+                trimmed_gather_cache[tkey] = tplan
+            return tplan
 
         #: Which tile each buffer last served, across sweeps: the buffer
         #: reuse WAR (a gather overwrites the window the previous
@@ -2120,8 +2248,6 @@ class TiledRun:
         # prefetch order would produce a DIFFERENT wrong answer. The gate
         # detects either, but a negative control is only worth having if it
         # reproduces the exact thing it is named after.
-        depth = nbuffers - 1 if (pipeline == "prefetch"
-                                 and write_mode != "inplace") else 0
 
         # THE RING ORDERING DISCIPLINE, which is the whole correctness argument
         # for write_mode="ring". :mod:`tilestream.rings` decides WHAT is saved;
@@ -2157,12 +2283,25 @@ class TiledRun:
         # not a barrier. Waits are skipped when the two tiles share a buffer
         # (and therefore a stream), which already orders them.
         #
-        # What is NOT a hazard, and is worth stating because it looks like one:
-        # gather(j) racing scatter(k) for k < j. The gather may read either
+        # On the prefetched host path scatter(k) also waits for the
+        # next depth gathers that intersect it. These have already been
+        # submitted, so they can supply time t without any ring traffic.
+        # For all other k < j pairs the gather may read either
         # generation, but the bytes it can disagree about are exactly the ones
         # patch(j) then overwrites, so the race cannot reach the answer.
 
-        def _gather_into(itile, tspec):
+        def _finish_patch(itile, tinv, stream):
+            nonlocal patched_ring
+            with stream:
+                if chained:
+                    # RAW on the arena, including same-buffer neighbours.
+                    for k in sched.patch_waits[itile]:
+                        stream.wait_event(ev_save[k])
+                patched_ring += ring.patch(itile, tinv, stream)
+                if chained:
+                    ev_ready[itile].record(stream)
+
+        def _gather_into(itile, tspec, *, prefetch=False):
             nonlocal gathered, saved_ring, patched_ring
             nonlocal geo_gathered, geo_gathers, hook_calls
             b = itile % nbuffers
@@ -2182,16 +2321,17 @@ class TiledRun:
                     # occupant's scatter is reading from the copy-out
                     # stream.
                     prev = occupant[b]
+                    _split_reuse = False
                     if prev is not None and prev != itile:
-                        stream.wait_event(ev_scatter[prev])
+                        if duplex_on and last_scatter_spans[b] is not None:
+                            _split_reuse = True
+                            stream.wait_event(ev_stepped[prev])
+                        else:
+                            stream.wait_event(ev_scatter[prev])
                     if defer_seam:
-                        # THE SEAM, as events instead of a device barrier:
-                        # this gather must see the PREVIOUS sweep's scatters
-                        # from every tile whose writes reach its window.
-                        # See tilestream.overlap for why a wait that lands
-                        # on this sweep's re-recording is conservative,
-                        # never early.
                         for k in sched.gather_seam_waits[itile]:
+                            if _split_reuse and k == prev:
+                                continue
                             stream.wait_event(ev_scatter[k])
                 if b in noahmp_footprints:
                     noahmp_footprints[b].bind_surface_footprint(itile)
@@ -2206,10 +2346,18 @@ class TiledRun:
                 # than treating geography as a carrier, which would also
                 # scatter it back every tile.
                 if geo_home is not None and geo_tile[b] != itile:
-                    geo_gathered += _gather.gather_tile(
-                        geo_home, tiles[b], tspec, stream,
-                        allow_pageable=allow_pageable, names=geography_names,
-                        inventory_fn=geography_inventory, nz=nz).nbytes
+                    _gdst = _geo_dst_cache[b]
+                    _gkey = (itile, b)
+                    _gplan = _geo_plan_cache.get(_gkey)
+                    if _gplan is None:
+                        _gplan = _gather.make_plan(
+                            geo_home, _gdst, tspec, "gather",
+                            allow_pageable=allow_pageable, nz=nz)
+                        _geo_plan_cache[_gkey] = _gplan
+                    _gplan.execute(
+                        geo_home, _gdst, stream,
+                        use_device_windows=not duplex_on)
+                    geo_gathered += _gplan.nbytes
                     geo_tile[b] = itile
                     geo_gathers += 1
                 if tile_hook is not None and hook_tile[b] != itile:
@@ -2220,15 +2368,86 @@ class TiledRun:
                     # run with scalars=None from being silently REPAIRED by
                     # the hook, which would disarm the clock control.
                     keep = getattr(tiles[b], "elapsed_seconds", None)
-                    tile_hook(tiles[b], tspec, itile, stream)
+                    tile_hook(tiles[b], tspec, plan_of[itile], stream)
                     if keep is not None:
                         tiles[b].elapsed_seconds = keep
                     hook_tile[b] = itile
                     hook_calls += 1
-                gathered += _gather.gather_tile(
-                    src, tiles[b], tspec, stream,
-                    allow_pageable=allow_pageable, names=names,
-                    inventory_fn=inventory_fn, nz=nz, global_keys=global_keys).nbytes
+                _full_tile_inv = None
+                if duplex_on and _split_reuse:
+                    _g_src = _take_home(src)
+                    _full_tile_inv = _take_tile(tiles[b])
+                    _g_dst = dict(_full_tile_inv)
+                    _sel = getattr(take, "select_transfers", None)
+                    _zeros = getattr(take, "zeros", None) or ()
+                    _cand_spans = list(last_scatter_spans[b])
+                    _zeros_ok = True
+                    if _zeros:
+                        _z_spans = list(_cand_spans)
+                        for _zk in _zeros:
+                            _za = _g_dst.get(_zk)
+                            if _za is not None:
+                                _zp = int(_za.data.ptr)
+                                _z_spans.append((_zp, _zp + int(_za.nbytes), -1))
+                        _zeros_ok = _overlap.spans_compatible(_z_spans)
+                    if _zeros_ok:
+                        if _sel is not None:
+                            _sel("gather", tiles[b], _g_src, _g_dst, stream)
+                        for _kn, _ka in _g_dst.items():
+                            _ptr = int(_ka.data.ptr)
+                            _cand_spans.append((_ptr, _ptr + int(_ka.nbytes), duplex_groups.get(_kn, 16)))
+                        _ck = ("gather", itile, b, id(src), tuple(_g_dst.keys()))
+                        gplan = _carrier_plan_cache.get(_ck)
+                        if gplan is None:
+                            gplan = _gather.make_plan(_g_src, _g_dst, tspec, "gather", allow_pageable=allow_pageable, nz=nz, global_keys=global_keys)
+                            gplan = _maybe_trim_gather(gplan, _g_src, _g_dst, itile)
+                            _carrier_plan_cache[_ck] = gplan
+                        if _overlap.spans_compatible(_cand_spans):
+                            _overlap.issue_parts(_get_duplex_parts(gplan), _g_src, _g_dst, stream, wait=ev_released[prev])
+                            stream.wait_event(ev_scatter[prev])
+                        else:
+                            stream.wait_event(ev_scatter[prev])
+                            gplan.execute(_g_src, _g_dst, stream)
+                    else:
+                        stream.wait_event(ev_scatter[prev])
+                        if _sel is not None:
+                            _sel("gather", tiles[b], _g_src, _g_dst, stream)
+                        _ck = ("gather", itile, b, id(src), tuple(_g_dst.keys()))
+                        gplan = _carrier_plan_cache.get(_ck)
+                        if gplan is None:
+                            gplan = _gather.make_plan(_g_src, _g_dst, tspec, "gather", allow_pageable=allow_pageable, nz=nz, global_keys=global_keys)
+                            gplan = _maybe_trim_gather(gplan, _g_src, _g_dst, itile)
+                            _carrier_plan_cache[_ck] = gplan
+                        gplan.execute(_g_src, _g_dst, stream)
+                    if "fields/lakemask" in _g_dst:
+                        _lake = getattr(getattr(tiles[b], "physics", None), "lake", None)
+                        if _lake is not None:
+                            _lake.invalidate_columns()
+                    gathered += gplan.nbytes
+                elif ring_fields_set:
+                    _g_src = _take_home(src)
+                    _full_tile_inv = _take_tile(tiles[b])
+                    _g_dst = dict(_full_tile_inv)
+                    _sel = getattr(take, "select_transfers", None)
+                    if _sel is not None:
+                        _sel("gather", tiles[b], _g_src, _g_dst, stream)
+                    _ck = ("gather", itile, b, id(src), tuple(_g_dst.keys()))
+                    gplan = _carrier_plan_cache.get(_ck)
+                    if gplan is None:
+                        gplan = _gather.make_plan(_g_src, _g_dst, tspec, "gather", allow_pageable=allow_pageable, nz=nz, global_keys=global_keys)
+                        gplan = _maybe_trim_gather(gplan, _g_src, _g_dst, itile)
+                        _carrier_plan_cache[_ck] = gplan
+                    gplan.execute(_g_src, _g_dst, stream)
+                    if "fields/lakemask" in _g_dst:
+                        _lake = getattr(getattr(tiles[b], "physics", None), "lake", None)
+                        if _lake is not None:
+                            _lake.invalidate_columns()
+                    gathered += gplan.nbytes
+                else:
+                    gathered += _gather.gather_tile(
+                        src, tiles[b], tspec, stream,
+                        allow_pageable=allow_pageable, names=names,
+                        inventory_fn=inventory_fn, nz=nz, global_keys=global_keys).nbytes
                 from tilestream.sfire import configure_tile
                 configure_tile(tiles[b], tspec)
                 if ring is not None and sched is None:
@@ -2255,7 +2474,7 @@ class TiledRun:
                 if chained:
                     ev_gather[itile].record(stream)
                 if ring is not None:
-                    tinv = take(tiles[b], names)
+                    tinv = _full_tile_inv if _full_tile_inv is not None else _take_tile(tiles[b])
                     cout = copy_out[b]
                     with cout:
                         if chained:
@@ -2269,18 +2488,15 @@ class TiledRun:
                         saved_ring += ring.save(itile, tinv, cout)
                         if chained:
                             ev_save[itile].record(cout)
-                    with stream:
-                        if chained:
-                            # RAW on the arena, no same-buffer skip: save
-                            # and patch sit on different streams even when
-                            # the tiles share a buffer.
-                            for k in sched.patch_waits[itile]:
-                                stream.wait_event(ev_save[k])
-                        patched_ring += ring.patch(itile, tinv, stream)
-                with stream:
-                    if chained:
-                        ev_ready[itile].record(stream)
-                occupant[b] = itile
+                    occupant[b] = itile
+                    if prefetch and fenced and sched.patch_waits[itile]:
+                        # A full queue of halo strips can block submission
+                        # of the CURRENT step. Its buffer differs from b.
+                        # Retain this exact inventory until we submit the
+                        # patch below, before issuing any further gather.
+                        return itile, tinv, stream
+                    _finish_patch(itile, tinv, stream)
+            return None
 
         # THE DOMAIN CLOCK. ``dycore.step`` advances state.elapsed_seconds by
         # dt once per CALL (dycore.py:2474) and PhysicsDriver.compute turns it
@@ -2296,10 +2512,73 @@ class TiledRun:
         if clock is not None:
             from tilestream import physics_inventory as _physics
 
+        # Unlike the model executor, standalone downscale has no enclosing
+        # health ledger.  Keep a separate one per nonblocking compute stream.
+        # Host-duplex callers can issue the next two input transfers while
+        # the previous checks finish. Stop before any next-step physics:
+        # RUC's diagnostic reads mutable latches in the reused workspace.
+        import os as _os
+        self._sweep_checks = None
+        self._pending_checks = None
+        self._last_failed_step = None
+        self._invalid_sweep = False
+        self._defer_check = host_duplex
+        self._census_generation = object()
         sweep_sequence = 0
+
+        def _finish_pending_checks() -> None:
+            if self._pending_checks is None:
+                return
+            with _overlap.protect_flag_read():
+                prev_clock, prev_scalars, failed_seq, owner = self._pending_checks
+                try:
+                    self._sweep_checks.finish_pending()
+                except BaseException as error:
+                    # Scatter of the bad sweep can already be in flight.
+                    # Roll back bookkeeping, never expose that home store.
+                    self._pending_checks = None
+                    self._invalid_sweep = True
+                    self._pending = True
+                    self._last_failed_step = failed_seq
+                    if prev_clock is not None:
+                        clock.clear()
+                        clock.update(prev_clock)
+                    if prev_scalars is not None:
+                        scalars.clear()
+                        scalars.update(prev_scalars)
+                    error.failed_step = failed_seq
+                    error._deferred_previous_step = True
+                    if owner is not True:
+                        owner.reject(error)
+                        self._last_failed_step = error.failed_step
+                    try:
+                        self.drain()
+                    except BaseException as cleanup:
+                        error.add_note(f"Also failed to drain tile transfers: {cleanup}")
+                    raise
+                self._pending_checks = None
+
+        self._finish_pending_checks = _finish_pending_checks
 
         def _sweep(nsteps, step_kwargs, report, progress, physics_control, step_function=None):
             nonlocal sweep_sequence
+            if ring is not None:
+                ring.prepare(ring_home, tiles[0], names)
+            checks = None
+            device_checks = (nbuffers == 1 and ring is not None and ring.arena_on_device
+                             and _physics is not None
+                             and isinstance(inventory_fn, _physics.StepInventory)
+                             and bool(inventory_fn.inputs))
+            host_checks = fenced and (depth or nbuffers == 1)
+            if (chained and (host_checks or device_checks)
+                    and graph_steppers is None
+                    and step_function is None and progress is None
+                    and _overlap.use_sweep_checks(
+                        cfg, device_window=device_checks, tile_scoped=bool(host_checks))):
+                from gpuwm.core import health_ledger, ruc_fused
+                if self._sweep_checks is None:
+                    self._sweep_checks = _overlap.try_sweep_checks(streams)
+                checks = self._sweep_checks
             # The byte counters are nonlocal AND reset here: they live in
             # __init__ because _gather_into writes them, and they are
             # per-call because that is what a caller timing one model step
@@ -2349,6 +2628,14 @@ class TiledRun:
             if stochastic is not None and graph_steppers is not None:
                 self._ensemble_stochastic_graph_fallback = "ordinary window step preserves the live full-domain stochastic pattern"
             for istep in range(nsteps):
+                defer_flags = (
+                    checks is not None and duplex_on and defer_seam
+                    and self._defer_check and stochastic is None and iau is None
+                    and not step_kwargs.get("refl_10cm_due", False)
+                    and _os.environ.get("GPUWM_DEFER_SWEEP_CHECKS", "1").strip() != "0")
+                if defer_flags:
+                    old_clock = None if clock is None else dict(clock)
+                    old_scalars = None if scalars is None else dict(scalars)
                 fire_records = []
                 if fire_shadow is not None:
                     _copy_into(fire_shadow, home)
@@ -2359,7 +2646,10 @@ class TiledRun:
                     stochastic.begin(cfg, windows=len(specs))
                 if iau is not None:
                     iau.begin(windows=len(specs))
-                begin_wrf_cfl_domain_step(cfg)
+                if not outer_domain_step:
+                    # Several cards on one domain open its CFL step once,
+                    # over all their cards (tilestream.cards).
+                    begin_wrf_cfl_domain_step(cfg)
                 if execution_graphs is not None:
                     # Under graph_reuse="sweep" the sweep index IS the cache
                     # key's clock component: every tile of one sweep steps
@@ -2408,12 +2698,16 @@ class TiledRun:
                     _gather_into(i, specs[i])
                 last_b = 0
                 for itile, tspec in enumerate(specs):
+                    pending_patch = None
                     if depth:
                         nxt = itile + depth
                         if nxt < len(specs):
-                            _gather_into(nxt, specs[nxt])
+                            pending_patch = _gather_into(
+                                nxt, specs[nxt], prefetch=True)
                     else:
                         _gather_into(itile, tspec)
+                    if itile == 0 and self._pending_checks is not None:
+                        _finish_pending_checks()
                     b = itile % nbuffers
                     last_b = b
                     stream = streams[b]
@@ -2446,7 +2740,7 @@ class TiledRun:
                             bind_window(tiles[b], tspec, cfg.nx)
                         set_wrf_cfl_tile_window(cfg.grid_id, tspec)
                         if self.pre_step_hook is not None:
-                            self.pre_step_hook(tiles[b], tspec, itile, stream)
+                            self.pre_step_hook(tiles[b], tspec, plan_of[itile], stream)
                         if timeline:
                             began = cp.cuda.Event()
                             began.record(stream)
@@ -2503,6 +2797,18 @@ class TiledRun:
                         # its store carries.
                         if step_function is not None:
                             step_function(tiles[b], tile_cfg, **step_kwargs)
+                        elif checks is not None:
+                            # The host path caches by tile rather than by
+                            # rotating buffer. Device windows still read
+                            # the live census on every step.
+                            tile_key = None
+                            if device_checks:
+                                _overlap.invalidate_land_census(tiles[b], streams[b])
+                            else:
+                                tile_key = (self._census_generation, itile)
+                            with (health_ledger.deferring(checks.ledgers[b]),
+                                  ruc_fused.tile_scope(tile_key)):
+                                step(tiles[b], tile_cfg, **step_kwargs)
                         elif execution_graphs is None:
                             step(tiles[b], tile_cfg, **step_kwargs)
                         else:
@@ -2530,7 +2836,7 @@ class TiledRun:
                             execution_graphs[b].run(tiles[b], stream)
                         finish_wrf_cfl_tile(cfg.grid_id)
                         if ozone is not None:
-                            ozone.after(tiles[b], tspec, itile, stream, ozone_mark, nz)
+                            ozone.after(tiles[b], tspec, plan_of[itile], stream, ozone_mark, nz)
                         fire = getattr(getattr(tiles[b], "physics", None), "fire", None)
                         if fire is not None:
                             from tilestream.sfire import GRID_DIAGNOSTICS
@@ -2539,9 +2845,6 @@ class TiledRun:
                             ended = cp.cuda.Event()
                             ended.record(stream)
                             marks.append((began, ended))
-                        if chain:
-                            compute_done = cp.cuda.Event(disable_timing=True)
-                            compute_done.record(stream)
                         # Inside the stream, after the step, before the
                         # scatter: the only instant a buffer holds current
                         # domain data on the card.  Issued, never
@@ -2555,7 +2858,7 @@ class TiledRun:
                         # tile plan this constructor is still building, so it
                         # can only be attached once the TiledRun exists.
                         if self.observer is not None:
-                            self.observer(tiles[b], tspec, itile, stream)
+                            self.observer(tiles[b], tspec, plan_of[itile], stream)
                         if health is not None and health.enabled:
                             # The SECOND fold, from defect2-observer-fold, and
                             # off unless a caller passed ``health_width``.  It
@@ -2577,12 +2880,22 @@ class TiledRun:
                             # The WRITER at the same instant: it clears the
                             # tile's one-frame REFL_10CM handoff, after the
                             # readers above have folded the buffer.
-                            self.post_step_hook(tiles[b], tspec, itile, stream)
+                            self.post_step_hook(tiles[b], tspec, plan_of[itile], stream)
+                        if checks is not None and itile >= len(specs) - nbuffers:
+                            # Queue the 256-byte health-ledger D2H snapshot on
+                            # this compute stream BEFORE ev_stepped and BEFORE
+                            # the 783 MB tile scatter hits the D2H copy engine.
+                            checks.poll_stream(b)
                         if sched is not None and chained:
                             # Recorded BEHIND the observers and hooks, so
                             # anything they issued into this stream is
                             # ordered ahead of the scatter too.
                             ev_stepped[itile].record(stream)
+                            if chain:
+                                compute_done = ev_stepped[itile]
+                        elif chain:
+                            compute_done = cp.cuda.Event(disable_timing=True)
+                            compute_done.record(stream)
                         if ring_events is not None:
                             for j in ring.plan.war_deps[itile]:
                                 if j % nbuffers != b:
@@ -2592,6 +2905,12 @@ class TiledRun:
                                 tiles[b], dst, tspec, stream,
                                 allow_pageable=allow_pageable, names=names,
                                 inventory_fn=inventory_fn, nz=nz, global_keys=global_keys)
+                    if pending_patch is not None:
+                        # Same copy-in stream, same save dependencies. The
+                        # prefetched tile cannot step until ev_ready is
+                        # recorded here. The current scatter still waits for
+                        # every prefetched store read via ev_gather.
+                        _finish_patch(*pending_patch)
                     if sched is not None:
                         # The scatter rides the copy-out stream: after the
                         # step that wrote the interior, and after the READS
@@ -2604,16 +2923,45 @@ class TiledRun:
                                 cout.wait_event(ev_stepped[itile])
                                 for j in sched.scatter_waits[itile]:
                                     cout.wait_event(ev_gather[j])
-                            splan = _gather.scatter_tile(
-                                tiles[b], dst, tspec, cout,
-                                allow_pageable=allow_pageable, names=names,
-                                inventory_fn=inventory_fn, nz=nz, global_keys=global_keys)
+                            if duplex_on:
+                                _s_src = _take_tile(tiles[b])
+                                _s_dst = _take_home(dst)
+                                _sel = getattr(take, "select_transfers", None)
+                                if _sel is not None:
+                                    _sel("scatter", tiles[b], _s_src, _s_dst, cout)
+                                _sk = ("scatter", itile, b, id(dst), tuple(_s_src.keys()))
+                                splan = _carrier_plan_cache.get(_sk)
+                                if splan is None:
+                                    splan = _gather.make_plan(_s_src, _s_dst, tspec, "scatter", allow_pageable=allow_pageable, nz=nz, global_keys=global_keys)
+                                    _carrier_plan_cache[_sk] = splan
+                                _overlap.issue_parts(_get_duplex_parts(splan), _s_src, _s_dst, cout, signal=ev_released[itile])
+                                last_scatter_spans[b] = [(int(_s_src[_k].data.ptr), int(_s_src[_k].data.ptr) + int(_s_src[_k].nbytes), duplex_groups.get(_k, 16)) for _k in {c.name for c in splan.copies} if _k in _s_src]
+                            else:
+                                splan = _gather.scatter_tile(
+                                    tiles[b], dst, tspec, cout,
+                                    allow_pageable=allow_pageable, names=names,
+                                    inventory_fn=inventory_fn, nz=nz, global_keys=global_keys)
                             if chained:
                                 ev_scatter[itile].record(cout)
                     scattered += splan.nbytes
                     if progress is not None:
                         progress(istep, itile, tspec)
-                finish_wrf_cfl_domain_step(cfg.grid_id)
+                if defer_flags:
+                    self._pending_checks = (
+                        old_clock, old_scalars, sweep_sequence, self._defer_check)
+                elif checks is not None:
+                    try:
+                        checks.finish()
+                    except BaseException as error:
+                        if duplex_on:
+                            self._last_failed_step = getattr(self, "_child_step", None) or sweep_sequence
+                            self._invalid_sweep = True
+                            error.failed_step = self._last_failed_step
+                            if getattr(self, "_child_step", None) is not None:
+                                error.step = self._child_step
+                        raise
+                if not outer_domain_step:
+                    finish_wrf_cfl_domain_step(cfg.grid_id)
                 if stochastic is not None:
                     for stream in streams:
                         stream.synchronize()
@@ -2685,9 +3033,16 @@ class TiledRun:
                     src, dst = dst, src
 
             if other is not None and src is not home:
-                # The newest data ended up in the shadow; put it back where the
-                # caller's store lives so run_tiled's in-place contract holds.
-                _copy_into(home, src)
+                if copy_back:
+                    # The newest data ended up in the shadow; put it back where the
+                    # caller's store lives so run_tiled's in-place contract holds.
+                    _copy_into(home, src)
+                else:
+                    # Several cards share this store: each wrote only its own
+                    # interiors into the shadow, so the copy home waits until
+                    # every card's sweep is done (tilestream.cards), and the
+                    # next sweep again reads home and writes the shadow.
+                    src, dst = home, other
 
             if clock is not None and scalars is not None:
                 scalars.clear()
@@ -2813,6 +3168,16 @@ class TiledRun:
                     "this TiledRun carries no scalars, so it has no domain "
                     "clock to reseed; attach with scalars= before restoring "
                     "a restart into its store")
+            if getattr(self, "_forcing_bank", None) is not None:
+                for _cell in self._forcing_bank:
+                    _cell[1:3] = [None, None]
+                for _t in tiles:
+                    _r = getattr(_t, "_lateral_boundary_device", None)
+                    if getattr(_r, "_forcing_cell", None) is not None:
+                        _r.active_host_interval_id = None
+            # A new key invalidates this run's cached tile counts without
+            # clearing other runs' pending refusal latches.
+            self._census_generation = object()
             clock = dict(new)
             if scalars is not None:
                 scalars.clear()
@@ -2858,6 +3223,9 @@ class TiledRun:
         #: deferred; the schedule itself, for the contract tests.
         self.overlap = overlap
         self.deferred_seam = bool(defer_seam)
+        self._duplex_on = duplex_on
+        self._duplex_groups = duplex_groups
+        self._ev_released = ev_released
         self.schedule = sched
         self._streams = streams
         self._copy_in = copy_in
@@ -2897,7 +3265,11 @@ class TiledRun:
         #: Legacy RRTMG's retained ozone grid, joined from the windows for a
         #: checkpoint (:class:`_RetainedOzone`), or None.
         self._retained_ozone = _RetainedOzone.of(
-            tiles, home, (self.nz, int(cfg.ny), int(cfg.nx)), len(specs))
+            tiles, home, (self.nz, int(cfg.ny), int(cfg.nx)), plan_size)
+        #: The shadow store of a write_mode="shadow" run (None otherwise):
+        #: several cards sharing one store copy it home together.
+        self.shadow_store = other
+        self._outer_domain_step = bool(outer_domain_step)
         self.setup_seconds = _time.perf_counter() - _t_call
 
     @property
@@ -2915,6 +3287,8 @@ class TiledRun:
         return self._home
 
     def _require_open(self) -> None:
+        if getattr(self, "_invalid_sweep", False):
+            raise TiledRunError("a refused sweep wrote this store; restart from a good checkpoint")
         if getattr(self, "_closed", False):
             raise TiledRunError("this tiled run is closed; rebuild its owner before reuse")
 
@@ -2943,9 +3317,9 @@ class TiledRun:
         # every owned stream even when that ordinary fast-path flag is clear.
         self._pending = True
         self.drain()
-        for name in ("_sweep", "_set_live_config", "_reseed_clock", "tiles",
-                     "_home", "_streams", "_copy_in", "_copy_out",
-                     "graph_steppers", "health", "observer", "_retained_ozone"):
+        for name in ("_sweep", "_set_live_config", "_reseed_clock", "_finish_pending_checks",
+                     "tiles", "_home", "_streams", "_copy_in", "_copy_out", "_sweep_checks",
+                     "graph_steppers", "health", "observer", "_retained_ozone", "_forcing_bank", "_ev_released"):
             setattr(self, name, None)
         self._closed = True
 
@@ -2971,6 +3345,23 @@ class TiledRun:
         if ozone is not None:
             ozone.install(stored)
 
+    @property
+    def has_pending_checks(self) -> bool:
+        """Whether the last sweep left deferred health flags awaiting validation."""
+        return getattr(self, "_pending_checks", None) is not None
+
+    @property
+    def last_failed_step(self):
+        return getattr(self, "_last_failed_step", None)
+
+    def finish_pending_checks(self) -> None:
+        """Drain and validate any deferred health flags from the previous sweep."""
+        if self.closed or not self.has_pending_checks:
+            return
+        fn = getattr(self, "_finish_pending_checks", None)
+        if fn is not None:
+            fn()
+
     def drain(self) -> None:
         """Wait until nothing this run issued is still in flight.
 
@@ -2979,7 +3370,10 @@ class TiledRun:
         history frame, a restart capture, a timing window's edge.  Idempotent
         and cheap when nothing is pending.
         """
-        if self.closed or not self._pending:
+        if self.closed:
+            return
+        if not self._pending:
+            self.finish_pending_checks()
             return
         import cupy as cp
 
@@ -2990,6 +3384,26 @@ class TiledRun:
                         stream.synchronize()
             cp.cuda.runtime.deviceSynchronize()
         self._pending = False
+        self.finish_pending_checks()
+
+    def field_ready_view(self, key: str):
+        """Return one host store field once its scatter group has landed,
+        without forcing a full device drain when the deferred seam is live."""
+        self._require_open()
+        self.finish_pending_checks()
+        if not self._pending:
+            return self._home.get(key)
+        if (self._duplex_on and self._duplex_groups is not None
+                and self._ev_released is not None
+                and self._duplex_groups.get(key) == 0):
+            arr = self._home.get(key)
+            if arr is not None and not _gather.is_device_array(arr):
+                import cupy as cp
+                with cp.cuda.Device(self._device_id):
+                    for evs in self._ev_released:
+                        evs[0].synchronize()
+                return arr
+        return self.store.get(key)
 
     def sync_compute(self) -> None:
         """Wait for the COMPUTE streams only, leaving copies in flight.
@@ -3002,12 +3416,14 @@ class TiledRun:
         """
         self._require_open()
         if not self._pending:
+            self.finish_pending_checks()
             return
         import cupy as cp
 
         with cp.cuda.Device(self._device_id):
             for stream in self._streams:
                 stream.synchronize()
+        self.finish_pending_checks()
 
     def reseed_clock(self, scalars) -> None:
         """Replace the sweep's cached domain clock (a restart restore did).
@@ -3080,9 +3496,32 @@ class TiledRun:
                 else:
                     self._sweep(nsteps, step_kwargs, report, progress, physics_control,
                                 step_function=step_function)
+            except BaseException:
+                from gpuwm.core.health_ledger import DeferredHealthError
+                try:
+                    if getattr(self, "_sweep_checks", None) is not None:
+                        # An eager error in another scheme can leave earlier
+                        # checks queued. Drain them and mark the copies pending.
+                        self._pending = True
+                        # A prefetch failure must not consume an older snapshot
+                        # through the untagged live-ledger cleanup path.
+                        self.finish_pending_checks()
+                        if not getattr(self, "_invalid_sweep", False):
+                            self._sweep_checks.drain()
+                    raise
+                except DeferredHealthError as error:
+                    # A refused pin makes poll_stream read synchronously.
+                    # It can fail before checks.finish(), as can a drain
+                    # during cleanup. A prior sweep already owns its label.
+                    step = getattr(self, "_child_step", None)
+                    if step is not None and self._duplex_on and not self._invalid_sweep:
+                        self._invalid_sweep = True
+                        self._last_failed_step = error.failed_step = error.step = step
+                    raise
             finally:
-                from gpuwm.core.dycore import finish_wrf_cfl_domain_step
-                finish_wrf_cfl_domain_step(self.cfg.grid_id, commit=False)
+                if not self._outer_domain_step:
+                    from gpuwm.core.dycore import finish_wrf_cfl_domain_step
+                    finish_wrf_cfl_domain_step(self.cfg.grid_id, commit=False)
 
 
 def run_tiled(store, cfg, tile_nx, tile_ny, halo: int = 16,

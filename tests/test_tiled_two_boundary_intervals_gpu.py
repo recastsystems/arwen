@@ -157,3 +157,53 @@ def test_second_interval_reaches_the_answer():
     assert not result["bitexact"], (
         "scaling the second interval changed nothing: its forcing never "
         "reached the compared state, so the positives above are void")
+
+
+def _moved_ring_boundaries(cfg):
+    """:func:`_boundaries` with rain and cloud on the ring, moved with the wind
+    in three pieces an interval (one step each), every piece its own values."""
+    from types import MappingProxyType
+    from gpuwm.ingest import lateral_bc as lb
+
+    states = [join.build_domain(cfg, seed=join.SEED + k, warmup=0)[0] for k in range(INTERVALS + 1)]
+    for state in states:
+        state._external_scalar_boundary_fields = ("qv", "qc", "qr")
+    span = _interval_seconds(cfg)
+    bnd = lb.build_state_lateral_boundaries(
+        states, [k * span for k in range(INTERVALS + 1)], spec_bdy_width=int(cfg.spec_bdy_width),
+        spec_zone=int(cfg.spec_zone), relax_zone=int(cfg.relax_zone))
+    rng = np.random.default_rng(join.SEED)
+    for interval in bnd.intervals:
+        shapes = {(name, side): getattr(interval.fields[name], side).value.shape
+                  for name in ("qc", "qr") for side in lb._RING_SIDES}
+        lb.attach_ring_motion(interval, lb.RingMotion(INTERVAL_STEPS, MappingProxyType(
+            {key: (rng.random((INTERVAL_STEPS - 1, *shape)) * 100.0).astype(np.float32)
+             for key, shape in shapes.items()})))
+    del states
+    cp.get_default_memory_pool().free_all_blocks()
+    return bnd
+
+
+@pytest.mark.parametrize("nbuffers", [2, NTILES], ids=["buffers-change-tiles", "one-buffer-per-tile"])
+def test_tiles_serve_the_moved_ring_piece_by_piece(nbuffers, monkeypatch):
+    """The ring moved with the wind changes its tables within an interval.  A
+    tile keeps a copy of its forcing on the card and puts it back at its turn,
+    so a copy that did not know its piece would bring an earlier one back."""
+    from gpuwm import numerics
+    from gpuwm.ingest import lateral_bc as lb
+
+    monkeypatch.setattr(numerics, "_mode", "fast")   # the battery is strict, and strict numerics holds the ring
+    monkeypatch.delenv("GPUWM_RING_MOTION", raising=False)
+    cfg = _cfg("mp10")
+    bnd = _moved_ring_boundaries(cfg)
+    lb.reset_hydrometeor_ring_ledger()
+    expected = _resident(cfg, bnd)
+    assert lb.hydrometeor_ring_receipt(cfg, ("qc", "qr"))["moved_intervals"] == INTERVALS
+    stepper = _streamed(cfg, bnd, nbuffers, GEOMETRIES["dividing"][2])
+    result = join.compare(expected, dict(stepper.store))
+    assert result["nonfinite"] == 0
+    assert result["bitexact"], f"{result['ndiff']} of {result['ntotal']} carriers differ, first {result['differing']}"
+    monkeypatch.setenv("GPUWM_RING_MOTION", "off")
+    held = join.compare(expected, _resident(cfg, bnd))
+    assert not held["bitexact"], "the moved ring never reached the compared state"
+    lb.reset_hydrometeor_ring_ledger()

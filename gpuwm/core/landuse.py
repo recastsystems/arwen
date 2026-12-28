@@ -169,18 +169,20 @@ def _host_input(value):
 def _surface_field(value, shape: tuple[int, int], name: str,
                    dtype) -> np.ndarray:
     try:
-        return np.ascontiguousarray(
-            np.broadcast_to(np.asarray(value, dtype=dtype), shape))
+        from gpuwm.ingest import host_arrays
+
+        return host_arrays.contiguous(np.broadcast_to(np.asarray(value), shape), dtype)
     except ValueError as exc:
         raise ValueError(f"{name} is not broadcastable to {shape}") from exc
 
 
 def _integer_categories(value, shape: tuple[int, int], name: str) -> np.ndarray:
-    raw = _surface_field(value, shape, name, np.float64)
-    rounded = np.rint(raw)
-    if not np.all(np.isfinite(raw)) or not np.array_equal(raw, rounded):
+    from gpuwm.ingest import host_arrays
+
+    categories = host_arrays.integer_categories(_surface_field(value, shape, name, np.float64))
+    if categories is None:
         raise ValueError(f"{name} must contain finite integer categories")
-    return np.ascontiguousarray(rounded, dtype=np.int32)
+    return categories
 
 
 def _top_soil_level(value, shape: tuple[int, int], name: str):
@@ -222,11 +224,9 @@ def soil_category_matched_to_land(soil, land, *,
     column would lose its vegetation to category 5.
     """
 
-    soil = np.asarray(soil)
-    land = np.asarray(land, dtype=bool)
-    soil = np.where(land & (soil == int(isoilwater)), _LAND_SOIL_FOR_WATER,
-                    soil)
-    return np.where(~land, int(isoilwater), soil).astype(np.int32)
+    from gpuwm.ingest import host_arrays
+
+    return host_arrays.match_soil(soil, land, isoilwater)
 
 
 def _reconcile_landmask_soil_category(
@@ -260,9 +260,10 @@ def _reconcile_landmask_soil_category(
     in place.
     """
 
-    mismatch = ((land & (soil == int(isoilwater)))
-                | (~land & (soil != int(isoilwater))))
-    if not np.any(mismatch):
+    from gpuwm.ingest import host_arrays
+
+    disagree, _, _ = host_arrays.reconcile_land(ivgtyp, soil, land, None, None, iswater, isoilwater)
+    if not disagree:
         return land
     top_soil = _top_soil_level(soil_temperature, shape, "soil_temperature")
     # The SST travels with the soil temperature and reaches this read the
@@ -271,28 +272,17 @@ def _reconcile_landmask_soil_category(
     sst = _host_input(sst)
     surface_sea = (None if sst is None
                    else _surface_field(sst, shape, "sst", np.float64))
-    warm_soil = (np.zeros(shape, dtype=bool) if top_soil is None
-                 else np.asarray(top_soil > 1.0))
-    warm_sea = (np.zeros(shape, dtype=bool) if surface_sea is None
-                else np.asarray(surface_sea > 1.0))
-    to_land = mismatch & warm_soil
-    to_water = mismatch & ~warm_soil & warm_sea
-    unresolved = mismatch & ~to_land & ~to_water
-    if np.any(unresolved):
-        rows, columns = np.nonzero(unresolved)
-        j, i = int(rows[0]), int(columns[0])
+    _, unresolved, first = host_arrays.reconcile_land(ivgtyp, soil, land, top_soil, surface_sea, iswater, isoilwater)
+    if unresolved:
+        j, i = divmod(first, shape[1])
         raise ValueError(
             "mismatch_landmask_ivgtyp: "
-            f"{int(unresolved.sum())} column(s) disagree between land mask "
+            f"{unresolved} column(s) disagree between land mask "
             f"and soil category with no soil temperature above 1 K and no "
             f"SST above 1 K to resolve them (first at j={j}, i={i}: "
             f"land={bool(land[j, i])}, IVGTYP={int(ivgtyp[j, i])}, "
             f"ISLTYP={int(soil[j, i])}, ISWATER={int(iswater)}); "
             "dyn_em/module_initialize_real.F:3631-3641 aborts here")
-    ivgtyp[to_land] = 5
-    soil[to_land] = 8
-    ivgtyp[to_water] = int(iswater)
-    soil[to_water] = int(isoilwater)
     return ivgtyp != int(iswater)
 
 
@@ -311,14 +301,11 @@ def _derive_categories(raw_lu, soil, xice, *, shape, iswater, islake, isice,
     as ISLTYP 8 silty clay loam (bexp 8.72, SMCMAX 0.464, SMCWLT 0.12).
     """
 
-    lake = raw_lu == int(islake)
-    ivgtyp = np.where(raw_lu == 0, int(iswater), raw_lu)
+    from gpuwm.ingest import host_arrays
+
     # module_initialize_real.F:2859-2872 merges lake LANDUSEF into water
     # before process_percent_cat_new determines IVGTYP.  LAKEMASK was saved
     # earlier from the unmodified LU_INDEX (:295-306).
-    ivgtyp = np.where(lake, int(iswater), ivgtyp).astype(np.int32)
-    threshold = np.float32(0.02 if fractional_seaice else 0.5)
-    seaice = xice >= threshold
     # adjust_for_seaice_post gives the ice category and soil class 16 to
     # every cell it converted, including a seaice_threshold cell (water
     # colder than the threshold) whose XICE stays below the threshold under
@@ -326,20 +313,18 @@ def _derive_categories(raw_lu, soil, xice, *, shape, iswater, islake, isice,
     # ``sea_ice_cells``.  ``seaice`` stays the XICE test: landuse_init's
     # ice albedo/emissivity blend (module_physics_init.F:1633) reads XICE,
     # so such a cell takes the ice category's own table row unblended.
-    category_ice = seaice
     if sea_ice_cells is not None:
-        cells = np.asarray(sea_ice_cells, dtype=bool)
-        if cells.shape != shape:
+        sea_ice_cells = np.asarray(sea_ice_cells, dtype=bool)
+        if sea_ice_cells.shape != shape:
             raise ValueError(
-                f"sea_ice_cells must have shape {shape}, got {cells.shape}")
-        category_ice = seaice | cells
-    ivgtyp = np.where(category_ice, int(isice), ivgtyp).astype(np.int32)
-    land = ivgtyp != int(iswater)
+                f"sea_ice_cells must have shape {shape}, got {sea_ice_cells.shape}")
+    ivgtyp, land, lake, seaice, category_ice = host_arrays.land_categories(
+        raw_lu, xice, sea_ice_cells, (int(iswater), int(islake), int(isice)), 0.02 if fractional_seaice else 0.5)
     soil = soil_category_matched_to_land(soil, land, isoilwater=isoilwater)
     # share/module_soil_pre.F:adjust_for_seaice_post assigns category 16
     # before physics_init.  The associated SMOIS/SH2O/TSLB rewrite remains
     # intentionally out of scope here.
-    soil = np.where(category_ice, int(isoilice), soil).astype(np.int32)
+    soil[category_ice] = int(isoilice)
     land = _reconcile_landmask_soil_category(
         ivgtyp, soil, land, iswater=iswater, isoilwater=isoilwater,
         soil_temperature=soil_temperature, sst=sst, shape=shape)
@@ -403,7 +388,9 @@ def prescribed_monthly_field(monthly, valid_time) -> np.ndarray:
     """
     from gpuwm.ingest.wif_climatology import monthly_interp_to_date
 
-    value = np.asarray(monthly, dtype=np.float32)
+    from gpuwm.ingest import host_arrays
+
+    value = host_arrays.contiguous(monthly, np.float32)
     if value.ndim != 3 or value.shape[0] != 12:
         raise ValueError(
             "monthly surface field must be (12, ny, nx), got shape "
@@ -431,22 +418,22 @@ def monthly_background_albedo(albedo12m, landmask, valid_time) -> np.ndarray:
     field alone (``module_physics_init.F:1611``), so this is the snow-free
     albedo every land-surface scheme sees when the switch is on.
     """
-    monthly = np.asarray(albedo12m, dtype=np.float32)
+    from gpuwm.ingest.host_arrays import contiguous, land_share
+
+    monthly = contiguous(albedo12m, np.float32)
     if monthly.ndim != 3 or monthly.shape[0] != 12:
         raise ValueError(
             "ALBEDO12M must be (12, ny, nx) mid-month values, got shape "
             f"{monthly.shape}")
-    albbck = prescribed_monthly_field(monthly, valid_time) / np.float32(100.0)
-    water = np.asarray(landmask, dtype=np.float32) < np.float32(0.5)
-    return np.where(water, np.float32(WATER_ALBEDO), albbck).astype(np.float32)
+    return land_share(prescribed_monthly_field(monthly, valid_time), landmask, WATER_ALBEDO, divisor=100.0)
 
 
 def monthly_snow_albedo(snoalb, landmask) -> np.ndarray:
     """real.exe's SNOALB as ``landuse_init`` reads it: percent to fraction,
     water 0.08 (``module_initialize_real.F:1236-1239``)."""
-    value = np.asarray(snoalb, dtype=np.float32) / np.float32(100.0)
-    water = np.asarray(landmask, dtype=np.float32) < np.float32(0.5)
-    return np.where(water, np.float32(WATER_ALBEDO), value).astype(np.float32)
+    from gpuwm.ingest.host_arrays import land_share
+
+    return land_share(np.asarray(snoalb), landmask, WATER_ALBEDO, divisor=100.0)
 
 
 def surface_snow_albedo(cfg, static, params, *, mminlu=None) -> np.ndarray:
@@ -473,8 +460,9 @@ def surface_snow_albedo(cfg, static, params, *, mminlu=None) -> np.ndarray:
         # door wrote SNOALB = 0 over water where native WRF writes 0.08: the
         # WRF tutorial's January 2000 case differed in 2,029 of 4,380 words of
         # F000 SNOALB, every one a water point (15 Nov).  Land is unchanged.
-        water = np.asarray(static["LANDMASK"], dtype=np.float32) < np.float32(0.5)
-        value = np.where(water, np.float32(WATER_ALBEDO), value).astype(np.float32)
+        from gpuwm.ingest.host_arrays import land_share
+
+        value = land_share(value, np.asarray(static["LANDMASK"]), WATER_ALBEDO)
     return value
 
 
@@ -509,12 +497,13 @@ def prepared_sea_ice_cells(surface_fields, met_fields, static_landmask):
     ``seaice_threshold`` made it so.  (A coastline cell where the two
     disagree is left to the XICE test, as before this mask existed.)
     """
-    surface_land = np.asarray(_host_input(surface_fields["LANDMASK"])) >= 0.5
-    water = np.asarray(_host_input(static_landmask)) < 0.5
+    from gpuwm.ingest import field_formula
+
+    ice = field_formula.compute("(land >= 0.5) & (static < 0.5)", land=surface_fields["LANDMASK"], static=static_landmask)
     landsea = met_fields.get("LANDSEA") if met_fields is not None else None
     if landsea is not None:
-        water = water & (np.asarray(_host_input(landsea)) < 0.5)
-    return surface_land & water
+        ice = field_formula.compute("ice & (land < 0.5)", ice=ice, land=landsea)
+    return ice
 
 
 def usemonalb_landuse_inputs(cfg, static, valid_time) -> dict:
@@ -605,24 +594,25 @@ def initialize_landuse(
         soil_temperature=soil_temperature, sst=sst,
         sea_ice_cells=_host_input(sea_ice_cells))
 
-    if np.any(ivgtyp < 1) or np.any(ivgtyp > table.lucats):
-        bad = int(ivgtyp[(ivgtyp < 1) | (ivgtyp > table.lucats)][0])
+    from gpuwm.ingest import host_arrays
+
+    bad = host_arrays.first_other_category(ivgtyp, np.ones(table.lucats, bool))
+    if bad is not None:
         raise ValueError(
             f"IVGTYP category {bad} is outside LANDUSE.TBL 1..{table.lucats}")
     # Noah VEGPARM has 20 categories for MODIFIED_IGBP_MODIS_NOAH even
     # though LANDUSE.TBL retains LCZ/unassigned slots.  Fail before a device
     # kernel can index an unsupported active land category; raw lake 21 has
     # already been source-faithfully normalized to supported water 17.
-    unsupported_noah = land & (ivgtyp > veg.lucats)
+    supported = np.arange(1, table.lucats + 1) <= veg.lucats
     if urban_legend:
         # The urban legend keeps WRF's LCZ categories (VEGPARM LCZ_1..11);
         # Noah and Noah-MP run those columns as NATURAL under an urban
         # model, so VEGPARM's own rows for them are never indexed.
         from .urban_tables import lcz_categories
-        unsupported_noah &= ~np.isin(
-            ivgtyp, lcz_categories(mminlu, tbl_dir=tbl_dir))
-    if np.any(unsupported_noah):
-        bad = int(ivgtyp[unsupported_noah][0])
+        supported |= np.isin(np.arange(1, table.lucats + 1), lcz_categories(mminlu, tbl_dir=tbl_dir))
+    bad = host_arrays.first_other_category(ivgtyp, supported, land)
+    if bad is not None:
         raise ValueError(
             f"active land IVGTYP {bad} exceeds VEGPARM.TBL category count "
             f"{veg.lucats}")
@@ -638,20 +628,18 @@ def initialize_landuse(
             f"LANDUSE.TBL {mminlu!r} has {table.luseas} seasons, "
             f"cannot select {season}")
 
-    row = table.values[season - 1, ivgtyp - 1]
-    table_albbck = np.asarray(row[..., 0] / 100.0, np.float32)
-    mavail = np.asarray(row[..., 1], np.float32)
-    embck = np.asarray(row[..., 2], np.float32)
-    z0 = np.asarray(row[..., 3] / 100.0, np.float32)
+    # One row a category; the grid takes its rows natively.
+    row = table.values[season - 1]
+    albd = np.asarray(row[:, 0] / 100.0, np.float32)
     # THC(I,J)=THERIN(IS,ISN)/100.  REAL: the table value is a float32
     # list-directed read and the quotient a float32 division.
-    thc = (np.asarray(row[..., 4], np.float32) / np.float32(100.0)).astype(
-        np.float32)
+    therin = np.asarray(row[:, 4], np.float32) / np.float32(100.0)
     # SCFX is declared without a season dimension in WRF.  Each seasonal
     # block overwrites it, so the last block read is used in every season.
-    snow_effect = np.asarray(
-        table.values[table.luseas - 1, ivgtyp - 1, 5], np.float32)
-    snowc = np.asarray(snow >= np.float32(10.0), np.float32)
+    scfx = np.asarray(table.values[table.luseas - 1, :, 5], np.float32)
+    rows = np.stack([albd, albd * (np.float32(1.0) + scfx), row[:, 1].astype(np.float32),
+                     row[:, 2].astype(np.float32), (row[:, 3] / 100.0).astype(np.float32), therin], axis=1)
+    monthly = snow_albedo = None
     if type(usemonalb) is not bool:
         raise TypeError("usemonalb must be bool")
     if usemonalb:
@@ -668,45 +656,22 @@ def initialize_landuse(
         monthly = _surface_field(
             albbck_monthly, shape, "albbck_monthly", np.float32)
         snow_albedo = _surface_field(snoalb, shape, "snoalb", np.float32)
-        albbck = np.where(seaice, table_albbck, monthly).astype(np.float32)
-        # :1614-1615: a snow-covered cell takes SNOALB outright.
-        albedo = np.where(
-            snowc > np.float32(0.5), snow_albedo, albbck).astype(np.float32)
-    else:
-        albbck = table_albbck
-        albedo = np.where(
-            snowc > np.float32(0.5),
-            albbck * (np.float32(1.0) + snow_effect),
-            albbck).astype(np.float32)
-    emiss = embck.copy()
-    if np.any(seaice):
-        if fractional_seaice:
-            albedo = np.where(
-                seaice, xice * albbck + (np.float32(1.0) - xice)
-                * np.float32(WATER_ALBEDO), albedo).astype(np.float32)
-            emiss = np.where(
-                seaice, xice * embck + (np.float32(1.0) - xice)
-                * np.float32(0.98), emiss).astype(np.float32)
-        else:
-            albedo = np.where(seaice, albbck, albedo).astype(np.float32)
-            emiss = np.where(seaice, embck, emiss).astype(np.float32)
-
-    def real(value) -> np.ndarray:
-        return np.ascontiguousarray(value, dtype=np.float32)
+    # :1614-1615: a snow-covered cell takes SNOALB outright under
+    # usemonalb, the table's brightened row without it.
+    (snowc, mavail, z0, albbck, albedo, embck, emiss, thc, landmask_field, xland,
+     lakemask) = host_arrays.landuse_fields(
+        ivgtyp, land, lake, seaice, snow, xice, rows, monthly=monthly, snow_albedo=snow_albedo,
+        water_albedo=WATER_ALBEDO, fractional=fractional_seaice)
 
     return LanduseInitialization(
         season=season,
-        landmask=real(land),
-        xland=real(np.where(land, 1.0, 2.0)),
-        lakemask=real(lake),
-        ivgtyp=np.ascontiguousarray(ivgtyp, dtype=np.int32),
-        isltyp=np.ascontiguousarray(soil, dtype=np.int32),
-        snowc=real(snowc),
+        landmask=landmask_field, xland=xland, lakemask=lakemask,
+        ivgtyp=ivgtyp, isltyp=soil,
+        snowc=snowc,
         pblh=np.zeros(shape, dtype=np.float32),
         ust=np.full(shape, np.float32(1.0e-4), dtype=np.float32),
-        mavail=real(mavail), z0=real(z0), znt=real(z0),
-        albbck=real(albbck), albedo=real(albedo),
-        embck=real(embck), emiss=real(emiss), thc=real(thc),
+        mavail=mavail, z0=z0, znt=z0,
+        albbck=albbck, albedo=albedo, embck=embck, emiss=emiss, thc=thc,
         with_sea_ice=partial(
             initialize_landuse, lu_index, soil_type=soil_type,
             landmask=landmask, snow=snow, valid_time=valid_time,

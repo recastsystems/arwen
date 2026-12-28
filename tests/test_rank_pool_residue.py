@@ -194,8 +194,10 @@ def test_full_hrrr_2x2_is_admitted_on_four_32gb_cards():
     # the margin the ratio priced beyond the bound; the admission then
     # widens the MYNN column chunk into the room that fits (A3c), so the
     # admitted price sits under the budget, not far under it.
+    # 0.88 GiB a card lower (29.52-29.89) since the MYNN work space and the
+    # radiation columns lie in the transient block the schemes share.
     totals = sorted(card["total_bytes"] / GIB for card in estimate["cards"])
-    assert 29.9 < totals[0], totals
+    assert 29.3 < totals[0], totals
     # At the narrowest MYNN chunk (the width the receipts measured) the
     # same four ranks price 30.4-30.8 GiB: the bound alone, no widening.
     narrow = max(rank["mynn_column_chunk"] for rank in estimate["rank_shapes"])

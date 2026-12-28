@@ -3143,6 +3143,7 @@ def physics_selection_differences(
         NO_OFF_VALUE, REGISTRY_PHYSICS_IDENTITY_SCHEMA, component_off_option,
         canonical_template_id, canonical_sha256,
         physics_registry, recorded_registry_physics_parts,
+        registry_before_nest_edges, registry_physics_parts,
         registry_knob_is_read, registry_off_template, same_setting_value,
         setting_off_value, strip_registry_documentation)
 
@@ -3206,6 +3207,25 @@ def physics_selection_differences(
         component, separator, option = rest.partition(".options.")
         if kind == "components" and separator:
             selected_options.setdefault(component, set()).add(option)
+
+    # A scheme that takes nest edges with other schemes since the preparation
+    # (TEMPO and Thompson graupel-hail in 3.1.2).  A preparation of that scheme
+    # alone holds no such edge, so its receipt is read against the registry
+    # from before them, and the rules below against the rest.  Breakage: every
+    # preparation an earlier release made with either scheme was refused
+    # ("registry physics of transitions (changed). Prepare again").
+    prepared_schemes = selected_options.get("microphysics", set())
+    if len(prepared_schemes) == 1:
+        scheme, = prepared_schemes
+        part = f"components.microphysics.options.{scheme}"
+        before = (registry_before_nest_edges(scheme, registry)
+                  if recorded_parts.get(part) != expected_parts.get(part) else None)
+        if before is not None:
+            earlier = registry_physics_parts(before, options=selected_options)
+            if recorded_parts.get("transitions") == earlier["transitions"]:
+                registry = before
+                expected_parts = {**expected_parts, part: earlier[part],
+                                  "transitions": earlier["transitions"]}
 
     def knob_at_off_value(knob: str) -> bool:
         if settings is None:

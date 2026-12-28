@@ -74,3 +74,57 @@ def test_selected_archive_requires_native_thermal_field(tmp_path):
     with pytest.raises(OfflineChildContractError, match="USE_THETA_M=1"):
         interpolate_parent_initial_state(path, _mp28_placement(), child_cfg=cfg,
                                          physics_binding=_physics_binding(tmp_path))
+
+
+@pytest.mark.parametrize("selected", [0, 1])
+def test_a_childs_own_frames_can_be_the_parent_of_the_next_child(monkeypatch, tmp_path, selected):
+    """A nest of a nest: the frames a moist-theta child writes name their thermal variable."""
+    from datetime import datetime
+    from types import SimpleNamespace
+
+    import gpuwm.io.wrfout as wrfout
+    import gpuwm.offline_child_run as run
+
+    seen = {}
+
+    class Writer:
+        def __init__(self, path, **kwargs):
+            seen.update(kwargs["global_attrs"])
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *exc):
+            return False
+
+        def write_frame(self, *args):
+            pass
+
+    monkeypatch.setattr(wrfout, "WrfoutWriter", Writer)
+    monkeypatch.setattr(run, "_output_fields", lambda *a, **k: {})
+    monkeypatch.setattr(run, "soil_layer_count", lambda cfg: 4)
+    grid = np.zeros((4, 4))
+    run._write_frame(
+        tmp_path / "wrfout_d02", None,
+        SimpleNamespace(grid_id=2, dt=6.0, hybrid_opt=2, etac=0.2, nx=4, ny=4, nz=10,
+                        dx=3000.0, dy=3000.0, use_theta_m=selected),
+        SimpleNamespace(valid_time=datetime(2026, 5, 1), fields={"XLAT": grid + 40.0, "XLONG": grid - 97.0}),
+        datetime(2026, 5, 1), {}, SimpleNamespace(i_parent_start=7, j_parent_start=7, parent_grid_ratio=3))
+    # A dry-theta child writes the header it always wrote.
+    assert seen.get("USE_THETA_M") == (np.int32(1) if selected else None)
+
+    archive = tmp_path / "parent.nc"
+    _moist_archive(archive)
+    with netCDF4.Dataset(archive, "a") as dataset:
+        dataset.delncattr("USE_THETA_M")
+        dataset.setncatts({name: value for name, value in seen.items() if name == "USE_THETA_M"})
+    placement = OfflineChildPlacement(parent_nx=40, parent_ny=38, child_nx=30, child_ny=28,
+                                      parent_grid_ratio=1, i_parent_start=4, j_parent_start=4)
+    cfg = replace(_mp28_child_config(mp=8), nx=30, ny=28, nz=2, use_theta_m=1, eta_levels=None)
+    start = dict(physics_binding=_physics_binding(tmp_path), child_cfg=cfg, backend="cpu",
+                 child_eta_levels=None)
+    if selected:
+        assert interpolate_parent_initial_state(archive, placement, **start).receipt["use_theta_m"] == 1
+    else:
+        with pytest.raises(OfflineChildContractError, match="USE_THETA_M=1"):
+            interpolate_parent_initial_state(archive, placement, **start)

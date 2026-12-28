@@ -46,7 +46,7 @@ def main(argv: list[str]) -> int:
     if len(argv) != 2:
         print(__doc__)
         return 2
-    from netCDF4 import Dataset
+    from gpuwm.io.ncdata import Dataset
 
     path = Path(argv[1])
     data = Dataset(path)

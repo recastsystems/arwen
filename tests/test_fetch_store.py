@@ -308,6 +308,7 @@ def _donor_stand_ins(monkeypatch, calls):
         return np.random.default_rng(planes["seed"]).random((2, 3, 4)).astype(np.float32)
 
     monkeypatch.setattr(R, "_ranged", ranged)
+    monkeypatch.setattr(R, "check_gefs_identity", lambda path, **identity: None)     # these bytes are not GRIB records
     monkeypatch.setattr(R, "_decode_member", decode)
     monkeypatch.setattr(R, "_assemble", assemble)
 
@@ -320,7 +321,7 @@ def test_a_second_donor_for_the_same_cycle_is_linked_not_fetched(tmp_path, monke
     first = R.prepare_gefs_donor(roster, tmp_path / "donor-gefs-2026111800", members=("p01", "p02"),
                                  log=lambda *_: None)
     fetched = len(calls)
-    assert fetched == 2 * 2 * 3  # two members, three knots (f006, f012, f018), a and b files
+    assert fetched == 2 * 2 * 5  # two members, five knots (f006 to f018 every 3 h), a and b files
     second = R.prepare_gefs_donor(roster, tmp_path / "donor16-gefs-2026111800", members=("p01", "p02"),
                                   log=lambda *_: None)
     assert len(calls) == fetched
@@ -347,7 +348,7 @@ def test_donors_asked_for_at_once_build_once(tmp_path, monkeypatch):
         thread.start()
     for thread in threads:
         thread.join(60)
-    assert len(calls) == 12
+    assert len(calls) == 20
     assert len({path.read_bytes() for path in paths.values()}) == 1
 
 

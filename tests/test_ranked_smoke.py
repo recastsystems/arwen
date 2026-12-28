@@ -22,11 +22,22 @@ def _smoke_run():
     return replace(load_experiment(RECIPE).root.run, **HRRR_SMOKE_SETTINGS)
 
 
-@pytest.mark.parametrize('sets', ['dust', 'cams_aq', 'gocart_primary', 'smoke,dust'])
-def test_other_chemistry_keeps_named_refusal(sets):
+@pytest.mark.parametrize('sets, missing', [
+    ('cams_aq', 'drydep.wesely, emission.inventory'),
+    ('gocart_primary', 'aging.gocart, emission.inventory, emission.seasalt'),
+    ('smoke,cams_aq', 'drydep.wesely, emission.inventory'),
+    ('sfire_smoke_mixed', 'emission.sfire')])
+def test_unproved_chemistry_keeps_a_refusal_naming_its_processes(sets, missing):
     cfg = replace(_smoke_run(), chem_sets=sets)
-    with pytest.raises(DevicesRefused, match='chemistry|chem_sets'):
+    with pytest.raises(DevicesRefused, match=f'chem_sets.*runs {missing}: no rank gate'):
         validate_ranked_physics(cfg)
+
+
+@pytest.mark.parametrize('sets', ['dust', 'smoke,dust', 'tracer_mixing', 'tracer_test'])
+def test_a_split_grid_runs_every_set_its_processes_were_proved_for(sets):
+    """dust (tilestream.ranks_chem_gate) and the transport-only tracer sets
+    were refused on [devices] ranks with the smoke-only rule."""
+    validate_ranked_physics(replace(_smoke_run(), chem_sets=sets))
 
 
 def test_ranked_smoke_passes_physics_admission():

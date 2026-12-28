@@ -146,6 +146,9 @@ BRIDGE_WORKSPACES = tuple(dict.fromkeys(
     bridge.workspace for bridge in BUNDLED_BRIDGES))
 CPU_BACKEND_LIBRARY = "libgpuwm_preprocess_cpu.so"
 WINDOWS_CPU_BACKEND_LIBRARY = "gpuwm_preprocess_cpu.dll"
+#: The NetCDF, .npy and .npz reader and writer (tools/rustwx/crates/netcdf-writer): every file the package opens.
+NETCDF_LIBRARY = "libnetcdf_writer.so"
+WINDOWS_NETCDF_LIBRARY = "netcdf_writer.dll"
 HRRR_HELPERS = (
     "download_hrrr_native_subset.py",
     "prepare_hrrr_cpu_wrf.sh",
@@ -179,7 +182,6 @@ CUDA_KERNEL_SOURCES = (
 
 _MINIMUM_VERSIONS = {
     "numpy": (1, 26),
-    "netCDF4": (1, 6),
     "cupy-cuda12x": (13, 0),
 }
 _BRIDGE_USAGE_MARKERS = {
@@ -317,6 +319,7 @@ def distribution_contract(
         "linux-x86_64": CPU_BACKEND_LIBRARY,
         "windows-x86_64": WINDOWS_CPU_BACKEND_LIBRARY,
     }
+    netcdf_by_platform = {"linux-x86_64": NETCDF_LIBRARY, "windows-x86_64": WINDOWS_NETCDF_LIBRARY}
     return {
         "schema": RUNTIME_SCHEMA,
         "gpuwm_version": __version__,
@@ -326,7 +329,6 @@ def distribution_contract(
         "python_dependencies": {
             "required": {
                 "numpy": ">=1.26",
-                "netCDF4": ">=1.6",
                 # Resizes numeric pools already loaded when --workers is
                 # given (gpuwm.ingest.preparation_workers); the wheel
                 # declares it, and without it that step warns and skips.
@@ -335,8 +337,9 @@ def distribution_contract(
             "gpu_extra": {"cupy-cuda12x": ">=13.0"},
         },
         "bundled_native_bridges": list(BRIDGE_NAMES),
-        "bundled_native_libraries": [libraries_by_platform[selected_name]],
+        "bundled_native_libraries": [libraries_by_platform[selected_name], netcdf_by_platform[selected_name]],
         "bundled_native_libraries_by_platform": libraries_by_platform,
+        "bundled_netcdf_libraries_by_platform": netcdf_by_platform,
         "preprocess_backends": {
             "cuda": "cupy-fp32-v1",
             "cpu": "rust-parallel-fp32-v1",
@@ -652,6 +655,52 @@ def bridge_identity(path: Path, name: str) -> dict[str, Any]:
         result["tabular_abi_marker_sha256"] = hashlib.sha256(
             abi_marker).hexdigest()
     return result
+
+
+def netcdf_library_name(system: str | None = None) -> str:
+    """The basename of the NetCDF library of one operating system."""
+
+    return {CPU_BACKEND_LIBRARY: NETCDF_LIBRARY,
+            WINDOWS_CPU_BACKEND_LIBRARY: WINDOWS_NETCDF_LIBRARY}[cpu_backend_library_name(system)]
+
+
+def netcdf_library_identity(path: Path) -> dict[str, Any]:
+    """Identify the bundled NetCDF library and write and read one file of each kind with it, in a process of its own."""
+
+    path = Path(path).resolve()
+    if not path.is_file():
+        raise FileNotFoundError(f"the NetCDF library is missing: {path}")
+    payload = path.read_bytes()
+    binary_format = _bridge_binary_format(payload, path)
+    if binary_format != ("pe" if platform.system() == "Windows" else "elf"):
+        raise RuntimeError(f"the NetCDF library is not one for this system: {binary_format}: {path}")
+    code = (
+        "import os, sys, tempfile\n"
+        "sys.path.insert(0, sys.argv[1])\n"
+        "import numpy as np\n"
+        "from gpuwm.io import ncdata, npfiles\n"
+        "value = np.arange(12, dtype=np.float32).reshape(3, 4)\n"
+        "with tempfile.TemporaryDirectory() as folder:\n"
+        "    for kind in ('NETCDF3_CLASSIC', 'NETCDF4'):\n"
+        "        name = os.path.join(folder, kind)\n"
+        "        with ncdata.Dataset(name, 'w', format=kind) as out:\n"
+        "            out.createDimension('y', 3); out.createDimension('x', 4)\n"
+        "            out.createVariable('T', 'f4', ('y', 'x'))[:] = value\n"
+        "        with ncdata.Dataset(name) as back:\n"
+        "            assert np.array_equal(back['T'][:], value), kind\n"
+        "    name = os.path.join(folder, 'a.npy')\n"
+        "    npfiles.save(name, value)\n"
+        "    assert np.array_equal(npfiles.load(name), value), 'npy'\n")
+    done = subprocess.run(
+        [sys.executable, "-B", "-P", "-c", code, str(Path(__file__).resolve().parent.parent)],
+        env={**os.environ, "GPUWM_NCWRITE_BRIDGE": str(path)}, capture_output=True, text=True, timeout=120)
+    if done.returncode:
+        raise RuntimeError(f"the NetCDF library failed its self-test: {path}\n{done.stderr.strip()[-2000:]}")
+    return {
+        "path": str(path), "bytes": len(payload), "sha256": hashlib.sha256(payload).hexdigest(),
+        "binary_format": binary_format,
+        "self_test": {"status": "PASS", "operation": "write_and_read", "kinds": ["NETCDF3_CLASSIC", "NETCDF4", "npy"]},
+    }
 
 
 def cpu_backend_identity(path: Path) -> dict[str, Any]:
@@ -1063,7 +1112,6 @@ def _installed_record_receipt() -> dict[str, Any]:
 def _runtime_dependency_modules(require_gpu: bool) -> dict[str, str]:
     modules = {
         "numpy": "numpy",
-        "netCDF4": "netCDF4",
     }
     if require_gpu:
         modules["cupy-cuda12x"] = "cupy"
@@ -1129,6 +1177,8 @@ def verify_runtime(
             bridge_dir / f"{name}{bridge_suffix}", name)
     cpu_backend = cpu_backend_identity(
         bridge_dir / cpu_backend_library_name(system))
+    netcdf_library = netcdf_library_identity(
+        bridge_dir / netcdf_library_name(system))
 
     tools_root = own_folders.path("tools")
     helpers: dict[str, str] = {}
@@ -1168,6 +1218,7 @@ def verify_runtime(
         "installed_wheel": _installed_record_receipt(),
         "bridges": bridges,
         "cpu_preprocess_backend": cpu_backend,
+        "netcdf_library": netcdf_library,
         "hrrr_helpers": helpers,
         "cuda_kernel_sources": kernels,
         "gpu": gpu,

@@ -9,7 +9,9 @@ import shutil
 import subprocess
 import sys
 
-import netCDF4
+from pathlib import Path
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))      # the gpuwm this tool belongs to
+from gpuwm.io import ncdata as netCDF4  # noqa: E402
 import numpy as np
 
 SP = sys.argv[1]
@@ -35,7 +37,7 @@ def convert(hist, outdir, tag):
         [CONV, "--history", hist, "--mesh", MESH, "--out-dir", outdir,
          "--window", "focus", "--field-set", "full", "--clobber",
          "--json", f"{outdir}/report-{tag}.json"],
-        check=True, capture_output=True,
+        check=True, stdout=subprocess.PIPE,
     )
     return f"{outdir}/wrfout_d01_2026-08-12_06_00_00"
 

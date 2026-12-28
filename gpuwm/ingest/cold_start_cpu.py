@@ -25,7 +25,7 @@ class _Summary(ctypes.Structure):
 
 @lru_cache(maxsize=1)
 def _constants():
-    from gpuwm.core import constants as c, thompson_entry as te
+    from gpuwm.core import constants as c, thompson_aerosol_contract as ta, thompson_entry as te
     from gpuwm.core.host_libm import power
     f = np.float32
     def cube_quotient(a, b):
@@ -42,7 +42,7 @@ def _constants():
         f(te.NT_C_MAX), te.NT_C_MAX, f(te.CUH_SCALARS["NC_FLOOR_M3"][1]), f(te.D0C), f(te.D0R),
         c.P0, c.RCP,
     ], dtype=np.float64)
-    tables = np.ascontiguousarray(np.stack([te.CCG1, te.CCG2, te.OCG1, te.OCG2, te.CCE2]), dtype=np.float32)
+    tables = np.ascontiguousarray(np.stack([ta.CCG1, ta.CCG2, ta.OCG1, ta.OCG2, ta.CCE2]), dtype=np.float32)
     return scalars, np.ascontiguousarray(te.ICE_RETAB), np.ascontiguousarray(te.DROPLET_G_RATIO), tables
 
 
@@ -63,25 +63,31 @@ def _seed_receipt(name, count, mass, alt, volume, mask, aerosol, land, summary, 
     # The diagnostics keep the existing NumPy cbrt contract. Only one
     # bounded receipt block is gathered, after all scientific values are
     # finished and validated by Rust; boundary-only work has no such pass.
+    from gpuwm.ingest import field_formula, host_arrays
     from gpuwm.ingest.closure_device import _seed_receipt as describe
     if not receipt or not count:
         return describe(name, count, None, None, None, None, None, None, build_receipt=False)
     result = {}
-    block = 1 << 18
+    # Whole horizontal levels where the land mask is one, so each block lies on it.
+    level = 1 if land is None else land.size
+    block = max(1, (1 << 18) // level) * level
     for start in range(0, mass.size, block):
         stop = min(start + block, mass.size)
-        selected = np.flatnonzero(mask.ravel()[start:stop]) + start
-        if not selected.size:
+        flag = host_arrays._flags(mask.reshape(-1)[start:stop])
+        cells = host_arrays.flagged(flag)
+        if not cells:
             continue
-        m = mass.flat[selected]
-        a = np.asarray(alt.flat[selected], dtype=np.float32)
-        v = volume.flat[selected]
-        nw = np.zeros(selected.size, np.float32) if aerosol is None else (
-            np.full(selected.size, aerosol.item(), np.float32) if aerosol.size == 1 else aerosol.flat[selected])
-        x = np.ones(selected.size, np.float32) if land is None else np.where(
-            land.flat[selected % land.size] >= 0.5, 1.0, 2.0).astype(np.float32)
-        temp = np.full(selected.size, 273.15, np.float32)
-        part = describe(name, selected.size, m, a, v, temp, nw, x)
+
+        def taken(field):
+            return host_arrays.take_flagged(field.reshape(-1)[start:stop], flag)
+
+        nw = np.zeros(cells, np.float32) if aerosol is None else (
+            np.full(cells, aerosol.item(), np.float32) if aerosol.size == 1 else taken(aerosol))
+        x = np.ones(cells, np.float32) if land is None else field_formula.compute(
+            "where(land >= 0.5, 1.0, 2.0)", dtype=np.float32, land=host_arrays.take_flagged(
+                np.broadcast_to(land.reshape(-1), ((stop - start) // level, level)), flag.reshape(-1, level)))
+        a = field_formula.compute("alt", dtype=np.float32, alt=taken(alt))
+        part = describe(name, cells, taken(mass), a, taken(volume), np.full(cells, 273.15, np.float32), nw, x)
         _merge(result, part)
     if name == "rain":
         result["supercooled_cells"] = int(summary.supercooled)

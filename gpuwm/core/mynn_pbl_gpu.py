@@ -222,6 +222,16 @@ class MynnTurbulenceResult:
     gh: cp.ndarray
 
 
+@dataclass(frozen=True)
+class _MynnOutputs:
+    """Piece-offset views of dense replay outputs, with level pitch in floats."""
+
+    pitch: int
+    fields: Mapping[str, cp.ndarray]
+    plume_top: cp.ndarray | None = None
+    flux_check: cp.ndarray | None = None
+
+
 @dataclass
 class MynnPredictResult:
     """Default MYNN prognostic turbulence state after one column solve."""
@@ -441,7 +451,74 @@ def _tripped(kernel, arrays, flags) -> bool:
     return any(_flag_mask(kernel, arrays, flags))
 
 
-def _first_refusal(checks, flags, site: str | None = None) -> str | None:
+@cuda_cache(maxsize=None)
+def _verdict_kernel():
+    # Each row is one dense input. Pass descriptors by value, so a graph
+    # capture or another stream cannot overwrite a pending launch's list.
+    return cp.RawKernel(r"""
+struct Row {
+    const float* data;
+    unsigned size, finite_bits, positive_bits, zero_bits;
+};
+struct Checks { Row rows[64]; };
+extern "C" __global__ void mynn_verdict(Checks checks, unsigned* status) {
+    const Row row = checks.rows[blockIdx.y];
+    // A staged row carries the producer's predicate bits. Map those
+    // to this site's own refusal positions, just as for a dense scan.
+    if (row.size == 0x80000000u) {
+        if (blockIdx.x == 0 && threadIdx.x == 0) {
+            unsigned mask = __float_as_uint(row.data[0]);
+            unsigned failed = ((mask & 1) ? row.finite_bits : 0)
+                            | ((mask & 2) ? row.positive_bits : 0);
+            if (failed) atomicOr(status, failed);
+        }
+        return;
+    }
+    unsigned failed = 0;
+    for (unsigned i = blockIdx.x * blockDim.x + threadIdx.x;
+         i < row.size; i += gridDim.x * blockDim.x) {
+        float v = row.data[i];
+        if (!isfinite(v)) failed |= row.finite_bits;
+        if (v <= 0.0f) failed |= row.positive_bits;
+        if (v != 0.0f) failed |= row.zero_bits;
+    }
+    if (failed) atomicOr(status, failed);
+}
+""", "mynn_verdict", options=("-std=c++17",))
+
+
+def _deferred_verdict(checks, flags, staged=None):
+    """Combine checks on the same words, keeping each refusal's bit."""
+    if flags.dtype != cp.int32 or not flags.flags.c_contiguous:
+        return None
+    bits = {}
+    predicates = {_nonfinite(): 0, _nonpositive(): 1, _nonzero(): 2}
+    for bit, (kernel, arrays, _) in enumerate(checks):
+        pred = predicates.get(kernel)
+        if pred is None:
+            return None
+        for a in arrays:
+            if a.dtype != DTYPE or not _dense(a) or a.size > 0x7fffffff:
+                return None
+            masks = bits.setdefault((a.data.ptr, a.size), [0, 0, 0])
+            masks[pred] |= 1 << bit
+    if not 1 <= len(bits) <= 64:
+        return None
+    # size is bounded above. The extra grid stride still fits uint32.
+    rows = np.zeros(64, dtype="u8,u4,u4,u4,u4")
+    for i, ((ptr, size), masks) in enumerate(bits.items()):
+        if staged and (ptr, size) in staged and not masks[2]:
+            ptr, size = staged[ptr, size], 0x80000000
+        rows[i] = (ptr, size, *masks)
+    status = flags[:1].view(cp.uint32)
+    status.fill(0)
+    blocks = _validation_grid_blocks(max(n for _, n in bits), len(bits),
+                                     cp.cuda.runtime.getDevice())
+    _verdict_kernel()((blocks, len(bits)), (128,), (rows.view("V1536"), status))
+    return status
+
+
+def _first_refusal(checks, flags, site: str | None = None, staged=None) -> str | None:
     """The message of the first check in ``checks`` that trips, else None.
 
     ``checks`` is an ordered sequence of ``(kernel, arrays, message)``, the
@@ -469,6 +546,19 @@ def _first_refusal(checks, flags, site: str | None = None) -> str | None:
             if _tripped(kernel, arrays, flags):
                 return message
         return None
+    if deferred:
+        from gpuwm.core import joined_planes, regional_speed
+        if joined_planes.allowed() and regional_speed.fast_libm_enabled():
+            status = _deferred_verdict(checks, flags, staged)
+            if status is not None:
+                messages = [message for _, _, message in checks]
+
+                def report(bits):
+                    first = (bits & -bits).bit_length() - 1
+                    raise ValueError(messages[first] + health_ledger.deferred_note())
+
+                health_ledger.read_status(status, site=site, describe=report)
+                return None
     groups: dict[int, tuple[object, list]] = {}
     spans = []
     for kernel, arrays, message in checks:
@@ -737,18 +827,22 @@ def mynn_mixlength_default_cuda(
     gsd41_args = () if bl_mynn_version == "wrf_461" else (
         scalars["flt"], scalars["flq"], columns["vt"], columns["vq"],
         np.int32(1 if bl_mynn_gsd41_unsquared_qtke else 0))
-    kernel(
-        (blocks,), (_TPB,),
-        (
-            columns["dz"], interface, columns["u"], columns["v"],
-            columns["qke"], columns["dtv"], columns["theta"],
-            columns["edmf_w"], columns["edmf_a"], scalars["rmo"],
-            scalars["fltv"], scalars["zi"], scalars["psig_bl"],
-            result.el, result.qkw, *vectors.values(),
-            np.int32(bl_mynn_mixlength), np.int32(nz), np.int32(ncol),
-            *gsd41_args,
-        ),
+    args = (
+        columns["dz"], interface, columns["u"], columns["v"],
+        columns["qke"], columns["dtv"], columns["theta"],
+        columns["edmf_w"], columns["edmf_a"], scalars["rmo"],
+        scalars["fltv"], scalars["zi"], scalars["psig_bl"],
+        result.el, result.qkw, *vectors.values(),
     )
+    from gpuwm.core import mynn_w30, regional_speed
+    dims = (np.int32(nz), np.int32(ncol))
+    if (bl_mynn_version == "wrf_461" and bl_mynn_mixlength == 1 and nz >= 3
+            and regional_speed.fast_libm_enabled() and not mynn_w30.enabled()):
+        # One column integral and the independent per-level searches.
+        kernel((blocks,), (_TPB,), (*args, np.int32(-1), *dims))
+        kernel((blocks, nz - 1), (_TPB,), (*args, np.int32(-2), *dims))
+    else:
+        kernel((blocks,), (_TPB,), (*args, np.int32(bl_mynn_mixlength), *dims, *gsd41_args))
     return result
 
 
@@ -768,6 +862,7 @@ def mynn_turbulence_default_cuda(
     bl_mynn_version: str = "wrf_461",
     bl_mynn_gsd41_unsquared_qtke: bool = False,
     mynn_boulac_down_sign: bool = False,
+    _checked=None,
 ) -> MynnTurbulenceResult:
     """Evaluate default WRF ``mym_turbulence`` on complete GPU columns."""
 
@@ -809,24 +904,22 @@ def mynn_turbulence_default_cuda(
 
     work = _scratch_for(scratch, ncol, nz)
 
-    pair_values = {}
+    # Every input is already level-major. Dropping one entire level at
+    # either end still leaves a dense array, as does the target slice.
+    # Write the seven products straight into the upper levels of the
+    # closure's stack. WRF leaves the surface at zero.
+    pairs = {}
     for name in ("dz", "u", "v", "thl", "thetav", "qw", "ql", "vt", "vq"):
-        pair_values[name] = columns[name][:, 1:]
-        pair_values[f"{name}_prev"] = columns[name][:, :-1]
-    level2_pairs = mynn_level2_pairs_cuda(pair_values, scratch=work,
-                                          bl_mynn_version=bl_mynn_version)
-    # ``mynn_level2_pairs`` produces the nz-1 adjacent-level pairs; the
-    # surface element of the full column is not one of them and WRF leaves
-    # it at the zero it declared.  Zeroing it explicitly rather than relying
-    # on a fresh allocation being zero is what makes this slot
-    # write-before-read, and therefore poisonable and arena-eligible.
+        pairs[name] = columns[name].T[1:]
+        pairs[f"{name}_prev"] = columns[name].T[:-1]
     level2_stack = work.one(SLOT_LEVEL2_FULL,
                             (len(MYNN_LEVEL2_OUTPUTS), ncol, nz))
     level2_stack[:, :, 0] = DTYPE(0.0)
     level2 = {name: level2_stack[index]
               for index, name in enumerate(MYNN_LEVEL2_OUTPUTS)}
-    for name in MYNN_LEVEL2_OUTPUTS:
-        level2[name][:, 1:] = getattr(level2_pairs, name)
+    result_pairs = MynnLevel2Result(**{
+        name: array.T[1:] for name, array in level2.items()})
+    launch_mynn_level2_pairs(pairs, result_pairs, bl_mynn_version=bl_mynn_version)
 
     length = mynn_mixlength_default_cuda({
         "dz": columns["dz"], "zw": interface, "u": columns["u"],
@@ -854,8 +947,8 @@ def mynn_turbulence_default_cuda(
     )
     count = ncol * nz
     blocks = (count + _TPB - 1) // _TPB
-    kernel = mynn_pbl_kernel("mynn_turbulence_default_interfaces",
-                             bl_mynn_version)
+    kernel = mynn_pbl_kernel("mynn_turbulence_default_interfaces", bl_mynn_version,
+                             **({"_output_pitch": _checked[0]} if _checked else {}))
     kernel(
         (blocks,), (_TPB,),
         (
@@ -866,8 +959,14 @@ def mynn_turbulence_default_cuda(
             result.dfm, result.dfh, result.dfq, result.pdk, result.pdt,
             result.pdq, result.pdc, result.tcd, result.qcd,
             np.int32(nz), np.int32(count),
+            *((_checked[1],) if _checked else ()),
         ),
     )
+    if _checked:
+        # WRF 4.6.1, no stochastic perturbation. DFQ equals DFM and
+        # TCD/QCD are zero, including the initialized surface elements.
+        result.dfq = result.dfm
+        result.tcd = result.qcd = columns["tkeprodtd"]
     if stochastic:
         from gpuwm.core.spp_kernel_sources import load_spp_module
         load_spp_module("mynn_pbl").get_function("mynn_spp_diffusivity")(
@@ -885,6 +984,7 @@ def mynn_predict_default_cuda(
     scratch=None,
     bl_mynn_version: str = "wrf_461",
     mynn_column_mass: bool = False,
+    _publish: _MynnOutputs | None = None,
 ) -> MynnPredictResult:
     """Evaluate default WRF ``mym_predict`` with one GPU thread per column."""
 
@@ -919,12 +1019,16 @@ def mynn_predict_default_cuda(
         name: _pair_array(values[name], (ncol,), name) for name in scalar_names
     }
     work = _scratch_for(scratch, ncol, nz)
-    result = MynnPredictResult(
-        **work.group(SLOT_PREDICT, ("qke", "tsq", "qsq", "cov"), (ncol, nz)))
+    names = ("qke", "tsq", "qsq", "cov")
+    if _publish:
+        result = MynnPredictResult(**{key: _publish.fields[key] for key in names})
+    else:
+        result = MynnPredictResult(**work.group(SLOT_PREDICT, names, (ncol, nz)))
     vectors = work.group(SLOT_PREDICT_WORK,
                          tuple(f"w{k}" for k in range(10)), (ncol, nz))
     blocks = (ncol + _TPB - 1) // _TPB
     kernel = mynn_pbl_kernel("mynn_predict_default_columns", bl_mynn_version,
+                             **({"_output_pitch": _publish.pitch} if _publish else {}),
                              **({"mynn_column_mass": True} if mynn_column_mass else {}))
     kernel(
         (blocks,), (_TPB,),
@@ -936,6 +1040,7 @@ def mynn_predict_default_cuda(
             scalars["delt"], columns["qke"], columns["qsq"],
             result.qke, result.tsq, result.qsq, result.cov,
             *vectors.values(), np.int32(nz), np.int32(ncol),
+            *((_publish.plume_top,) if _publish else ()),
         ),
     )
     return result
@@ -1024,8 +1129,20 @@ def mynn_condensation_default_cuda(
         kernel = load_spp_module("mynn_pbl").get_function("mynn_condensation_default_columns")
     else:
         kernel = mynn_pbl_kernel("mynn_condensation_default_columns", "wrf_461")
+    from gpuwm.core import mynn_w30, regional_speed
+    grid = (blocks,)
+    if (not spp_pbl and regional_speed.fast_libm_enabled()
+            and not mynn_w30.enabled() and nz - 1 <= 65535):
+        # Save the ordered height prefix and tropopause in the output
+        # slots until each level replaces them with its final values.
+        mynn_pbl_kernel("mynn_cloud_prefix", "wrf_461")(
+            (blocks,), (_TPB,),
+            (columns["dz"], columns["th"], columns["p"], result.sgm,
+             result.qc_bl, np.int32(nz), np.int32(ncol)),
+        )
+        grid = (blocks, nz - 1)
     kernel(
-        (blocks,), (_TPB,),
+        grid, (_TPB,),
         (
             columns["dz"], columns["th"], columns["qw"], columns["qc"],
             columns["qi"], columns["qs"], columns["p"], columns["exner"],
@@ -1126,7 +1243,8 @@ def mynn_pbl_kernel(func: str, bl_mynn_version: str = "wrf_461", shape=(),
                     mynn_fixes_v61: bool = False,
                     mynn_boulac_down_sign: bool = False,
                     mynn_column_mass: bool = False,
-                    mynn_fill_heat_once: bool = False):
+                    mynn_fill_heat_once: bool = False,
+                    _output_pitch: int = 0):
     """The ``mynn_pbl.cu`` kernel ``func`` compiled for one MYNN generation.
 
     ``mynn_fixes_v61`` (RunConfig.mynn_fixes_v61) loads the kernels the
@@ -1154,12 +1272,19 @@ def mynn_pbl_kernel(func: str, bl_mynn_version: str = "wrf_461", shape=(),
     if w30:
         mynn_column_mass = False   # its own solve is in dry-air mass already
         mynn_fill_heat_once = False   # its own water solve has no repair
-    fill = ()
+    extra = ()
     if mynn_fill_heat_once and (func in MYNN_FILL_HEAT_ONCE_FUNCS or func == "mynn_gsd41_tendencies_fast"):
         if bl_mynn_version not in MYNN_FILL_HEAT_ONCE_VERSIONS:
             raise ValueError("mynn_fill_heat_once is compiled into the wrf_461 "
                              f"and gsd_41 tendency kernel only, not {bl_mynn_version!r}")
-        fill = MYNN_FILL_HEAT_ONCE_DEFINE
+        extra = MYNN_FILL_HEAT_ONCE_DEFINE
+    # Only the warm wrapper supplies pitched destinations. Carry the
+    # pitch in the integer module key. The pitched turbulence kernel
+    # also takes the flag words initialized by its warm prep kernel.
+    # In this specialization DMP writes the upward-flux predicate, and
+    # prediction and tendencies additionally receive the plume tops.
+    if _output_pitch:
+        extra += (("MYNN_OUTPUT_PITCH", _output_pitch),)
     if mynn_fixes_v61:
         if bl_mynn_version != "wrf_461":
             raise ValueError("mynn_fixes_v61 edits the wrf_461 unit; "
@@ -1167,7 +1292,7 @@ def mynn_pbl_kernel(func: str, bl_mynn_version: str = "wrf_461", shape=(),
         from gpuwm.core.mynn_pbl_v61 import MYNN_V61_FUNCS
         if func in MYNN_V61_FUNCS and not (w30 and func == "mynn_tendencies_columns"):
             from gpuwm.core import regional_speed
-            v61 = ((("MYNN_FAST_MATH", 1),) if regional_speed.fast_libm_enabled() else ()) + fill
+            v61 = ((("MYNN_FAST_MATH", 1),) if regional_speed.fast_libm_enabled() else ()) + extra
             if v61:
                 return get_kernel_int_defines("mynn_pbl_v61", func, v61, shape)
             return get_kernel("mynn_pbl_v61", func, shape)
@@ -1185,7 +1310,7 @@ def mynn_pbl_kernel(func: str, bl_mynn_version: str = "wrf_461", shape=(),
             raise ValueError("mynn_column_mass is compiled into the gsd_41 "
                              f"transport kernels only, not {bl_mynn_version!r}")
         defines = defines + MYNN_COLUMN_MASS_DEFINE
-    defines = defines + fill
+    defines = defines + extra
     if not defines:
         return get_kernel("mynn_pbl", func, shape)
     return get_kernel_int_defines("mynn_pbl", func, defines, shape)
@@ -1196,7 +1321,10 @@ _TENDENCIES_SOLVED = (
 )
 
 
-def _tendency_device_arrays(values: Mapping[str, object], work):
+_UPWARD_FLUXES = ("s_aw", "s_awthl", "s_awqv", "s_awqc", "s_awu", "s_awv")
+
+
+def _tendency_device_arrays(values: Mapping[str, object], work, staged=None, flux_check=None):
     """Shape-check and upload the tendency inputs shared by both lanes."""
 
     missing = [name for name in MYNN_TENDENCIES_INPUTS if name not in values]
@@ -1222,9 +1350,12 @@ def _tendency_device_arrays(values: Mapping[str, object], work):
         name: _pair_array(values[name], (ncol,), name)
         for name in MYNN_TENDENCIES_SCALAR_INPUTS
     }
+    # Preserve the input site and its original finite bit.
+    faces = (interfaces.values() if flux_check is None else
+             [flux_check, *(v for k, v in interfaces.items() if k not in _UPWARD_FLUXES)])
     refusal = _first_refusal((
         (_nonfinite(),
-         (*columns.values(), *interfaces.values(), *scalars.values()),
+         (*columns.values(), *faces, *scalars.values()),
          "MYNN tendency inputs must be finite"),
         (_nonpositive(), (columns["dz"], columns["rho"]),
          "MYNN tendency dz and rho must be positive"),
@@ -1234,7 +1365,7 @@ def _tendency_device_arrays(values: Mapping[str, object], work):
          "MYNN tendency delt and wspd must be positive"),
         (_nonpositive(), (scalars["psfc"],),
          "MYNN tendency psfc must be positive"),
-    ), work.flags(), site="mynn-tendency")
+    ), work.flags(), site="mynn-tendency", staged=staged)
     if refusal is not None:
         raise ValueError(refusal)
     return columns, interfaces, scalars, ncol, nz
@@ -1253,10 +1384,14 @@ def _tendency_launch(
     mynn_fixes_v61: bool = False,
     mynn_column_mass: bool = False,
     mynn_fill_heat_once: bool = False,
+    _publish: _MynnOutputs | None = None,
 ) -> MynnTendenciesResult:
     """Launch ``mynn_tendencies_columns`` for one already-validated batch."""
 
     solved = work.group(SLOT_TENDENCY, _TENDENCIES_SOLVED, (ncol, nz))
+    if _publish:
+        for name in ("du", "dv", "dth"):
+            solved[name] = _publish.fields[name]
     result = MynnTendenciesResult(
         **solved,
         **work.group(SLOT_TENDENCY_ZERO, _TENDENCIES_ALIASED_OUTPUTS,
@@ -1273,6 +1408,7 @@ def _tendency_launch(
     from gpuwm.core import mynn_w30
     ice_args = ((interfaces.get("s_awqi", np.uint64(0)),) if mynn_w30.enabled() else ())
     kernel = mynn_pbl_kernel("mynn_tendencies_columns", bl_mynn_version, (nz, 1, ncol),
+                             **({"_output_pitch": _publish.pitch} if _publish else {}),
                              mynn_fixes_v61=mynn_fixes_v61,
                              mynn_column_mass=mynn_column_mass,
                              mynn_fill_heat_once=mynn_fill_heat_once)
@@ -1289,6 +1425,7 @@ def _tendency_launch(
                 "cpw", "dpw", "sqv2", "sqc2", "sqi2", "sqs2",
             )),
             DTYPE(onoff), np.int32(nz), np.int32(ncol), *gsd41_args,
+            *((_publish.plume_top,) if _publish else ()),
         ),
     )
     return result
@@ -1392,6 +1529,8 @@ def mynn_tendencies_default_cuda(
     mynn_fixes_v61: bool = False,
     mynn_column_mass: bool = False,
     mynn_fill_heat_once: bool = False,
+    _staged_checks=None,
+    _publish: _MynnOutputs | None = None,
 ) -> MynnTendenciesResult:
     """Evaluate WRF ``mynn_tendencies`` with the mass flux admitted on device.
 
@@ -1437,7 +1576,7 @@ def mynn_tendencies_default_cuda(
             raise TypeError("gsd_41 tendencies require original mixing ratios: " + ", ".join(missing_water))
     work = _scratch_for(scratch, _tendency_ncol(values))
     columns, interfaces, scalars, ncol, nz = _tendency_device_arrays(
-        values, work)
+        values, work, _staged_checks, _publish.flux_check if _publish else None)
     if bl_mynn_version == "gsd_41":
         for name in ("qc", "qi"):
             columns[name] = _pair_array(values[name], (ncol, nz), name)
@@ -1464,7 +1603,8 @@ def mynn_tendencies_default_cuda(
                               work, bl_mynn_version, bl_mynn_cloud_tendency_form,
                               mynn_fixes_v61=mynn_fixes_v61,
                               mynn_column_mass=mynn_column_mass,
-                              mynn_fill_heat_once=mynn_fill_heat_once)
+                              mynn_fill_heat_once=mynn_fill_heat_once,
+                              **({"_publish": _publish} if _publish else {}))
     if bl_mynn_mixscalars == 1:
         # The five stock qn solves (module_bl_mynn.F:4654-4860) in WRF's
         # solve order, launched from the scalar translation unit. The
@@ -1604,12 +1744,16 @@ def mynn_dmp_mf_cuda(
     export_sink: dict | None = None,
     bl_mynn_version: str = "wrf_461",
     mynn_column_mass: bool = False,
+    _driver_cloud: bool = False,
+    _flux_pitch: int = 0,
+    _staged_checks=None,
 ) -> MynnDmpMfResult:
     """Evaluate WRF ``DMP_mf`` on complete device columns.
 
-    Same pinned identity as the CPU reference.  One CUDA thread owns one
-    column, because each plume is a sequential upward integration and the
-    heat-flux limiter rescales the whole column afterwards.
+    The fast WRF 4.6.1 path queues admitted columns and assigns one lane
+    per plume. Each output is accumulated in the original order, then
+    lane zero applies the limiter. The reference kernel uses one thread
+    per column.
 
     The plume state is eight ``(nup, nz+1)`` vectors per column: 12,800
     bytes per column at ``nz = 49``, which made it the single largest term
@@ -1685,14 +1829,13 @@ def mynn_dmp_mf_cuda(
          "MYNN mass-flux exner and tk must be positive"),
         (_nonpositive(), (scalars["pblh"], scalars["dx"]),
          "MYNN mass-flux pblh and dx must be positive"),
-    ), work.flags(), site="mynn-mass-flux")
+    ), work.flags(), site="mynn-mass-flux", staged=_staged_checks)
     if refusal is not None:
         raise ValueError(refusal)
 
-    # mynn_pbl.cu:2799-2821 seeds every layer and every face output before
-    # the plume walk, including the four copied from their input
-    # counterparts -- which is why qc_bl/cldfra_bl/vt/vq must come from a
-    # different slot than the condensation results feeding them.
+    # Standalone calls must preserve all inputs and expose every product.
+    # Only the integrated driver gives the queued climb ownership of its
+    # four condensation profiles, after the mass-flux input check.
     layers = work.group(SLOT_PLUME_LAYER, MYNN_DMP_MF_LAYER_OUTPUTS,
                         (ncol, nz))
     interfaces = work.group(SLOT_PLUME_FACE, MYNN_DMP_MF_INTERFACE_OUTPUTS,
@@ -1725,12 +1868,18 @@ def mynn_dmp_mf_cuda(
     from gpuwm.core import regional_speed
     registers = bl_mynn_version == "wrf_461" or (
         bl_mynn_version == "gsd_41" and arwen_plus.on("ARWEN_PLUS_MYNN"))
+    queue = None
     if (regional_speed.fast_libm_enabled() and registers and bl_mynn_mixscalars == 0
             and not w30_args):
-        # The fast-libm mass-flux kernel (kernels/fast/mynn_pbl.cu.diff) marches each plume in
-        # registers and reads neither scratch: one word each keeps the argument list.
-        plume_scratch = work.one(SLOT_PLUME_WORK, (1,))
-        work_scratch = work.one(SLOT_PLUME_SCRATCH, (1,))
+        # Register plumes need no history arrays. The WRF 4.6.1 gate uses
+        # their prefixes for the count, column indices and velocity scale.
+        if bl_mynn_version == "wrf_461":
+            plume_scratch = work.one(SLOT_PLUME_WORK, (ncol + 1,))
+            work_scratch = work.one(SLOT_PLUME_SCRATCH, (ncol,))
+            queue = plume_scratch.view(cp.int32)
+        else:
+            plume_scratch = work.one(SLOT_PLUME_WORK, (1,))
+            work_scratch = work.one(SLOT_PLUME_SCRATCH, (1,))
     else:
         plume_scratch = work.one(
             SLOT_PLUME_WORK,
@@ -1747,11 +1896,35 @@ def mynn_dmp_mf_cuda(
         raise ValueError(
             "MYNN gsd_41 mass flux does not run with bl_mynn_mixscalars=1")
     if bl_mynn_mixscalars == 0:
-        kernel = mynn_pbl_kernel("mynn_dmp_mf_columns", bl_mynn_version, (nz, 1, ncol),
-                                 mynn_column_mass=mynn_column_mass)
+        kernel = mynn_pbl_kernel(
+            "mynn_dmp_mf_columns", bl_mynn_version, (nz, 1, ncol),
+            mynn_column_mass=mynn_column_mass,
+            **({"_output_pitch": _flux_pitch} if _flux_pitch else {}))
         gsd41_args = () if bl_mynn_version == "wrf_461" else (
             _pair_array(values["sgm"], (ncol, nz), "sgm"),
             *(export_sink[name] for name in ("mf_at_base", "kbot_shallow", "nupdraft")),)
+        if queue is not None:
+            queue[:1].fill(0)
+            gate = mynn_pbl_kernel("mynn_plume_gate", bl_mynn_version)
+            gate((blocks,), (_TPB,), (
+                *(columns[name] for name in ("dz", "w", "thv", "qv", "qc",
+                                              "qc_bl", "cldfra_bl", "vt", "vq")),
+                interface,
+                *(scalars[name] for name in ("fltv", "pblh", "dx", "landsea", "ts", "psig_shcu")),
+                *(layers[name] for name in MYNN_DMP_MF_LAYER_OUTPUTS),
+                *(interfaces[name] for name in MYNN_DMP_MF_INTERFACE_OUTPUTS),
+                result.maxwidth, result.ktop, result.ztop, result.maxmf,
+                queue, work_scratch, np.int32(nz), np.int32(ncol),
+                np.int32(2 if _flux_pitch else _driver_cloud),
+            ))
+            if _driver_cloud:
+                # The driver owns these four freshly condensed planes.
+                # The gate read them and the queued climb adjusts only
+                # the output side. Keep the two restrict sets disjoint.
+                for name in ("qc_bl", "cldfra_bl", "vt", "vq"):
+                    layers[name], columns[name] = columns[name], layers[name]
+                    setattr(result, name, layers[name])
+            blocks = (_DMP_NUP * ncol + _TPB - 1) // _TPB
         kernel(
             (blocks,), (_TPB,),
             (
@@ -1844,7 +2017,7 @@ def mynn_dmp_mf_cuda(
 
 
 def _driver_prep_cuda(layers, ust, ncol: int, nz: int, work,
-                      bl_mynn_version: str = "wrf_461"):
+                      bl_mynn_version: str = "wrf_461", _pitch=0):
     """``zw``/``qv1``/``sqw``/``thl``/``thetav`` plus the cold-start seed.
 
     Every one of these is an FP32 expression the Fortran writes one operator
@@ -1859,7 +2032,12 @@ def _driver_prep_cuda(layers, ust, ncol: int, nz: int, work,
         SLOT_PREP, ("qv1", "sqw", "thl", "thetav", "qke_seed"), (ncol, nz))
     zw = work.one(SLOT_ZW, (ncol, nz + 1))
     blocks = (ncol + _TPB - 1) // _TPB
-    mynn_pbl_kernel("mynn_driver_prep_columns", bl_mynn_version)(
+    if _pitch:
+        # Replay stages checks only for pieces large enough for the
+        # full input table. Its four producer words fit in this seed.
+        outputs["qke_seed"].ravel(order="F")[:4].fill(0)
+    mynn_pbl_kernel("mynn_driver_prep_columns", bl_mynn_version,
+                    **({"_output_pitch": _pitch} if _pitch else {}))(
         (blocks,), (_TPB,),
         (
             layers["dz"], layers["exner"], layers["sqv"], layers["sqc"],
@@ -1973,6 +2151,8 @@ def mynn_bl_driver_cuda(
     mynn_boulac_down_sign: bool = False,
     mynn_column_mass: bool = False,
     mynn_fill_heat_once: bool = False,
+    _staged_checks=None,
+    _publish: _MynnOutputs | None = None,
 ) -> dict[str, cp.ndarray]:
     """Device twin of :func:`gpuwm.core.mynn_pbl.mynn_bl_driver`.
 
@@ -2166,8 +2346,19 @@ def mynn_bl_driver_cuda(
     delt_column = work.one(SLOT_DELT, (ncol,))
     delt_column[...] = delt
 
+    # Only the non-stochastic warm split driver supplies both the
+    # publication views and staged predicate slots.
+    from gpuwm.core import regional_speed
+    verify = (_publish is not None and _staged_checks is not None
+              and not initflag and not spp_pbl and ncol * nz >= 4
+              and bl_mynn_version == "wrf_461" and regional_speed.fast_libm_enabled())
     zw, prep = _driver_prep_cuda(layers, scalars["ust"], ncol, nz, work,
-                                 bl_mynn_version)
+                                 bl_mynn_version, _publish.pitch if verify else 0)
+    if verify:
+        marks = prep["qke_seed"].ravel(order="F")[:4].view(cp.uint32)
+        for field, bit in ((prep["qv1"], 0), (zw, 1), (prep["sqw"], 1),
+                           (prep["thetav"], 1), (prep["thl"], 2)):
+            _staged_checks[field.data.ptr, field.size] = marks.data.ptr + bit * 4
     pblh_thetav = prep["thetav"]
     if bl_mynn_version == "gsd_41":
         # GSD MYNN v4.1 GET_PBLH reads theta-v of the liquid-water theta
@@ -2349,11 +2540,20 @@ def mynn_bl_driver_cuda(
         bl_mynn_mixscalars=bl_mynn_mixscalars,
         mix_chem=mix_chem,
         spp_pbl=spp_pbl,
+        _staged_checks=_staged_checks,
         scratch=work,
         bl_mynn_version=bl_mynn_version,
         export_sink=gsd_diagnostics if bl_mynn_version == "gsd_41" else None,
+        _driver_cloud=not initflag and not spp_pbl,
+        _flux_pitch=_publish.pitch if _publish else 0,
         **column_mass,
     )
+    if _publish:
+        # Face zero of the discarded total-water flux holds the common
+        # nonfinite-input witness. DMP checked every limited face it
+        # produced. The omitted faces are all positive zero.
+        witness = plumes.s_awqt[:, 0]
+        _publish = _MynnOutputs(_publish.pitch, _publish.fields, plumes.ktop, witness)
     qc_bl = plumes.qc_bl
     cldfra_bl = plumes.cldfra_bl
     vt = plumes.vt
@@ -2381,9 +2581,14 @@ def mynn_bl_driver_cuda(
         bl_mynn_version=bl_mynn_version,
         bl_mynn_gsd41_unsquared_qtke=bl_mynn_gsd41_unsquared_qtke,
         mynn_boulac_down_sign=mynn_boulac_down_sign,
+        _checked=(_publish.pitch, marks) if verify else None,
     )
+    if verify:
+        for field in (turbulence.dfm, turbulence.dfh):
+            _staged_checks[field.data.ptr, field.size] = marks.data.ptr + 3 * 4
 
     # ---- module_bl_mynn.F:1215-1221 prognostic solve ---------------------
+    pitch = {"_output_pitch": _publish.pitch} if _publish else {}
     predicted = mynn_predict_default_cuda(
         {
             "dz": layers["dz"], "rho": layers["rho"],
@@ -2399,6 +2604,7 @@ def mynn_bl_driver_cuda(
         closure=closure,
         bl_mynn_edmf_tke=bl_mynn_edmf_tke,
         tke_budget=tke_budget,
+        **({"_publish": _publish} if _publish else {}),
         scratch=work,
         bl_mynn_version=bl_mynn_version,
         **column_mass,
@@ -2407,8 +2613,12 @@ def mynn_bl_driver_cuda(
     # ---- module_bl_mynn.F:1223-1233 dissipative heating, dheat_opt=1 -----
     diss_heat = work.one(SLOT_DISS_HEAT, (ncol, nz))
     column_blocks = (ncol + _TPB - 1) // _TPB
-    mynn_pbl_kernel("mynn_driver_diss_heat_columns", bl_mynn_version)(
-        (column_blocks,), (_TPB,),
+    heat_grid = (column_blocks,)
+    if (bl_mynn_version == "wrf_461" and regional_speed.fast_libm_enabled()
+            and not w30 and nz <= 65535):
+        heat_grid = (column_blocks, nz)
+    mynn_pbl_kernel("mynn_driver_diss_heat_columns", bl_mynn_version, **pitch)(
+        heat_grid, (_TPB,),
         (turbulence.el, predicted.qke, layers["p"], diss_heat,
          np.int32(nz), np.int32(ncol)),
     )
@@ -2459,6 +2669,8 @@ def mynn_bl_driver_cuda(
         flag_qs=flag_qs,
         flag_qnc=flag_qnc, flag_qni=flag_qni, flag_qnwfa=flag_qnwfa,
         flag_qnifa=flag_qnifa, flag_qnbca=flag_qnbca,
+        _staged_checks=_staged_checks,
+        **({"_publish": _publish} if _publish else {}),
         scratch=work,
         bl_mynn_version=bl_mynn_version,
         bl_mynn_cloud_tendency_form=bl_mynn_cloud_tendency_form,
@@ -2468,11 +2680,12 @@ def mynn_bl_driver_cuda(
     )
 
     # module_bl_mynn.F:5358 retrieve_exchange_coeffs.
-    exchange = work.group(SLOT_EXCHANGE, ("exch_m", "exch_h"), (ncol, nz))
+    exchange = (_publish.fields if _publish else
+                work.group(SLOT_EXCHANGE, ("exch_m", "exch_h"), (ncol, nz)))
     exch_m = exchange["exch_m"]
     exch_h = exchange["exch_h"]
     count = ncol * nz
-    mynn_pbl_kernel("mynn_driver_exchange_columns", "wrf_461")(
+    mynn_pbl_kernel("mynn_driver_exchange_columns", "wrf_461", **pitch)(
         ((count + _TPB - 1) // _TPB,), (_TPB,),
         (layers["dz"], turbulence.dfm, turbulence.dfh, exch_m, exch_h,
          np.int32(nz), np.int32(count)),

@@ -65,6 +65,8 @@ from pathlib import Path
 
 import numpy as np
 
+from gpuwm.io import npfiles
+
 FOLLOW_MODES = ("storm", "parent", "fixed", "target")
 DEFAULT_FOLLOW_EVERY_SECONDS = 3600.0
 
@@ -381,10 +383,8 @@ def _container(format_name: str) -> str:
 
 def _typed_attrs(path: Path):
     """Global and per-variable attributes with their stored types."""
-    from gpuwm.io.netcdf_serialization import netCDF4
-
-    from gpuwm.io.netcdf_serialization import netcdf4_session  # one thread in HDF5 at a time
-    with netcdf4_session(), netCDF4.Dataset(path) as dataset:
+    from gpuwm.io import ncdata as netCDF4
+    with netCDF4.Dataset(path) as dataset:
         glob = {name: dataset.getncattr(name) for name in dataset.ncattrs()}
         per_var = {name: {a: var.getncattr(a) for a in var.ncattrs()}
                    for name, var in dataset.variables.items()}
@@ -643,7 +643,7 @@ def window_physics_evidence(restart: Path, target: Path, *, nx: int,
     payload = np.frombuffer(json.dumps(header).encode("utf-8"), dtype=np.uint8)
     target.parent.mkdir(parents=True, exist_ok=True)
     with open(target, "wb") as handle:
-        np.savez(handle, **{_HEADER_KEY: payload})
+        npfiles.savez(handle, **{_HEADER_KEY: payload})
     return target
 
 
@@ -696,7 +696,7 @@ def strip_accumulations(segment: Segment, first: Footprint, *, ratio: int,
     out = {slot: since[name] for slot, name in STRIP_ACCUMULATOR_HISTORY.items()
            if name in since}
     target.parent.mkdir(parents=True, exist_ok=True)
-    np.savez(target, **out)
+    npfiles.savez(target, **out)
     return target
 
 
@@ -1068,6 +1068,45 @@ def _child_extent(args, ratio: int) -> tuple[int, int]:
             f"--child-size {args.child_size} is smaller than two parent cells "
             f"at ratio {ratio}")
     return nx, ny
+
+
+def path_ground(segments, grid, *, ratio: int) -> list:
+    """The areas that hold the ground of a following child's whole path.
+
+    Every place is known before the first segment.  Neighbouring places
+    are joined as long as the joined box is no larger than the places' own
+    boxes together, so a long path becomes several areas and no path asks
+    for more ground than its places would one by one.  A place that shares
+    none is left out: its segment fetches its own, as any child does.
+    """
+    from gpuwm.static.highres_fetch import FootprintBBox, _continued_longitude_range
+    from gpuwm.static.highres_production import HALO
+
+    def size(box):
+        return (box.lat_max - box.lat_min) * (box.lon_max - box.lon_min)
+
+    margin = 1.5 + HALO / ratio     # parent cells; the footprint's own degrees are added below
+    joined = []
+    seen = set()
+    for segment in segments:
+        place = (segment.child_i, segment.child_j)
+        if place in seen:
+            continue
+        seen.add(place)
+        x, y = np.meshgrid(
+            np.linspace(place[0] + 0.5 - margin, place[0] + segment.span_i + 0.5 + margin, 9),
+            np.linspace(place[1] + 0.5 - margin, place[1] + segment.span_j + 0.5 + margin, 9))
+        lat, lon = (np.asarray(value, dtype=np.float64) for value in grid.ij_to_latlon(x, y))
+        box = FootprintBBox(float(lat.min()), float(lat.max()), *_continued_longitude_range(lon)).padded(0.035)
+        if joined:
+            last, asked, count = joined[-1]
+            both = FootprintBBox(min(last.lat_min, box.lat_min), max(last.lat_max, box.lat_max),
+                                 min(last.lon_min, box.lon_min), max(last.lon_max, box.lon_max))
+            if size(both) <= asked + size(box):
+                joined[-1] = (both, asked + size(box), count + 1)
+                continue
+        joined.append((box, size(box), 1))
+    return [box for box, _, count in joined if count > 1]
 
 
 def _segment_args(args, **changes) -> argparse.Namespace:
@@ -1445,6 +1484,8 @@ def moving_downscale_main(args) -> int:
     previous = None
     parent_frames = {f.valid_time: f for f in footprints}
     collector = _Collector(out)
+    from gpuwm.static.highres_fetch import soil_areas
+    ground = path_ground(segments, grid, ratio=ratio)
     window_maps = 0
     for segment in segments:
         seg_started = time.perf_counter()
@@ -1493,7 +1534,8 @@ def moving_downscale_main(args) -> int:
                  f", moved {warm['warm_shift']} child cells"), flush=True)
         stop, watcher = collector.watch(seg_out)
         try:
-            rc = downscale_main(seg_args)
+            with soil_areas(ground):
+                rc = downscale_main(seg_args)
         finally:
             stop.set()
             watcher.join(timeout=10)

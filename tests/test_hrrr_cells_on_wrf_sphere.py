@@ -1,9 +1,9 @@
 """HRRR's cells are placed where HRRR has them.
 
 HRRR is a WRF run: its cells lie on WPS's 6,370 km sphere.  Its GRIB header
-names 6,371.229 km, and the grid was read on that, which put every cell past
-its place by 1.9e-4 of the distance from the south-west corner: 0.5 km in
-Colorado, 1.2 km and more in the north-east.
+names 6,371.229 km, and the grid was read on that, which put every cell short of
+its place, towards the south-west corner, by 1.9e-4 of the distance from
+that corner: 0.5 km in Colorado, 1.2 km and more in the north-east.
 """
 
 import json

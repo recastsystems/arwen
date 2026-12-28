@@ -12,6 +12,7 @@ import time
 def main(request):
     start=time.monotonic()
     import numpy as np
+    from gpuwm.io import npfiles
     import torch
     import torch.nn.functional as F
     import cupy as cp
@@ -75,7 +76,7 @@ def main(request):
         ts=time.monotonic();d=Path(frame['directory']);grid=json.loads((d/'grid.json').read_text());routes.add(grid['route'])
         ys=torch.tensor(grid['lat'],device='cuda');xs=torch.tensor(grid['lon'],device='cuda')%360
         iy=((90-ys)*4).round().long();ix=(xs*4).round().long()
-        cropmask=torch.from_numpy(np.fromfile(d/'mask.u8',dtype=np.uint8).reshape(grid['shape'])).to('cuda').bool()
+        cropmask=torch.from_numpy(npfiles.fromfile(d/'mask.u8',dtype=np.uint8).reshape(grid['shape'])).to('cuda').bool()
         mask=torch.zeros((721,1440),dtype=torch.bool,device='cuda');mask[iy[:,None],ix[None,:]]=cropmask
         # Periodic longitude, replicated polar rows. No fictional halo data.
         padded=F.pad(mask[None,None].float(),(1,1,0,0),mode='circular');padded=F.pad(padded,(0,0,1,1),mode='replicate')
@@ -87,7 +88,7 @@ def main(request):
         tracker._find_centers=original if native else masked
         x=torch.zeros((1,len(fields),721,1440),device='cuda')
         for vi,name in enumerate(fields):
-            raw=np.fromfile(d/f'{name}.f32',dtype='<f4').reshape(grid['shape'])
+            raw=npfiles.fromfile(d/f'{name}.f32',dtype='<f4').reshape(grid['shape'])
             plane=torch.from_numpy(raw).to('cuda')
             x[0,vi,iy[:,None],ix[None,:]]=torch.nan_to_num(plane)
         stages.append(dict(stage='gpu_stage_frame',valid=frame['valid'],seconds=time.monotonic()-ts,parallelism='GPU + native float buffer reads'))

@@ -903,6 +903,19 @@ def transplant_overlap(*, source_state, target_state, plan: RelocationPlan,
     }
 
 
+def note_carried_rim(node, plan: RelocationPlan) -> None:
+    """Record how far the cells of ``node``'s last step have been carried.
+
+    Two moves with no step between them add up.  Read by
+    :func:`gpuwm.core.health.carried_rim`, which drops it at the next step.
+    """
+    now = node.clock.ticks
+    di, dj, at = getattr(node, "_carried_rim", None) or (0, 0, now)
+    if at != now:
+        di = dj = 0
+    node._carried_rim = (di + plan.shift_i, dj + plan.shift_j, now)
+
+
 #: Base-state fields a child derives from its parent by SINT.  They are
 #: NOT transplanted -- the cold start recomputes them at the new placement
 #: -- which is precisely why comparing them across the move is a valid
@@ -1847,6 +1860,8 @@ def relocate_child(child_node, *, i_parent_start: int, j_parent_start: int,
     child_node.cfg = new_dc
     child_node.grid = getattr(initialized, "grid", child_node.grid)
     child_node.state = initialized.state
+    if not restoring_checkpoint:
+        note_carried_rim(child_node, plan)
     # The statics the node now stands on, for anything below it rebuilt in
     # this same event: the route's own record of them is refreshed only
     # after the whole subtree is (the runner's after_move), and a
@@ -2230,5 +2245,5 @@ __all__ = [
     "placement_independent_identity", "placement_of", "plan_relocation",
     "release_state_arrays",
     "relocatable_attrs", "relocate_child", "relocating_child_initializer",
-    "snapshot_state_to_host", "transplant_overlap",
+    "note_carried_rim", "snapshot_state_to_host", "transplant_overlap",
 ]

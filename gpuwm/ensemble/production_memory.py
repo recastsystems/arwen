@@ -127,9 +127,11 @@ def ordinary_ensemble_memory_model(estimate, experiment, collector, *, inventory
         external += max(stochastic, key=lambda components: sum(component.inventory(1)["required_bytes"]
                         for component in components))
     if initial_wind:
-        external += (MemoryComponent("uniform_wind_initialization_seed", "stochastic",
-            fixed_bytes=512, basis="envelope",
-            evidence="one uint64 member seed rounded to the ordinary CuPy pool's 512-byte block; two in-place wind launches"),)
+        from gpuwm.ensemble.batch_perturbation import start_change_peak_bytes
+        external += (MemoryComponent("member_start_change", "stochastic",
+            fixed_bytes=max(start_change_peak_bytes(domain.run) for _, exp in variants for domain in exp.domains),
+            basis="envelope",
+            evidence="level planes and one slab of rows of the height balance, for the largest domain; domains take turns"),)
     # The forecast envelope already contains its original pool headroom,
     # context/kernel backing, health inventory and external minimum reserve.
     # Apply the same measured fractional headroom only to the new arrays.

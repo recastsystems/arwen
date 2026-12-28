@@ -610,7 +610,7 @@ def real74_geography(bundle: Real74Bundle) -> dict[str, Any]:
     orography from the reference ``met_em`` as a declared input-data
     exception.
     """
-    import netCDF4
+    from gpuwm.io import ncdata as netCDF4
 
     from gpuwm.static.lambert import grids_from_wps_namelist
 

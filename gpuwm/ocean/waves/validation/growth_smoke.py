@@ -8,7 +8,6 @@ from datetime import datetime,timezone
 import json
 import math
 from pathlib import Path
-import subprocess
 import sys
 import time
 from types import SimpleNamespace
@@ -16,6 +15,7 @@ import cupy as cp
 import numpy as np
 from gpuwm.ocean.waves.action import ActionSolver
 from gpuwm.ocean.waves.backends.structured import StructuredBackend
+from gpuwm.prep_output import run_tool
 
 
 class HomogeneousBackend:
@@ -86,7 +86,7 @@ def main():
     start=time.perf_counter();cpu_start=time.process_time()
     receipt={"schema":"gpuwm.waves.growth-smoke/v1","status":"RUNNING","results":[],
         "started_utc":datetime.now(timezone.utc).isoformat(),"command":[sys.executable,"-m","gpuwm.ocean.waves.validation.growth_smoke",*sys.argv[1:]],
-        "git_commit":subprocess.run(["git","rev-parse","HEAD"],check=True,capture_output=True,text=True,timeout=10).stdout.strip(),
+        "git_commit":run_tool(["git","rev-parse","HEAD"],text=True,timeout=10).stdout.strip(),
         "references":{"jonswap":"Hasselmann et al. 1973, DHZ supplement A8(12), epsilon=1.6e-7 chi, fp U/g=3.5 chi^(-1/3)",
         "composite":"Kahma and Calkoen 1992, JPO 22, epsilon=5.2e-7 chi^.9, omega_p U/g=13.7 chi^(-.27)",
         "duration":"equivalent fetch obtained by integrating the group speed of each published fetch-peak law; diagnostic scaling, not independent observed duration data"},

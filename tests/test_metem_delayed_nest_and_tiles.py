@@ -329,7 +329,8 @@ def test_no_tiles_flag_leaves_the_run_unchanged(tmp_path, monkeypatch):
 
 def test_with_tiles_table_refuses_a_bad_mode_and_a_second_table():
     with pytest.raises(ValueError, match="--tiles must be one of"):
-        metem_door.with_tiles_table("x = 1\n", "off")
+        metem_door.with_tiles_table("x = 1\n", "sometimes")
+    assert metem_door.with_tiles_table("x = 1\n", "off").endswith('[tiles]\nmode = "off"\n')
     with pytest.raises(ValueError, match="already carries a \\[tiles\\] table"):
         metem_door.with_tiles_table('[tiles]\nmode = "on"\n', "auto")
 

@@ -32,9 +32,10 @@ def executable():
 
 
 def inventory():
-    p=subprocess.run(['rocm-smi','--json','--showbus','--showproductname',
+    from gpuwm.prep_output import run_tool
+    p=run_tool(['rocm-smi','--json','--showbus','--showproductname',
         '--showuniqueid','--showmeminfo','vram','--showuse','--showdriverversion'],
-        check=True,capture_output=True,text=True,timeout=20)
+        text=True,timeout=20)
     data=json.loads(p.stdout);rows=[]
     for key,value in data.items():
         if not key.startswith('card') or not key[4:].isdigit():continue
@@ -127,4 +128,7 @@ def main(argv=None):
             time.sleep(interval)
     except (OSError,ValueError,KeyError,RuntimeError,subprocess.SubprocessError) as e:
         print('ROCm telemetry unavailable: '+str(e),file=sys.stderr);return 2
-if __name__=='__main__':raise SystemExit(main())
+if __name__=='__main__':
+    # Started by its path (command()), so its own folder is on the path and the package's is not.
+    sys.path.append(str(Path(__file__).resolve().parent.parent))
+    raise SystemExit(main())

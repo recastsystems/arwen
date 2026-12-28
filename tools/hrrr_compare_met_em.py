@@ -55,7 +55,7 @@ def main():
     args = parser.parse_args()
 
     import cupy as cp
-    from netCDF4 import Dataset
+    from gpuwm.io.ncdata import Dataset
 
     cp.cuda.Device().synchronize()
     t0 = time.perf_counter()

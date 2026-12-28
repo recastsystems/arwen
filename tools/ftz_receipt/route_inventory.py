@@ -108,7 +108,7 @@ def repo_root(start: Path | None = None) -> Path:
     """Return the git top level containing ``start`` (default: this file)."""
     base = (start or Path(__file__).resolve().parent)
     out = subprocess.run(["git", "rev-parse", "--show-toplevel"],
-                         cwd=str(base), capture_output=True, text=True,
+                         cwd=str(base), stdout=subprocess.PIPE, text=True,
                          check=True)
     return Path(out.stdout.strip())
 
@@ -116,7 +116,7 @@ def repo_root(start: Path | None = None) -> Path:
 def tracked_python_files(root: Path) -> list[str]:
     """Tracked public ``*.py`` paths, with the release's exclusions applied."""
     out = subprocess.run(["git", "ls-files", "--", "*.py"], cwd=str(root),
-                         capture_output=True, text=True, check=True)
+                         stdout=subprocess.PIPE, text=True, check=True)
     manifest = root / "RELEASE-EXCLUDE.txt"
     exclusions = [line.strip() for line in
                   manifest.read_text(encoding="utf-8").splitlines()

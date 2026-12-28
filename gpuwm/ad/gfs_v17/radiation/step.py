@@ -141,6 +141,58 @@ def _rad_step_f32() -> bool:
 _MOD = {}
 
 
+def _stable_surface_mixtures(src):
+    """Evaluate cancelling surface mixtures before rounding at the float32 storage boundary."""
+    marker = 'extern "C" __global__ void gfs_sfc_alb_emis'
+    helper = """
+__device__ __forceinline__ real radiation_mix(real a, real b, real fraction) {
+    return a + (b - a) * fraction;
+}
+"""
+    replacements = []
+    for w in ("sncovr_ice[i]", "fsno"):
+        replacements.append((f"emsref7 * (f_one - {w}) + emsref8 * {w}", f"radiation_mix(emsref7, emsref8, {w})"))
+    for band in ("vd", "nd", "vb", "nb"):
+        a, b = f"ase{band}_ice", f"asn{band}"
+        replacements.append((f"{a} * ((real)1. - fsno0) + {b} * fsno0", f"radiation_mix({a}, {b}, fsno0)"))
+    replacements.append(("fracl * semis_lnd[i] + fraco * emsref1 + fraci * sfcemis_ice",
+                         "ad::ad_cast<float>(ad::ad_cast<double>(fracl) * ad::ad_cast<double>(semis_lnd[i]) + "
+                         "ad::ad_cast<double>(fraco) * ad::ad_cast<double>(emsref1) + "
+                         "ad::ad_cast<double>(fraci) * ad::ad_cast<double>(sfcemis_ice))"))
+    for old, new in [(marker, helper + marker), *replacements]:
+        if src.count(old) != 1:
+            raise RuntimeError(f"radiation surface expression changed: {old}")
+        src = src.replace(old, new, 1)
+    return src
+
+
+def _factor_aerosol_layer_mass(src):
+    """Keep the common layer mass out of normalized aerosol optics."""
+    # All species have the same positive mass scale. Evaluate weighted ratios
+    # per unit mass, retaining the original extinction path for dimensional outputs.
+    def expand(old, new, count=1):
+        nonlocal src
+        if src.count(old) != count:
+            raise RuntimeError(f"aerosol expression changed: {old}")
+        src = src.replace(old, new)
+
+    expand("real aerms[NTRCAER];", "const bool per_mass = rho > f_zero && dz1 > f_zero;\n    real aerms[NTRCAER];")
+    for index in ("m", "m1 - 1"):
+        old = f"real cm = MUL(rmax(aerms[{index}], f_zero), dz1);"
+        expand(old, old.replace("cm =", "physical_cm =") +
+               f"\n            real cm = per_mass ? rmax(af[{index}], f_zero) : physical_cm;")
+    expand("real sum_tau = ", "real physical_tau = f_zero, physical_ext = f_zero;\n        real sum_tau = ")
+    expand("ext1 = f_zero; if", "ext1 = f_zero; physical_ext = f_zero; if")
+    for coeff in ("extrhi[m * NSWLWBD + ib]", "ext01"):
+        old = f"ext1 = ADD(ext1, MUL(cm, {coeff}));"
+        expand(old, old + "\n                " + old.replace("ext1", "physical_ext").replace("cm,", "physical_cm,"))
+    expand("sum_tau = ADD(sum_tau, tau);", "sum_tau = ADD(sum_tau, tau);\n            physical_tau = ADD(physical_tau, physical_ext);", 2)
+    expand("ext1_550, MUL(cm,", "ext1_550, MUL(physical_cm,", 2)
+    for field in ("aersw_tau[o]", "aerlw_tau[o]"):
+        expand(f"{field} = sum_tau;", f"{field} = physical_tau;")
+    return src
+
+
 def _inputs_dual_module():
     """gfs_radiation_inputs.cu with REAL = ad::Dual<double> (default) or ad::Dual<float> (opt-in fast)."""
     import cupy as cp
@@ -155,7 +207,8 @@ def _inputs_dual_module():
         if f32:
             hdr = (f'// ad_dual_rev.cuh sha256 {hsha}\n#include "ad_dual_rev.cuh"\n'
                    "using ad_scalar_t = float;\nusing namespace ad;\nAD_DECLARE_FP64_LITERAL_SHIMS()\n")
-            src = hdr + src.replace(_DUAL_REAL, "#define REAL ad::Dual<float>\n")
+            src = _factor_aerosol_layer_mass(src)
+            src = hdr + _stable_surface_mixtures(src).replace(_DUAL_REAL, "#define REAL ad::Dual<float>\n")
             opts = ("-std=c++17", "--fmad=true", "-DAD_PURE_FP32=1", f"-I{T._HEADERS}")
         else:
             src = (f'// ad_dual_rev.cuh sha256 {hsha}\n#include "ad_dual_rev.cuh"\n'
@@ -335,8 +388,7 @@ def _merra2_1d_grid(inp):
     """Cached 1D MERRA-2 lat/lon device arrays read ONLY from the active loaded month (never hardcoded month 1)."""
     import os
     import cupy as cp
-    from netCDF4 import Dataset
-    from gpuwm.io.netcdf_serialization import netcdf4_session
+    from gpuwm.io.ncdata import Dataset
     months = getattr(inp, "_months", None)
     if not months or not months[0]:
         raise RuntimeError("_merra2_1d_grid called before active MERRA-2 months were loaded")
@@ -346,7 +398,7 @@ def _merra2_1d_grid(inp):
     key = (int(cp.cuda.Device().id), str(mpath), int(st.st_mtime_ns), int(st.st_size))
     g = _MERRA2_GRID_CACHE.get(key)
     if g is None:
-        with netcdf4_session(), Dataset(mpath) as ds:
+        with Dataset(mpath) as ds:
             # P1-01: Match gfs_radiation_inputs.read_merra2_month (disable NetCDF auto-mask & auto-scale)
             ds.set_auto_maskandscale(False)
             mlat = np.ascontiguousarray(ds.variables["lat"][:], dtype=np.float64)

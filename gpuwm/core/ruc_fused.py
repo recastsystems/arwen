@@ -103,7 +103,9 @@ _SF_VALUES = {
 
 def _pinned(shape, dtype):
     size = int(np.prod(shape)) * np.dtype(dtype).itemsize
-    owner = cp.cuda.alloc_pinned_memory(size)
+    from gpuwm.core.optional_pinned import try_pinned
+    owner = try_pinned(cp, size, "Could not lock RUC pressure memory. "
+                       "Ordinary copies may slow land-surface transfers.")
     return np.ndarray(shape, dtype=dtype, buffer=owner)
 
 
@@ -135,9 +137,9 @@ class _Workspace:
         self.cptr = cp.empty(len(layout.DRIVER_INPUT_NAMES), dtype=cp.uint64)
         # The addresses are gathered here and sent from these arrays by _upload; step() waits on ``staged`` before
         # it rewrites them.
-        self.ihost = np.empty(self.iptr.shape, np.uint64)
-        self.ohost = np.empty(self.optr.shape, np.uint64)
-        self.chost = np.empty(self.cptr.shape, np.uint64)
+        self.ihost = _pinned(self.iptr.shape, np.uint64)
+        self.ohost = _pinned(self.optr.shape, np.uint64)
+        self.chost = _pinned(self.cptr.shape, np.uint64)
         self.psfc = _pinned(shape, np.float32)
         self.scale = _pinned(shape, np.float32)
         self.inverse = _pinned(shape, np.float32)
@@ -152,15 +154,29 @@ class _Workspace:
         # back, and _defer_refusal's latch.  Two nests of one shape share this workspace; sharing these too gave
         # one nest's cell counts for the other's and let a later nest's step overwrite an unread refusal.
         self.deferred = {}
+        self._last_uploaded = {}
 
 
 _WORKSPACES = {}
 
 
 def _upload(w, device, host, stream):
-    """``device.set(host)`` on ``stream``, then ``w.staged`` behind it, which step() waits on before it rewrites ``host``."""
-    device.set(host, stream=stream)
-    w.staged.record(stream)
+    """Upload small uint64 pointer table without blocking behind async tile H2D gathers."""
+    key = int(device.data.ptr)
+    raw = host.tobytes()
+    if w._last_uploaded.get(key) == raw:
+        return
+    # A failed record can still have replaced the device contents.
+    w._last_uploaded.pop(key, None)
+    try:
+        if not ruc_gpu._upload_u64_bypass_h2d(device, host, stream):
+            device.set(host, stream=stream)
+        w.staged.record(stream)
+    except BaseException:
+        # This reusable table cannot be rewritten until its last read.
+        stream.synchronize()
+        raise
+    w._last_uploaded[key] = raw
 
 
 def release_ruc_driver_stream_scratch(*, device_id, stream):
@@ -314,7 +330,8 @@ def step(fields, atmosphere, *, params, precipitation, dt, itimestep,
         w.start.record(stream)
         w.side.wait_event(w.start)
         with w.side:
-            psfc_field.get(out=w.psfc, stream=w.side, blocking=False)
+            # With no pinned owner, _pinned returns an ordinary owning array.
+            psfc_field.get(out=w.psfc, stream=w.side, blocking=w.psfc.flags.owndata)
 
     values = {argument: fields[name] for name, argument in RUC_STATE_BINDING.items()}
     values.update({argument: fields[name] for name, argument in RUC_PROFILE_BINDING.items()})
@@ -466,7 +483,8 @@ def step(fields, atmosphere, *, params, precipitation, dt, itimestep,
     target_names = layout.DRIVER_TARGET_NAMES
     if w.cptr.size != len(target_names):
         w.cptr = cp.empty(len(target_names), dtype=cp.uint64)
-        w.chost = np.empty(w.cptr.shape, np.uint64)
+        w.chost = _pinned(w.cptr.shape, np.uint64)
+        w._last_uploaded.pop(int(w.cptr.data.ptr), None)
     for index, name in enumerate(target_names):
         w.chost[index] = targets[name].data.ptr
     _upload(w, w.cptr, w.chost, stream)
@@ -488,11 +506,34 @@ def step(fields, atmosphere, *, params, precipitation, dt, itimestep,
     return result
 
 
+import contextlib as _ctxlib
+import threading as _threading
+
+_TILE_SCOPE = _threading.local()
+
+
+@_ctxlib.contextmanager
+def tile_scope(tile_key):
+    """Isolate per-tile RUC census and refusal latches on rotating tile buffers."""
+    prev = getattr(_TILE_SCOPE, "key", None)
+    _TILE_SCOPE.key = tile_key
+    try:
+        yield
+    finally:
+        _TILE_SCOPE.key = prev
+
+
+def clear_deferred():
+    for w in _WORKSPACES.values():
+        w.deferred.clear()
+
+
 def _deferred_of(w, tsk) -> dict:
-    """The census and refusal latch of the domain that owns ``tsk`` (a moved nest starts a new one)."""
-    key = int(tsk.data.ptr)
+    """The census and refusal latch of the domain/tile that owns ``tsk``."""
+    tk = getattr(_TILE_SCOPE, "key", None)
+    key = int(tsk.data.ptr) if tk is None else (int(tsk.data.ptr), tk)
     if key not in w.deferred:
-        if len(w.deferred) >= 64:
+        if len(w.deferred) >= 128:
             w.deferred.clear()
         w.deferred[key] = {"census": None, "latch": None}
     return w.deferred[key]

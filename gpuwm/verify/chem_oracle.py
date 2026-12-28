@@ -18,6 +18,7 @@ from pathlib import Path
 import numpy as np
 
 from gpuwm.core.fp32_ulp import fp32_ulp_distance
+from gpuwm.io import npfiles
 
 ORACLE_ROOT = Path(__file__).resolve().parents[2] / "tests" / "data" / "oracles" / "chem"
 
@@ -35,7 +36,7 @@ def load_case(case_dir: str | Path) -> dict[str, np.ndarray]:
         name, kind, rank = parts[0], parts[1], int(parts[2])
         shape = tuple(int(v) for v in parts[3:3 + rank])
         dtype = _KINDS[kind]
-        raw = np.fromfile(case_dir / f"{name}.bin", dtype=dtype)
+        raw = npfiles.fromfile(case_dir / f"{name}.bin", dtype=dtype)
         expected = int(np.prod(shape)) if shape else 1
         if raw.size != expected:
             raise ValueError(

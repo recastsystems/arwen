@@ -2,7 +2,8 @@
 
 WRF adds HFX*DT at each surface call.  With ``bldt`` above zero a call stands
 for several steps, and the total held one step of each: a tenth of the heat at
-bldt = 1 min and a 6 s step.
+bldt = 1 min and a 6 s step.  ``GPUWM_MULTIRATE_PHYSICS=1`` holds the call for
+two steps at ``bldt`` = 0.
 """
 from __future__ import annotations
 
@@ -11,14 +12,17 @@ import pytest
 
 
 @pytest.mark.gpu
-@pytest.mark.parametrize("bldt", [0.0, 1.0])
-def test_the_accumulated_fluxes_are_the_time_integrals(bldt, monkeypatch):
+@pytest.mark.parametrize("bldt, held", [(0.0, 1), (1.0, 1), (0.0, 2), (0.0, 5)])
+def test_the_accumulated_fluxes_are_the_time_integrals(bldt, held, monkeypatch):
     cp = pytest.importorskip("cupy")
     from gpuwm import numerics, wrf_exact
 
     if wrf_exact.ENABLED:
         pytest.skip("GPUWM_WRF_EXACT=1 keeps WRF's one-step increment")
     monkeypatch.setattr(numerics, "_mode", "fast")
+    if held > 1:
+        monkeypatch.setenv("GPUWM_MULTIRATE_PHYSICS", "1")
+        monkeypatch.setenv("GPUWM_MULTIRATE_PBL_STEPS", str(held))
     from tilestream import harness
     from tilestream import test_moving_nest as moving
 
@@ -30,7 +34,7 @@ def test_the_accumulated_fluxes_are_the_time_integrals(bldt, monkeypatch):
     pairs = {"achfx": "hfx", "aclhf": "lh", "acgrdflx": "grdflx", "acswdnb": "swdnb", "aclwdnb": "lwdnb"}
     pairs = {total: flux for total, flux in pairs.items() if total in fields and flux in fields}
     assert {"achfx", "aclhf"} <= set(pairs)
-    every = max(1, round(bldt * 60.0 / dt))
+    every = max(held, round(bldt * 60.0 / dt))
     steps = 100
     integral = {total: 0.0 for total in pairs}
     for _ in range(steps):
@@ -43,5 +47,5 @@ def test_the_accumulated_fluxes_are_the_time_integrals(bldt, monkeypatch):
         # A held flux is added at its call, so the ends differ by at most one interval.
         assert abs(got - right) <= 2.5 * every * dt * peak, (total, got, right)
         if total == "achfx":
-            print(f"bldt {bldt} min: ACHFX mean {got:.0f} J/m2, the sum of HFX*dt {right:.0f} J/m2")
+            print(f"bldt {bldt} min, held {held} steps: ACHFX mean {got:.0f} J/m2, the sum of HFX*dt {right:.0f} J/m2")
             assert abs(got / right - 1.0) < 0.25, (got, right)

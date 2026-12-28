@@ -281,24 +281,30 @@ def bundle_path(identity, *, fetch=True, pins=None, card=None):
         if prior_404 is not None:
             _say(("unpub", key),
                  f"kernel images for {where}: release asset {pins['release']} not published at {url} "
-                 f"(cached HTTP 404); using shipped images and JIT fallback" + remedy)
+                 f"(cached HTTP 404); using shipped images and JIT fallback" + remedy
+                 if "HTTP 404" in str(prior_404.get("reason", "HTTP 404")) else
+                 f"kernel images for {where}: {prior_404['reason']} (remembered; asked again within the hour)" + remedy)
             _RESOLVED[key] = None
             return None
-        from gpuwm import bridge_assets
+        from gpuwm import bridge_assets, progress
         cached.parent.mkdir(parents=True, exist_ok=True)
         partial = cached.with_name(f".{cached.name}.{os.getpid()}.part")
-        # One line before the bytes move: on a slow line these minutes passed with nothing in the terminal.
+        # One line before the bytes move, then size, share and speed while they do.
         _say(("fetching", key), f"fetching the ready-made GPU kernels for {compiler}, {pin['bytes'] / 1e6:.0f} MB, once")
         try:
-            bridge_assets.download_bundle(url, partial, expected_bytes=pin["bytes"], progress=lambda _text: None)
+            with progress.TransferMonitor("gpuwm: ready-made GPU kernels") as monitor:
+                monitor.start(pin["filename"], expected_bytes=pin["bytes"], path=partial)
+                bridge_assets.download_bundle(url, partial, expected_bytes=pin["bytes"], progress=lambda _text: None)
             if not _verified(partial, pin):
-                raise bridge_assets.BridgeAssetError(f"{url} does not match its pin")
+                raise bridge_assets.AnotherBuildError(f"{url} does not match its pin")
             os.replace(partial, cached)
             _unavailable_marker(pins["release"], key).unlink(missing_ok=True)
         except (OSError, bridge_assets.BridgeAssetError) as error:
             partial.unlink(missing_ok=True)
             err_text = str(error)
-            if "HTTP 404" in err_text:
+            # Another build under this name stays one until the page changes: remembered like a missing file,
+            # so that every new process does not fetch it again.
+            if "HTTP 404" in err_text or isinstance(error, bridge_assets.AnotherBuildError):
                 _record_unavailable(pins["release"], key, url, err_text)
             _say(("fetch", key), f"kernel images for {where} could not be fetched ({error})" + remedy)
             _RESOLVED[key] = None

@@ -265,6 +265,7 @@ def run_nssl2_production_step(
     mode: NSSL2Mode = DEFAULT_MODE,
     nssl_cccn: float = 0.5e9,
     shapes=(0.0, 1.0),
+    _scatter_microns=None,
 ) -> NSSL2DriverWorkspace:
     """Run one fail-closed NSSL production step in official driver order.
 
@@ -374,6 +375,14 @@ def run_nssl2_production_step(
             shapes=shapes,
             validate_values=validate_values,
         )
+
+    # Private runtime route only. The caller has validated all aliases
+    # and will consume microns instead of converting them a second time.
+    if radiation_due and _scatter_microns is not None:
+        _scatter_microns(workspace, air_density, registry_fields,
+                         (re_cloud_m, re_ice_m, re_snow_m), mode.predicted_ccn)
+        finish(workspace)
+        return workspace
 
     if radiation_due:
         launch_effective_radius_concentration(

@@ -127,8 +127,69 @@ _SURFACE_LAYER_FOR = {2: 2, 5: 5}
 _BOUNDARY_LAYER_FOR = {1: 1, 2: 2, 5: 5, 91: 1}
 
 
+#: WRF's own value for each dynamics key whose RunConfig default is ArWen's idealised legacy
+#: (WRF v4.6.1 Registry.EM_COMMON, the line given).  A real-data file that writes none of a key runs
+#: WRF's value, which is what ``gpuwm domain`` and the namelist importer write.  dampcoef (0.2) and zdamp
+#: (5000 m) already default to WRF's, and ``top_lid`` defaults to WRF's open top since 3.0.20.
+#: THE BREAKAGE THIS PREVENTS: a hand-written forecast file that left these lines out ran 2nd-order
+#: geopotential advection, no external-mode damping, the linear height-pressure relation and an open top
+#: with no damping layer, a configuration no WRF run has, and was told nothing.  An idealised file keeps
+#: the RunConfig values its cases were built on (WRF's ideal.exe forces hypsometric_opt = 1 itself).
+WRF_DYNAMICS_DEFAULTS = {
+    "emdiv": 0.01,            # Registry.EM_COMMON:2865
+    "hypsometric_opt": 2,     # :2283 (&domains)
+    "h_sca_adv_order": 5,     # :2872
+    "damp_opt": 3,            # :2848
+    "hybrid_opt": 2,          # registry.hyb_coord:62 (WRF 4.7.1); the GFS and HRRR preparations refuse any other
+    # ArWen's own key, not WRF's: 1 builds the 3-D base state a domain over real terrain needs, as every
+    # WRF real-data run has.  0 (idealised flat ground) stopped the GFS preparation of a hand-written file
+    # with "base state thb is 3-D but the state was allocated for 1-D profiles".
+    "terrain_opt": 1,
+}
+#: The keys above WRF declares once for the run (``1`` in the Registry, not ``max_domains``).
+RUN_WIDE_DYNAMICS = frozenset(("hypsometric_opt", "damp_opt", "hybrid_opt"))
+
+
+def fill_omitted_dynamics(raw: dict, *, where: str, say: bool = True) -> dict:
+    """Give a real-data file WRF's value for each :data:`WRF_DYNAMICS_DEFAULTS` key it does not write.
+
+    In place, in ``[shared]``.  A per-domain key (emdiv, h_sca_adv_order) is filled when ``[shared]`` does
+    not write it, so a domain that writes its own keeps it and the others run WRF's, as a WRF namelist that
+    lists one value does.  A run-wide key (hypsometric_opt, damp_opt) written in any table is the file's own.
+    Returns what was filled and says it in one line unless ``say`` is false.
+    """
+    from gpuwm.explain import warn_once
+
+    shared, domains = raw.get("shared"), raw.get("domain")
+    if (not isinstance(shared, dict) or not isinstance(domains, list)
+            or "projection" not in raw
+            or not all(isinstance(domain, dict) for domain in domains)
+            or "physics_mode" in raw.get("experiment", {})):
+        return {}
+    written = {key for table in (shared, *domains) for key in table}
+    filled = {key: value for key, value in WRF_DYNAMICS_DEFAULTS.items()
+              if key not in (written if key in RUN_WIDE_DYNAMICS else shared)}
+    shared.update(filled)
+    if filled and say:
+        text = ", ".join(f"{key} = {value}" for key, value in filled.items())
+        name = Path(where).name
+        warn_once(f"omitted-dynamics-{name}-{text}",
+                  f"{name} names no {', '.join(filled)}, so it runs WRF's: {text}; "
+                  "write a key to choose another")
+    return filled
+
+
 def fill_omitted_physics(raw: dict, *, source: str | None, where: str,
                          say: bool = True) -> dict:
+    """Fill a real-data file's omitted physics (:func:`_fill_omitted_physics`), then its omitted dynamics
+    (:func:`fill_omitted_dynamics`).  Returns the physics that was filled."""
+    filled = _fill_omitted_physics(raw, source=source, where=where, say=say)
+    fill_omitted_dynamics(raw, where=where, say=say)
+    return filled
+
+
+def _fill_omitted_physics(raw: dict, *, source: str | None, where: str,
+                          say: bool = True) -> dict:
     """Give a real-data file the physics it does not name, in place.
 
     First the scheme families the file leaves out

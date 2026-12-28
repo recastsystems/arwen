@@ -48,6 +48,13 @@ TARGET_GRID_SCHEMA_V1 = "gpuwm-obs.radar-target-grid.v1"
 #: far above float32 storage noise in the file.
 GEOREF_TOLERANCE_DEG = 1.0e-5
 
+#: The same for a downscaled child (GPUWM_OFFLINE_CHILD).  Its XLAT/XLONG are
+#: interpolated from its parent's, which bends them off the projection by 3 m
+#: under a 12 km parent and 15 m under a 27 km one, so the metre above refused
+#: every such child.  2e-4 deg is 20 m, what a further child of it is held to
+#: (:data:`gpuwm.offline_child_geography.PARENT_GEOREFERENCE_TOLERANCE_DEG`).
+CHILD_GEOREF_TOLERANCE_DEG = 2.0e-4
+
 _STANDARD_GRAVITY = 9.81
 
 
@@ -349,12 +356,15 @@ class TargetGrid:
         lat_error = float(np.max(np.abs(rebuilt_lat - file_lat)))
         lon_error = float(np.max(np.abs(
             (rebuilt_lon - file_lon + 180.0) % 360.0 - 180.0)))
-        if max(lat_error, lon_error) > GEOREF_TOLERANCE_DEG:
+        tolerance = (CHILD_GEOREF_TOLERANCE_DEG
+                     if int(attrs.get("GPUWM_OFFLINE_CHILD", 0)) == 1
+                     else GEOREF_TOLERANCE_DEG)
+        if max(lat_error, lon_error) > tolerance:
             raise GridMismatchError(
                 f"{path.name}: the projection rebuilt from its global "
                 f"attributes disagrees with its own XLAT/XLONG by "
                 f"{lat_error:.3e} deg lat / {lon_error:.3e} deg lon "
-                f"(tolerance {GEOREF_TOLERANCE_DEG:.1e}); refusing to place "
+                f"(tolerance {tolerance:.1e}); refusing to place "
                 "observations on a georeference the file contradicts")
 
         z_w = geopotential / _STANDARD_GRAVITY

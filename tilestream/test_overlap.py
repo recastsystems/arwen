@@ -609,8 +609,44 @@ def test_driver_runs_the_checker_for_overlap_on():
 
 
 # --------------------------------------------------------------------------
-# the runner
+# prefetched neighbours
 # --------------------------------------------------------------------------
+
+
+def test_prefetched_reads_replace_bands_across_deferred_sweeps():
+    """A re-recorded gather event must still protect the previous generation."""
+    for label, specs in _plans():
+        store = _store0(specs[0].ny, specs[0].nx)
+        want = _reference(store, SWEEPS)
+        for nb in range(2, min(len(specs), 3) + 1):
+            plan = _rings.build_ring_plan(specs, ("mass",), prefetch_depth=nb-1)
+            sched = _overlap.OverlapSchedule.from_plan(plan)
+            _overlap.assert_schedule_covers_hazards(sched, plan)
+            for j, deps in enumerate(sched.patch_waits):
+                assert all(k <= j - nb for k in deps)
+            for defer in (False, True):
+                for strategy, key in _all_strategies():
+                    tasks, state = _issue(specs, plan, sched, nb, SWEEPS,
+                                          defer_seam=defer, cut=_Cut(None))
+                    got = _execute(tasks, state, store, key)
+                    assert np.array_equal(got, want), (label, nb, defer, strategy)
+
+
+def test_prefetched_tile_pair_needs_no_ring_but_must_fence_the_reader():
+    from dataclasses import replace
+    specs = _spec.plan_tiles(20, 14, 10, 14, HALO, True)
+    plan = _rings.build_ring_plan(specs, prefetch_depth=1)
+    assert not plan.bands
+    sched = _overlap.OverlapSchedule.from_plan(plan)
+    assert sched.scatter_waits[0] == (1,)
+    _overlap.assert_schedule_covers_hazards(sched, plan)
+    broken = replace(sched, scatter_waits=((), sched.scatter_waits[1]))
+    try:
+        _overlap.assert_schedule_covers_hazards(broken, plan)
+    except _overlap.OverlapError:
+        return
+    raise AssertionError("missing prefetch fence was accepted")
+
 
 def main() -> int:
     checks = failed = 0
