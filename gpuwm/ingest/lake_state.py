@@ -4,7 +4,7 @@ Automatic sources are public and keyless. Licensed sources require a local
 file and exact licence acceptance. Credentials are never discovered.
 """
 from __future__ import annotations
-from concurrent.futures import Future, ThreadPoolExecutor
+from concurrent.futures import ThreadPoolExecutor
 import contextlib
 import contextvars
 import ctypes
@@ -12,20 +12,16 @@ import errno
 import functools
 from datetime import datetime, timedelta, timezone
 import hashlib
-import html
 import json
 import os
-from http.client import HTTPConnection, HTTPException, HTTPSConnection
 from pathlib import Path
-import re
 import socket
 import sys
 import threading
 import time
 import tomllib
 from urllib.error import HTTPError
-from urllib.parse import parse_qs, unquote, urlsplit
-from urllib.request import HTTPHandler, HTTPSHandler, Request, build_opener
+from urllib.request import Request, urlopen
 import numpy as np
 
 from gpuwm.filesystem_paths import replace_file_with_retry
@@ -323,150 +319,6 @@ def analysis_stamps(row, valid_time):
     return stamps
 
 
-class _Stopped(BaseException):
-    """The start this request was made for has ended; nothing is kept of it."""
-
-
-#: The request ahead whose threads run this code (:class:`_Ahead`); None for a start that asks for itself.
-_ASKING_AHEAD = contextvars.ContextVar('gpuwm_lake_asking_ahead', default=None)
-
-
-def _wait_unless_stopped(seconds):
-    """``time.sleep``; a request ahead whose start has ended wakes at once and stops here."""
-    ahead = _ASKING_AHEAD.get()
-    if ahead is None:
-        if seconds:
-            time.sleep(seconds)
-    elif ahead.stopping.wait(seconds):
-        raise _Stopped
-
-
-@contextlib.contextmanager
-def _may_be_cut(response):
-    """While the body is read: the end of the start cuts the connection, so no read waits out its 30 s."""
-    ahead = _ASKING_AHEAD.get()
-    if ahead is None:
-        yield
-        return
-    with ahead.lock:
-        ahead.reading.add(response)
-    try:
-        yield
-    finally:
-        with ahead.lock:
-            ahead.reading.discard(response)
-
-
-def _abreast(function, items):
-    """``function`` of every item at once, in their order.  Its threads never hold up the end of the process."""
-    results = [None]*len(items)
-    def work(number, item):
-        try:
-            results[number] = function(item), None
-        except BaseException as error:   # raised again below, in the thread that asked
-            results[number] = None, error
-    threads = [threading.Thread(target=contextvars.copy_context().run, args=(work, number, item), daemon=True)
-               for number, item in enumerate(items)]
-    for thread in threads:
-        thread.start()
-    for thread in threads:
-        thread.join()
-    for _, error in results:
-        if error is not None:
-            raise error
-    return [value for value, _ in results]
-
-
-@functools.cache
-def _connection():
-    """How long a server may take to open a connection, and how often that is tried: the table's ``[connection]``."""
-    return tomllib.loads(TABLE.read_text())['connection']
-
-
-class _NotOpened(TimeoutError):
-    """The server opened no connection within the table's ``open_within_s``."""
-
-
-class _OpensInTime:
-    """An ``http.client`` connection whose opening (every address of the server, a proxy's tunnel, TLS) has one limit of
-    its own; an answer then has the time the request was given.
-
-    Breakage it prevents: GLERL's server took no connections on 28 Dec 2026, and each start waited 30 s for it, up to four
-    times with 85 s of pauses, before the stand-in was asked: 65 to 74 s, 205 s at worst.
-    """
-
-    def connect(self):
-        answer_within, limit = self.timeout, _connection()['open_within_s']
-        def reach(address, timeout, source_address):
-            found = socket.getaddrinfo(*address, type=socket.SOCK_STREAM)
-            end = time.monotonic()+limit
-            for others, (*_, place) in zip(reversed(range(len(found))), found):
-                # Each address gets its share, so one that hangs (IPv6 on many networks) leaves time for the next.
-                left = end-time.monotonic()
-                try:
-                    opened = socket.create_connection(place[:2], max(.01, min(left, max(left/(others+1), limit/4))), source_address)
-                except OSError:
-                    if not others or time.monotonic() >= end:
-                        raise
-                else:
-                    opened.settimeout(max(.01, end-time.monotonic()))   # for the tunnel and TLS
-                    return opened
-        self._create_connection = reach
-        try:
-            super().connect()
-        except TimeoutError as e:
-            self.close()
-            raise _NotOpened(str(e)) from e
-        self.sock.settimeout(answer_within)
-
-
-class _HTTP(_OpensInTime, HTTPConnection):
-    pass
-
-
-class _HTTPS(_OpensInTime, HTTPSConnection):
-    pass
-
-
-class _HTTPHandler(HTTPHandler):
-    def do_open(self, _, request, **how):
-        return super().do_open(_HTTP, request, **how)
-
-
-class _HTTPSHandler(HTTPSHandler):
-    def do_open(self, _, request, **how):
-        return super().do_open(_HTTPS, request, **how)
-
-
-@functools.cache
-def _opener():
-    return build_opener(_HTTPHandler, _HTTPSHandler)
-
-
-def urlopen(request, timeout=30):
-    """``urllib.request.urlopen`` with the table's limit on opening a connection (:class:`_OpensInTime`)."""
-    return _opener().open(request, timeout=timeout)
-
-
-#: ``{server: time.monotonic()}`` of those that opened no connection, for the domains one runner starts
-#: (:func:`_one_start`); None outside a runner.  It ends with the runner and is never written down.
-_NOT_OPENED = contextvars.ContextVar('gpuwm_lake_not_opened', default=None)
-
-
-@contextlib.contextmanager
-def _one_start():
-    token = _NOT_OPENED.set({})
-    try:
-        yield
-    finally:
-        _NOT_OPENED.reset(token)
-
-
-def _counts_as_down(server):
-    since = (_NOT_OPENED.get() or {}).get(server)
-    return since is not None and time.monotonic()-since < _connection()['down_for_s']
-
-
 def _partial_path(path):
     # The thread too: an ensemble starts its members' lake states on threads of
     # one process, and with the process id alone two members downloading the
@@ -487,23 +339,15 @@ def _fetch(url, path):
     keep = False
     try:
         request = url if not have or not url.startswith(('http://', 'https://')) else             Request(url, headers={'Range': f'bytes={have}-'})
-        with urlopen(request, timeout=30) as response, _may_be_cut(response):
-            _wait_unless_stopped(0)
+        with urlopen(request, timeout=30) as response:
             resumed = have and getattr(response, 'status', None) == 206
             with partial.open('ab' if resumed else 'wb') as out:
                 try:
                     for block in iter(lambda: response.read(1024*1024), b''):
                         out.write(block)
-                        _wait_unless_stopped(0)
-                    if getattr(response, 'length', None):   # http.client ends a cut body like a whole one
-                        raise ConnectionError(f'the connection closed {response.length} bytes before the end of the file')
-                except HTTPException as e:   # a cut body in chunks; not an OSError
-                    keep = True
-                    raise ConnectionError(f'the connection closed before the end of the file ({type(e).__name__})') from e
                 except OSError:
                     keep = True
                     raise
-        _wait_unless_stopped(0)   # a connection cut at the end of its start is not a whole file
         with partial.open('rb') as f:
             if f.read(3) not in (b'CDF', b'\x89HD'):
                 raise ValueError('response is not NetCDF')
@@ -545,28 +389,23 @@ def _no_route(error) -> bool:
     return isinstance(reason, OSError) and reason.errno in _NO_ROUTE_ERRNOS
 
 
-def _error_text(error) -> str:
-    """The first words of an HTTP error's body, on one line ('' when there are none)."""
-    try:
-        return ' '.join((error.read(2048) or b'').decode('utf-8', 'replace').split())[:500]
-    except Exception:
-        return ''
-
-
-def _is_html(text) -> bool:
+def _is_html(error) -> bool:
     """True when an HTTP error's body is a web page, not a data server's answer.
 
     ERDDAP says a day is missing with a plain-text ``Error {...}``; when the
     whole CoastWatch site is down it answers 404 with its HTML front page
     (26 Nov 2026, 00:02Z and 02:09Z), which is no statement about the day.
     """
-    return '<html' in text.lower() or '<!doctype html' in text.lower()
+    try:
+        head = error.read(512)
+    except Exception:
+        return False
+    return b'<html' in (head or b'').lower() or b'<!doctype html' in (head or b'').lower()
 
 
 def _fetch_with_retries(url, path, when, attempts, *, html_404_is_missing=False, tries=None):
     """``'fetched'``, ``'missing'`` (the server answered: no such day), ``'down'``
-    or ``'unreachable'`` (no connection could be opened: :func:`_no_route`, asked once; or not within the table's limit,
-    :class:`_OpensInTime`, tried as often as the table says, with its pause and not those of :data:`FETCH_RETRY_DELAYS`).
+    or ``'unreachable'`` (no connection could be opened, :func:`_no_route`; asked once).
 
     One attempts entry per try, so the receipt shows every answer.  A
     ``file://`` address (a folder copy of a daily product) whose day is not
@@ -576,23 +415,14 @@ def _fetch_with_retries(url, path, when, attempts, *, html_404_is_missing=False,
     ``tries`` caps the tries at this address (a last-resort mirror is asked
     once, so a server that is down does not hold every start for 85 s).
     """
-    server, limits, pause, unopened = urlsplit(url).netloc, _connection(), None, []
-    if _counts_as_down(server):
-        attempts.append(dict(time=when, outcome=f'not asked: {server} opened no connection earlier in this start'))
-        return 'unreachable'
     for delay in (0.0, *FETCH_RETRY_DELAYS)[:tries]:
+        if delay:
+            time.sleep(delay)
         try:
-            _wait_unless_stopped(delay if pause is None else pause)
-            pause = None
             _fetch(url, path)
-        except _Stopped:
-            _partial_path(path).unlink(missing_ok=True)
-            raise
         except HTTPError as e:
-            text = _error_text(e) if e.code == 404 and not html_404_is_missing else ''
-            site_page = _is_html(text)
-            attempts.append(dict(time=when, outcome=f'HTTP {e.code}' + (' (an HTML page, not the data server)' if site_page else ''),
-                                 **({'said': text} if text and not site_page else {})))
+            site_page = e.code == 404 and not html_404_is_missing and _is_html(e)
+            attempts.append(dict(time=when, outcome=f'HTTP {e.code}' + (' (an HTML page, not the data server)' if site_page else '')))
             if e.code in _TRANSIENT_HTTP or site_page:
                 continue
             return 'missing'
@@ -600,19 +430,6 @@ def _fetch_with_retries(url, path, when, attempts, *, html_404_is_missing=False,
             attempts.append(dict(time=when, outcome=str(e)))
             return 'missing'
         except OSError as e:
-            if isinstance(getattr(e, 'reason', None), _NotOpened):
-                unopened.append(dict(time=when, outcome=f'connection not opened within {limits["open_within_s"]:g} s'))
-                if len(unopened) == 1:   # one entry for them all
-                    attempts.append(unopened[0])
-                else:
-                    unopened[0]['outcome'] = unopened[-1]['outcome'] + (', twice' if len(unopened) == 2 else f', {len(unopened)} times')
-                if len(unopened) < min(limits['tries'], tries or limits['tries']):
-                    pause = limits['pause_s']
-                    continue
-                if _NOT_OPENED.get() is not None:
-                    _NOT_OPENED.get()[server] = time.monotonic()
-                _partial_path(path).unlink(missing_ok=True)
-                return 'unreachable'
             attempts.append(dict(time=when, outcome=f'{type(e).__name__}: {getattr(e, "reason", e)}'))
             if isinstance(getattr(e, 'reason', None), FileNotFoundError) or isinstance(e, FileNotFoundError):
                 return 'missing'
@@ -663,8 +480,8 @@ def addresses(field):
     ``tries_beside_copy`` caps the tries at its own server: with a copy at hand, no start waits out the 85 s of
     :data:`FETCH_RETRY_DELAYS`.
     """
-    own = {key: field[key] for key in ('url', 'refusal') if key in field}
-    out = [own] + [dict(url=m) if isinstance(m, str) else dict(m) for m in field.get('mirrors', ())]
+    out = [dict(url=field['url'])] + [dict(url=m) if isinstance(m, str) else dict(m)
+                                      for m in field.get('mirrors', ())]
     if not _copy_root():
         out = [a for a in out if '{copy_root}' not in a['url']]
     elif 'tries_beside_copy' in field:
@@ -719,7 +536,7 @@ def _held(path):
     path.parent.mkdir(parents=True, exist_ok=True)
     with open(path, 'a+b') as handle:   # closing it lets go
         while not _try_lock(handle):
-            _wait_unless_stopped(.1)
+            time.sleep(.1)
         yield
 
 
@@ -763,7 +580,6 @@ def acquire_field(row, field, valid_time, bounds, cache, attempts=None):
             return _newest_served(row, field, valid_time, bounds, cache, attempts)
         asked = []
         def settle(**what):
-            _wait_unless_stopped(0)
             attempts.extend(asked)
             note.write_text(json.dumps(dict(what, attempts=asked), indent=1))
         try:
@@ -773,130 +589,6 @@ def acquire_field(row, field, valid_time, bounds, cache, attempts=None):
             raise
         settle(url=url)
         return path, url
-
-
-#: A refusal that will not change is kept in the lake cache, one small file per address, and the next start of the same
-#: case does not ask again.  What counts is table data, the ``refusal`` of a field or of a mirror: ``says`` (the words of the
-#: server's own "no such day"; a 404 without them, such as a site's front page or an unknown dataset, is never kept),
-#: ``final_after_days`` (how long after its analysis time a day may still be posted) and ``kept_days`` (after which the
-#: server is asked all the same).  Breakage it prevents: a start of 20 May 2024 asked NOAA's store for eight times of day,
-#: one after another, 5 to 19 s with the card waiting, at every start of the same case (28 Dec 2026).
-def _now():
-    return datetime.now(timezone.utc)
-
-
-def _refusal_note(cache, url):
-    return cache / (hashlib.sha256(url.encode()).hexdigest()+'.refused.json')
-
-
-def _final(stamp, asked, rule):
-    """True when a day refused at ``asked`` lies so far back that it will not be posted any more."""
-    return asked-stamp >= timedelta(days=rule['final_after_days'])
-
-
-def _remembered(cache, url, stamp, rule):
-    """What an earlier start was told about ``url``, or None when it has to be asked.
-
-    A note that cannot be read, is not of this address, has expired, or was written by a clock ahead of this one counts
-    for nothing: the address is asked, and a new refusal replaces the note.
-    """
-    if not rule:
-        return None
-    try:
-        note = json.loads(_refusal_note(cache, url).read_text())
-        asked = utc(note['asked'])
-        if (note['url'] == url and _final(stamp, asked, rule)
-                and asked <= _now() < asked+timedelta(days=rule['kept_days'])):
-            return dict(outcome=str(note['outcome']), said=str(note['said']), remembered=str(note['asked']))
-    except Exception:   # whatever is in the file, it must not stop a start
-        pass
-    return None
-
-
-def _remember(cache, url, stamp, rule, told):
-    """Keep a refusal that is final; a cache that cannot be written only means asking again."""
-    asked = _now().replace(microsecond=0)
-    if not _final(stamp, asked, rule):
-        return
-    note = _refusal_note(cache, url)
-    partial = _partial_path(note)
-    try:
-        partial.write_text(json.dumps(dict(url=url, asked=asked.isoformat(), outcome=told['outcome'], said=told['said']),
-                                      indent=1))
-        replace_file_with_retry(partial, note)
-    except OSError:
-        with contextlib.suppress(OSError):
-            partial.unlink(missing_ok=True)
-
-
-def _says(told, words):
-    return any(word in told.get('said', '') for word in words)
-
-
-def _answer(attempt):
-    """One request's answer in words, with the time of asking when an earlier start asked."""
-    asked = attempt.get('remembered')
-    return attempt['outcome'] + (f' (remembered; asked {asked[:16]}Z)' if asked else '')
-
-
-def _not_known_yet(rule, field, bounds, cache, template, stamps):
-    """``(stamp, address)`` of the days still to ask for: up to the first one in the cache, without the remembered ones."""
-    unknown = []
-    for stamp in stamps:
-        url = format_address(template, field, stamp, bounds)
-        if (cache / (hashlib.sha256(url.encode()).hexdigest()+'.nc')).exists():
-            break
-        if _remembered(cache, url, stamp, rule) is None:
-            unknown.append((stamp, url))
-    return unknown
-
-
-def _key(url):
-    return unquote(urlsplit(url).path).lstrip('/')
-
-
-def _refused_as_well(rule, field, bounds, cache, told, when, earlier):
-    """Which of the ``earlier`` ``(stamp, address)`` the server refuses too, found without one request after another.
-
-    ``told`` is the definite refusal of the day ``when``.  In this order: the server's own words that a day lies before
-    everything it keeps (``nothing_before_says``) hold for each earlier one; ``first_held``, a listing address of an S3
-    store, names the first file held from the oldest day's folder on, and an address that sorts before that file is not
-    there; the rest are asked together with HEAD where ``head`` says the server answers that.  Only a definite "no" is
-    returned.  What stays unknown is asked in its turn as ever, so the newest served day wins as before.
-    """
-    refused = {}
-    if _says(told, rule.get('nothing_before_says', ())):
-        refused = {url: dict(outcome=told['outcome'], said=told['said']) for _, url in earlier}
-    elif 'first_held' in rule:
-        listing = format_address(rule['first_held'], field, earlier[-1][0], bounds)
-        after = parse_qs(urlsplit(listing).query)['start-after'][0]
-        try:
-            with urlopen(listing, timeout=10) as response:
-                text = response.read(65536).decode('utf-8', 'replace')
-        except (OSError, ValueError):
-            text = ''
-        held = re.search(r'<Contents>.*?<Key>([^<]*)</Key>', text, re.DOTALL)
-        if '<ListBucketResult' in text and (held or '<KeyCount>0</KeyCount>' in text):
-            first = html.unescape(held[1]) if held else None
-            said = f'the first file held after {after} is {first}' if held else f'no file is held after {after}'
-            refused = {url: dict(outcome="not in the server's listing", said=said) for _, url in earlier
-                       if after < _key(url) and (first is None or _key(url) < first)}
-    unknown = [url for _, url in earlier if url not in refused]
-    if rule.get('head') and len(unknown) > 1:
-        def code(url):
-            try:
-                with urlopen(Request(url, method='HEAD'), timeout=10):
-                    return 200
-            except HTTPError as e:
-                return e.code
-            except (OSError, ValueError):
-                return None
-        refused.update((url, dict(outcome='HTTP 404', said=f'to HEAD, after the refusal of {when}'))
-                       for url, answer in zip(unknown, _abreast(code, unknown)) if answer == 404)
-    for stamp, url in earlier:
-        if url in refused:
-            _remember(cache, url, stamp, rule, refused[url])
-    return refused
 
 
 def _newest_served(row, field, valid_time, bounds, cache, attempts):
@@ -914,8 +606,6 @@ def _newest_served(row, field, valid_time, bounds, cache, attempts):
     the fetch stops at once, since an earlier day would meet the same wall,
     and the refusal says so and names the way round it.  An address that did
     not answer is not asked for the days before while another one is left.
-    A day refused for good is not asked again by the next start (:func:`_remembered`); after one such refusal, or the
-    second refusal of any kind, the days before are settled together (:func:`_refused_as_well`), in the same order.
     """
     label = field.get('dataset', field['name'])
     templates = [address['url'] for address in addresses(field)]
@@ -923,11 +613,9 @@ def _newest_served(row, field, valid_time, bounds, cache, attempts):
     tries = [address.get('tries') for address in addresses(field)]
     limits = [address.get('max_age_hours', row['max_age_hours']) for address in addresses(field)]
     copies = [_is_copy(address) for address in addresses(field)]
-    rules = [address.get('refusal') for address in addresses(field)]
     down = unreachable = False
-    silent, settled, refusals = set(), {}, [0]*len(templates)
-    stamps = analysis_stamps(_reach(row, field), valid_time)
-    for number, stamp in enumerate(stamps):
+    silent = set()
+    for stamp in analysis_stamps(_reach(row, field), valid_time):
         age = (utc(valid_time)-stamp).total_seconds()/3600
         open_ = [i for i, limit in enumerate(limits) if age <= limit]
         when = stamp.strftime('%Y-%m-%dT%H:%M:%SZ')
@@ -941,12 +629,6 @@ def _newest_served(row, field, valid_time, bounds, cache, attempts):
         for i in open_:
             if i in silent:
                 continue
-            rule = rules[i]
-            told = settled.get(urls[i]) or _remembered(cache, urls[i], stamp, rule)
-            if told is not None:
-                attempts.append(dict(time=when, **told))
-                outcomes.append('missing')
-                continue
             before = len(attempts)
             outcome = _fetch_with_retries(urls[i], paths[i], when, attempts, html_404_is_missing=html_missing[i], tries=tries[i])
             if copies[i]:
@@ -955,23 +637,13 @@ def _newest_served(row, field, valid_time, bounds, cache, attempts):
             if outcome == 'fetched':
                 return paths[i], urls[i]
             outcomes.append(outcome)
-            if outcome == 'missing' and rule and _says(attempts[-1], rule['says']):
-                told = attempts[-1]
-                _remember(cache, urls[i], stamp, rule, told)
-                refusals[i] += 1
-                if refusals[i] == 2 or (refusals[i] == 1 and _final(stamp, _now(), rule)):
-                    earlier = _not_known_yet(rule, field, bounds, cache, templates[i],
-                                             [s for s in stamps[number+1:]
-                                              if (utc(valid_time)-s).total_seconds()/3600 <= limits[i]])
-                    if earlier:
-                        settled.update(_refused_as_well(rule, field, bounds, cache, told, when, earlier))
             if outcome != 'missing' and len(urls) > 1:
                 silent.add(i)
         if outcomes and 'missing' not in outcomes:
             down = True
             unreachable = all(o == 'unreachable' for o in outcomes)
             break
-    asked = ', '.join(f'{a["time"]} {_answer(a)}' for a in attempts)
+    asked = ', '.join(f'{a["time"]} {a["outcome"]}' for a in attempts)
     message = (f'{label} served no analysis within {row["max_age_hours"]:g} h before '
                f'{utc(valid_time).strftime("%Y-%m-%dT%H:%MZ")} ({asked})')
     if down:
@@ -982,179 +654,6 @@ def _newest_served(row, field, valid_time, bounds, cache, attempts):
                     'lake_state_path, or start the lakes from the forcing (lake_state_source = "forcing")')
     raise LakeAnalysisUnavailable(message)
 
-
-
-#: The requests ahead of starts that are still being prepared, in the order they were made.
-_AHEAD: list = []
-#: Where a runner keeps the requests ahead made inside it (:func:`skips_analysis_on_resume` ends them with it).
-_AHEAD_OF_RUNNER = contextvars.ContextVar('gpuwm_lake_ahead_of_runner', default=None)
-
-
-def _request(row, field, valid_time, bounds, cache):
-    """What makes two requests of :func:`acquire_field` the same one."""
-    return (str(cache), row['id'], field['name'], row['max_age_hours'], utc(valid_time),
-            *(format_address(a['url'], field, utc(valid_time), bounds) for a in addresses(field)))
-
-
-def _ahead_or_now(row, field, valid_time, bounds, cache, attempts):
-    """:func:`acquire_field`, or the answer it already gave ahead of this start (:func:`ask_ahead`), each handed out once."""
-    request = _request(row, field, valid_time, bounds, cache)
-    for ahead in tuple(_AHEAD):
-        answer = ahead.take(request)
-        if answer is not None:
-            told, given = answer
-            attempts.extend(told)
-            if isinstance(given, Exception):
-                raise given
-            return given
-    return acquire_field(row, field, valid_time, bounds, cache, attempts)
-
-
-class _Ahead:
-    """One background thread that makes the requests :func:`load_state` is going to make, through the same functions, in
-    the same order, and keeps each answer for it.
-
-    Only what is certain is asked.  A row's stand-in is asked when the row gave no water temperature, as
-    :func:`_load_standing_in` does; what this thread leaves out, the start asks for itself.
-    """
-
-    def __init__(self, starts):
-        self.starts, self.stopping, self.planned = starts, threading.Event(), threading.Event()
-        self.lock, self.reading, self.answers, self.not_opened = threading.Lock(), set(), {}, _NOT_OPENED.get()
-        self.thread = threading.Thread(target=self._run, name='gpuwm-lake-ahead', daemon=True)
-
-    def take(self, request):
-        """``(attempts, answer)`` of the oldest such request not handed out yet, once it is there; None if none was made."""
-        self.planned.wait()
-        with self.lock:
-            waiting = self.answers.get(request)
-            answer = waiting.pop(0) if waiting else None
-        return None if answer is None else answer.result()
-
-    def stop(self):
-        """End what is still under way: no thread goes on reading, and no part of a file stays."""
-        self.stopping.set()
-        with self.lock:
-            for response in self.reading:
-                with contextlib.suppress(Exception):   # a file:// address has no connection
-                    connection = socket.socket(fileno=response.fileno())
-                    try:
-                        connection.shutdown(socket.SHUT_RDWR)
-                    finally:
-                        connection.detach()
-        self.thread.join(timeout=1)   # one that is still opening a connection stops, with nothing written, when it is told
-        with contextlib.suppress(ValueError):
-            _AHEAD.remove(self)
-
-    def _plan(self, cfg, valid_time, static, landuse, grid):
-        """The requests of one start: ``[(those of a row, those of its stand-in), ...]``, in the order they are made."""
-        own = static.get('LAKEMASK') if int(getattr(cfg, 'sf_lake_physics', 0)) == 1 else None
-        lakes = (np.asarray(own) == 1 if own is not None else
-                 np.asarray(static['LU_INDEX']).astype(np.int32) == int(landuse['ISLAKE']))
-        if not lakes.any():
-            return []
-        lat, lon = (np.asarray(v)[lakes] for v in np.broadcast_arrays(*grid.latlon_mass()))
-        source, rows, stands_in = getattr(cfg, 'lake_state_source', 'auto'), source_rows(), True
-        if source == 'auto':
-            asked = [r for r, inside in automatic_coverage(lat, lon) if inside > 0]
-            asked = asked if _combines(asked) else asked[:1]
-        else:
-            parts = combined_rows(rows[source], rows)
-            stands_in = parts is not None or bool(rows[source].get('lake_fill'))
-            asked = [rows[source]] if parts is None else [
-                r for r in parts if int(coordinate_coverage(lat, lon, r)['covered']) > 0]
-        def requests(row):
-            """None for a row that is not certain."""
-            made = []
-            for part in _tiles_inside(row, lat, lon):
-                if (not all(k in part for k in ('south', 'north', 'west', 'east')) or any('url' not in f for f in part['field'])
-                        or part['research_only'] and getattr(cfg, 'lake_state_accept_licence', '') != part['licence']):
-                    return None   # its extent follows the cells asked for together, or the start refuses it
-                folder, bounds = _cache_folder(None), _bounds(part, lat, lon)
-                for field in _dated_fields(part, valid_time):
-                    made.append((part, field, valid_time, bounds, folder, Future()))
-            return made
-        groups = [(requests(row), requests(rows[row['stand_in']]) if stands_in and row.get('stand_in') in rows else [])
-                  for row in asked]
-        return [(first, others or []) for first, others in groups if first is not None]
-
-    def _ask(self, request):
-        *what, answer = request
-        attempts = []
-        try:
-            given = acquire_field(*what, attempts)
-        except Exception as error:   # it appears where the start asks for this file
-            given = error
-        if not self.stopping.is_set():
-            answer.set_result((attempts, given))
-        return what[1]['name'] == 'water_temperature' and not isinstance(given, Exception)
-
-    def _run(self):
-        _ASKING_AHEAD.set(self)
-        _NOT_OPENED.set(self.not_opened)   # the start's own
-        plan = []
-        try:
-            for start in self.starts:
-                # A start that cannot be planned is asked for in its place, and says there what is wrong with it.
-                with contextlib.suppress(Exception):
-                    plan += self._plan(*start)
-            for *what, answer in (r for group in plan for part in group for r in part):
-                self.answers.setdefault(_request(*what), []).append(answer)
-            self.planned.set()
-            for asked, stand_ins in plan:
-                if not any(_abreast(self._ask, asked)):
-                    _abreast(self._ask, stand_ins)
-                else:
-                    for request in stand_ins:
-                        request[-1].set_result(None)
-        except _Stopped:
-            pass
-        finally:
-            self.planned.set()
-            for *_, answer in (r for group in plan for part in group for r in part):
-                if not answer.done():
-                    answer.set_result(None)
-
-
-def ask_ahead(starts):
-    """Make the lake requests of a start now, in the background, while its case is still being restored.
-
-    ``starts()`` gives ``(run configuration, start time, static fields, land-use identity, grid)`` of every domain whose
-    physics start is ahead, in that order; what is wrong with one is left for the start itself to say.  :func:`load_state` then takes the answers instead of asking.  Breakage it
-    prevents: the analysis was asked for inside ``initialize_physics``, so the card waited for a slow server, or for a
-    file of 54 MB and more, although the case had been known for 8 to 14 s (28 Dec 2026).  Nothing is asked for a run that
-    restores its lakes, keeps the forcing's, or reads a file of its own.  The runner's end ends the request.
-    """
-    runner = _AHEAD_OF_RUNNER.get()
-    if runner is None or _RESUME_SOURCE.get() is not None:
-        return
-    try:
-        starts = [s for s in starts() if s[1] is not None and getattr(s[0], 'lake_state_source', 'auto') != 'forcing'
-                  and not getattr(s[0], 'lake_state_path', '')]
-    except Exception:
-        return
-    if not starts:
-        return
-    ahead = _Ahead(starts)
-    _AHEAD.append(ahead)
-    try:
-        ahead.thread.start()
-    except RuntimeError:   # no thread to be had: the start asks for itself
-        _AHEAD.remove(ahead)
-        return
-    runner.append(ahead)
-
-
-@contextlib.contextmanager
-def _ending_requests_ahead():
-    made = []
-    token = _AHEAD_OF_RUNNER.set(made)
-    try:
-        yield
-    finally:
-        _AHEAD_OF_RUNNER.reset(token)
-        for ahead in made:
-            ahead.stop()
 
 
 def coordinate_coverage(latitude, longitude, row):
@@ -1298,53 +797,15 @@ def _load_standing_in(row, source, valid_time, lat, lon, **how):
                                                          fetch_attempts=receipt['fetch_attempts']))
 
 
-def _tiles_inside(row, lat, lon):
-    """The files a row served as several is read from for these cells; the row alone when it is served whole."""
-    tiles = tile_rows(row)
-    if tiles[0] is row:
-        return tiles
-    return [t for t in tiles if int(coordinate_coverage(lat, lon, t)['covered']) > 0] or tiles[:1]
-
-
-def _cache_folder(cache):
-    folder = Path(cache or os.environ.get('GPUWM_LAKE_STATE_CACHE', str(Path.home()/'.gpuwm/cache/lake-state')))
-    folder.mkdir(parents=True, exist_ok=True)
-    return folder
-
-
-def _bounds(row, lat, lon):
-    # THE REQUEST IS THE SOURCE'S WHOLE DECLARED EXTENT, not the targets'
-    # envelope.  Cropped to the targets, the same lake cell was sampled from
-    # a different grid window depending on which other cells were asked for
-    # in the same call, and the bilinear weights moved by a last-place bit:
-    # the resident 5 km CONUS run and its slab-built streamed twin
-    # disagreed by up to 3e-8 in 13 Great Lakes ice-fraction cells (X12).
-    # A row with no declared extent keeps the envelope crop.
-    if all(key in row for key in ('south', 'north', 'west', 'east')):
-        return {key: row[key] for key in ('south', 'north', 'west', 'east')}
-    envelope = coordinate_coverage(lat, lon, row)
-    return dict(south=max(row.get('south', -90.), envelope['south']-.04),
-                north=min(row.get('north', 90.), envelope['north']+.04),
-                west=max(row.get('west', -180.), envelope['west']-.04),
-                east=min(row.get('east', 180.), envelope['east']+.04))
-
-
-def _dated_fields(row, valid_time):
-    """The row's fields that the start's date calls for."""
-    date = utc(valid_time).date().isoformat()
-    return [f for f in row['field'] if f.get('start', '0000') <= date <= f.get('end', '9999')]
-
-
-def _load_tiles(row, source, valid_time, lat, lon, *, strict, started, **how):
+def _load_tiles(row, tiles, source, valid_time, lat, lon, *, strict, started, **how):
     """One row served as several files: each cell takes the first file that has a value there."""
     from gpuwm.ingest.field_formula import compute
     from gpuwm.ingest.host_arrays import how_many
-    inside = _tiles_inside(row, lat, lon)
+    inside = [t for t in tiles if int(coordinate_coverage(lat, lon, t)['covered']) > 0]
     values, receipt = {}, None
+    inside = inside or tiles[:1]
     with ThreadPoolExecutor(max_workers=len(inside)) as executor:
-        loaded = [executor.submit(contextvars.copy_context().run, _load_row, tile, source, valid_time, lat, lon, strict=False, **how)
-                  for tile in inside]
-        loaded = [future.result() for future in loaded]
+        loaded = list(executor.map(lambda tile: _load_row(tile, source, valid_time, lat, lon, strict=False, **how), inside))
     for tile, (part, told) in zip(inside, loaded):
         name = tile['field'][0]['dataset']
         told['errors'] = [f'{name} {e}' for e in told['errors']]
@@ -1377,19 +838,37 @@ def _load_row(row, source, valid_time, lat, lon, *, path='', accept_licence='', 
     errors in its receipt instead, and its lakes go to the next source.
     """
     started = time.monotonic() if started is None else started
-    if 'tiles' in row and not path:
-        return _load_tiles(row, source, valid_time, lat, lon, strict=strict, started=started,
+    tiles = tile_rows(row)
+    if tiles[0] is not row and not path:
+        return _load_tiles(row, tiles, source, valid_time, lat, lon, strict=strict, started=started,
                            accept_licence=accept_licence, cache=cache)
     if row['research_only'] and accept_licence != row['licence']:
         raise ValueError(f'lake source {row["id"]} requires lake_state_accept_licence={row["licence"]!r}; its data cannot be a default')
     if not path and any('url' not in f for f in row['field']):
         raise ValueError(f'lake source {row["id"]} requires lake_state_path to an acquired CF NetCDF file')
-    cache, bounds = _cache_folder(cache), _bounds(row, lat, lon)
-    fields = _dated_fields(row, valid_time)
+    cache = Path(cache or os.environ.get('GPUWM_LAKE_STATE_CACHE', str(Path.home()/'.gpuwm/cache/lake-state')))
+    cache.mkdir(parents=True, exist_ok=True)
+    # THE REQUEST IS THE SOURCE'S WHOLE DECLARED EXTENT, not the targets'
+    # envelope.  Cropped to the targets, the same lake cell was sampled from
+    # a different grid window depending on which other cells were asked for
+    # in the same call, and the bilinear weights moved by a last-place bit:
+    # the resident 5 km CONUS run and its slab-built streamed twin
+    # disagreed by up to 3e-8 in 13 Great Lakes ice-fraction cells (X12).
+    # A row with no declared extent keeps the envelope crop.
+    if all(key in row for key in ('south', 'north', 'west', 'east')):
+        bounds = {key: row[key] for key in ('south', 'north', 'west', 'east')}
+    else:
+        envelope = coordinate_coverage(lat, lon, row)
+        bounds = dict(south=max(row.get('south', -90.), envelope['south']-.04),
+                      north=min(row.get('north', 90.), envelope['north']+.04),
+                      west=max(row.get('west', -180.), envelope['west']-.04),
+                      east=min(row.get('east', 180.), envelope['east']+.04))
+    date = utc(valid_time).date().isoformat()
+    fields = [f for f in row['field'] if f.get('start', '0000') <= date <= f.get('end', '9999')]
     asked = {}
     def read(field):
         attempts = asked.setdefault(field['name'], [])
-        p, url = (Path(path), None) if path else _ahead_or_now(row, field, valid_time, bounds, cache, attempts)
+        p, url = (Path(path), None) if path else acquire_field(row, field, valid_time, bounds, cache, attempts)
         form_row, form_field = address_form(row, field, url, valid_time, bounds)
         data, evidence = decode_field(p, form_row, form_field, valid_time, lat, lon)
         evidence['url'] = url
@@ -1399,7 +878,7 @@ def _load_row(row, source, valid_time, lat, lon, *, path='', accept_licence='', 
         return field['name'], data, evidence
     values, records, errors = {}, [], []
     with ThreadPoolExecutor(max_workers=max(1, min(4, len(fields)))) as executor:
-        futures = [(f, executor.submit(contextvars.copy_context().run, read, f)) for f in fields]
+        futures = [(f, executor.submit(read, f)) for f in fields]
         for f, future in futures:
             try:
                 name, data, record = future.result()
@@ -1557,8 +1036,8 @@ def _missed(attempt, record):
     if attempt.get('copy'):
         return f' (the copy has no {when})'
     if record.get('valid_time') and utc(attempt['time']) == utc(record['valid_time']):
-        return f' (the server, asked for {when}: {_answer(attempt)})'
-    return f' (the newer {when}: {_answer(attempt)})'
+        return f' (the server, asked for {when}: {attempt["outcome"]})'
+    return f' (the newer {when}: {attempt["outcome"]})'
 
 
 def describe(receipt):
@@ -2013,9 +1492,6 @@ def skips_analysis_on_resume(runner):
     builds before the restore skip the bind; :func:`mark_restored` then
     records the restore and clears the skip, so a nest spawned later in the
     run binds as an unbroken run's would.
-
-    What a runner asked for ahead of its physics start (:func:`ask_ahead`)
-    ends with the runner, however it ends.
     """
     @functools.wraps(runner)
     def wrapped(*args, **kwargs):
@@ -2025,8 +1501,7 @@ def skips_analysis_on_resume(runner):
         elif getattr(kwargs.get('initialization'), 'warm_start_clocks', None):
             source = 'the WRF restart files (wrfrst)'
         if source is None:
-            with _one_start(), _ending_requests_ahead():
-                return runner(*args, **kwargs)
+            return runner(*args, **kwargs)
         with lakes_restored_from(source):
             return runner(*args, **kwargs)
     return wrapped

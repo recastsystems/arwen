@@ -164,11 +164,7 @@ def test_base_cache_is_exact_and_preparation_owned(monkeypatch):
     changed = terrain.copy()
     changed[0, 0] = np.nextafter(changed[0, 0], 1.)
     real._make_real_base(coord, changed, 5000., 290.)
-    # A boundary frame visits two thin grids in turn: both stay, a third clears them.
-    assert len(builds) == 2 and len(frames._setup.base) == 2
-    changed[0, 1] = np.nextafter(changed[0, 1], 9.)
-    real._make_real_base(coord, changed, 5000., 290.)
-    assert len(builds) == 3 and len(frames._setup.base) == 1
+    assert len(builds) == 2 and len(frames._setup.base) == 1
     frames.add_snapshot({'mu': terrain}, index=0)
     frames.add_snapshot({'mu': terrain + 1}, index=1)
     frames.interval(0, [0., 60.])

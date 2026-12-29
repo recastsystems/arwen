@@ -359,7 +359,7 @@ RESOLVED: dict[str, tuple[str, str]] = {
     "gpuwm/core/dycore.py:1864": (
         "gpuwm/core/dycore.py",
         "WRF v4.6.1 km_opt=2:"),
-    "gpuwm/core/dycore.py:1969": (
+    "gpuwm/core/dycore.py:1966": (
         "gpuwm/core/dycore.py",
         "WRF v4.6.1 km_opt=3:"),
 }

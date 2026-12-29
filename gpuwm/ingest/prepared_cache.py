@@ -3919,8 +3919,7 @@ def restore_prepared_cache(path, *, expected_identity, cfg, static,
         receipt["setup_fingerprint_compatibility"] = setup_compatibility
     return RestoredPreparedCache(
         initial_result=result,
-        met=SimpleNamespace(fields=MappingProxyType(met_fields),
-                            water_temperature_receipt=metadata.get("water_temperature")),
+        met=SimpleNamespace(fields=MappingProxyType(met_fields)),
         surface=(SimpleNamespace(fields=MappingProxyType(surface_fields))
                  if surface_fields else None),
         boundaries=boundaries,

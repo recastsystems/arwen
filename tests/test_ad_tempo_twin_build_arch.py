@@ -6,12 +6,8 @@ card's own sm_89 (or for sm_86) at ptxas -O1 or above stopped at its first recor
 (compute-sanitizer: an invalid __local__ write in adt::cloud_fallspeed through its pointer to the caller's
 ktop_sedi) when one warp held columns that call the cloud fall speed and columns that do not.  The 16 columns of
 ``data/tempo_twin_divergent_warp_columns.npz`` (the 60 km hex init of GFS 2026-12-08 00Z, cells 31,360 to 31,960 in
-steps of 40, 55 levels) fault together on such a card while each half of them runs alone.  The twin is built
+steps of 40, 55 levels) fault together on such a card while each half of them runs alone.  The twin is now built
 for sm_80 there, which gives the same words where the own build runs.
-
-THE BREAKAGE (28 Dec 2026, RTX 4090): the sm_80 build stopped in the same way, on those 16 columns and on the 18 of
-``data/tempo_fast_ad_witness_240km.npz``.  The column now keeps the variables whose address it hands out in its work
-struct (generate.CALLER_SLOTS).
 """
 from __future__ import annotations
 
@@ -24,8 +20,7 @@ import pytest
 
 from conftest import requires_gpu
 
-DATA = Path(__file__).resolve().parent / "data"
-COLUMNS = [DATA / "tempo_twin_divergent_warp_columns.npz", DATA / "tempo_fast_ad_witness_240km.npz"]
+COLUMNS = Path(__file__).resolve().parent / "data" / "tempo_twin_divergent_warp_columns.npz"
 
 
 def test_ampere_and_ada_consumer_cards_build_the_twin_for_sm80():
@@ -43,17 +38,15 @@ import cupy as cp
 try:
     from gpuwm.ad.tempo_gfs.phase2 import TempoPhase2, SPECIES
     d = np.load(sys.argv[1])
-    q = "q_" if "q_qv" in d else ""
-    p2 = TempoPhase2(d["theta"].shape[0], 1200.0 if q else 360.0)
+    p2 = TempoPhase2(d["theta"].shape[0], 360.0)
 except FileNotFoundError as e:          # TEMPO tables or the TEMPO init library not staged here
     print("SKIP", str(e).splitlines()[0])
     sys.exit(77)
 c = lambda a: cp.asarray(np.ascontiguousarray(a))
-for _ in range(4):
-    o = p2.forward(c(d["theta"]), c(d["pressure"]), c(d["z_interface"]), c(d["w_interface"]),
-                   {k: c(d[q + k]) for k in SPECIES})
-    g = p2.ad(o, cp.ones(o["theta"].shape), {k: cp.zeros(o["theta"].shape) for k in SPECIES})
-    cp.cuda.Stream.null.synchronize()
+o = p2.forward(c(d["theta"]), c(d["pressure"]), c(d["z_interface"]), c(d["w_interface"]),
+               {k: c(d[k]) for k in SPECIES})
+g = p2.ad(o, cp.ones(o["theta"].shape), {k: cp.zeros(o["theta"].shape) for k in SPECIES})
+cp.cuda.Stream.null.synchronize()
 assert bool(cp.isfinite(g["theta"]).all())
 print("OK", type(p2.tw).__name__, float(cp.abs(g["theta"]).sum()))
 """
@@ -61,11 +54,10 @@ print("OK", type(p2.tw).__name__, float(cp.abs(g["theta"]).sum()))
 
 @requires_gpu
 @pytest.mark.gpu
-@pytest.mark.parametrize("columns", COLUMNS, ids=lambda path: path.stem)
-def test_the_twin_records_one_warp_of_divergent_real_columns(columns):
+def test_the_twin_records_one_warp_of_divergent_real_columns():
     # its own process: a fault ends the CUDA context, and the rest of the session would inherit it
     env = dict(os.environ, GPUWM_WRF_EXACT="1")
-    r = subprocess.run([sys.executable, "-c", _CHILD, str(columns)], env=env, capture_output=True, text=True,
+    r = subprocess.run([sys.executable, "-c", _CHILD, str(COLUMNS)], env=env, capture_output=True, text=True,
                        timeout=3600)
     if r.returncode == 77:
         pytest.skip(r.stdout.strip())

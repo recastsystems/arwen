@@ -163,24 +163,6 @@ def _geog_skipped_notice() -> str:
             "--with-geog.")
 
 
-def _land_data_not_here() -> tuple[list[str], int]:
-    """``(datasets not whole here, how many --with-geog stages)``, judged dataset by dataset as the geog step judges them.
-
-    Asked of the folders and not of the doctor's report: the report says nothing of a dataset that only some
-    configurations read (``lake_depth``, ``orogwd_10m``, ``varsso_10m``), and its lines are sentences for people.
-
-    THE BREAKAGE (3.0.20 to 3.1.2): setup looked for "does not exist" at the end of a report line.  The line was
-    reworded, so a land data download that failed was closed with "the estate is already complete ... nothing was
-    missing" and exit 0.
-    """
-
-    from gpuwm.geog_assets import default_geog_root, parse_datasets, validate_dataset_dir
-
-    root = default_geog_root()
-    wanted = parse_datasets(step_namespace("gpuwm.geog_assets").datasets)
-    return [name for name in wanted if not validate_dataset_dir(root, name)[0]], len(wanted)
-
-
 GEOG_SIZE_NOTICE = _geog_size_notice()
 GEOG_SKIPPED_NOTICE = _geog_skipped_notice()
 
@@ -202,7 +184,6 @@ def setup_main(args) -> int:
 
     failed = 0
     asked_failed = False
-    geog_code = 0
     for label, module_name in steps:
         overrides = {}
         if getattr(args, "from_dir", None) is not None and label != "geog":
@@ -230,8 +211,6 @@ def setup_main(args) -> int:
             print(f"  FAILED  {label} (exit {code})")
             _replay(output)
             failed = failed or code
-            if label == "geog":
-                geog_code = code
 
     # Every step still runs.  They are independent -- staging tables
     # does not need the decoders, and both are idempotent -- so
@@ -279,17 +258,6 @@ def setup_main(args) -> int:
         # the reader's next step; one it was asked for is this command's.
         return blocking_gaps(found) + [check for check in found
                                        if not skipped_geog and unfetched_geography(check)]
-
-    if geog_code:
-        # A download that failed over a tree that is whole all the same is the note below, as for the other steps.
-        lacking, wanted = _land_data_not_here()
-        if lacking:
-            # Asked for by name, so no otherwise complete estate excuses it.
-            asked_failed = True
-            print(f"setup: the land data download failed (exit {geog_code}; its own output is quoted above).  "
-                  f"{len(lacking)} of {wanted} datasets are not here: {', '.join(lacking)}.\n"
-                  "  What has arrived is kept.  Repeat it with:\n"
-                  "  gpuwm fetch-geog")
 
     if failed:
         if not asked_failed and not blocking(checks):

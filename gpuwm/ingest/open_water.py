@@ -26,7 +26,7 @@ def beyond_wps(policy=None) -> bool:
 
     from gpuwm import numerics
 
-    return numerics.peek() != "strict" and policy not in ("wrf_compat", "wps_water")
+    return numerics.peek() != "strict" and policy != "wrf_compat"
 
 
 def water_skin(skin, landsea, target_y, target_x, *, native, workers=None):

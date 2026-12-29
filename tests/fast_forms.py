@@ -44,12 +44,6 @@ words = lambda *tests: tuple(("words", t) for t in tests)
 native = lambda *tests: tuple(("native", t) for t in tests)
 
 FORMS = {
-    "Offline LES selection": Form(("core/les_fast.py", "GPUWM_LES_FAST"),
-        "individual opt-ins for the qualified LES scalar, stress and transport paths",
-        "asked", words("test_les_transport_gpu.py::test_les_tke_matches_all_three_ordinary_updates"),
-        "The transport test compares the TKE updates. The paired stress checks use "
-        "test_les_scalar_stress_gpu.py, test_les_thermal_gpu.py and test_les_momentum_gpu.py. "
-        "Keep additional joint members off until whole-child word comparisons pass."),
     # -- the dynamics ----------------------------------------------------------------------------------------------
     "dycore kernels": Form(
         ("core/dycore_fast.py", "core/kernels/dycore_slow_fast.cu", "core/kernels/eos_fast.cu",

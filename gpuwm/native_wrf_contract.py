@@ -260,20 +260,9 @@ def write_native_static_cache(
     its statics cannot publish a cache its own forecast refuses to load.
     """
 
-    path = Path(path)
-    names = _write_native_static_arrays(path, fields)
-    return {
-        "path": path.name,
-        "bytes": path.stat().st_size,
-        "sha256": _sha256(path),
-        "fields": names,
-    }
-
-
-def _write_native_static_arrays(path: Path, fields: Mapping[str, object], *, workers=None) -> list[str]:
-    """Write the arrays before a standalone or combined geometry receipt."""
     if "HGT_M" in fields and "LANDMASK" in fields:
         require_land_terrain(fields["HGT_M"], fields["LANDMASK"])
+    path = Path(path)
     if path.exists():
         raise FileExistsError(f"refusing to overwrite native static cache {path}")
     path.parent.mkdir(parents=True, exist_ok=True)
@@ -289,15 +278,17 @@ def _write_native_static_arrays(path: Path, fields: Mapping[str, object], *, wor
     if not arrays:
         raise ValueError("native static cache cannot be empty")
     try:
-        if workers is None:
-            npfiles.savez(temporary, **arrays)
-        else:
-            npfiles.write_archive(temporary, arrays, workers=workers)
+        npfiles.savez(temporary, **arrays)
         os.replace(temporary, path)
     except BaseException:
         temporary.unlink(missing_ok=True)
         raise
-    return list(arrays)
+    return {
+        "path": path.name,
+        "bytes": path.stat().st_size,
+        "sha256": _sha256(path),
+        "fields": list(arrays),
+    }
 
 
 def write_native_geometry_receipt(

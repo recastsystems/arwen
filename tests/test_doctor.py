@@ -754,9 +754,8 @@ def test_doctor_reports_absent_geography_even_with_the_root_unset(
     by_name = {c.name: c for c in checks}
     assert by_name["GPUWM_CASE_DATA_ROOT"].status == "info"
     geog = by_name["WPS_GEOG"]
-    # Said, not silence; and not MISSING at a place nobody chose, because
-    # the first forecast fetches it (tests/test_doctor_not_here_yet.py).
-    assert geog.status == "info" and "not here yet" in geog.brief
+    assert geog.status == "missing", (
+        "an absent WPS_GEOG tree is a gap, not silence")
     assert "gpuwm fetch-geog" in (geog.remedy or "")
     # A forecast fetches its own part; what still reads the whole world is named.
     assert "gpuwm go fetches" in geog.detail and "gpuwm mesh" in geog.detail

@@ -22,18 +22,6 @@ on average, where the HRRR surface was 0.85 C and the GFS surface 1.30 C from it
 days since March 2026; before that the lakes keep the forcing. A source chosen by name is never replaced. One file per
 lake basin the domain touches is downloaded, 54 to 301 MB each.
 
-A day a server says it does not have, and will not post any more, is remembered in the lake cache
-(`GPUWM_LAKE_STATE_CACHE`) as `<address hash>.refused.json` and not asked for again until the answer expires. The source
-table's `refusal` entries hold the rules: the server's own words for "no such day", how old a day must be (7 days for the
-lake models, 30 for GLSEA and ACSPO) and how long the answer is kept (30 and 7 days). A timeout, a name that does not
-resolve, a busy server or a web page in place of an answer is never remembered. The receipt gives each refused time with
-the server's words in `said`, and `remembered`, the time it was asked, when the answer came from the cache. To ask again
-at once, delete the `.refused.json` files.
-
-Opening a connection has a limit of its own, in the source table's `[connection]` entry: 8 s, tried twice with a pause of
-2 s. Then the server counts as down for that start, the row's mirror or stand-in is asked, and the receipt says `connection
-not opened within 8 s, twice`. The next start asks the server again.
-
 The analysis decides the lake's ice as well as its temperature:
 
 * **Lake model off (`sf_lake_physics = 0`).** A lake cell whose ice

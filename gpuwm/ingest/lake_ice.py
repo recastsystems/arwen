@@ -734,7 +734,7 @@ def freeze_start(met, provider: LakeIceProvider, *, grid, lake, dx_m, where):
         return met, receipt
     changes = {"fields": fields}
     water = getattr(met, "water_temperature", None)
-    if water is not None and (getattr(met, "water_temperature_receipt", None) or {}).get("policy") != "wps_water":
+    if water is not None:
         ice = next(_host64(fields[name]) for name in ("XICE", "SEAICE") if name in fields) >= 0.5
         host = _host64(water).copy()
         cells = ice & np.asarray(lake, dtype=bool)

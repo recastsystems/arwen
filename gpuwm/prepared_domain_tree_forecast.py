@@ -3866,16 +3866,6 @@ def run_prepared_tree(
     # routes) reach the tree here without the preflight, so the
     # derivation is asked again; inputs that carry it pass unchanged.
     inputs = _with_terrain_acoustics(inputs)
-    if initialization is None:
-        # The lake analysis of every domain built at the start is asked for now, beside the restore, and not with the
-        # card waiting for it.  An input adapter reads its own lake cells, so its domains ask when they start.
-        from gpuwm.experiment import dormant_domain_ids
-        from gpuwm.ingest.lake_state import ask_ahead
-        ask_ahead(lambda: [
-            (domain.run, inputs.experiment.start_time, bundle.static_fields,
-             native_landuse_identity(bundle.static_fields), grid)
-            for domain, grid, bundle in zip(inputs.experiment.domains, inputs.grids, inputs.domains)
-            if domain.grid_id not in dormant_domain_ids(inputs.experiment)])
 
     if inputs.experiment.root.run.dfi_opt and restart is None:
         # Both signed passes keep the complete tree on the GPU. A tile

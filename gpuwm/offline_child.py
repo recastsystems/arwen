@@ -1082,39 +1082,19 @@ def child_terrain_reading(frame_path, placement: "OfflineChildPlacement", *,
 
     from gpuwm.acoustic_adaptation import steepest_slope
 
-    from gpuwm.child_inputs import terrain_readings
-
-    names = ("HGT", "MAPFAC_U", "MAPFAC_V")
     with _ParentHistory(frame_path) as dataset:
-        _prefetch_records(dataset, names)
-        fields = {name: _read_record(dataset, name) for name in names}
-    # Both doors still read the three fields and validate every value.
-    # Only the interpolation and face search can be shared. Keep at most
-    # one measurement, and do not retain large parent grids.
-    readings = terrain_readings()
-    if (readings is not None and isinstance(placement, OfflineChildPlacement)
-            and sum(v.nbytes for v in fields.values()) <= 16 << 20):
-        key = (placement, float(child_cfg.dx), float(child_cfg.dy), int(child_cfg.grid_id),
-               tuple((v.shape, v.tobytes()) for v in fields.values()))
-        reviewed = readings.pop(key, None)
-        if reviewed is not None:
-            return reviewed
-    else:
-        readings = None
+        fields = {name: _read_record(dataset, name)
+                  for name in ("HGT", "MAPFAC_U", "MAPFAC_V")}
     child = {
         name: sint(np.ascontiguousarray(value, dtype=np.float32),
                    placement.registration(
                        _INITIAL_FIELD_STAGGER.get(name, ""),
                        wrapper="interp"))
         for name, value in fields.items()}
-    result = steepest_slope(
+    return steepest_slope(
         child["HGT"], float(child_cfg.dx), float(child_cfg.dy),
         msfu=child["MAPFAC_U"], msfv=child["MAPFAC_V"],
         label=f"d{int(child_cfg.grid_id):02d}")
-    if readings is not None:
-        readings.clear()
-        readings[key] = result
-    return result
 
 
 def adapt_child_acoustics(cfg, *, child_config_path, frame_path,
@@ -2339,22 +2319,18 @@ def _launch_conversion(contract, planes, names, *, coupled: bool, xp):
     return out
 
 
-def _conversion_rows(nz, ny, nx):
-    """Number of complete parent rows in one conversion launch."""
-    return max(1, min(ny, CONVERSION_CHUNK_CELLS // max(1, nz * nx)))
-
-
 def _convert_parent_microphysics(
         contract, planes, *, coupled: bool, backend: str,
-        hypsometric_opt: int, host_bands=False) -> OfflineSchemeTransition:
+        hypsometric_opt: int) -> OfflineSchemeTransition:
     """Diagnose the target scheme's fields on the PARENT grid.
 
-    The whole CUDA path keeps converted fields on the card for SINT.
-    When SINT runs in level batches or on the CPU, the
+    ``backend == "cuda"``: every plane goes to the device once and the
+    kernel runs on the whole parent, the converted fields staying on the
+    device for the interpolation that follows.  ``backend == "cpu"``: the
     kernel has no host implementation, so the parent is converted a band
     of rows at a time through the device (host to device to host), the
     way the retired NSSL initializer did, and the fields come back to the
-    host for interpolation.  Either way the conversion runs before
+    host for the CPU interpolation.  Either way the conversion runs before
     any horizontal interpolation, in the online lane's order.
     """
     names = _mt.transition_target_fields(contract)
@@ -2367,7 +2343,7 @@ def _convert_parent_microphysics(
             "no host implementation, and CuPy/CUDA is not usable on this "
             f"machine: {error}.  Prepare the child on a machine with a "
             "working CUDA device, or keep the parent's own scheme") from error
-    if backend == "cuda" and not host_bands:
+    if backend == "cuda":
         device_planes = {
             name: (None if value is None
                    else cp.ascontiguousarray(cp.asarray(value, dtype=cp.float32)))
@@ -2378,11 +2354,11 @@ def _convert_parent_microphysics(
             contract=contract, fields=MappingProxyType(fields), device="cuda",
             host_chunked=False, chunk_rows=None, chunks=1,
             parent_hypsometric_opt=int(hypsometric_opt))
-    if backend not in ("cpu", "cuda"):
+    if backend != "cpu":
         raise OfflineChildContractError(
             f"offline-child backend must be cpu or cuda, got {backend!r}")
     nz, ny, nx = (int(v) for v in np.asarray(planes["qv"]).shape)
-    rows = _conversion_rows(nz, ny, nx)
+    rows = max(1, min(ny, CONVERSION_CHUNK_CELLS // max(1, nz * nx)))
     host = {name: np.empty((nz, ny, nx), dtype=np.float32) for name in names}
     columnar = {"c1h", "c2h"}
     chunks = 0
@@ -3436,153 +3412,6 @@ def _transported_source_fields(source_mp_physics: int) -> tuple[str, ...]:
         SimpleNamespace(moist=True, mp_physics=source_mp)) if name not in dynamics)
 
 
-def _frame_bytes(nx, ny, nz, mp, thermal):
-    """FP32 frame in _initial_parent_fields, including all staggers."""
-    species = len(_transported_source_fields(mp))
-    aerosols = 2 if int(mp) == 28 else 0
-    area = nx * ny
-    winds = 2 * area + nx + ny
-    # T, P, PB, optional THM and species on mass levels, U/V
-    # staggered, W/PH/PHB on interfaces, 11 mass surfaces, MAPFAC_U/V,
-    # optional aerosol emissions, ZNU, ZNW, P_TOP.
-    return 4 * ((3 + thermal + species) * nz * area + nz * winds
-                + 3 * (nz + 1) * area + (11 + aerosols) * area + winds
-                + 2 * nz + 2)
-
-
-def _parent_workspace(cfg, source_mp):
-    """Additional FP32 volumes per archived parent cell."""
-    if cfg.mp_physics == source_mp:
-        # Number closure can copy all the source species.
-        return len(_transported_source_fields(source_mp))
-    # The parent density calculation needs both double-precision
-    # geopotentials, their sum and the single-precision hydrostatic work
-    # arrays. The converted fields and density replace that work.
-    return max(16, len(_transported_source_fields(cfg.mp_physics)) + 4)
-
-
-def child_preparation_host_bytes(cfg, *, parent_nx, parent_ny, parent_nz,
-                                 source_mp_physics, retain_parent=False):
-    """Peak ordinary memory while preparing the initial and lateral fields.
-
-    The measured rebalance includes a small archived parent. For a large
-    parent, also count its own archive shapes and the two child frames
-    that can coexist during interpolation. A strip keeps the starting
-    parent throughout terrain rebalance, whereas a frame reader drops it.
-    The forecast store is filled later and is priced independently.
-    """
-    from gpuwm.downscale_pricing import analysis_host_bytes
-
-    x, y, k = int(parent_nx), int(parent_ny), int(parent_nz)
-    thermal = int(bool(cfg.use_theta_m))
-    parent = _frame_bytes(x, y, k, source_mp_physics, thermal)
-    child = _frame_bytes(cfg.nx, cfg.ny, max(k, cfg.nz), cfg.mp_physics, thermal)
-    work = _parent_workspace(cfg, source_mp_physics)
-    archive = parent + 4 * work * x * y * k + 2 * child
-    return max(archive, analysis_host_bytes(cfg) + (parent if retain_parent else 0))
-
-
-def _child_lateral_host_bytes(cfg, intervals):
-    """FP32 value and tendency tables, including W, moments and staggered edges."""
-    species = len(_transported_source_fields(cfg.mp_physics))
-    # U, V, theta, W, phi, the two extra upper faces, and one MU.
-    levels = (5 + species) * cfg.nz + 3
-    lengths = levels * (cfg.nx + cfg.ny) + 2 * cfg.nz
-    return 4 * 2 * 2 * cfg.spec_bdy_width * lengths * intervals
-
-
-def _motion_workspace(cfg, contract, placement, policy):
-    """Experimental transports hold a previous donor through the next SINT.
-
-    Return that donor and the larger motion phase, in bytes. The ordinary
-    linear interpolator and packed strips use neither.
-    """
-    if policy not in ("auto", "steering"):
-        return 0, 0
-    from gpuwm.core.moist import WRF_MOIST_ARRAY_SPECIES
-
-    names = child_condensate(cfg, _transported_source_fields(cfg.mp_physics))
-    n = len(names)
-    plane = 4 * placement.parent_nx * placement.parent_ny
-    parent = plane * int(contract.frames[0].dimensions["bottom_top"])
-    if policy == "steering":
-        # motion_donor holds winds and, for matching ladders and schemes,
-        # the coupled parent species. A changed ladder uses host snapshots.
-        same = cfg.eta_levels is None and cfg.mp_physics == contract.source_mp_physics
-        prior = 2 * plane + (n * parent if same else 0)
-        return prior, 2 * prior + 5 * parent + 4 * cfg.nx * cfg.ny * cfg.nz
-    # offline_transport._donor reads and stacks the new species, extracts
-    # the water masses and keeps both winds and their collocated values.
-    water = sum(name in WRF_MOIST_ARRAY_SPECIES for name in names)
-    ring = 4 * 2 * cfg.spec_bdy_width * (cfg.nx + cfg.ny) * cfg.nz
-    prior = n * parent + (water + 3) * plane + ring
-    donor = prior + (2 * n + water + 6) * parent
-    # _pair retains the two endpoints and interiors, the linear and
-    # transported rows, and the interpolation work for both trajectories.
-    pair = 2 * prior + 12 * n * ring
-    return prior, max(donor, pair)
-
-
-def require_child_motion_room(cfg, contract, placement, policy, free_bytes):
-    """Do not admit whole trajectory fields on a batched SINT price."""
-    if free_bytes is None or policy not in ("auto", "steering"):
-        return 0
-    from gpuwm.ingest.preparation_price import context_bytes
-
-    prior, peak = _motion_workspace(cfg, contract, placement, policy)
-    need = peak + context_bytes()
-    if need > free_bytes:
-        gib = 1 << 30
-        raise OfflineChildContractError(
-            f"Child transport {policy} needs about {need / gib:.2f} GiB on the card "
-            f"and {free_bytes / gib:.2f} GiB is free. Its trajectories retain whole "
-            "donor fields. Choose a smaller parent or --child-transport linear.")
-    return prior
-
-
-def require_child_host_room(cfg, contract, placement, *, strip, options, forecast=None,
-                            frame_count=None, cpu_transport=None):
-    """Check an archived child before geography, or recheck the store before use."""
-    from tilestream.hostroom import host_room
-    from gpuwm.core.resident_admission import memory_gate_overridden
-
-    if memory_gate_overridden():
-        return
-    retained = strip is not None
-    # Two cached intervals, a prefetched one and its endpoint sides.
-    count = len(contract.frames) if frame_count is None else frame_count
-    intervals = 4 if retained else max(1, count - 1)
-    tables = _child_lateral_host_bytes(cfg, intervals)
-    x, y = int(placement.parent_nx), int(placement.parent_ny)
-    k = int(contract.frames[0].dimensions["bottom_top"])
-    source = contract.source_mp_physics
-    preparation = run = 0
-    if forecast is None:
-        preparation = child_preparation_host_bytes(
-            cfg, parent_nx=x, parent_ny=y, parent_nz=k,
-            source_mp_physics=source, retain_parent=retained)
-        prior, motion = _motion_workspace(cfg, contract, placement, cpu_transport)
-        preparation = max(preparation + prior, motion)
-    else:
-        # The forecast envelope already includes default forcing. Substitute
-        # the actual archived child's FP32 tables instead of charging twice.
-        run = (getattr(forecast, "peak_host_bytes", forecast.host_bytes)
-               - forecast.boundary_table_bytes)
-        if retained:
-            # A live strip's donor and prefetch survive into the tile sweeps.
-            # Opposite sides are packed together, one axis at a time.
-            from gpuwm.downscale_pricing import ANALYSIS_BYTES_PER_CELL
-            packed = 2 * cfg.spec_bdy_width * max(cfg.nx, cfg.ny) * max(k, cfg.nz)
-            run += _frame_bytes(x, y, k, source, int(bool(cfg.use_theta_m)))
-            run += max(4 * _parent_workspace(cfg, source) * x * y * k,
-                       ANALYSIS_BYTES_PER_CELL * packed)
-    room = host_room(budget_bytes=getattr(options, "host_budget_bytes", None))
-    refusal = room.refusal(preparation_bytes=preparation, forecast_bytes=run,
-                           persistent_bytes=tables)
-    if refusal:
-        raise OfflineChildContractError(refusal)
-
-
 def _resolve_source_physics(
         source_mp_physics: int | None,
         physics_binding: ParentPhysicsBinding | None,
@@ -4054,26 +3883,6 @@ class InitialDonors:
         return None
 
 
-def _sint_parent(value, registration, backend, batch_levels):
-    """Interpolate one archived field, optionally landing level batches on the host.
-
-    SINT uses the full horizontal stencil independently at each level.  Keep
-    its backend and registration, including any packed opposite edge tables.
-    The complete result must be available before the field-wide clamp.
-    """
-    if batch_levels is None:
-        return sint(_backend_array(value, backend), registration)
-    if batch_levels < 1:
-        raise ValueError("batch_levels must be positive")
-    if value.ndim == 2 or len(value) <= batch_levels:
-        return _to_host(sint(_backend_array(value, backend), registration))
-    out = np.empty((len(value), registration.nyc, registration.nxc), dtype=np.float32)
-    for k in range(0, len(value), batch_levels):
-        levels = slice(k, k + batch_levels)
-        out[levels] = _to_host(sint(_backend_array(value[levels], backend), registration))
-    return out
-
-
 def interpolate_parent_initial_state(
         path: str | Path, placement: OfflineChildPlacement, *,
         source_mp_physics: int | None = None,
@@ -4081,7 +3890,7 @@ def interpolate_parent_initial_state(
         target_mp_physics: int | None = None,
         morr_rimed_ice: int | None = None, backend: str = "cpu",
         child_eta_levels=None, child_cfg=None, geography=None, _donors=None,
-        _initial_donors=None, batch_levels: int | None = None,
+        _initial_donors=None,
 ) -> InterpolatedInitialState:
     """SINT one archived parent state into a standalone child cold start.
 
@@ -4151,12 +3960,11 @@ def interpolate_parent_initial_state(
         latitude = name.replace("XLONG", "XLAT")
         if (name.startswith("XLONG") and latitude in raw
                 and longitudes_are_cut(raw[name])):
-            longitude = sint_longitude(raw[name], raw[latitude], registration)
-            interpolated[name] = (_backend_array(longitude, backend)
-                                  if batch_levels is None else longitude)
+            interpolated[name] = _backend_array(
+                sint_longitude(raw[name], raw[latitude], registration), backend)
             continue
-        interpolated[name] = _sint_parent(
-            raw[name], registration, backend, batch_levels)
+        interpolated[name] = sint(
+            _backend_array(raw[name], backend), registration)
     conversion_receipt = None
     donor = moisture
     if transition is not None:
@@ -4169,8 +3977,7 @@ def interpolate_parent_initial_state(
             _parent_transition_donor(
                 raw, moisture, coeffs, p_top=p_top,
                 hypsometric_opt=hypsometric_opt, target_mp_physics=target_mp),
-            coupled=False, backend=backend, hypsometric_opt=hypsometric_opt,
-            host_bands=batch_levels is not None)
+            coupled=False, backend=backend, hypsometric_opt=hypsometric_opt)
         conversion_receipt = converted.receipt()
         donor = converted.fields
         from gpuwm.ingest.handover_numbers import (
@@ -4190,7 +3997,7 @@ def interpolate_parent_initial_state(
             close_child_numbers(10, donor, raw, morr_rimed_ice=morr_rimed_ice,
                                 cfg=child_cfg)
     source_mixing = {
-        name: _sint_parent(value, registrations[""], backend, batch_levels)
+        name: sint(_backend_array(value, backend), registrations[""])
         for name, value in donor.items()
     }
     # The number moments carry magnitudes of 1e3..1e9 per kilogram, so a
@@ -4208,8 +4015,6 @@ def interpolate_parent_initial_state(
     fields = {name: _to_host(value) for name, value in interpolated.items()}
     interpolated.clear()
     donor = None
-    if batch_levels is not None:
-        converted = None
     fields.update({name: np.array(raw[name], copy=True, dtype=np.float32)
                    for name in constants})
     raw_znw = raw["ZNW"] if resolve_child_ladder(child_eta_levels) is not None else None
@@ -4935,56 +4740,6 @@ def _couple_parent(raw, moisture, coeffs, backend: str, *, use_theta_m=0):
     return result, arrays, chm
 
 
-def _coupled_batches(raw, moisture, coeffs, converted, registrations,
-                     backend, use_theta_m, batch_levels):
-    """Couple and interpolate the boundary one group of parent levels at a time.
-
-    Each group has all horizontal faces.  PH and W have one extra plane at
-    the top, MU has just one plane.  The clamp needs the maximum mass and
-    species magnitudes over the *whole* parent, including unused donors.
-    """
-    if batch_levels < 1:
-        raise ValueError("batch_levels must be positive")
-    nz = len(coeffs["c1h"])
-    template = {name: raw[name]
-                for name in ("MUB", "MU", "MAPFAC_M", "MAPFAC_U", "MAPFAC_V")}
-    theta = "THM" if use_theta_m else "T"
-    stagger = {"u": "x", "v": "y"}
-    fields, peaks = {}, {}
-    floor_scale = 0.0
-    for k in range(0, nz, batch_levels):
-        end = min(nz, k + batch_levels)
-        half = slice(k, end)
-        full = slice(k, end + (end == nz))
-        batch = dict(template)
-        batch.update({name: raw[name][half] for name in ("U", "V", theta)})
-        batch.update({name: raw[name][full] for name in ("W", "PH")})
-        coeff = {name: coeffs[name][half if name.endswith("h") else full]
-                 for name in ("c1h", "c2h", "c1f", "c2f")}
-        scalars = ({} if converted is not None else
-                   {name: value[half] for name, value in moisture.items()})
-        coupled, inputs, chm = _couple_parent(
-            batch, scalars, coeff, backend, use_theta_m=use_theta_m)
-        floor_scale = max(floor_scale, float(abs(chm).max()))
-        del inputs, chm
-        if converted is not None:
-            # The conversion kernel already supplied the mass factor.
-            coupled.update({name: _backend_array(value[half], backend)
-                            for name, value in converted.fields.items()})
-        for name, value in coupled.items():
-            if name == "mu" and k:
-                continue
-            if name in _POSITIVE_MASS_FIELDS:
-                peaks[name] = np.maximum(peaks.get(name, 0.0), float(abs(value).max()))
-            reg = registrations[stagger.get(name, "")]
-            if not k:
-                levels = 1 if name == "mu" else nz + (name in ("phi", "w"))
-                fields[name] = np.empty((levels, reg.nyc, reg.nxc), dtype=np.float32)
-            fields[name][k:k + len(value)] = _to_host(sint(value, reg))
-        del value, coupled
-    return fields, peaks, floor_scale
-
-
 def interpolate_parent_boundary_snapshot(
         path: str | Path, placement: OfflineChildPlacement, *,
         source_mp_physics: int | None = None,
@@ -4992,7 +4747,6 @@ def interpolate_parent_boundary_snapshot(
         target_mp_physics: int | None = None,
         morr_rimed_ice: int | None = None, backend: str = "cpu",
         child_eta_levels=None, child_cfg=None, geography=None, _donors=None,
-        batch_levels: int | None = None,
 ) -> InterpolatedBoundarySnapshot:
     """Conservatively SINT one archived parent state onto a child frame.
 
@@ -5014,7 +4768,7 @@ def interpolate_parent_boundary_snapshot(
             target_mp_physics=target_mp_physics,
             morr_rimed_ice=morr_rimed_ice, backend=backend,
             child_eta_levels=child_eta_levels, child_cfg=child_cfg,
-            geography=geography, _donors=_donors, batch_levels=batch_levels)
+            geography=geography, _donors=_donors)
     source_mp_physics, morr_rimed_ice = _resolve_source_physics(
         source_mp_physics, physics_binding, morr_rimed_ice)
     backend = str(backend).strip().lower()
@@ -5085,9 +4839,15 @@ def interpolate_parent_boundary_snapshot(
             _parent_transition_donor(
                 raw, moisture, coeffs, p_top=p_top,
                 hypsometric_opt=hypsometric_opt, target_mp_physics=target_mp),
-            coupled=True, backend=backend, hypsometric_opt=hypsometric_opt,
-            host_bands=batch_levels is not None)
+            coupled=True, backend=backend, hypsometric_opt=hypsometric_opt)
         conversion_receipt = converted.receipt()
+    coupled, raw_device, parent_chm = _couple_parent(
+        raw, {} if converted is not None else moisture, coeffs, backend,
+        use_theta_m=getattr(child_cfg, "use_theta_m", 0))
+    if converted is not None:
+        # Already coupled by the kernel with the parent's own hybrid mass.
+        coupled.update({name: _backend_array(value, backend)
+                        for name, value in converted.fields.items()})
     moisture_names = frozenset(
         moisture if converted is None else converted.fields)
     # The initial state's own geometry (interp_fcn_sint), as ndown has it: its
@@ -5099,26 +4859,11 @@ def interpolate_parent_boundary_snapshot(
         "x": placement.registration("x", wrapper="interp"),
         "y": placement.registration("y", wrapper="interp"),
     }
-    if batch_levels is None:
-        coupled, raw_device, parent_chm = _couple_parent(
-            raw, {} if converted is not None else moisture, coeffs, backend,
-            use_theta_m=getattr(child_cfg, "use_theta_m", 0))
-        if converted is not None:
-            # Already coupled by the kernel with the parent's own hybrid mass.
-            coupled.update({name: _backend_array(value, backend)
-                            for name, value in converted.fields.items()})
-        stagger = {"u": "x", "v": "y"}
-        interpolated = {
-            name: sint(value, registrations[stagger.get(name, "")])
-            for name, value in coupled.items()
-        }
-        floor_scale = float(abs(parent_chm).max())
-        references = coupled
-    else:
-        interpolated, references, floor_scale = _coupled_batches(
-            raw, moisture, coeffs, converted, registrations, backend,
-            getattr(child_cfg, "use_theta_m", 0), batch_levels)
-        converted = None
+    stagger = {"u": "x", "v": "y"}
+    interpolated = {
+        name: sint(value, registrations[stagger.get(name, "")])
+        for name, value in coupled.items()
+    }
     # Same fix-up as the initial state, on the COUPLED moments.  Coupling
     # scales the field and its own peak by the same chm, so the relative
     # tolerance carries over untouched, but the ABSOLUTE floor is in the
@@ -5129,21 +4874,19 @@ def interpolate_parent_boundary_snapshot(
     # relaxation zone, so an artefact left here walks into the child's
     # interior on the first blend.
     boundary_clamp = clamp_sint_undershoot_mapping(
-        interpolated, floor_scale=floor_scale)
+        interpolated, floor_scale=float(abs(parent_chm).max()))
     boundary_clamp.update(clamp_sint_undershoot_mapping(
         interpolated, names=_POSITIVE_MASS_FIELDS, floor_scale=0.0,
-        reference_fields=references))
+        reference_fields=coupled))
     remap_receipts = ()
     if child_znw is not None:
         parent_znw = np.asarray(raw["ZNW"], dtype=np.float64).reshape(-1)
         interpolated, remap_receipts = (
             _remap_boundary_snapshot_to_child_ladder(
                 interpolated,
-                child_mub=_to_host(_sint_parent(
-                    (raw_device if batch_levels is None else raw)["MUB"],
-                    registrations[""], backend, batch_levels)),
-                child_phb=_to_host(_sint_parent(
-                    raw["PHB"], registrations[""], backend, batch_levels)),
+                child_mub=_to_host(sint(raw_device["MUB"], registrations[""])),
+                child_phb=_to_host(sint(
+                    _backend_array(raw["PHB"], backend), registrations[""])),
                 parent_znw=parent_znw, child_znw=child_znw,
                 hybrid_opt=hybrid_opt, etac=etac, p_top=p_top,
                 moisture_names=moisture_names,
@@ -5185,8 +4928,7 @@ def interpolate_parent_boundary_snapshot(
 def _own_geography_boundary_snapshot(
         path, placement, *, source_mp_physics, physics_binding,
         target_mp_physics, morr_rimed_ice, backend, child_eta_levels,
-        child_cfg, geography, _donors=None,
-        batch_levels=None) -> InterpolatedBoundarySnapshot:
+        child_cfg, geography, _donors=None) -> InterpolatedBoundarySnapshot:
     """One boundary frame of a child on its own terrain, as ndown makes it.
 
     ndown builds its boundary file from the fine grid's own rebalanced
@@ -5207,8 +4949,7 @@ def _own_geography_boundary_snapshot(
         physics_binding=physics_binding,
         target_mp_physics=target_mp_physics, morr_rimed_ice=morr_rimed_ice,
         backend=backend, child_eta_levels=child_eta_levels,
-        child_cfg=child_cfg, geography=geography, _donors=_donors,
-        batch_levels=batch_levels)
+        child_cfg=child_cfg, geography=geography, _donors=_donors)
     receipt = state.receipt
     info = (_donors.info if _donors is not None else inspect_parent_history_frame(
         path, source_mp_physics=int(receipt["source_mp_physics"])))
@@ -5398,7 +5139,6 @@ def build_offline_lateral_boundaries(
         spec_bdy_width: int = 5, spec_zone: int = 1, relax_zone: int = 4,
         geography=None, edge_plan=None,
         initial_state: InterpolatedInitialState | None = None,
-        batch_levels: int | None = None,
 ) -> OfflineBoundaryResult:
     """Stream parent frames into compact child lateral value/tendency strips.
 
@@ -5430,7 +5170,7 @@ def build_offline_lateral_boundaries(
             target_mp_physics=target_mp_physics,
             morr_rimed_ice=morr_rimed_ice, backend=backend,
             child_eta_levels=child_eta_levels, child_cfg=child_cfg,
-            geography=geography, batch_levels=batch_levels,
+            geography=geography,
         )
 
     if edge_plan is not None and edge_plan.policy == "auto":
@@ -5461,7 +5201,7 @@ def build_offline_lateral_boundaries(
                 target_mp_physics=target_mp_physics,
                 morr_rimed_ice=morr_rimed_ice, backend=backend,
                 child_eta_levels=child_eta_levels, child_cfg=child_cfg,
-                geography=geography, batch_levels=batch_levels))
+                geography=geography))
             valid_time = state.valid_time
             sides, frame_receipt = _own_geography_boundary_sides(
                 state, path=frame.path, child_cfg=child_cfg,

@@ -26,36 +26,21 @@ def _batches(length, count):
         yield start, min(length, start + count)
 
 
-def _flat_batch(value, start, stop):
-    # flat[start:stop] always copies. Take a view of native contiguous
-    # blocks, and keep bounded gather for strided or broadcast operands.
-    if value.flags.c_contiguous:
-        return value.reshape(-1)[start:stop]
-    return value.flat[start:stop]
-
-
-def _copy_batch(target, value):
-    if (target.flags.c_contiguous and hasattr(value, "get")
-            and type(value).__module__.startswith("cupy")
-            and target.dtype == value.dtype and value.flags.c_contiguous):
-        value.get(out=target.reshape(value.shape))
-    else:
-        target[...] = _host(value).reshape(target.shape)
-
-
 def _elementwise(function, values, cells, **options):
     arrays = np.broadcast_arrays(*(_host(value) for value in values))
     shape = arrays[0].shape
     outputs = None
     multiple = False
     for start, stop in _batches(arrays[0].size, cells):
-        result = function(*(_flat_batch(value, start, stop) for value in arrays), **options)
+        # flat slicing copies only this batch. Reshaping a broadcast 2-D
+        # rotation plane into a 3-D flat operand copied all levels on host.
+        result = function(*(value.flat[start:stop] for value in arrays), **options)
         multiple = isinstance(result, tuple)
         parts = result if multiple else (result,)
         if outputs is None:
             outputs = [np.empty(arrays[0].size, dtype=value.dtype) for value in parts]
         for output, value in zip(outputs, parts):
-            _copy_batch(output[start:stop], value)
+            output[start:stop] = _host(value)
         del result, parts, value
         _release()
     if outputs is None:
@@ -93,8 +78,8 @@ def _plane_rotation(function, values, cells):
         ou, ov = function(u_planes[start:stop].reshape((stop - start, *sina.shape)),
                           v_planes[start:stop].reshape((stop - start, *sina.shape)),
                           *geometry)
-        _copy_batch(out_u[start:stop], ou)
-        _copy_batch(out_v[start:stop], ov)
+        out_u[start:stop] = _host(ou).reshape(stop - start, plane)
+        out_v[start:stop] = _host(ov).reshape(stop - start, plane)
         del ou, ov
         _release()
     return out_u.reshape(u.shape), out_v.reshape(u.shape)
@@ -169,42 +154,8 @@ class _VerticalPlan:
             self._geometry_bytes += size
         return plan
 
-    def _single_mask_batch(self):
-        """Charge a complete binary replay separately from the REAL workspace.
-
-        The general column limit holds dozens of simultaneous double
-        precision fields. Here the immutable geometry (three float
-        buffers) and one input/output pair are the only volumes. Allow
-        48 bytes per largest volume cell, leaving over half this allowance
-        for temporary validation buffers, the byte mask and allocation
-        rounding. A previous partial geometry or small budget uses the
-        normal row batches. Never reserve two independent plan caches.
-        """
-        nrows = self.source.shape[1]
-        if self._geometries and (0, nrows) not in self._geometries:
-            return False
-        cells = max(self.source.size, self.target.size)
-        geometry = 4 * (self.source.size + self.surface.size + self.target.size)
-        budget = self.backend.device_budget_bytes - self.backend.source_staging_bytes
-        return (cells <= 20 * self.backend.chunk_cells
-                and geometry <= self.GEOMETRY_CACHE_SHARE * budget
-                and 48 * cells <= budget)
-
     def apply(self, field, surface_value, **options):
         field, surface_value = map(_host, (field, surface_value))
-        if field.dtype == np.bool_ and self._single_mask_batch():
-            # One application of exactly the production kernel for every
-            # source level and every species mask. A single contiguous
-            # readback replaces the strided CPU scatter after each batch.
-            import cupy as cp
-            plan = self._geometry(0, self.source.shape[1])
-            operand = cp.asarray(np.ascontiguousarray(field)).astype(cp.float32)
-            result = plan.apply(operand, surface_value, **options)
-            output = np.empty(self.target.shape, dtype=np.float32)
-            _copy_batch(output, result)
-            del operand, result, plan
-            _release()
-            return output
         output = np.empty(self.target.shape, dtype=np.float32)
         rows = self.backend.column_rows((max(self.source.shape[0], self.target.shape[0]),
                                          *self.source.shape[1:]))
@@ -360,18 +311,13 @@ class BoundedRealOperations:
 
     def _integrate_moisture(self, *args, **options):
         from gpuwm.ingest import real, real_device
-        # Row-blocked REAL decides the level permutation once, from the
-        # first column of the original domain. Error indices are global.
-        order = options.pop("level_order", None)
-        offset = options.pop("row_offset", 0)
-        if order is None:
-            order = np.argsort(-args[1][:, 0, 0])
+        order = np.argsort(-args[1][:, 0, 0])
         try:
             return self._column_call(real_device._integrate_moisture, args,
                                      _order=order, **options)
         except ValueError:
             # Report the column in the whole grid, not in the failing batch.
-            real._integrate_moisture(*args, level_order=order, row_offset=offset, **options)
+            real._integrate_moisture(*args, **options)
             raise
 
     def dry_pressure_ladder(self, dry_mass, c3, c4, p_top):

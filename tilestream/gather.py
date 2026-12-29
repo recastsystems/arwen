@@ -291,7 +291,7 @@ _has_pageable_fallback = False
 
 
 class _PageableOwner(np.ndarray):
-    """Only a transfer allocation may enter the blocking copy path."""
+    """Only a refused transfer allocation may enter the blocking copy path."""
 
 
 def pageable_fallback(array) -> bool:
@@ -306,23 +306,16 @@ def pageable_fallback(array) -> bool:
 def transfer_empty(shape, dtype, *, require_pinned=False) -> np.ndarray:
     """Exact storage for a sweep or ring. Never claim an unlocked array is pinned."""
     import cupy as cp
-    from tilestream import hoststore
+    from tilestream.hoststore import alloc_pinned_array
 
-    size = int(np.prod(shape, dtype=np.int64)) * np.dtype(dtype).itemsize
-    with hoststore.transfer_lock:
-        room = hoststore.transfer_pin_room(size)
-        if size <= room:
-            try:
-                return hoststore.alloc_pinned_array(shape, dtype)
-            except Exception as exc:
-                from gpuwm.io.checkpoint_staging import allocation_refused, warn_fallback
-                if require_pinned or not allocation_refused(exc, cp):
-                    raise
-                warn_fallback("Could not lock tile memory. Ordinary host arrays "
-                              "will use blocking copies and slow the forecast.")
-        elif require_pinned:
-            raise hoststore.HostMemoryExhausted(
-                f"Transfer needs {size:,} pinned bytes, only {room:,} remain.")
+    try:
+        return alloc_pinned_array(shape, dtype)
+    except Exception as exc:
+        from gpuwm.io.checkpoint_staging import allocation_refused, warn_fallback
+        if require_pinned or not allocation_refused(exc, cp):
+            raise
+        warn_fallback("Could not lock tile memory. Ordinary host arrays "
+                      "will use blocking copies and slow the forecast.")
     # Keep the marker on the owner only. Ordinary copies of this array
     # must remain subject to the usual external-storage checks.
     global _has_pageable_fallback
@@ -355,28 +348,21 @@ def pinned_empty(shape, dtype, *, require_pinned=False) -> np.ndarray:
     count = 1
     for s in shape:
         count *= s
-    from tilestream import hoststore
-    size = max(count * dtype.itemsize, 1)
-    with hoststore.transfer_lock:
-        if hoststore.pool_rounded_bytes(size) <= hoststore.transfer_pin_room(size):
-            try:
-                mem = cp.cuda.alloc_pinned_memory(size)
-            except Exception as exc:
-                from gpuwm.io.checkpoint_staging import allocation_refused, warn_fallback
-                if not allocation_refused(exc, cp):
-                    raise
-                warn_fallback("Could not lock a pooled tile buffer. Trying an exact "
-                              "allocation or slower synchronous transfers.")
-            else:
-                owner = np.frombuffer(mem, dtype=dtype, count=count)
-                hoststore.record_pooled_transfer(owner, size)
-                out = owner.reshape(shape)
-                assert is_pinned(out), "cupy.alloc_pinned_memory returned unpinned memory"
-                return out
+    try:
+        mem = cp.cuda.alloc_pinned_memory(max(count * dtype.itemsize, 1))
+    except Exception as exc:
+        from gpuwm.io.checkpoint_staging import allocation_refused, warn_fallback
+        if not allocation_refused(exc, cp):
+            raise
+        warn_fallback("Could not lock a pooled tile buffer. Trying an exact "
+                      "allocation or slower synchronous transfers.")
         # The pool rounds to a power of two. An exact-size block may still fit.
         buf = transfer_empty(shape if count else (1,), dtype,
                              require_pinned=require_pinned)
         return buf if count else buf[:0].reshape(shape)
+    out = np.frombuffer(mem, dtype=dtype, count=count).reshape(shape)
+    assert is_pinned(out), "cupy.alloc_pinned_memory returned unpinned memory"
+    return out
 
 
 def pinned_empty_like(array) -> np.ndarray:
@@ -1098,10 +1084,7 @@ def _batch_memcpy3d_fn():
         ops["flags"] = 0
     except Exception as exc:
         from gpuwm.io.checkpoint_staging import allocation_refused
-        from tilestream.hoststore import HostMemoryExhausted
-        # The ordinary copy path needs no pinned self-test buffers. A
-        # store may already have spent the entire pin allowance.
-        if not isinstance(exc, HostMemoryExhausted) and not allocation_refused(exc, cp):
+        if not allocation_refused(exc, cp):
             raise
         return None
     def probe_copy():
@@ -1273,41 +1256,10 @@ def _remaining_rects(h: int, w: int, cuts: list[tuple[int, int, int, int]]) -> l
     return keep
 
 
-def _halo_inputs(plan, src, dst, keys):
-    """Retain freshly scattered owned points for a fixed pair of host windows.
-
-    Plan construction has already checked the source and destination shapes.
-    A U/V closing face belongs to the last window, never both seam owners.
-    Keep every copy not covered by a single physical (unwrapped) rectangle.
-    """
-    if (not keys or plan.direction != "gather" or plan.spec.periodic_x
-            or plan.spec.periodic_y):
-        return plan
-    out = []
-    from tilestream.rings import geometry_kind
-    for c in plan.copies:
-        if c.name not in keys:
-            out.append(c)
-            continue
-        size = c.itemsize
-        target = dst[c.name]
-        h, w = target.shape[-2:]
-        if ((c.dst_y, c.dst_x, c.height, c.w_bytes) != (0, 0, h, w * size)
-                or c.memkind != _runtime().memcpyHostToDevice):
-            return plan
-        y, x = plan.spec.interior_in_tile(geometry_kind(c.kind))
-        for y0, y1, x0, x1 in _remaining_rects(h, w, [(y.start, y.stop, x.start, x.stop)]):
-            out.append(_FieldCopy(
-                c.name, c.kind, size, c.memkind, src[c.name].shape, target.shape,
-                c.src_y + y0, c.src_x // size + x0, y0, x0, y1-y0, x1-x0, c.depth))
-    return TilePlan("gather", plan.spec, out, (plan.signature, "halo", keys), plan.field_names)
-
-
 def _trim_host_gather(plan: "TilePlan", src: Mapping[str, Any],
-                      dst: Mapping[str, Any], ops, ring_fields: frozenset[str], *,
-                      interior_only: frozenset[str] = frozenset()) -> "TilePlan":
-    """Gather owned diagnostics and skip cells overwritten by ring patches."""
-    if not (ops or interior_only) or plan.direction != "gather":
+                      dst: Mapping[str, Any], ops, ring_fields: frozenset[str]) -> "TilePlan":
+    """Return a validated gather plan skipping cells overwritten by ``ops``."""
+    if not ops or plan.direction != "gather":
         return plan
     rt = _runtime()
     if any(c.memkind != rt.memcpyHostToDevice for c in plan.copies):
@@ -1319,28 +1271,13 @@ def _trim_host_gather(plan: "TilePlan", src: Mapping[str, Any],
         cuts_by_kind.setdefault(o.band.kind, []).append(
             (o.ty0, o.ty0 + o.h, o.tx0, o.tx0 + o.w)
         )
-    if not cuts_by_kind and not interior_only:
+    if not cuts_by_kind:
         return plan
 
     out: list[_FieldCopy] = []
     changed = False
     for c in plan.copies:
         name = c.name
-        if name in interior_only:
-            spec = plan.spec
-            # Interior windows are disjoint. Their own prior accumulators
-            # are still in the store even after a neighbour has scattered.
-            if (c.kind != "mass" or spec.periodic_x or spec.periodic_y
-                    or c.depth != 1 or c.dst_x or c.dst_y
-                    or c.w_bytes != spec.cnx * c.itemsize or c.height != spec.cny
-                    or c.src_x != spec.ci0 * c.itemsize or c.src_y != spec.cj0):
-                return plan
-            out.append(_FieldCopy(
-                name, c.kind, c.itemsize, c.memkind, src[name].shape, dst[name].shape,
-                spec.j0, spec.i0, spec.j0 - spec.cj0, spec.i0 - spec.ci0,
-                spec.interior_ny, spec.interior_nx, 1))
-            changed = True
-            continue
         if name not in ring_fields:
             out.append(c)
             continue
@@ -1364,7 +1301,7 @@ def _trim_host_gather(plan: "TilePlan", src: Mapping[str, Any],
         return plan
     return TilePlan(
         "gather", plan.spec, out,
-        (plan.signature, "ring-trimmed", interior_only), plan.field_names,
+        (plan.signature, "ring-trimmed"), plan.field_names,
     )
 
 

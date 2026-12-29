@@ -390,27 +390,6 @@
    ],
    "mode": "door"
   },
-  "0efab6f8cf91e897e8af1db3fed2b22e6682b741a5011bfd38faa31c12d9ab0b": {
-   "call": [
-    "fast",
-    "rrtmgp_rte",
-    [
-     [
-      "RRTMGP_MAX_LAYERS",
-      64
-     ],
-     [
-      "RRTMGP_REGULAR_LW",
-      1
-     ],
-     [
-      "RRTMGP_FAST_MATH",
-      1
-     ]
-    ]
-   ],
-   "mode": "door"
-  },
   "0fb0f6b288f449bbc64b3573f57ebb1115a3ff0585d542c6652bc448626c2114": {
    "call": [
     "call",
@@ -426,6 +405,16 @@
    ],
    "mode": "door"
   },
+  "1158ef656fe0b01c239f1487cb87fcf6bf656aa9ae33989b71e195cbde1c2101": {
+   "call": [
+    "adjoint",
+    "f64",
+    35,
+    [],
+    "Thompson"
+   ],
+   "mode": "door"
+  },
   "119057823e1264f0738e764db823fe1a17d5f53ca99f483565ca6984aff2fedb": {
    "call": [
     "module",
@@ -438,14 +427,6 @@
     "literal",
     "gpuwm/core/mynn_pbl_runtime.py",
     "mynn_copy_columns"
-   ],
-   "mode": "door"
-  },
-  "11fcbe7ed8001f48f242697b4a014918017bed0212e47f4ad3695326727e2b33": {
-   "call": [
-    "call",
-    "core.mixing_ordered",
-    "source"
    ],
    "mode": "door"
   },
@@ -488,15 +469,6 @@
      255
     ],
     true,
-    false
-   ],
-   "mode": "door"
-  },
-  "14cfb558436bf0552c69af039fb539d7ae9f9c9e400ed373ed8f82caca598399": {
-   "call": [
-    "call",
-    "core.acoustic_columns",
-    "_streamed_step",
     false
    ],
    "mode": "door"
@@ -876,6 +848,23 @@
      [
       "GPUWM_SHAPE_NX",
       7663
+     ]
+    ]
+   ],
+   "mode": "door"
+  },
+  "1e7ef92a0b0b5fe9b353d0dc03103aff2e9785cb23ac83354335b2e183885f63": {
+   "call": [
+    "fast",
+    "rrtmgp_rte",
+    [
+     [
+      "RRTMGP_MAX_LAYERS",
+      63
+     ],
+     [
+      "RRTMGP_FAST_MATH",
+      1
      ]
     ]
    ],
@@ -1422,6 +1411,23 @@
    ],
    "mode": "door-binary64"
   },
+  "37755b8cd48515ffd41c8b1bec85eedae0d9ed8be4dc9d5a74be808a7a95d57c": {
+   "call": [
+    "fast",
+    "rrtmgp_rte",
+    [
+     [
+      "RRTMGP_MAX_LAYERS",
+      64
+     ],
+     [
+      "RRTMGP_FAST_MATH",
+      1
+     ]
+    ]
+   ],
+   "mode": "door"
+  },
   "394fbdc5b7099866d4b7d59451a5ee8b78c66f5488c917c000e56d8f126cc40d": {
    "call": [
     "call",
@@ -1568,16 +1574,6 @@
       60
      ]
     ]
-   ],
-   "mode": "door"
-  },
-  "403095921c7cde084b78204730c66459a47815e82489bca6872f50b6c9d91292": {
-   "call": [
-    "adjoint",
-    "f32",
-    35,
-    [],
-    "Thompson"
    ],
    "mode": "door"
   },
@@ -1901,6 +1897,23 @@
     "sfclay"
    ],
    "mode": "fast"
+  },
+  "4eb06755740ce3be3bb7b564f601a569d92d6510dcfcb2aab968e5471447218f": {
+   "call": [
+    "fast",
+    "rrtmgp_rte",
+    [
+     [
+      "RRTMGP_MAX_LAYERS",
+      50
+     ],
+     [
+      "RRTMGP_FAST_MATH",
+      1
+     ]
+    ]
+   ],
+   "mode": "door"
   },
   "4f1dd775baae537be89106774d708626698683de16cc7e8a7560d2a6b80776d9": {
    "call": [
@@ -2431,13 +2444,6 @@
    "kernel": "f26456e16978b18d3c691755ba233e438c7b80e03e71e7dfbab110818be6858c",
    "mode": "door"
   },
-  "6d6e9934305a7af2e7dd3553616632ea23f8a7e9f6ade275f57b3031314d5e63": {
-   "call": [
-    "module",
-    "real_rh_balance"
-   ],
-   "mode": "door"
-  },
   "6e26246055bfb88e4552b948e12f39df966db785590d21b0eb84da6423db1b6b": {
    "call": [
     "module",
@@ -2525,23 +2531,6 @@
    "kernel": "a760d7b2ed843e4a4493b186ccd4072c26a70eb7faabb935a647901e75b8ac00",
    "mode": "door"
   },
-  "72795b8e87cbbd2962a77a24c53e029ceba0fc48520c5e7e52de01449e7b1ddc": {
-   "call": [
-    "fast",
-    "rrtmgp_rte",
-    [
-     [
-      "RRTMGP_MAX_LAYERS",
-      63
-     ],
-     [
-      "RRTMGP_FAST_MATH",
-      1
-     ]
-    ]
-   ],
-   "mode": "door"
-  },
   "72b7511f7688d3c3eb29bb9e5819038681876755b491a06972faad0555b1b53a": {
    "call": [
     "defines",
@@ -2560,17 +2549,6 @@
       210
      ]
     ]
-   ],
-   "mode": "door"
-  },
-  "73e9c4abcf2fe34c7d8fe08727be61f5e0d238bbadb6888a250f860b538ffe21": {
-   "call": [
-    "mean_uv",
-    true,
-    true,
-    true,
-    true,
-    true
    ],
    "mode": "door"
   },
@@ -2628,23 +2606,6 @@
    ],
    "mode": "door"
   },
-  "78a0c1b6348711e901eb53dbabd546f587cab50bf9afa06aa8ee1b5a52dad60b": {
-   "call": [
-    "fast",
-    "rrtmgp_rte",
-    [
-     [
-      "RRTMGP_MAX_LAYERS",
-      50
-     ],
-     [
-      "RRTMGP_FAST_MATH",
-      1
-     ]
-    ]
-   ],
-   "mode": "door"
-  },
   "78a58662193d4980899375a956005311311a96306dbe15263d5d43fb8924cf95": {
    "call": [
     "defines",
@@ -2684,15 +2645,6 @@
    "call": [
     "composed",
     "composed:scalar_pack[3]"
-   ],
-   "mode": "door"
-  },
-  "7ba00242dcb0409e7c9c464f8cf7c9994000517c66cca8f2556870883b8d78c5": {
-   "call": [
-    "call",
-    "core.acoustic_columns",
-    "_streamed_step",
-    true
    ],
    "mode": "door"
   },
@@ -2810,15 +2762,6 @@
      ]
     ]
    ],
-   "mode": "door"
-  },
-  "7e740f244c8f00beebc0910b71a4eab255dc9eb32877ff68b85aedd61c4649ef": {
-   "call": [
-    "literal_kernel",
-    "gpuwm/core/nssl2_diagnostics.py",
-    "nssl2_initial_rimed_size"
-   ],
-   "kernel": "f880a35dbca539cb1ed14dd85b5719d64446cc0ccdf11264a5e5505ff9fa9e12",
    "mode": "door"
   },
   "7eab86ea606eb8286f60d4f73ceaaf4c5e2fb32f6775415ad9176f96e62813eb": {
@@ -3061,23 +3004,6 @@
     "literal",
     "gpuwm/core/ruc_fused.py",
     "ruc_latch_refusal"
-   ],
-   "mode": "door"
-  },
-  "8d388bf41dd2470011f2db805f65d5aab714c8dd8fe2063b996aea7f198c24a8": {
-   "call": [
-    "fast",
-    "rrtmgp_rte",
-    [
-     [
-      "RRTMGP_MAX_LAYERS",
-      64
-     ],
-     [
-      "RRTMGP_FAST_MATH",
-      1
-     ]
-    ]
    ],
    "mode": "door"
   },
@@ -3530,15 +3456,6 @@
    ],
    "mode": "door"
   },
-  "a1a48ff53e0d70158a56147793d1225cbd3dac7b49fe115db524e2be71301050": {
-   "call": [
-    "literal_kernel",
-    "gpuwm/core/nssl2_diagnostics.py",
-    "nssl2_initial_fixed_size"
-   ],
-   "kernel": "5a6b83e36ff917c57cc760977b4d00e9208c470dd2d02b2b0be5a3303f3b766c",
-   "mode": "door"
-  },
   "a22c2caa70c28a76e92bb6e1b9eb22fd2dab39200767927b198fe8d009dfcd38": {
    "call": [
     "module",
@@ -3713,23 +3630,6 @@
    ],
    "mode": "door-plus"
   },
-  "aecff5721b31a3ce9e0a93b97d53b341f03336e011cef36f91f7458a490aea8d": {
-   "call": [
-    "fast",
-    "rrtmgp_rte",
-    [
-     [
-      "RRTMGP_MAX_LAYERS",
-      62
-     ],
-     [
-      "RRTMGP_FAST_MATH",
-      1
-     ]
-    ]
-   ],
-   "mode": "door"
-  },
   "af290ea316d449f062e8ecfc85df9f3b85652e81ef2f3addfbe17edf3650d53a": {
    "call": [
     "module",
@@ -3792,16 +3692,6 @@
     "_DRY_P8W"
    ],
    "kernel": "a13522d355ea106556b0925f3137569821ef965eac801917e30608e73ac50acd",
-   "mode": "door"
-  },
-  "b111a7fd4731df6f6f6f64ac5a98bcab23efe076bfc20fd67118155c29a90e02": {
-   "call": [
-    "adjoint",
-    "f64",
-    35,
-    [],
-    "Thompson"
-   ],
    "mode": "door"
   },
   "b112716ce32f59ef7ee54518c8d1958f1d86250153e951f7d7781f14bce66027": {
@@ -4078,6 +3968,16 @@
    ],
    "mode": "door"
   },
+  "b9d14bd1ef53b1123c71504eb1bbe4f1b4c8acc3ba0b9af7630ff0f0a37e59f3": {
+   "call": [
+    "adjoint",
+    "f32",
+    35,
+    [],
+    "Thompson"
+   ],
+   "mode": "door"
+  },
   "b9d88f69e23de47a9c248d83a7792ff15beab855fb537a7ff6b70944e7f9dd53": {
    "call": [
     "call",
@@ -4121,6 +4021,15 @@
     "smag2d"
    ],
    "mode": "fast"
+  },
+  "bd7b278a10d51fb24d454c0e55146169fa40c94555e19b5357163c0f3556e12e": {
+   "call": [
+    "call",
+    "core.thompson_fast_pow",
+    "_module",
+    "thompson_f32_fast_pow"
+   ],
+   "mode": "door"
   },
   "bde572051dbcd069a13b1c2094b81ebaf17780341a51dac23c774ed65e614665": {
    "call": [
@@ -4529,6 +4438,23 @@
     "_TKE_BUOYANCY"
    ],
    "kernel": "e5e714d9fd2c1034d28ad4ae61a2869e0c464b44e62a36ea3207538831977721",
+   "mode": "door"
+  },
+  "ce2eaf0af590bdf45b3b9d6172a7dd40726ca51f8e8d7fef5d13de5e385b311f": {
+   "call": [
+    "fast",
+    "rrtmgp_rte",
+    [
+     [
+      "RRTMGP_MAX_LAYERS",
+      62
+     ],
+     [
+      "RRTMGP_FAST_MATH",
+      1
+     ]
+    ]
+   ],
    "mode": "door"
   },
   "ce544f0b6ccc5b369e0da796e805edb0ed37a29add316f439fda411a33e3d453": {
@@ -5057,15 +4983,6 @@
    ],
    "mode": "door"
   },
-  "e0017da2d91f41d870ebe0cd304c077809586ca20b3a0da96c897c85113dac20": {
-   "call": [
-    "call",
-    "core.thompson_fast_pow",
-    "_module",
-    "thompson_f32_fast_pow"
-   ],
-   "mode": "door"
-  },
   "e09f01ac9a8899aab21624f4c63859e573cf6867d2a725a6567da898b813ab76": {
    "call": [
     "defines",
@@ -5290,27 +5207,6 @@
    "call": [
     "module",
     "thompson_aerosol_warm"
-   ],
-   "mode": "door"
-  },
-  "e9ef13a20c80ebaa492c39aec673647b85747ff54f70038d618fa6df6e502327": {
-   "call": [
-    "fast",
-    "rrtmgp_rte",
-    [
-     [
-      "RRTMGP_MAX_LAYERS",
-      62
-     ],
-     [
-      "RRTMGP_REGULAR_LW",
-      1
-     ],
-     [
-      "RRTMGP_FAST_MATH",
-      1
-     ]
-    ]
    ],
    "mode": "door"
   },

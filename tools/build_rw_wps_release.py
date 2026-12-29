@@ -955,55 +955,6 @@ _WRFRST_LIVE_OVERLAY = ("apply_warm_start_physics and apply_warm_start_clock "
                         "overlay a WRF restart file onto a live forecast "
                         "state; preparation only reads and checks the file")
 
-#: The streamed forecast (``tilestream``) is not part of this package.  The modules staged beside the preparation that
-#: name it, and why none of those lines runs here.  Any other module that imports it is refused at staging, and so is
-#: an import at module scope, or one in the admission of a preparation outside a function that asks
-#: ``forecast_installed``: that function is reached here, with a card short of memory.
-_FORECAST = "steps, tiles or prices a forecast, which this package cannot start"
-_STORE = "fills the pinned host store of a streamed forecast"
-_TILESTREAM_IMPORTERS = {
-    "gpuwm/core/build_spill.py": _STORE,
-    "gpuwm/core/devices.py": _FORECAST,
-    "gpuwm/core/nest_operands.py": _FORECAST,
-    "gpuwm/core/severe_diagnostics.py": _FORECAST,
-    "gpuwm/core/step_scratch.py": _FORECAST,
-    "gpuwm/core/streaming.py": _FORECAST,
-    "gpuwm/downscale_pricing.py": _FORECAST,
-    "gpuwm/ingest/prepared_store.py": _STORE,
-    "gpuwm/ingest/preprocess_backend.py": "forecast_installed",
-    "gpuwm/ingest/reconstruction_store.py": _STORE,
-}
-
-
-def _tilestream_imports(destination: Path) -> list[str]:
-    """The staged imports of ``tilestream`` that this package could reach, as ``path:line: why``."""
-    found = []
-    for source in sorted(destination.rglob("*.py")):
-        text = source.read_text(encoding="utf-8")
-        if "tilestream" not in text:
-            continue
-        path = source.relative_to(destination).as_posix()
-        reason = _TILESTREAM_IMPORTERS.get(path)
-
-        def walk(node, function):
-            for child in ast.iter_child_nodes(node):
-                if isinstance(child, ast.If) and "TYPE_CHECKING" in ast.unparse(child.test):
-                    continue
-                names = ([alias.name for alias in child.names] if isinstance(child, ast.Import)
-                         else [child.module or ""] if isinstance(child, ast.ImportFrom) and not child.level else [])
-                if any(name.partition(".")[0] == "tilestream" for name in names):
-                    why = ("this module is not known to import it" if reason is None
-                           else "at module scope" if function is None
-                           else f"{function.name} does not ask forecast_installed first"
-                           if reason == "forecast_installed" and reason not in ast.unparse(function) else None)
-                    if why:
-                        found.append(f"{path}:{child.lineno}: {why}")
-                walk(child, child if isinstance(child, (ast.FunctionDef, ast.AsyncFunctionDef)) else function)
-
-        walk(ast.parse(text), None)
-    return found
-
-
 _OPTIONAL_STAGED_IMPORTS = {
     ("gpuwm/ocean/seaice/__init__.py", "gpuwm.core.physics"):
         "capture_precipitation reads the live microphysics snow ratio inside a "
@@ -1307,10 +1258,6 @@ _OPTIONAL_STAGED_IMPORTS = {
         "the neighbourhood sizes of an ensemble's processor-side reduction "
         "(reduce_ensemble_diagnostics); this wheel makes no ensemble",
     ("gpuwm/downscale_pricing.py", "gpuwm.core.child_memory"):
-        "the card memory of a downscaled child on the fused paths, inside "
-        "estimate_child, which first imports gpuwm.core.preflight (below); "
-        "a preprocessing wheel prices no child",
-    ("gpuwm/downscale_pricing.py", "gpuwm.core.les_child_memory"):
         "the card memory of a downscaled child on the fused paths, inside "
         "estimate_child, which first imports gpuwm.core.preflight (below); "
         "a preprocessing wheel prices no child",
@@ -2337,11 +2284,6 @@ def _stage_rw_wps_python_project(destination: Path) -> dict[str, object]:
             raise RuntimeError(
                 f"RW-WPS wheel staging contains forecast executors: {forbidden}"
             )
-        streamed = _tilestream_imports(destination)
-        if streamed:
-            raise RuntimeError(
-                "RW-WPS wheel staging imports the streamed forecast "
-                f"(tilestream), which the package does not carry: {streamed}")
         verification_imports = _staged_verification_imports(destination, scan=scan)
         if verification_imports:
             raise RuntimeError(

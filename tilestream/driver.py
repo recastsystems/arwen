@@ -1246,35 +1246,6 @@ class _RetainedOzone:
         return {self.KEY: (self.shape, np.dtype(np.float32))}
 
 
-# Private prognostic state only. Diagnostic windows (including resets),
-# forcing, physics workspaces, shared zero slots and old RK operands stay
-# subject to the ordinary inventory rules.
-_RETAINED_PROGNOSTICS = frozenset("state/" + k for k in (
-    "u", "v", "w", "mup", "thp", "php", "h_diabatic", "qv", "qc",
-    "qr", "qi", "qs", "qg", "ni", "nr"))
-
-
-def _independent_fields(views, *, host=False):
-    """Exclude overlapping byte ranges, including a zero-filled prefix alias."""
-    ranges = []
-    for view in views:
-        for name, a in view.items():
-            if not a.flags.c_contiguous:
-                return frozenset()
-            ptr = int(a.ctypes.data if host else a.data.ptr)
-            ranges.append((ptr, ptr + a.nbytes, name))
-    overlap = set()
-    end = -1
-    previous = None
-    for ptr, stop, name in sorted(ranges):
-        if ptr < end:
-            overlap.add(previous)
-            overlap.add(name)
-        if stop > end:
-            end, previous = stop, name
-    return _RETAINED_PROGNOSTICS.difference(overlap)
-
-
 class TiledRun:
     """A domain streamed tile-by-tile through the GPU, one SWEEP per call.
 
@@ -2166,30 +2137,17 @@ class TiledRun:
                            and not getattr(cfg, "periodic_y", False)
                            and fire_shadow is None
                            else frozenset())
-        # The detached child alone promises a private, untouched store between
-        # accepted ordinary steps. Keep D2H publication and every stream edge.
-        fixed_pair = (duplex_on and len(specs) == nbuffers == 2 and ring_fields_set
-                      and periodic_x is False and periodic_y is False and shared is None
-                      and getattr(cfg, "mp_physics", None) in (8, 18)
-                      and not any(ring.plan.patches))
-        cacheable = frozenset()
-        if fixed_pair:
-            cacheable = (_independent_fields([_take_tile(t) for t in tiles])
-                         & _independent_fields([_home_base], host=True)).difference(global_keys)
-        published = [None, None]
         trimmed_gather_cache = {}
         def _maybe_trim_gather(plan, g_src, g_dst, itile):
             if not ring_fields_set or ring is None:
                 return plan
             ops = ring.plan.patches[itile]
-            interior = getattr(take, "interior_only", ())
-            if not ops and not interior:
+            if not ops:
                 return plan
-            tkey = (plan, itile, interior)
+            tkey = (plan, itile)
             tplan = trimmed_gather_cache.get(tkey)
             if tplan is None:
-                tplan = _gather._trim_host_gather(
-                    plan, g_src, g_dst, ops, ring_fields_set, interior_only=interior)
+                tplan = _gather._trim_host_gather(plan, g_src, g_dst, ops, ring_fields_set)
                 trimmed_gather_cache[tkey] = tplan
             return tplan
 
@@ -2438,8 +2396,7 @@ class TiledRun:
                         for _kn, _ka in _g_dst.items():
                             _ptr = int(_ka.data.ptr)
                             _cand_spans.append((_ptr, _ptr + int(_ka.nbytes), duplex_groups.get(_kn, 16)))
-                        _ck = ("gather", itile, b, id(src), tuple(_g_dst.keys()),
-                               getattr(take, "interior_only", None))
+                        _ck = ("gather", itile, b, id(src), tuple(_g_dst.keys()))
                         gplan = _carrier_plan_cache.get(_ck)
                         if gplan is None:
                             gplan = _gather.make_plan(_g_src, _g_dst, tspec, "gather", allow_pageable=allow_pageable, nz=nz, global_keys=global_keys)
@@ -2455,8 +2412,7 @@ class TiledRun:
                         stream.wait_event(ev_scatter[prev])
                         if _sel is not None:
                             _sel("gather", tiles[b], _g_src, _g_dst, stream)
-                        _ck = ("gather", itile, b, id(src), tuple(_g_dst.keys()),
-                               getattr(take, "interior_only", None))
+                        _ck = ("gather", itile, b, id(src), tuple(_g_dst.keys()))
                         gplan = _carrier_plan_cache.get(_ck)
                         if gplan is None:
                             gplan = _gather.make_plan(_g_src, _g_dst, tspec, "gather", allow_pageable=allow_pageable, nz=nz, global_keys=global_keys)
@@ -2475,25 +2431,11 @@ class TiledRun:
                     _sel = getattr(take, "select_transfers", None)
                     if _sel is not None:
                         _sel("gather", tiles[b], _g_src, _g_dst, stream)
-                    kept = frozenset()
-                    if (fixed_pair and prev == itile and self._pending_checks is not None
-                            and self._pending and self.pre_step_hook is None
-                            and published[b] is not None
-                            and getattr(self, "_child_step", None) is not None
-                            and _physics is not None
-                            and isinstance(take, _physics.StepInventory) and take.inputs):
-                        prior, arrays = published[b]
-                        if prior + 1 == self._child_step:
-                            kept = frozenset(name for name, arr in arrays.items()
-                                             if _g_dst.get(name) is arr)
-                    _ck = ("gather", itile, b, id(src), tuple(_g_dst.keys()), kept,
-                           getattr(take, "interior_only", None))
+                    _ck = ("gather", itile, b, id(src), tuple(_g_dst.keys()))
                     gplan = _carrier_plan_cache.get(_ck)
                     if gplan is None:
                         gplan = _gather.make_plan(_g_src, _g_dst, tspec, "gather", allow_pageable=allow_pageable, nz=nz, global_keys=global_keys)
                         gplan = _maybe_trim_gather(gplan, _g_src, _g_dst, itile)
-                        if kept:
-                            gplan = _gather._halo_inputs(gplan, _g_src, _g_dst, kept)
                         _carrier_plan_cache[_ck] = gplan
                     gplan.execute(_g_src, _g_dst, stream)
                     if "fields/lakemask" in _g_dst:
@@ -2992,12 +2934,6 @@ class TiledRun:
                                 if splan is None:
                                     splan = _gather.make_plan(_s_src, _s_dst, tspec, "scatter", allow_pageable=allow_pageable, nz=nz, global_keys=global_keys)
                                     _carrier_plan_cache[_sk] = splan
-                                if cacheable:
-                                    published[b] = None
-                                    if defer_flags and getattr(self, "_child_step", None) is not None:
-                                        live = {name: _s_src[name] for name in cacheable
-                                                if name in _s_src}
-                                        published[b] = (self._child_step, live)
                                 _overlap.issue_parts(_get_duplex_parts(splan), _s_src, _s_dst, cout, signal=ev_released[itile])
                                 last_scatter_spans[b] = [(int(_s_src[_k].data.ptr), int(_s_src[_k].data.ptr) + int(_s_src[_k].nbytes), duplex_groups.get(_k, 16)) for _k in {c.name for c in splan.copies} if _k in _s_src]
                             else:
@@ -3101,13 +3037,12 @@ class TiledRun:
                     # The newest data ended up in the shadow; put it back where the
                     # caller's store lives so run_tiled's in-place contract holds.
                     _copy_into(home, src)
-                # Otherwise several cards share this store: each wrote only its
-                # own interiors into the shadow, and the copy home waits until
-                # every card's sweep is done (tilestream.cards).
-                # Either way the next sweep reads home.  Going on from the
-                # shadow lost what was written to the store between two sweeps:
-                # the maxima since the last history frame were never reset.
-                src, dst = home, other
+                else:
+                    # Several cards share this store: each wrote only its own
+                    # interiors into the shadow, so the copy home waits until
+                    # every card's sweep is done (tilestream.cards), and the
+                    # next sweep again reads home and writes the shadow.
+                    src, dst = home, other
 
             if clock is not None and scalars is not None:
                 scalars.clear()

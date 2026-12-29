@@ -18,12 +18,6 @@ import time
 
 
 _reads = ContextVar("child_input_reads", default=None)
-_terrain = ContextVar("child_terrain_review", default=None)
-
-
-def terrain_readings():
-    """The preceding slope measurement in this invocation, if any."""
-    return _terrain.get()
 
 
 def _stamp(info):
@@ -65,11 +59,8 @@ def resource_refusal(exc):
 
 
 @contextmanager
-def input_reads(*, reuse=False):
+def input_reads():
     """Bound lookahead and cancel unfinished work even on a stop signal."""
-    if reuse and _reads.get() is not None:
-        yield
-        return
     try:
         stop = threading.Event()
         pool = ThreadPoolExecutor(max_workers=3, thread_name_prefix="child-input")
@@ -78,36 +69,13 @@ def input_reads(*, reuse=False):
             raise
         pool = None
     token = _reads.set((pool, stop, {}) if pool is not None else None)
-    previous = _terrain.set({})
     try:
         yield
     finally:
-        _terrain.reset(previous)
         _reads.reset(token)
         if pool is not None:
             stop.set()
             pool.shutdown(wait=True, cancel_futures=True)
-
-
-@contextmanager
-def strip_lookahead(tokens):
-    """Hash a named strip during CLI setup. Parsing and admission still own errors."""
-    path = None
-    if not {"--", "--help", "-h", "--dry-run", "--follow"}.intersection(tokens):
-        for i, word in enumerate(tokens):
-            if word == "--parent-strip" and i + 1 < len(tokens):
-                path = tokens[i + 1]
-            elif word.startswith("--parent-strip="):
-                path = word.partition("=")[2]
-    if not path or path in ("auto", "off") or path.startswith("-"):
-        yield
-        return
-    # A speculative read does not reserve a directory or open the card.
-    # The consumer still checks both descriptor and path identity. The
-    # normal runner starts its own read on a miss, including a new file.
-    with input_reads():
-        start_digest(path)
-        yield
 
 
 def read_beside(function, *args):
@@ -143,18 +111,14 @@ def start_digest(path, algorithm="sha256", *, final=False):
             stop.set()  # The ordinary consumer reads the file instead.
 
 
-def take_digest(path, algorithm="sha256", *, final=False, shared=False):
+def take_digest(path, algorithm="sha256", *, final=False):
     """Consume one successful read only if its file is still unchanged."""
     reads = _reads.get()
     if reads is None:
         return None
     try:
         stamp = _stamp(os.stat(path))
-        # The surface source can be the same parent history already
-        # verified at this phase. Recheck the full stamp on every use.
-        # Final checks still have a separate, fresh read.
-        key = (stamp, algorithm, final)
-        task = reads[2].get(key) if shared else reads[2].pop(key, None)
+        task = reads[2].pop((stamp, algorithm, final), None)
         if task is not None:
             value = task.result()
             if _stamp(os.stat(path)) == stamp:

@@ -175,7 +175,6 @@ CUDA_KERNEL_SOURCES = (
     "real_init.cu",
     "real_init_common.cuh",
     "real_init_math.cu",
-    "real_rh_balance.cuh",
     "portable_libm64.cuh",
     "glibc_flt32.cuh",
     "thompson_cold_start.cu",

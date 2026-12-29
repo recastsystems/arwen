@@ -56,8 +56,7 @@ _TAPE = np.dtype([
 #: invalid __local__ write in adt::cloud_fallspeed, through its pointer to tempo_main_column's own ktop_sedi)
 #: when columns that call it and columns that do not share a warp: 16 real 60 km columns fault together while each
 #: half of them runs alone.  The same source built for sm_80 (a cubin that runs on 8.6 and 8.9 cards), at ptxas -O0
-#: or with -G ran and gave the same words.  From 3.1.3 the pointer itself is gone (generate.CALLER_SLOTS): the sm_80 build
-#: stopped in the same way on 18 columns of a 240 km globe.  It stays the build that is proven on these cards.
+#: or with -G runs and gives the same words; sm_80 and sm_120 builds are not affected.
 SM80_BUILD_CAPABILITIES = ("86", "87", "89")
 
 

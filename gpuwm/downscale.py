@@ -2170,7 +2170,7 @@ def downscale_main(args) -> int:
 
                 return moving_downscale_main(args)
             from gpuwm.child_inputs import input_reads
-            with input_reads(reuse=True):
+            with input_reads():
                 return _downscale_main(args, reservation, warnings)
     except BaseException:
         # Every exit that is not this command's own success releases the
@@ -2812,7 +2812,7 @@ def _downscale_main(args, reservation: _OutputReservation,
     if strip is None:
         _validate_child_window(cfg.run_seconds, window_seconds)
     from gpuwm.offline_edge import child_transport
-    cfg, edge_plan, edge_summary = plan_boundary_source(
+    cfg, _, edge_summary = plan_boundary_source(
         strip, cfg, contract.interval_seconds, child_transport(args, child_config),
         source_mp=contract.source_mp_physics, announce=args.dry_run)
     archive_frame_count = len(frames)
@@ -2890,12 +2890,6 @@ def _downscale_main(args, reservation: _OutputReservation,
             mosaic=bool(cfg.sf_surface_mosaic))
         surface_placement = _validate_child_surface_placement(
             surface, frames[0], placement=placement, cfg=cfg)
-    if not args.dry_run and not getattr(args, "no_memory_gate", False):
-        from gpuwm.offline_child import require_child_host_room
-        require_child_host_room(
-            cfg, contract, placement, strip=strip, options=tiles_options,
-            frame_count=len(frames),
-            cpu_transport=edge_plan.policy if args.preprocess_backend == "cpu" else None)
     geography_problem = None
     geography_note = None
     if static_policy.own and surface is not None and surface.geogrid:
@@ -2913,6 +2907,9 @@ def _downscale_main(args, reservation: _OutputReservation,
                  why="--dry-run continues so the plan can be read; the run "
                      "itself refuses until the child's own geography can "
                      "be built.")
+        if not args.dry_run and static_policy.highres is not None:
+            from gpuwm.static.highres_fetch import prefetch_landcover_digests
+            prefetch_landcover_digests(static_policy.highres, cfg)
         print("gpuwm downscale: child terrain: its own static geography "
               f"at {float(cfg.dx):g} m, built from {static_policy.geog_root}"
               + (f" with {static_policy.highres.terrain_source} terrain"
@@ -3153,18 +3150,6 @@ def _downscale_main(args, reservation: _OutputReservation,
         # nothing fetched, no plan written and --out handed back.  A card
         # somebody only named is the run's to read.
         raise memory_refusal
-    if (not args.dry_run and not getattr(args, "no_memory_gate", False)
-            and args.preprocess_backend != "cpu"
-            and edge_plan.policy in ("auto", "steering")):
-        from gpuwm.offline_child import require_child_motion_room
-        require_child_motion_room(
-            cfg, contract, placement, edge_plan.policy, pricing.machine_free_bytes)
-    # Start the optional geography fetch only after the child has passed
-    # both preparation and forecast admission.
-    if (not args.dry_run and static_policy.own and static_policy.highres is not None
-            and not (surface is not None and surface.geogrid)):
-        from gpuwm.static.highres_fetch import prefetch_landcover_digests
-        prefetch_landcover_digests(static_policy.highres, cfg)
     if pricing.pricing_error is not None:
         plan["memory_note"] = (
             "this child could not be priced before the run: "
@@ -3532,7 +3517,7 @@ def register_cli(subparsers) -> None:
              "(native ndown replacement; gpuwm and stock-WRF parents)")
     from gpuwm.output_formats import add_arguments
     add_arguments(parser)
-    from gpuwm.stage_cli import add_strip_arguments
+    from gpuwm.parent_strip import add_strip_arguments
     add_strip_arguments(parser)
     parser.add_argument("--parent-strip", default="auto", metavar="auto|off|FILE",
                         help="perimeter strip written by the parent. "

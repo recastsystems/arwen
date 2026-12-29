@@ -649,110 +649,6 @@ def test_dry_map_coupling_uses_registered_scratch(monkeypatch, mp_physics):
         assert registry[name] == shape
 
 
-@pytest.mark.parametrize("km_opt", [2, 3])
-def test_les_wind_loans_do_not_alias_the_staggered_destinations(monkeypatch, km_opt):
-    """Check the live rows passed to the momentum launch through DomainState."""
-    from itertools import combinations
-    from gpuwm.core import dycore as dy, les_mixing, les_momentum, state as state_mod
-
-    monkeypatch.setattr(state_mod, "cp", np)
-    cfg = RunConfig(**{**_TINY, "nx": 19, "ny": 17}, specified=True, moist=True,
-                    mp_physics=18, use_theta_m=1, diff_opt=2, km_opt=km_opt,
-                    bl_pbl_physics=0, sf_sfclay_physics=5, sf_surface_physics=3)
-    state = state_mod.DomainState(cfg)
-    km = np.ones(state.p.shape, np.float32)
-    kh = km.copy()
-    kmv = state.scratch(km.shape, "smag_kmv")
-    rows = dy._smag2d_specs(state, km, kh, time_t=True, kmv=kmv)
-    wind = ["smag_ru", "smag_rv", "smag_rw"]
-    loans = ["smag_rth", "smag_rqv", "smag_rqc"]
-    assert [r[5] for r in rows[:6]] == wind + loans
-    expected = pf.scratch_slot_registry(cfg)
-    original = state.scratch
-    owners = {name: original(expected[name], name) for name in wind + loans}
-    owners["smag_kmv"] = kmv
-    seen, calls = [], []
-
-    def checked(shape, slot):
-        actual = original(shape, slot)
-        assert actual is owners[slot] and actual.shape == shape == expected[slot]
-        assert actual.nbytes == 4 * math.prod(shape)
-        seen.append(slot)
-        return actual
-
-    monkeypatch.setattr(state, "scratch", checked)
-    monkeypatch.setattr(les_mixing, "_eligible", lambda cfg: True)
-    monkeypatch.setattr(dy, "_wrf_smag_grid_args", lambda *args, **kwargs: ())
-    monkeypatch.setattr(les_momentum, "_launch", lambda *args: calls.append(args))
-    monkeypatch.setenv("GPUWM_LES_SCALAR_STRESS", "0")
-    monkeypatch.delenv("GPUWM_LES_MOMENTUM", raising=False)
-    assert les_momentum.borrow_deformation(state, cfg, rows, km) is None
-    assert not seen
-    monkeypatch.setenv("GPUWM_LES_MOMENTUM", "1")
-    from gpuwm.core import les_fast
-    assert not les_fast.selected("MOMENTUM", cfg)
-    # Exercise the loan itself on a small fixture after the real gate refused it.
-    monkeypatch.setattr(les_fast, "_qualified", lambda _: {"MOMENTUM"})
-    tensors = les_momentum.borrow_deformation(state, cfg, rows, km)
-    les_momentum.mix_wind(state, cfg, rows, tensors)
-    assert seen == ["smag_kmv", *loans, *wind]
-    assert len(calls) == 1
-    _, _, horizontal, vertical, read, write = calls[0]
-    assert horizontal is km and vertical is kmv
-    assert [id(a) for a in read] == [id(owners[n]) for n in loans]
-    assert [id(a) for a in write] == [id(owners[n]) for n in wind]
-    for a, b in combinations([horizontal, vertical, *read, *write], 2):
-        assert not np.shares_memory(a, b)
-
-
-def test_les_moisture_stress_reuses_the_priced_nssl_rows(monkeypatch):
-    _check_les_moisture_slots(monkeypatch, km_opt=2)
-
-
-def test_smagorinsky_moisture_stress_reuses_the_priced_nssl_rows(monkeypatch):
-    _check_les_moisture_slots(monkeypatch, km_opt=3)
-
-
-def _check_les_moisture_slots(monkeypatch, km_opt):
-    """Use the production spec builder and allocator. Stop at the launch."""
-    from gpuwm.core import dycore as dy, les_mixing, moist, state as state_mod
-
-    monkeypatch.setattr(state_mod, "cp", np)
-    cfg = RunConfig(**{**_TINY, "nx": 19, "ny": 17}, specified=True, moist=True,
-                    mp_physics=18, use_theta_m=1, diff_opt=2, km_opt=km_opt,
-                    bl_pbl_physics=0, sf_sfclay_physics=5, sf_surface_physics=3)
-    state = state_mod.DomainState(cfg)
-    shape = (cfg.nz, cfg.ny, cfg.nx)
-    kh = np.ones(shape, dtype=np.float32)
-    rows = dy._smag2d_specs(state, None, kh, time_t=True)[4:]
-    wanted = ["smag_r" + name for name in moist.SPECIES + moist.NSSL_SPECIES]
-    assert [row[5] for row in rows] == wanted
-    registry = pf.scratch_slot_registry(cfg)
-    original = state.scratch
-    allocated = {name: original(shape, name) for name in [*wanted, "smag_khv"]}
-    requests, launches = [], []
-
-    def tracked(dims, slot):
-        result = original(dims, slot)
-        assert result is allocated[slot]
-        assert registry[slot] == result.shape == dims == shape
-        assert result.dtype == np.float32 and result.nbytes == 4 * math.prod(shape)
-        requests.append(slot)
-        return result
-
-    monkeypatch.setattr(state, "scratch", tracked)
-    monkeypatch.setattr(dy, "_wrf_smag_grid_args", lambda *args, **kwargs: ())
-    monkeypatch.setattr(les_mixing, "_launch", lambda *args: launches.append(args))
-    assert les_mixing.mix_moisture(state, cfg, kh, rows) == set(wanted)
-    assert requests == [*wanted, "smag_khv"]
-    assert len(launches) == 1
-    _, grid, _, coeff, vertical, pairs = launches[0]
-    assert grid == shape and coeff is kh and vertical is allocated["smag_khv"]
-    assert len(pairs) == len(rows)
-    for (field, output), row in zip(pairs, rows):
-        assert field is row[0] and output is allocated[row[5]]
-
-
 @pytest.mark.parametrize("mp_physics", (8, 18))
 def test_filter_coupling_requests_only_priced_dry_rows(monkeypatch, mp_physics):
     """Drive the real caller's dry rows and allocator. Only replace device launches."""
@@ -1826,23 +1722,12 @@ def test_every_scratch_call_site_is_classified(d01_cfg, monkeypatch):
         ("gpuwm/core/arwen_plus_mixing.py", "compute_smag_hd_fast"),
         ("gpuwm/core/arwen_plus_mixing.py", "apply_diff6_rows_batched"),
         ("gpuwm/core/arwen_plus_mixing.py", "_ordered_hd"),  # the ordinary smag_r* and diff6_x/y rows of the same specs
-        # test_ordered_mixing_priced_slots checks the addresses, names and
-        # shapes returned by the real allocator for the entire carrier set.
-        ("gpuwm/core/mixing_ordered.py", "launch_uv"),
-        ("gpuwm/core/mixing_ordered.py", "launch_w"),
-        ("gpuwm/core/mixing_ordered.py", "launch_scalars"),
         # The joined Runge-Kutta stage asks for one written list of slots; each name is checked against the registry below.
         ("gpuwm/core/rk_stage_fused.py", "prepare"),
         # The severe weather planes, one written list (severe_diagnostics.ORDERED_SLOTS), priced with the domain's state.
         ("gpuwm/core/severe_diagnostics.py", "update"),
         ("gpuwm/core/dycore.py", "add_smag2d_tendencies"),
         ("gpuwm/core/dycore.py", "_compute_wrf_smag_tendencies"),
-        # test_les_moisture_stress_reuses_the_priced_nssl_rows checks
-        # each request and identity with the ordinary held tendency.
-        ("gpuwm/core/les_mixing.py", "mix_moisture"),
-        # Live shape and non-alias checks in test_les_wind_loans_do_not_alias_the_staggered_destinations.
-        ("gpuwm/core/les_momentum.py", "borrow_deformation"),
-        ("gpuwm/core/les_momentum.py", "mix_wind"),
         ("gpuwm/core/dycore.py", "prepare_fixed_tendencies"),
         # The two CPU request tests above exercise every generated slot
         # through the real allocators, including staggered shapes and bytes.

@@ -7,6 +7,3 @@ imported	gpuwm.hydro.noahowp.initial.subprocess	a standard-library name the modu
 imported	gpuwm.ocean.waves.validation.growth_smoke.subprocess	a standard-library name the module happened to import
 imported	gpuwm.runtime_surface_fetch.subprocess	a standard-library name the module happened to import
 imported	gpuwm.solar.subprocess	a standard-library name the module happened to import
-imported	gpuwm.era5_direct.write_native_static_cache	a name the module imported and no longer uses; the function is where it was, in gpuwm.native_wrf_contract
-parameter	gpuwm.parent_strip.add_strip_arguments(parser)	the function is in gpuwm.stage_cli with the same parameter and still imports from gpuwm.parent_strip
-imported	gpuwm.offline_child_run.GIB	a unit constant the module imported; it is in gpuwm.core.build_spill

@@ -384,10 +384,6 @@ class PreparationDevicePrice:
     #: Minimum staging capacity for a full column row plus source-plane donors.
     chunk_minimum_bytes: int = 0
     chunk_source_bytes: int = 0
-    # Only a host-returning native preparation may use a nonresident state.
-    native_batches: NativeBatches | None = None
-    # Optional pressure-level device setup, chosen only if it also fits.
-    device_columns_price: PreparationDevicePrice | None = field(default=None, repr=False, compare=False)
 
     @property
     def stage(self) -> str:
@@ -634,114 +630,6 @@ def price_preparation(route: str, domains: Sequence, inventory: SourceInventory,
             if route == "mapped" else 0))
 
 
-#: gpuwm.core.preflight.EXTERNAL_MARGIN_BYTES, stated here because the standalone preparation wheel carries this module
-#: and not that one (tests/test_preparation_price.py holds them equal).
-EXTERNAL_MARGIN_BYTES = 1 << 29
-
-
-@dataclass(frozen=True)
-class NativeBatches:
-    """Resources for one detached HRRR preparation, excluding its forecast.
-
-    The decoder memory maps one lead at a time. Clean, file-backed pages
-    can be reclaimed. Charge a live plane in addition to the arrays that
-    cannot be evicted. Boundary workers run after the column slabs finish.
-    """
-
-    host_terms: Mapping[str, int]
-    device_bytes: int
-    pool_bytes: int
-
-    @property
-    def host_bytes(self):
-        return sum(self.host_terms.values())
-
-    def needed(self, whole, free_bytes):
-        return (free_bytes is not None
-                and whole.need_bytes > int(free_bytes) - EXTERNAL_MARGIN_BYTES)
-
-
-def prices_native_batches(route) -> bool:
-    """Whether a door of this route may build its state in bounded card batches (:func:`native_batch_price`)."""
-    return route == "hrrr-native"
-
-
-def seals_a_prepared_store(source) -> bool:
-    """Whether a start from this source reads the sealed store of its preparation."""
-    return str(source).lower() == "hrrr"
-
-
-def native_batch_price(cfg, whole, *, workers, forcing_times=2, chained=True):
-    """Attach a second, bounded price without changing the whole-card price."""
-    if not prices_native_batches(whole.route):
-        raise ValueError("native batching requires the HRRR preparation")
-    mass, u, v = _columns(cfg)
-    nz = int(cfg.nz)
-    # The 11 standard profiles plus two aerosol tracers, vertical velocity
-    # and three analyzed number fields. Surface anchors include soil stacks.
-    mapped = 4 * (17 * 50 * max(mass, u, v) + 56 * mass)
-    # Four hydrostatic base fields, dry and total pressure, specific
-    # volume, theta, W, total geopotential and the staggered/base caches.
-    retained = 8 * (12 * nz + 16) * mass
-    # Static geography has 208 float planes including seasonal fields.
-    # Reserve additional planes for the masks, soil and projected donors.
-    static = 4 * 320 * max(mass, u, v)
-    # At most three million cells in the normal batch, 1024 bytes per
-    # cell for column intermediates, input staging and transfer buffers.
-    pool = 3 * GIB
-    slots = max(0, int(workers))
-    context = int(whole.terms["cuda_context"])
-    width = int(getattr(cfg, "spec_bdy_width", 5) or 5)
-    # A moving native ring runs REAL on its full donor depth, even
-    # though only spec_bdy_width columns become boundary values.
-    from gpuwm.ingest import lateral_bc
-    depth = lateral_bc.ring_motion_band_columns(cfg, cfg.ny, cfg.nx)
-    strip = _strip_config(cfg, depth or width)
-    strip_terms = _build(strip, NOMINAL_SOURCE_INVENTORIES["hrrr-native"])
-    slot_bytes = context + math.ceil(PREPARATION_POOL_HEADROOM * sum(strip_terms.values()))
-    # Horizontal geometry stays resident for all three staggerings. At
-    # least one full projected plane must fit even on a fine target grid.
-    device = context + max(pool + 256 * max(mass, u, v),
-                           slots * slot_bytes + GIB)
-    terms = dict(model_state=state_bytes(cfg), native_analysis=mapped,
-                 base_and_results=retained, static_and_surface=static,
-                 column_and_transfer_buffers=pool,
-                 decoder_and_workers=max(GIB, slots * (GIB // 2)))
-    # After f00 the mapped profiles and row temporaries are gone. The
-    # streaming writer drops a completed interval and its first side frame.
-    # A one-shot build holds all FP64 side frames and immutable value and
-    # tendency tables beside the FP32 attachment until the cache is sealed.
-    from gpuwm.boundary_fields import source_boundary_species
-    frame = boundary_table_bytes(cfg, 1, boundary_species=source_boundary_species("hrrr"))
-    intervals = max(0, int(forcing_times) - 1)
-    if chained:
-        edge_work = (min(intervals, max(1, slots)) + 3) * frame
-    else:
-        edge_work = (1 + 4 * intervals) * frame
-    if depth and intervals:
-        from gpuwm.boundary_fields import potential_external_scalar_fields
-
-        # The native decoder supplies hourly frames. Every nonzero
-        # hydrometeor may require a FP32 band and five interior knots;
-        # the two wind rates are shared by the whole field inventory.
-        names = potential_external_scalar_fields(
-            cfg, boundary_species=source_boundary_species("hrrr"))
-        along = 2 * nz * (int(cfg.nx) + int(cfg.ny))
-        hydro = sorted(set(names) & lateral_bc._HYDROMETEOR_RING_FIELDS)
-        bands = along * (4 * depth * len(hydro) + 2 * 8)
-        knots = lateral_bc.ring_knot_bytes(
-            ((name, along * width) for name in hydro),
-            lateral_bc.ring_motion_pieces(3600))
-        held = min(intervals, max(1, slots)) if chained else intervals
-        edge_work += (held + 1) * bands + held * knots
-    if edge_work > mapped + pool:
-        terms.pop("native_analysis")
-        terms.pop("column_and_transfer_buffers")
-        terms["boundary_frames_and_tables"] = edge_work
-    return replace(whole, native_batches=NativeBatches(
-        MappingProxyType(terms), device, pool))
-
-
 def _route_basis(row: PreparationRoute) -> str:
     """The calibration basis, naming a route's own pool headroom."""
     if row.pool_headroom is None:
@@ -811,21 +699,10 @@ def price_forcing_preparation(route: str, exp, snapshots, *,
         raise ValueError("a forcing preparation has at least one time")
     inventory = SourceInventory.from_snapshot(
         snapshots[0], fp64_humidity_transform=fp64_humidity_transform)
-    def price(item):
-        return price_preparation(
-            route, [domain.run for domain in exp.domains], item,
-            boundary_intervals=count - 1, profile=profile,
-            vram_gib=vram_gib, boundary_species=boundary_species)
-
-    original = price(inventory)
-    if route in ("era5", "gfs") and not inventory.device_real_columns:
-        from gpuwm import numerics
-        from gpuwm.ingest.real import _physics_mode_of
-
-        if numerics.is_strict() or _physics_mode_of(exp.root.run) == "exact":
-            device = price(replace(inventory, device_real_columns=True))
-            return replace(original, device_columns_price=device)
-    return original
+    return price_preparation(
+        route, [domain.run for domain in exp.domains], inventory,
+        boundary_intervals=count - 1, profile=profile,
+        vram_gib=vram_gib, boundary_species=boundary_species)
 
 
 #: The smallest inventory any source has: one level, no level field and no
@@ -870,10 +747,7 @@ def price_downscale_interpolation(*, parent_nx: int, parent_ny: int,
                                   vram_gib: float | None = None,
                                   platform: str | None = None,
                                   own_terrain: bool = False,
-                                  converts: bool = True,
-                                  batch_levels: int | None = None,
-                                  target_species: int = 0,
-                                  conversion_band_cells: int = 0
+                                  converts: bool = True
                                   ) -> PreparationDevicePrice:
     """Price the offline child's parent-to-child interpolation on the card.
 
@@ -896,39 +770,15 @@ def price_downscale_interpolation(*, parent_nx: int, parent_ny: int,
     microphysics is converted on it (``converts``).  MEASURED on an RTX 4090
     from a 396x360x49 parent: a 999x900 child held 4.38 GiB of pool where the
     coupled price is 14.80 GiB, a 699x630 child 2.12 where it is 8.61.
-
-    For a batched run, SINT returns one field at a time to the host.
-    Only the levels being coupled, including the top interface, overlap
-    that one output. A mixed scheme first converts whole columns in row
-    bands. Charge the larger parent allocation of the two phases.
     """
     row = PREPARATION_ROUTES["downscale-child"]
     parent_columns = int(parent_nx) * int(parent_ny)
     child_mass, _u, _v = _columns(child_cfg)
     fields = int(parent_fields)
-    if batch_levels is None:
-        uploaded = fields if converts or not own_terrain else 1
-        parent = 4 * 2 * uploaded * int(parent_nz) * parent_columns
-        child = 4 * fields * child_mass * (
-            int(parent_nz) + (0 if own_terrain else int(child_cfg.nz)))
-    else:
-        if batch_levels < 1:
-            raise ValueError("batch_levels must be positive")
-        depth = min(int(batch_levels), int(parent_nz)) + 1
-        species = max(fields - 8, int(target_species))
-        widest = parent_columns + max(int(parent_nx), int(parent_ny))
-        # _couple_parent holds 5 inputs and 5 products, 2 mass
-        # coefficients and up to 3 temporaries per level, plus 5
-        # surface inputs, total mass and 2 horizontally staggered masses.
-        planes = depth if own_terrain else 8 + (15 + 2 * species) * depth
-        parent = 4 * planes * widest
-        if converts:
-            if conversion_band_cells < 1 or target_species < 1:
-                raise ValueError("batched conversion needs its row band and species count")
-            # At most 11 donor species, density, 3 thermal inputs, the
-            # mass pair, and up to 3 temporary fields in the edge kernel.
-            parent = max(parent, 4 * (20 + int(target_species)) * int(conversion_band_cells))
-        child = 4 * depth * max(child_mass, _u, _v)
+    uploaded = fields if converts or not own_terrain else 1
+    parent = 4 * 2 * uploaded * int(parent_nz) * parent_columns
+    child = 4 * fields * child_mass * (
+        int(parent_nz) + (0 if own_terrain else int(child_cfg.nz)))
     residual = math.ceil((SETUP_RESIDUAL - 1.0) * (parent + child))
     live = parent + child + residual
     terms = {"parent_fields": parent, "child_fields": child,

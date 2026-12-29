@@ -139,8 +139,7 @@ _DEVICE_GENERATION_SELECTORS = ("bl_mynn_version", "bl_mynn_cloud_tendency_form"
 
 def _cpu_replay_kw(kw):
     """The device unit's keywords as the CPU reference takes them."""
-    # A leading underscore marks what the device driver tells its own unit about buffers and checks; no input of the scheme.
-    replay = {k: v for k, v in kw.items() if k != "scratch" and not k.startswith("_")}
+    replay = {k: v for k, v in kw.items() if k != "scratch"}
     # export_sink is the device unit's GSD-4.1 diagnostic OUTPUT sink
     # (6d79b6e9c5), not an input; the WRF 4.6.1 DMP the CPU replays has
     # none, and the generation selector below holds the replay to it.

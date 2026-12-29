@@ -10195,8 +10195,7 @@ def _restore_feedback_setup(header, stored, state):
 
 def _apply_validated_restart(validated: _ValidatedRestart,
                              state, cfg, *,
-                             parent_by_grid=None,
-                             keep_ring_totals=False) -> RestartInfo:
+                             parent_by_grid=None) -> RestartInfo:
     """Apply an already complete-set-validated member in place."""
     header = validated.header
     if "trajectory" in header:
@@ -10332,12 +10331,10 @@ def _apply_validated_restart(validated: _ValidatedRestart,
     # EXCEPT on a domain that relocated, whose ring holds accumulator
     # values a move shifted there out of the interior -- real history for
     # ground that is still in the domain, and zeroing it loses rain the
-    # rest of the forecast never puts back.  A child that began with
-    # --warm-from holds such values too, and its header does not say so:
-    # its caller does (keep_ring_totals).
+    # rest of the forecast never puts back.
     from gpuwm.core.microphysics import normalize_spec_zone_ring_after_restore
     normalize_spec_zone_ring_after_restore(
-        state, cfg, relocated=keep_ring_totals or _grid_relocated(
+        state, cfg, relocated=_grid_relocated(
             header, cfg, parent_by_grid=parent_by_grid))
     if getattr(cfg, "umove", 0.0) or getattr(cfg, "vmove", 0.0):
         from gpuwm.moving_frame import frame_velocity
@@ -10355,8 +10352,7 @@ def _apply_validated_restart(validated: _ValidatedRestart,
                        header=header)
 
 
-def restore_restart(path, state, cfg, *, preserved_forcing_prefix=False,
-                    keep_ring_totals=False) -> RestartInfo:
+def restore_restart(path, state, cfg, *, preserved_forcing_prefix=False) -> RestartInfo:
     """Restore a restart file into a freshly PREPARED state, in place.
 
     The caller must have completed the normal deterministic setup first
@@ -10368,14 +10364,9 @@ def restore_restart(path, state, cfg, *, preserved_forcing_prefix=False,
     W0AVG onto the cumulus adapter (rebinding its history to this state),
     and restores ``elapsed_seconds`` LAST, after
     ``attach_lateral_boundaries`` reset it to zero.
-
-    ``keep_ring_totals`` takes the precipitation totals of the specified
-    ring as the file has them.  Without it they are set to zero unless the
-    header says that the grid moved
-    (:func:`gpuwm.core.microphysics.normalize_spec_zone_ring_after_restore`).
     """
     validated = _validate_restart(path, state, cfg, preserved_forcing_prefix=preserved_forcing_prefix)
-    return _apply_validated_restart(validated, state, cfg, keep_ring_totals=keep_ring_totals)
+    return _apply_validated_restart(validated, state, cfg)
 
 
 def _restore_solar_split_provenance(driver, stored_fields) -> None:

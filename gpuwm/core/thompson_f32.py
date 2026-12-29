@@ -428,145 +428,13 @@ def _moist_entry(source: str) -> str:
     layer = fall.index("void thompson_layer_air(")
     store = fall[fall.index("    layer_air[idx] =", layer):fall.index("\n}", layer)]
     air = "    saved_vapour[idx] = qv[idx];\n" + store + "\n"
-    combined = (source + "\n#define GPUWM_USE_THETA_M 1\n" + prep + "\n"
-                + air + body + "\n}\n#undef GPUWM_USE_THETA_M\n")
-    from gpuwm.core.regional_speed import fast_defaults_active
-    if not fast_defaults_active():
-        return combined
-    return combined + _compact_warm(combined) + _adjust_and_fall(combined)
-
-
-def _compact_warm(source: str) -> str:
-    """List exactly the cells that reach the warm network's rate calculation.
-
-    The cold kernel only updates ice number in entry-warm cells, and the warm
-    network does not consume ice number. Both masks can therefore be cleared
-    at entry. The saved vapour and the original signed-zero test still decide
-    which cells are processed. The list is unordered and each cell is local.
-    """
-    def block(name):
-        a = source.index('extern "C" __global__ void ' + name + '(')
-        return source[a:source.index("\n}", a) + 2]
-
-    def edit(text, old, new):
-        if text.count(old) != 1:
-            raise RuntimeError(f"Thompson fast source anchor changed: {old}")
-        return text.replace(old, new)
-
-    entry = block("thompson_start_moist")
-    entry = edit(entry, "thompson_start_moist(", "thompson_start_list(")
-    entry = edit(entry, "float* __restrict__ saved_vapour",
-                 "float* __restrict__ saved_vapour, float* __restrict__ snow_melt_marker")
-    # th is dead until the final theta conversion. Do not let another
-    # lane's ordinary theta store overwrite a compacted index.
-    entry = edit(entry, "    th[idx] = theta;", "")
-    entry = edit(entry, "    warm_entry[idx] = temp >= 273.15f ? 1.0f : 0.0f;", """
-    warm_entry[idx] = 0.0f;
-    snow_melt_marker[idx] = 0.0f;""")
-    entry = entry[:-2] + r"""
-    unsigned live = __activemask();
-    bool active = temp >= 273.15f && ((__float_as_uint(qc[idx]) | __float_as_uint(qr[idx]) |
-         __float_as_uint(qs[idx]) | __float_as_uint(qg[idx]) | __float_as_uint(nr[idx]) |
-         __float_as_uint(graupel_number_per_kg[idx])) != 0u || !(qv[idx] > 0.0f));
-    unsigned lanes = __ballot_sync(live, active);
-    if (active) {
-        int* count = reinterpret_cast<int*>(layer_air + size);
-        int* indices = reinterpret_cast<int*>(th);
-        int lane = threadIdx.x & 31;
-        int leader = __ffs(lanes) - 1;
-        int start = 0;
-        if (lane == leader) start = atomicAdd(count, __popc(lanes));
-        int pos = __shfl_sync(lanes, start, leader) + __popc(lanes & ((1u << lane) - 1u));
-        indices[pos] = idx;
-    }
-}"""
-    warm = block("thompson_warm_frozen_source_network")
-    warm = edit(warm, "thompson_warm_frozen_source_network(", "thompson_warm_list(")
-    warm = edit(warm, "float dt, int size)",
-                "float dt, int size, const int* __restrict__ indices, const int* __restrict__ count)")
-    # Keep the graph dt override and the entire original process body.
-    a = warm.index("    const int idx =")
-    b = warm.index("    const float temp0", a)
-    warm = warm[:a] + """
-    const int u = blockIdx.x * blockDim.x + threadIdx.x;
-    if (u >= count[0]) return;
-    const int idx = indices[u];
-""" + warm[b:]
-    return "\n#define GPUWM_USE_THETA_M 1\n" + entry + "\n#undef GPUWM_USE_THETA_M\n" + warm + "\n"
-
-
-def _adjust_and_fall(source: str) -> str:
-    """Reuse the existing saturation, rain and air formulas for a single cell."""
-    start = source.index('__device__ __forceinline__ void thompson_rain_evaporation_impl(')
-    evap = source[start:source.index("\n}", start) + 2]
-    index = "const int idx = blockIdx.x * blockDim.x + threadIdx.x;"
-    if evap.count(index) != 1:
-        raise RuntimeError("Thompson rain evaporation index changed")
-    evap = evap.replace(index, "const int idx = 0;").replace("thompson_rain_evaporation_impl(", "evap_cell(")
-    return "\n" + evap + "\n" + _ADJUST_AND_FALL
-
-
-_ADJUST_AND_FALL = r"""
-extern "C" __global__ void thompson_adjust_and_fall(
-        float* __restrict__ t, const float* __restrict__ p, float* __restrict__ qv,
-        float* __restrict__ qc, float* __restrict__ qr, float* __restrict__ nr, const float* __restrict__ qg,
-        float* __restrict__ ref_t, float* __restrict__ frozen, float* __restrict__ rain,
-        float* __restrict__ layer, const float* __restrict__ melt, int* __restrict__ rcol,
-        int* __restrict__ gcol, int* __restrict__ ccol, float dt, int size, int columns)
-{
-    if (thompson_graph_dt_active) dt = thompson_graph_dt;
-    int i = blockIdx.x*blockDim.x + threadIdx.x;
-    if (i>=size) return;
-    int col = i%columns;
-    float r = qr[i], td = t[i], v = qv[i], c = qc[i], pr = p[i];
-    // These two tests precede the overwrite of the entry graupel
-    // flag with the reference temperature and any rain evaporation.
-    if (r > 1.0e-12f) atomicExch(rcol+col, __float_as_int(1.0f));
-    if (ref_t[i] != 0.0f && qg[i] > 1.0e-12f) atomicExch(gcol+col, __float_as_int(1.0f));
-    float source, prev, cond, flag;
-    thompson_cloud_saturation_adjust_impl(&td, &pr, &v, &c, &source, &prev, &cond, 0, &flag);
-    if (flag > 1.0e-12f) atomicExch(ccol+col, __float_as_int(1.0f));
-    ref_t[i] = prev;
-    // The cloud flag is taken after saturation. The reference
-    // density and condensation decision stay local until evaporation.
-    float own = layer[i], density = 0.0f;
-    if (!(r <= 1.0e-12f)) {
-        float number = nr[i], marker = melt[i];
-        evap_cell(&r,&number,&td,&pr,&v,&density,nullptr,&marker,&source,&cond,dt,1,true);
-        qr[i]=r;
-        nr[i]=number;
-    }
-    if (__float_as_uint(td)!=__float_as_uint(t[i])) t[i]=td;
-    if (__float_as_uint(v)!=__float_as_uint(qv[i])) qv[i]=v;
-    if (__float_as_uint(c)!=__float_as_uint(qc[i])) qc[i]=c;
-    // Same layer density and signed rain marker as thompson_fall_air.
-    frozen[i]=own;
-    rain[i]=density == 0.0f ? density : (density < 0.0f ? -own : own);
-    layer[i] = own * (287.04f * td * (fmaxf(1.0e-10f, v) + 0.622f)) * (1.0f / 0.622f);
-}
-"""
-
-
-def launch_adjust_and_fall(state, temperature, ref_t, frozen, rain, interface_scratch,
-                           melt, rain_columns, graupel_columns, cloud_columns, dt):
-    """Take pre-adjustment column masks before their carriers change roles."""
-    import numpy as np
-    from gpuwm.core import thompson_fast_pow
-
-    kernel = thompson_fast_pow.get_kernel("thompson_adjust_and_fall", thompson_fast_pow.F32_UNIT)
-    for mask in (rain_columns, graupel_columns, cloud_columns):
-        mask.fill(0)
-    size = state.qv.size
-    kernel(((size + 255) // 256,), (256,),
-           (temperature, state.p, state.qv, state.qc, state.qr, state.nr, state.qg,
-            ref_t, frozen, rain, interface_scratch, melt, rain_columns, graupel_columns,
-            cloud_columns, np.float32(dt), np.int32(size), np.int32(rain_columns.size)))
-    return interface_scratch[:-1]
+    return (source + "\n#define GPUWM_USE_THETA_M 1\n" + prep + "\n"
+            + air + body + "\n}\n#undef GPUWM_USE_THETA_M\n")
 
 
 def launch_moist_entry(state, th, pii, temperature, dz, entry_graupel,
                        warm_entry, graupelncv, micro_columns, shadow,
-                       interface_scratch, *, snow_marker=None):
+                       interface_scratch):
     """Classic moist-theta fast entry with the original scratch layout."""
     import numpy as np
 
@@ -591,15 +459,7 @@ def launch_moist_entry(state, th, pii, temperature, dz, entry_graupel,
         if field.shape != (ny, nx) or field.dtype != np.float32:
             raise ValueError(f"Thompson column output must be float32 {(ny, nx)}")
     saved = state.scratch(shape, "mp_theta_m_qv_before")
-    extra = ()
-    name = "thompson_start_moist"
-    if snow_marker is not None:
-        # The last interface is outside the layer-air array. Reserve
-        # its first word as a counter through the warm call only.
-        interface_scratch[-1].reshape(-1)[:1].fill(0)
-        name = "thompson_start_list"
-        extra = (snow_marker,)
-    kernel = thompson_fast_pow.get_kernel(name, thompson_fast_pow.F32_UNIT)
+    kernel = thompson_fast_pow.get_kernel("thompson_start_moist", thompson_fast_pow.F32_UNIT)
     micro_columns.fill(0)
     kernel(((size + 255) // 256,), (256,),
            (state.thb, state.thp, state.phb, state.php, th, pii, temperature,
@@ -608,23 +468,7 @@ def launch_moist_entry(state, th, pii, temperature, dz, entry_graupel,
             graupelncv, micro_columns, np.float32(constants.G), np.int32(size),
             np.int32(ny * nx), np.int32(state.thb.ndim == 3),
             np.int32(state.phb.ndim == 3), state.qv, state.p, shadow,
-            layer_air, saved, *extra))
-
-
-def launch_warm_list(state, shadow, melt, snow, temperature, table_owner, dt, th, interfaces):
-    """Consume the list before saturation adjustment takes back th."""
-    import numpy as np
-    from gpuwm.core import thompson_fast_pow
-    tables = table_owner.cold_source_tables
-    unit = thompson_fast_pow.get_kernel("thompson_warm_list", thompson_fast_pow.F32_UNIT)
-    size = state.qv.size
-    threads = 128
-    _Binary32Launch(unit, classic=True)(
-        ((size + threads - 1) // threads,), (threads,),
-        (state.qc, state.qr, state.nr, state.qs, state.qg, shadow, melt, snow,
-         temperature, state.p, state.qv, tables.rain_cloud_efficiency,
-         table_owner.t_Efsw, *tables.rain_snow_tables, *tables.rain_graupel_tables,
-         np.float32(dt), np.int32(size), th, interfaces[-1]))
+            layer_air, saved))
 
 
 def rewrite_source(source: str) -> str:

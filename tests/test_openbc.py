@@ -264,12 +264,7 @@ def test_open_at_rest_stays_at_rest(monkeypatch):
     from gpuwm.core.grid import make_base_state, make_vertical_coord
     from gpuwm.core.state import init_at_rest
 
-    def native_rhs_ph(state, cfg, ww, *, add_vertical, fresh_phi=False,
-                      interior_width=0):
-        # The mapped stencil writes a fresh tendency; the open one adds.
-        assert not interior_width
-        if fresh_phi:
-            state.rph_t[...] = 0
+    def native_rhs_ph(state, cfg, ww, *, add_vertical):
         dycore._launch_open_geopotential(state, cfg, ww,
                                          add_vertical=add_vertical)
 

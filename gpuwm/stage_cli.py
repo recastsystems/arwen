@@ -1393,30 +1393,6 @@ def _finish_sim_pictures(outdir: Path, products: str, render_dir, *, explain: bo
 # Registration
 # ---------------------------------------------------------------------------
 
-def add_strip_arguments(parser):
-    """The options of a parent's strip output: here, because the standalone wheel carries this module and not
-    :mod:`gpuwm.parent_strip`, which writes the strips."""
-    from gpuwm.cli_numbers import positive_int
-
-    parser.add_argument("--child-strip", action="append", metavar="I,J,NX,NY,RATIO[,WIDTH]",
-                        help="save a perimeter strip for an offline child. --met-em "
-                        "writes for active direct nests by default. Use off to disable. "
-                        "Use one-based parent starts and child mass-cell counts, 'namelist' "
-                        "for direct children of d01, or a separate namelist.input path. "
-                        "Repeat for siblings.")
-    parser.add_argument("--strip-point", action="append", metavar="LAT,LON,NX,NY,RATIO",
-                        help="save a strip centred like downscale --point with a fixed --child-size")
-    parser.add_argument("--strip-steps", type=positive_int,
-                        help="write every N parent steps (default fits the remaining "
-                        "forecast in intervals up to 60 s, minimum one step; on a variable "
-                        "clock N counts the configured step)")
-    parser.add_argument("--strip-child-dt", metavar="SECONDS",
-                        help="align the strip to an independent child step "
-                        "(decimal or fraction, e.g. 4/3)")
-    parser.add_argument("--strip-start-seconds", type=int,
-                        help="start strip output this many seconds after the parent starts")
-
-
 def register_cli(subparsers) -> None:
     """Register ``prep`` and ``sim`` on the gpuwm command surface."""
 
@@ -1456,7 +1432,6 @@ def register_cli(subparsers) -> None:
     add_arguments(sim)
     from gpuwm.ocean.settings import add_arguments as add_wave_arguments
     add_wave_arguments(sim)
-    add_strip_arguments(sim)
     sim.add_argument("prepared_root", type=Path, metavar="PREPARED_ROOT",
                      help="a prepared tree written by `gpuwm prep "
                           "--output-root`, by the rw-wps console script, "

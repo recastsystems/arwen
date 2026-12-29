@@ -564,7 +564,7 @@ _RADIATION_OUTPUTS = frozenset((
 _UNUSED = frozenset(("fields/tke_pbl", "fields/smcrel"))
 # 3-D fields overwritten every step and read ONLY by RRTMGP radiation (which
 # runs before MYNN PBL and before NSSL2 microphysics) or checkpoints/history.
-_MP_EFF_RADII = frozenset(("state/effc", "state/effi", "state/effs"))
+_NSSL_EFF_RADII = frozenset(("state/effc", "state/effi", "state/effs"))
 _MYNN_RAD_CLOUD = frozenset(("fields/cldfra_bl", "fields/qc_bl", "fields/qi_bl"))
 # 2-D fields neither read nor written by any active scheme under _standalone_mynn.
 _STANDALONE_UNUSED_2D = frozenset((
@@ -626,11 +626,6 @@ _HAILCAST_CADENCE_2D = frozenset((
 ))
 
 
-def _refreshes_radii(cfg):
-    return (cfg.mp_physics == 18 or
-            (cfg.mp_physics == 8 and getattr(cfg, "thompson_version", None) == "wrf_461"))
-
-
 def _standalone_mynn(cfg):
     """Only the audited standalone MYNN/RUC path. No forecast policy changes."""
     from gpuwm.core import regional_speed
@@ -652,32 +647,6 @@ def _standalone_mynn(cfg):
                 "mosaic_lu", "mosaic_soil", "sst_update", "tmn_update")))
 
 
-def _shin_severe(cfg):
-    """The NWP and UH layers requested together with the severe diagnostics."""
-    return (getattr(cfg, "nwp_diagnostics", 0) == 1
-            and getattr(cfg, "uh_layers", 0) == 1
-            and getattr(cfg, "enable_severe_diagnostics", False))
-
-
-# Assigned on every call. Keep the two lightning filter planes in the
-# complete gather and scatter because advection reads adjacent cells.
-_SEVERE_CURRENT = frozenset("scratch/" + name for name in (
-    "sv_uh25", "sv_uh03", "sv_gust10", "sv_ltg_lpi", "sv_ltg_rate", "sv_hail_diam_2d",
-))
-
-
-# These read their own previous value only. The helicity and gust stencils
-# act on the fresh model fields, never on a neighbouring window extreme.
-# The two lightning filters and the HAILCAST updraft mask are NOT local.
-_SHIN_WINDOW = frozenset("scratch/" + name for name in (
-    "wspd10max", "w_up_max", "w_dn_max", "w_mean", "grpl_max", "refd_max",
-    "hail_maxk1", "hail_max2d", "hail_maxk1_run", "hail_max2d_run",
-    "up_heli_max", "up_heli_max01", "up_heli_max02", "up_heli_max03",
-    "sv_uh25_min", "sv_uh03_min", "sv_uh02_min", "sv_max_gust10",
-    "sv_ltg_max", "sv_ltg_jump", "sv_hail_diam_max",
-))
-
-
 def _standalone_shin(cfg):
     """Fast offline NSSL, Shin-Hong 4.8 and revised MM5 over four-layer Noah."""
     if (getattr(cfg, "bl_pbl_physics", None) != 11
@@ -691,14 +660,13 @@ def _standalone_shin(cfg):
             and cfg.sf_surface_physics == 2 and cfg.num_soil_layers == 4
             and cfg.sf_surface_mosaic in (0, 1) and cfg.isfflx == 1
             and cfg.specified and cfg.bldt == 0.0 and cfg.physics_order == "wrf"
-            and (not getattr(cfg, "nwp_diagnostics", 0) or _shin_severe(cfg))
             and cfg.wind_farm_scheme == "off"
             and cfg.ra_physics == 4 and cfg.ra_rrtmg_variant == "rte-rrtmgp"
             and cfg.ra_lw_physics == cfg.ra_sw_physics == -1
             and not any(getattr(cfg, key, 0) for key in (
                 "cu_physics", "shcu_physics", "sf_ocean_physics", "nested",
                 "ifire", "chem_sets", "pbl3d_opt", "swint_opt", "spp_pbl",
-                "use_adaptive_time_step", "lightning_option",
+                "use_adaptive_time_step", "nwp_diagnostics", "lightning_option",
                 "afwa_diag_opt", "gsd_diagnostics", "diag_print",
                 "solar_diagnostics", "sf_urban_physics", "sst_skin", "slope_rad",
                 "mosaic_lu", "mosaic_soil", "sst_update", "tmn_update",
@@ -777,7 +745,6 @@ class StepInventory:
 
     def __init__(self, inventory):
         self.inventory = inventory
-        self.interior_only = frozenset()
         self.zeros = None
         self.no_seaice_model = None
         self.inputs = self.outputs = frozenset()
@@ -797,9 +764,8 @@ class StepInventory:
         if _standalone_shin(cfg):
             from tilestream.seam_carriers import CUMULUS_TENDENCIES, SHARED_ZERO
             return (CUMULUS_TENDENCIES | SHARED_ZERO | _SHIN_UNUSED
-                    | _shin_outputs() | _EOS_OUTPUTS | _MP_EFF_RADII
-                    | _RADIATION_OUTPUTS | _RAD_ONLY_2D_IO
-                    | (_SEVERE_CURRENT if _shin_severe(cfg) else {REFL_KEY}))
+                    | _shin_outputs() | _EOS_OUTPUTS | _NSSL_EFF_RADII
+                    | _RADIATION_OUTPUTS | _RAD_ONLY_2D_IO | {REFL_KEY})
         if not _standalone_mynn(cfg):
             return frozenset()
         from gpuwm.core.physics_inventory import MYNN_SURFACE_OUTPUTS
@@ -817,8 +783,8 @@ class StepInventory:
                    | set(_MYNN_PBL_DIAG_2D) | set(_RUC_DIAG_2D)
                    | set(_RUC_SURFACE_PREP_2D)
                    | {"fields/" + key + "_sea" for key in MYNN_SURFACE_OUTPUTS})
-        if _refreshes_radii(cfg):
-            skipped |= _MP_EFF_RADII
+        if cfg.mp_physics == 18:
+            skipped |= _NSSL_EFF_RADII
         if float(getattr(cfg, "haildt", 60.0) or 0.0) > 0.0:
             skipped |= _HAILCAST_CADENCE_2D
         return frozenset(skipped)
@@ -879,7 +845,6 @@ class StepInventory:
         skip_in = self.zeros | unused | _EOS_OUTPUTS
         skip_out = self.zeros | unused | static_out | {"scratch/diff1_theta_initial"}
         ephemeral_out = set(_EOS_OUTPUTS)
-        interior_only = frozenset()
 
         # HAILCAST stone-model arrays are untouched on non-haildt steps.
         if scalars is not None and "elapsed_seconds" in scalars:
@@ -896,15 +861,10 @@ class StepInventory:
                         skip_in |= _HAILCAST_CADENCE_2D
                         skip_out |= _HAILCAST_CADENCE_2D
 
-        if shin and _shin_severe(cfg):
-            # REFD_MAX samples level 0 on *every* fast NSSL step, after
-            # restoration of the specified-edge ring. Keep REFL_10CM both
-            # ways even between frames. Current diagnostics are complete
-            # replacements. Publish them at every normal reader boundary.
-            interior_only = _SHIN_WINDOW
-            skip_in |= _SEVERE_CURRENT
-            ephemeral_out.update(_SEVERE_CURRENT)
-        elif not refl_due:
+        # Lightning and hourly NWP have their own reflectivity triggers
+        # (excluded above). Keep both directions on output steps because
+        # microphysics may restore the old specified-boundary ring.
+        if not refl_due:
             skip_in |= {REFL_KEY}
             skip_out |= {REFL_KEY}
 
@@ -953,15 +913,15 @@ class StepInventory:
                 rad_due_next = _radiation_step_due(
                     itimestep + 1, stepra, radt_minutes, cfg.ra_call_offset)
 
-        # NSSL2 and Thompson 4.6.1 overwrite state/effc, effi, effs every step
+        # NSSL2 unconditionally overwrites state/effc, effi, effs every step
         # (preserving only the 1-cell spec_zone ring on specified domains).
         # Only RRTMGP radiation (before MP) and checkpoints/history read them.
         # Keep gather on pre-rad/publish steps so spec_zone ring restore is exact.
-        if _refreshes_radii(cfg):
+        if cfg.mp_physics == 18:
             if not rad_due_now and not rad_due_next and not publish_ephemeral:
-                skip_in |= _MP_EFF_RADII
+                skip_in |= _NSSL_EFF_RADII
             if not rad_due_next:
-                ephemeral_out.update(_MP_EFF_RADII)
+                ephemeral_out.update(_NSSL_EFF_RADII)
 
         pbl_due = (
             physics_reuses_pbl_composition(cfg)
@@ -1024,7 +984,6 @@ class StepInventory:
             if rad_clean:
                 skip_in |= _RAD_ONLY_2D_IO
                 rad_held_out = _RAD_HELD_2D_OUT | _RAD_ONLY_2D_IO
-        self.interior_only = interior_only
         self.inputs = skip_in
         self.outputs = skip_out
         self.radiation_count = count
@@ -1032,7 +991,6 @@ class StepInventory:
         try:
             yield
         finally:
-            self.interior_only = frozenset()
             self.inputs = self.outputs = frozenset()
             self.radiation_count = None
             self.rad_held_out = frozenset()

@@ -3825,25 +3825,6 @@ def _mcica_cloud_masks_bits(play, cldfra, ngpt, permuteseed, *, validate=False,
     return mask_bits
 
 
-def _pack_fused_minor(ngpt, offsets, slots, starts, limits):
-    """Pack (scaling slot, coefficient) and verify the stride within each row.
-
-    The standard tables advance one scaling slot and sixteen coefficients
-    per term. Rows may independently be empty or start at any slot.
-    """
-    words = np.empty(slots.shape[0], dtype=np.uint32)
-    regular = True
-    for g in range(ngpt):
-        first, stop = int(offsets[g]), int(offsets[g + 1])
-        for q in range(first, stop):
-            m = int(slots[q])
-            kk = int(starts[m]) + (g - int(limits[m, 0]))
-            words[q] = np.uint32((m << 16) | (kk & 0xFFFF))
-            if q > first and int(words[q]) != int(words[q - 1]) + 0x10010:
-                regular = False
-    return words, regular
-
-
 def _get_fused_tables(tables: GasTables, is_lw: bool) -> dict:
     import cupy as cp
     dev = tables.to_device()
@@ -3861,22 +3842,31 @@ def _get_fused_tables(tables: GasTables, is_lw: bool) -> dict:
             # Transpose kminor [ntemp, neta, nk] -> [neta, ntemp, nk]
             kmin_lo = cp.ascontiguousarray(cp.transpose(dev.kminor_lower, (1, 0, 2)), dtype=DTYPE)
             kmin_up = cp.ascontiguousarray(cp.transpose(dev.kminor_upper, (1, 0, 2)), dtype=DTYPE)
-            lo, regular_lo = _pack_fused_minor(
-                int(tables.ngpt), tables.minor_gpt_start_lower,
-                tables.minor_gpt_list_lower, tables.kminor_start_lower,
-                tables.minor_limits_gpt_lower)
-            hi, regular_hi = _pack_fused_minor(
-                int(tables.ngpt), tables.minor_gpt_start_upper,
-                tables.minor_gpt_list_upper, tables.kminor_start_upper,
-                tables.minor_limits_gpt_upper)
-            mp_lo, mp_up = cp.asarray(lo), cp.asarray(hi)
+            # Pack (m << 16) | kk per (gpt, q) entry into one uint32!
+            ngpt = int(tables.ngpt)
+            def _pack_minor(mstart_np, mlist_np, starts_np, limits_np):
+                out = np.empty(mlist_np.shape[0], dtype=np.uint32)
+                for g in range(ngpt):
+                    q0, q1 = int(mstart_np[g]), int(mstart_np[g + 1])
+                    for q in range(q0, q1):
+                        m = int(mlist_np[q])
+                        kk = int(starts_np[m]) + (g - int(limits_np[m, 0]))
+                        out[q] = np.uint32((m << 16) | (kk & 0xFFFF))
+                return cp.asarray(out)
+            mp_lo = _pack_minor(
+                tables.minor_gpt_start_lower, tables.minor_gpt_list_lower,
+                tables.kminor_start_lower, tables.minor_limits_gpt_lower,
+            )
+            mp_up = _pack_minor(
+                tables.minor_gpt_start_upper, tables.minor_gpt_list_upper,
+                tables.kminor_start_upper, tables.minor_limits_gpt_upper,
+            )
             ready = cp.cuda.Event()
             ready.record()
             cached = {
                 "kmaj": kmaj,
                 "kmin_lo": kmin_lo,
                 "kmin_up": kmin_up,
-                "regular": regular_lo and regular_hi,
                 "mp_lo": mp_lo,
                 "mp_up": mp_up,
                 "_upload_ready": ready,
@@ -3950,14 +3940,7 @@ def _fused_lw_gas_rte(tables: GasTables, play, plev, tlay, tlev, tsfc, vmr,
     flux_dn = cp.empty((ncol, nlev), dtype=DTYPE)
     clr_up = cp.empty((ncol, nlev), dtype=DTYPE)
     clr_dn = cp.empty((ncol, nlev), dtype=DTYPE)
-    # This specialization changes address arithmetic only. Other
-    # tables, grids and targets retain the general packed lookup.
-    regular = (ft["regular"] and nlay in (62, 64)
-               and (tables.ngas, tables.nflav, ngpt, ntemp, neta, tables.nband,
-                    nk_lo, nk_up, nminor_lo, nminor_up)
-               == (19, 10, 256, 14, 9, 16, 960, 544, 60, 34)
-               and cp.cuda.Device().compute_capability == "120")
-    kernel = _rte_kernel("rrtmgp_fused_lw_pair", nlay, regular_lw=regular)
+    kernel = _rte_kernel("rrtmgp_fused_lw_pair", nlay)
     _FUSED_PATH_COUNTERS["fused_lw_launches"] += 1
     kernel(
         (int(ncol),), (ngpt,),
@@ -4071,146 +4054,6 @@ def _fused_sw_gas_rte(tables: GasTables, play, plev, tlay, vmr, metadata,
         FluxResult(flux_up=flux_up, flux_dn=flux_dn, flux_dir=flux_dir),
         FluxResult(flux_up=clr_up, flux_dn=clr_dn),
     )
-
-# Only a rotating offline host buffer inside the ordered, checked tile
-# step supplies both the census key and a clamped boundary window. Drop
-# the frontier before each solve, including on errors and interrupted rows.
-_RAD_FRONTIER = threading.local()
-
-
-def _tile_exchange(scheme, atmosphere, fields, state, cfg, frame):
-    """Radiate newly exposed columns. Supply the entire halo to dynamics.
-
-    The store's time-t ring is immutable throughout the sweep. These
-    NSSL columns have no nonlocal inputs, and McICA is seeded from each
-    column's own profile. Never infer tile identity from buffer pointers.
-    """
-    from copy import copy
-    from types import SimpleNamespace
-    import cupy as cp
-    from gpuwm.core import ruc_fused
-    from gpuwm.core.physics import RadiationResult
-    from gpuwm.core.start_sizes import start_sizes_on
-
-    previous = getattr(_RAD_FRONTIER, "previous", None)
-    _RAD_FRONTIER.previous = None
-    key = getattr(ruc_fused._TILE_SCOPE, "key", None)
-    intervals = getattr(getattr(state, "lateral_boundaries", None), "intervals", None)
-    spec = getattr(intervals, "_spec", None)
-    if (key is None or spec is None or spec.periodic_x or spec.periodic_y
-            or cfg.mp_physics != 18 or cfg.bl_pbl_physics != 5
-            or cfg.icloud != 1 or cfg.icloud_bl != 1
-            or cfg.cu_physics or cfg.shcu_physics or cfg.cu_rad_feedback
-            or cfg.aer_ra_feedback or cfg.oz_phys_2015
-            or atmosphere.get("cumulus_feedback") is not None
-            or getattr(state, "_registered_mass_slots", ())
-            or getattr(state, "qi2", None) is not None
-            or not scheme.longwave or scheme.staged_solvers
-            or scheme.column_chunk != FUSED_FAST_COLUMN_CHUNK
-            or getattr(scheme, "_sw_diagnostic_sink", None) is not None
-            or getattr(scheme, "chunk_workspace", None) is not None
-            or "radiation_cldfra3" in fields
-            or os.environ.get("GPUWM_RRTMGP_COLUMN_CHUNK", "").strip()):
-        return None
-    # A window-wide all-radii test may have sized initial clouds.
-    if not state.physics.call_counts.get("radiation", 0) and start_sizes_on(cfg):
-        return None
-    nz, ny, nx = atmosphere["pressure"].shape
-    valid, period, cosine, daylight, uniform, count = frame
-    if (not uniform or count not in (0, nx * ny)
-            or (ny, nx) != (spec.cny, spec.cnx)):
-        return None
-    generation, index = key
-    tx, ty = spec.tx, spec.ty
-    cols = (spec.nx + spec.tile_nx - 1) // spec.tile_nx
-    rows = (spec.ny + spec.tile_ny - 1) // spec.tile_ny
-    if cols < 2 or rows < 2 or index != ty * cols + tx:
-        return None
-    # Only equally spaced clamped windows. A ragged plan can fall back
-    # at any point. For a new row the left strip also supplies the corner.
-    dx, rx = divmod(spec.nx - nx, cols - 1)
-    dy, ry = divmod(spec.ny - ny, rows - 1)
-    w, h = nx - dx, ny - dy
-    if (rx or ry or w <= 0 or h <= 0 or w > dx or h > dy
-            or (spec.ci0, spec.cj0) != (tx * dx, ty * dy)
-            or (ny * w + h * spec.nx) * (3 * nz + 24) * 4 > 44 * 2**20):
-        return None
-    stamp = (generation, valid, period, cfg.solar_generation,
-             float(state.p_top), nz, ny, nx, spec.nx, spec.ny, cols, rows,
-             cp.cuda.runtime.getDevice(), tuple(scheme.trace_vmr.items()),
-             id(scheme.lw_tables), id(scheme.sw_tables),
-             id(scheme.lw_cloud_tables), id(scheme.sw_cloud_tables))
-    stream = cp.cuda.get_current_stream()
-    if index == 0:
-        cache, owner = {}, stream
-    else:
-        if previous is None or previous[:2] != (stamp, index):
-            return None
-        _, _, cache, owner, ready = previous
-        stream.wait_event(ready)
-    y = h if ty else 0
-    x = w if tx else 0
-
-    def crop(v):
-        if getattr(v, "shape", ())[-2:] == (ny, nx):
-            return v[..., y:, x:]
-        return v
-
-    local = copy(scheme)
-    local.latitude_deg = crop(scheme.latitude_deg)
-    local.longitude_deg = crop(scheme.longitude_deg)
-    # Preserve the top and solar decisions made over the complete window.
-    local._slice_frame = (valid, period, crop(cosine), crop(daylight),
-                          uniform, (ny - y) * (nx - x) if count else 0)
-    part = SimpleNamespace(
-        p_top=state.p_top, elapsed_seconds=state.elapsed_seconds,
-        domain_start_offset=getattr(state, "domain_start_offset", None),
-        _dfi_physics_epoch=getattr(state, "_dfi_physics_epoch", None),
-        **{k: crop(getattr(state, k, None)) for k in (
-            "qc", "qr", "qi", "qs", "effc", "effi", "effs")})
-    air = {k: crop(atmosphere[k]) for k in (
-        "pressure", "p_interface", "temperature", "exner", "qv", "qc", "qi")}
-    surface = {k: crop(fields[k]) for k in (
-        "tsk", "xland", "emiss", "albedo", "qc_bl", "qi_bl", "cldfra_bl",
-        "swddir") if k in fields}
-    solved = local(atmosphere=air, fields=surface, state=part, cfg=cfg)
-
-    def restore(name, v):
-        if v is None:
-            return None
-        if isinstance(v, dict):
-            return {k: restore(k, value) for k, value in v.items()}
-        dims = v.shape[:-2]
-        if not index:
-            cache[name] = (cp.empty((*dims, ny, w), v.dtype),
-                           cp.empty((*dims, h, spec.nx), v.dtype))
-        right, bottom = cache[name]
-        out = cp.empty((*dims, ny, nx), v.dtype)
-        out[..., y:, x:] = v
-        if tx:
-            out[..., :, :w] = right
-        section = slice(spec.ci0 + x, spec.ci0 + nx)
-        if ty:
-            out[..., :h, x:] = bottom[..., section]
-        if tx + 1 < cols:
-            right[...] = out[..., :, -w:]
-        if ty + 1 < rows:
-            bottom[..., section] = out[..., -h:, x:]
-        return out
-
-    try:
-        result = RadiationResult(**{k: restore(k, v) for k, v in vars(solved).items()})
-    finally:
-        # The allocation stream owns both strips. Order recycling after
-        # the last use even if a later tile falls back or a write fails.
-        ready = stream.record()
-        if stream.ptr != owner.ptr:
-            owner.wait_event(ready)
-    if index + 1 < rows * cols:
-        _RAD_FRONTIER.previous = (stamp, index + 1, cache, owner, ready)
-    scheme.update_count += 1
-    return result
-
 
 _RESIDENT_STEP = ContextVar("rrtmgp_resident_step", default=None)
 
@@ -4831,7 +4674,7 @@ class RRTMGPRadiation:
     @_ad_seam('rrtmgp.RRTMGPRadiation.__call__')
     def __call__(self, *, atmosphere, fields, state, cfg):
         batch = getattr(self, "_column_batch", None)
-        if batch is None and state is not None and _RESIDENT_STEP.get() is state:
+        if batch is None and _RESIDENT_STEP.get() is state:
             from gpuwm.core import regional_speed, rrtmg_fast
             from gpuwm.core.rrtm_lw import _stream_is_capturing
             import cupy as cp
@@ -4908,14 +4751,10 @@ class RRTMGPRadiation:
         import cupy as cp
 
         preflight = getattr(self, "_slice_frame", None)
-        if batch is None and preflight is None:
+        if batch is None:
             frames = self._preflight(atmosphere, state, cfg, ny * nx)
             if frames is not None:
                 preflight = frames[0]
-                if getattr(state, "_tile_buffer", False):
-                    exchanged = _tile_exchange(self, atmosphere, fields, state, cfg, preflight)
-                    if exchanged is not None:
-                        return exchanged
         play = self._columns(pressure)
         plev = self._columns(atmosphere["p_interface"])
         tlay = self._columns(atmosphere["temperature"])
@@ -6558,7 +6397,7 @@ def lw_rte(tau, lay_source, lev_source, sfc_source, sfc_emis,
         out=None, incident_out=None)
 
 
-def _rte_kernel(func: str, nlay: int, *, regular_lw=False):
+def _rte_kernel(func: str, nlay: int):
     """One RTE kernel, compiled for this run's layer count.
 
     The column arrays are declared ``[RRTMGP_MAX_LAYERS]``; leaving that at
@@ -6573,8 +6412,6 @@ def _rte_kernel(func: str, nlay: int, *, regular_lw=False):
     if rrtmg_fast.enabled(rrtmgp=True):
         # GPUWM_RRTMG_FAST (3.0.12): the unit's fast form (gpuwm.core.physics_fast).
         from gpuwm.core import physics_fast
-        if regular_lw:
-            defines += (("RRTMGP_REGULAR_LW", 1),)
         return physics_fast.get_kernel(
             "rrtmgp_rte", func, defines + (("RRTMGP_FAST_MATH", 1),))
     return get_kernel_int_defines("rrtmgp_rte", func, defines)

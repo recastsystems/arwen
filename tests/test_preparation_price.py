@@ -969,10 +969,3 @@ def test_mp28_prices_host_columns_and_lazy_temperature_uploads():
     closure = (12 + 16) * cells + 112 * min(cells, 1048576)
     assert "real_columns" not in terms
     assert terms["setup_residual"] >= closure
-
-
-def test_the_margin_beside_other_programs_is_the_preflight_s():
-    from gpuwm.core import preflight
-    from gpuwm.ingest import preparation_price
-
-    assert preparation_price.EXTERNAL_MARGIN_BYTES == preflight.EXTERNAL_MARGIN_BYTES

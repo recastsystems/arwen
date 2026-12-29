@@ -222,12 +222,9 @@ def _several_cells(state, cfg, rw, dt):
 @pytest.mark.parametrize("mp,nz", [(8, 49), (8, 65), (18, 49), (28, 49), (28, 6)])
 def test_ordered_pack_matches_single_species(fast, monkeypatch, mp, nz):
     import cupy as cp
-    from gpuwm.core import arwen_plus, dycore, ieva, moist, scalar_pack
+    from gpuwm.core import dycore, ieva, moist, scalar_pack
 
     monkeypatch.setenv("ARWEN_PLUS", "1")
-    if mp == 28:
-        # The ordinary order of terms is the downscale child's; a forecast of its own takes the quicker joined kernels.
-        monkeypatch.setattr(arwen_plus, "_CHILD_PARTS", arwen_plus._CHILD_SETS[0][0])
     kernel = scalar_pack._kernel
     launches = []
 

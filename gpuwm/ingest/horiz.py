@@ -2082,15 +2082,6 @@ def _announce_masked_repairs(repairs, *, shape, valid_time, operators):
         file=sys.stderr)
 
 
-def _finish_plan_uploads(engine):
-    # A plan built on one forcing worker may be read immediately on a
-    # different worker's CUDA stream. Fence the initial coordinate uploads
-    # once, before exposing the plan in the shared setup cache.
-    xp = getattr(engine, "array_module", np)
-    if xp is not np:
-        xp.cuda.get_current_stream().synchronize()
-
-
 def _horizontal_domain_setup(snapshot, targets, engine):
     from gpuwm.ingest.preparation_setup import array_key, current_setup
     import json
@@ -2147,9 +2138,7 @@ def _horizontal_domain_setup(snapshot, targets, engine):
             owner.horizontal.clear()
             owner.backends.clear()
             owner.backends[id(engine)] = engine
-            prepared = build()
-            _finish_plan_uploads(engine)
-            owner.horizontal[key] = prepared
+            owner.horizontal[key] = build()
         return owner.horizontal[key]
 
 
@@ -2593,7 +2582,6 @@ def interpolate_era5_to_lambert(snapshot: Era5Snapshot, grid: ProjectedGrid, *,
                                 inland_statics=None,
                                 target_lake=None,
                                 snow_statics=None,
-                                boundary_targets=None,
                                 ) -> HorizontalSnapshot:
     """Interpolate every field in ``snapshot`` to mass/U/V Lambert points.
 
@@ -2698,13 +2686,6 @@ def interpolate_era5_to_lambert(snapshot: Era5Snapshot, grid: ProjectedGrid, *,
                 if isinstance(snapshot, WindowedAtmosphericSnapshot) else values)
 
     source_fields = snapshot.fields
-    # A direct boundary frame maps atmospheric volumes to the points its
-    # vertical build consumes. Surface, ice, soil and masked searches keep
-    # the original plans, grids and full-source inputs.
-    vertical_mass, vertical_u, vertical_v = mass_plan, u_plan, v_plan
-    if boundary_targets is not None:
-        vertical_mass, vertical_u, vertical_v = boundary_targets.plans(
-            engine, snapshot, ((mass_ty, mass_tx), (u_ty, u_tx), (v_ty, v_tx)), window_checks)
     if inland_statics is None:
         inland_statics = water_temperature_statics
     masked_names = _MATCH_SURFACE_FIELDS | _WATER_FIELDS | _LAND_FIELDS
@@ -2777,16 +2758,12 @@ def interpolate_era5_to_lambert(snapshot: Era5Snapshot, grid: ProjectedGrid, *,
             raise ValueError(f"{missing} is required for vector wind interpolation")
         u_source = operand(u_name, source_fields[u_name])
         v_source = operand(v_name, source_fields[v_name])
-        up, vp = (vertical_u, vertical_v) if u_name == "U" else (u_plan, v_plan)
-        ue_u = up.apply(u_source, method="parabolic", source_support=True)
-        ve_u = up.apply(v_source, method="parabolic", source_support=True)
-        ue_v = vp.apply(u_source, method="parabolic", source_support=True)
-        ve_v = vp.apply(v_source, method="parabolic", source_support=True)
+        ue_u = u_plan.apply(u_source, method="parabolic", source_support=True)
+        ve_u = u_plan.apply(v_source, method="parabolic", source_support=True)
+        ue_v = v_plan.apply(u_source, method="parabolic", source_support=True)
+        ve_v = v_plan.apply(v_source, method="parabolic", source_support=True)
         sina_u, cosa_u = lambert_rotation(grid, "u")
         sina_v, cosa_v = lambert_rotation(grid, "v")
-        if u_name == "U" and boundary_targets is not None:
-            sina_u, cosa_u, sina_v, cosa_v = map(
-                boundary_targets.pack, (sina_u, cosa_u, sina_v, cosa_v))
         out[u_output] = engine.rotate_earth_to_grid(
             ue_u, ve_u, sina_u, cosa_u)[0]
         out[v_output] = engine.rotate_earth_to_grid(
@@ -2794,7 +2771,6 @@ def interpolate_era5_to_lambert(snapshot: Era5Snapshot, grid: ProjectedGrid, *,
         operators[u_output] = operators[v_output] = "parabolic"
 
     handled: set[str] = set()
-    wps_water = getattr(water_temperature_statics, "policy", None) == "wps_water"
     wps_leaf_water = () if beyond_wps() else (leaf_water.WPS_FIELD,)
     for name, raw in source_fields.items():
         if name in handled:
@@ -3100,9 +3076,8 @@ def interpolate_era5_to_lambert(snapshot: Era5Snapshot, grid: ProjectedGrid, *,
                 specific_humidity_undershoot_floor = (
                     parabolic_undershoot_floor(
                         mapped_from, _device=getattr(engine, "name", None) == "cuda"))
-            plan = (vertical_mass if boundary_targets is not None
-                    and boundary_targets.maps(output_name, field) else mass_plan)
-            out[output_name] = plan.apply(mapped_from, method=method, source_support=True)
+            out[output_name] = mass_plan.apply(
+                mapped_from, method=method, source_support=True)
             if name in coastal_names:
                 # Preserve the exact FP32 geometry of the original regular
                 # operator, including source-support crops' exact shifts.
@@ -3241,31 +3216,10 @@ def interpolate_era5_to_lambert(snapshot: Era5Snapshot, grid: ProjectedGrid, *,
             snapshot, mass_ty, mass_tx, lake_targets)
         # wrf_compat asks for stock WRF byte for byte, and stock WRF's
         # ungrib never reads the lake model's ice; every other policy gets it.
-        ice_targets = lake_targets
-        extra_water = {}
-        if wps_water:
-            from gpuwm.ingest.water_temperature import _water_nearby
-
-            def raw(name):
-                return _as_host_float64(snapshot.fields[name]) if name in snapshot.fields else None
-
-            if lake_water is not None:
-                # Use the raw analysis. A zero sea-ice observation and
-                # metgrid's zero fill must remain distinguishable here.
-                rows, cols = masked_target_coordinates()
-                _, marine = _water_nearby(
-                    raw("SST"), raw("SEAICE" if "SEAICE" in snapshot.fields else "XICE"),
-                    rows, cols, mass_lat, snapshot.longitude, lake_targets)
-                ice_targets = lake_targets & ~marine
-            extra_water = dict(
-                source_skin=raw("SKINTEMP"), source_landsea=raw("LANDSEA"),
-                source_lake_water=raw("LAKE_WATER_TEMP"),
-                lowest_air=_as_host_float64(out["TT"][int(np.argmax(snapshot.levels_hpa))])
-                if "TT" in out else _as_host_float64(out["T2"]))
         lake_ice = (None if water_temperature_statics.policy == "wrf_compat"
-                    else map_lake_ice(snapshot, mass_ty, mass_tx, ice_targets))
+                    else map_lake_ice(snapshot, mass_ty, mass_tx, lake_targets))
         assembly = assemble_for_route(
-            water_temperature_statics, **extra_water,
+            water_temperature_statics,
             mapped_sst=(None if "SST" not in out
                         else _as_host_float64(out["SST"])),
             mapped_skin=_as_host_float64(out["SKINTEMP"]),
@@ -3289,9 +3243,6 @@ def interpolate_era5_to_lambert(snapshot: Era5Snapshot, grid: ProjectedGrid, *,
             workers=(masked_chain[1] if masked_chain is not None
                      else host_step_workers(engine)))
         water_temperature = assembly.values
-        if water_temperature_statics.policy == "wps_water":
-            # Retain the water below the ice separately from the ice skin.
-            out["SST"] = engine.float32(water_temperature)
         water_temperature_source = assembly.provider
         water_temperature_receipt = assembly.receipt
         if lake_water is not None:
@@ -3309,8 +3260,6 @@ def interpolate_era5_to_lambert(snapshot: Era5Snapshot, grid: ProjectedGrid, *,
             # ice change; the soil route reads SKINTEMP on ice cells only.
             fraction = lake_ice.fraction
             known = np.isfinite(fraction)
-            if wps_water:
-                known &= fraction >= LAKE_ICE_COVER_THRESHOLD
             xice = (_as_host_float64(out["XICE"]) if "XICE" in out
                     else np.zeros(fraction.shape, dtype=np.float64))
             raised = known & (fraction > xice)
@@ -3350,8 +3299,7 @@ def interpolate_era5_to_lambert(snapshot: Era5Snapshot, grid: ProjectedGrid, *,
                                                **settled)}.items():
             out[name] = engine.float32(values)
 
-    mapped_snapshot = HorizontalSnapshot if boundary_targets is None else boundary_targets.snapshot
-    return mapped_snapshot(
+    return HorizontalSnapshot(
         valid_time=snapshot.valid_time,
         levels_hpa=snapshot.levels_hpa,
         fields=out,

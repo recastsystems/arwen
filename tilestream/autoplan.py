@@ -1100,9 +1100,7 @@ class Machine:
     ``vram_bytes`` is what the card will actually give this process now, not
     what the box has -- :meth:`detect` reads FREE VRAM so another tenant's
     allocation is already deducted.  ``host_bytes`` is the machine's RAM;
-    ``host_available_bytes`` is the OS/cgroup headroom. With no reading,
-    retain the conservative all-pinned contract of a total-only declaration.
-    A measured mixed store may fill the physical budget with pageable data.
+    ``host_budget_bytes`` applies the page-locking limit to it.
     """
 
     vram_bytes: int
@@ -1116,60 +1114,14 @@ class Machine:
     device_profile: object | None = None
     transfer_rates: TransferRates | None = None
     probe_device: int | None = None
-    host_available_bytes: int | None = None
-    host_limit_bytes: int | None = None
-    pin_ceiling_bytes: int | None = None
-    pageable_store: bool = True
-    # A declaration made by replacing a probed machine's host capacity
-    # describes another computer. Its available bytes are not this one's.
-    host_probe: tuple[int, str] | None = None
 
     @property
     def vram_budget_bytes(self) -> int:
         return int(self.vram_bytes * (1.0 - self.vram_headroom))
 
-    def __post_init__(self):
-        # A replacement with another target must not reuse a measured
-        # fraction or its explanatory text from this host.
-        if (self.host_room is not None and self.host_probe is not None
-                and self.host_probe != (self.host_bytes, self.host_source)):
-            if self.pinned_fraction == self.host_room[0]:
-                object.__setattr__(self, "pinned_fraction", PINNED_FRACTION)
-            object.__setattr__(self, "host_room", None)
-
-    @property
-    def phase_room(self):
-        if (self.host_available_bytes is None or
-                self.host_probe not in (None, (self.host_bytes, self.host_source))):
-            return None
-        from .hostroom import host_room
-        return host_room(total_bytes=self.host_bytes,
-                         available_bytes=self.host_available_bytes,
-                         budget_bytes=self.host_limit_bytes,
-                         pin_ceiling_bytes=self.pin_ceiling_bytes,
-                         pinned_fraction=self.pinned_fraction)
-
-    @property
-    def pinned_budget_bytes(self) -> int:
-        room = self.phase_room
-        if room is None:
-            return int(self.host_bytes * self.pinned_fraction)
-        return room.pin_budget_bytes
-
     @property
     def host_budget_bytes(self) -> int:
-        room = self.phase_room
-        if room is None or not self.pageable_store:
-            return self.pinned_budget_bytes
-        return room.budget_bytes
-
-    def host_refusal(self, nbytes: float) -> str | None:
-        """Name the binding physical budget on a measured target."""
-        room = self.phase_room
-        if room is None or not self.pageable_store:
-            return None
-        from math import ceil
-        return room.refusal(forecast_bytes=ceil(nbytes))
+        return int(self.host_bytes * self.pinned_fraction)
 
     @property
     def host_words(self) -> str:
@@ -1261,21 +1213,10 @@ class Machine:
                     "published -- pass host_bytes= explicitly rather than "
                     "letting a pinned store be sized from a guess",
                     "host")
-        available = pin_limit = None
-        if source != "explicit":
-            from . import hoststore
-            available = _host_memavailable()
-            headroom = _cgroup_memory_headroom()
-            if available is not None and headroom is not None:
-                available = min(available, headroom)
-            if hoststore.pinned_ceiling_source() == "measured":
-                pin_limit = hoststore.pinned_ceiling_bytes()
-        fraction, room = (measured_host_share(int(host_bytes), available)
-                          if read_here else (PINNED_FRACTION, None))
+        fraction, room = (this_host_share(int(host_bytes)) if read_here
+                          else (PINNED_FRACTION, None))
         return cls(vram_bytes=int(free if use_free_vram else total),
                    host_bytes=int(host_bytes), name=name, host_source=source,
-                   host_available_bytes=available, pin_ceiling_bytes=pin_limit,
-                   host_probe=(int(host_bytes), source) if available is not None else None,
                    device_profile=profile, probe_device=device,
                    pinned_fraction=fraction, host_room=room)
 
@@ -1283,16 +1224,10 @@ class Machine:
 def this_host_share(total_bytes: int) -> tuple[float, tuple[float, str] | None]:
     """``Machine``'s ``pinned_fraction`` and ``host_room`` for THIS computer:
     ``host_limit``'s answer, the one the store asks before it allocates."""
-    return measured_host_share(total_bytes, None)
-
-
-def measured_host_share(total_bytes, available_bytes):
-    """Use one physical memory reading for both admission and the pin budget."""
     from tilestream.host_limit import host_limit
 
-    memory = None if available_bytes is None else dict(total=total_bytes, available=available_bytes)
     try:
-        limit = host_limit(memory=memory)
+        limit = host_limit()
     except Exception:                       # noqa: BLE001 - nothing readable
         return PINNED_FRACTION, None
     if total_bytes <= 0 or limit.half_wall:
@@ -1635,102 +1570,6 @@ def _nssl_host_ms(shape, nz, nbuffers, store_bytes, rates):
     return compute + load + unload
 
 
-def root_host_eligible(cfg, options):
-    """A prepared root with a fixed halo and independent prefetch buffers."""
-    if (options.resident_snapshot_bytes or options.store != "host"
-            or options.write_mode != "ring" or options.pipeline != "prefetch"
-            or options.nbuffers is not None or options.halo is not None
-            or options.tile_nx is not None):
-        return False
-    exp = getattr(getattr(options, "resident_context", None), "experiment", None)
-    if (exp is None or len(exp.domains) != 1 or not cfg.specified or cfg.nested
-            or cfg.use_adaptive_time_step or cfg.ifire or cfg.chem_sets
-            or is_periodic_x(cfg) or is_periodic_y(cfg)):
-        return False
-    # The cost calibration covers these host sweeps. No change to the
-    # child-specific compact device store or to strict/linearized runs.
-    if not (cfg.mp_physics in (8, 18) and cfg.bl_pbl_physics == 5
-            and cfg.sf_sfclay_physics == 5 and cfg.sf_surface_physics == 3
-            and not cfg.cu_physics and cfg.nz <= 64):
-        return False
-    from gpuwm.core import regional_speed
-    return (regional_speed.fast_defaults_active()
-            and not regional_speed.wrf_exact_requested()
-            and not regional_speed._adjoint_attached())
-
-
-def _root_host_ms(shape, nz, buffers, store_bytes, rates):
-    """Estimate one ordinary root sweep, with copy/solve overlap."""
-    tx, ty, ax, ay, wx, wy, halo, red = shape
-    count = ax * ay
-    # Three measured 49-level Thompson root sweeps, 40, 12 and 9 tiles.
-    # The union of solver intervals was 1881, 1512 and 1379 ms. Include
-    # partial blocks on the scalar transport fraction, as for the child.
-    blocks = -(-wx // 32) * -(-wy // 8)
-    columns = .80 * wx * wy + .20 * blocks * 256
-    solve = count * (6.0 + columns * (nz / 49) * .00096 * (673. / rates.device_copy))
-    read = rates.h2d if ax == 1 else rates.h2d_pitch
-    write = rates.d2h if ax == 1 else rates.d2h_pitch
-    # A full first gather and final scatter cannot overlap the sweep.
-    # Do not assume simultaneous transfers in opposite directions.
-    traffic = (store_bytes / 1e6) * (red / read + 1 / write)
-    if buffers == 1:
-        return solve + traffic
-    return max(solve, traffic) + min(solve, traffic) / count
-
-
-def root_window_footprint(fp):
-    """Use the measured peak budget only for the inventoried paired solves."""
-    from dataclasses import replace
-
-    model = fp.prepared_memory
-    if (getattr(model, "paired_thompson", False) and model.pool_headroom >= 1.19
-            and not fp.radiation_transient_bytes):
-        # Includes a radiation step, 49 layers and two independent buffers.
-        # Priced / measured MiB: 327x358 14201 / 11674, 424x358 17244 /
-        # 14986. Keep both the pool margin and external reserve. budget_for
-        # avoids taking another generic 8% from these high-water prices.
-        return replace(fp, host_window_high_water=True)
-    return fp
-
-
-def balanced_root_plan(cfg, options, machine, fp, halo):
-    """Rank clamped roots by time and price the winners at their real shapes."""
-    from math import ceil
-    from tilestream.rings import build_ring_plan
-
-    model = fp.prepared_memory
-    if not model or model.snapshot_road:
-        return None
-    double = root_window_footprint(fp)
-    store = ceil(fp.store_bytes(cfg.nx * cfg.ny * cfg.nz))
-    if store > machine.host_budget_bytes:
-        return None
-    limit = options.max_redundancy
-    rates = _transfer_rates(machine, cfg.nx, halo)
-    shapes = _window_shapes(cfg, halo, MAX_REDUNDANCY if limit is None else limit)
-    candidates = sorted((_root_host_ms(shape, cfg.nz, nb, store, rates), nb, shape)
-                        for shape in shapes for nb in (1, 2))
-    for ms, nb, (tx, ty, ax, ay, wx, wy, h, red) in candidates:
-        priced = double if nb == 2 else fp
-        budget = budget_for(machine, priced)
-        price = ceil(priced.vram_bytes(wx * wy * cfg.nz, nb, (wx, wy)))
-        if price > budget:
-            continue
-        specs = _spec.plan_tiles(cfg.nx, cfg.ny, tx, ty, h, False,
-                                 balance_edges=True)
-        arena = build_ring_plan(specs, prefetch_depth=nb - 1)
-        ring = ceil(store * 1.05 * max(arena.plane_cells.values()) / (cfg.nx * cfg.ny))
-        if store + ring <= machine.host_budget_bytes:
-            return dict(tile_nx=tx, tile_ny=ty, halo=h, ntiles=ax * ay,
-                        nbuffers=nb, redundancy=red, resident_bytes=price,
-                        budget_bytes=budget, detail=dict(
-                            balanced_window=(wx, wy), host_ring_bytes=ring,
-                            host_claim_bytes=store + ring,
-                            transfer_rates=dict(vars(rates)), predicted_ms=ms))
-    return None
-
-
 def balanced_host_plan(cfg, options, machine, fp, halo, device_ms=None):
     """Score the ring pipeline, then price only candidates that can win."""
     from math import ceil
@@ -1744,9 +1583,7 @@ def balanced_host_plan(cfg, options, machine, fp, halo, device_ms=None):
     # A spillable build must still fit alongside its pinned store.
     fp = with_build_budget(fp, budget)
     store = fp.store_bytes(cfg.nx * cfg.ny * cfg.nz)
-    spill = fp.released_child.build_host_bytes()
-    if (store + spill > machine.host_budget_bytes
-            or spill > machine.pinned_budget_bytes):
+    if store + fp.released_child.build_host_bytes() > machine.host_budget_bytes:
         return None
     limit = options.max_redundancy
     if limit is None:
@@ -2120,7 +1957,7 @@ class Plan:
             f" {g(self.machine.vram_bytes)} VRAM"
             f" (budget {g(self.vram_budget_bytes)}),"
             f" {g(self.machine.host_bytes)} host RAM"
-            f" (pinnable {g(self.machine.pinned_budget_bytes)},"
+            f" (pinnable {g(self.host_budget_bytes)},"
             f" from {self.machine.host_source})",
             "",
             f"DECISION: {self.mode.upper()}",
@@ -2152,7 +1989,7 @@ class Plan:
                 f" of the store)",
                 f"  VRAM          {g(self.vram_bytes)} of"
                 f" {g(self.vram_budget_bytes)}",
-                f"  host RAM      store {g(self.store_bytes)}"
+                f"  pinned host   store {g(self.store_bytes)}"
                 f" + arena {g(self.arena_bytes)}"
                 f" = {g(self.store_bytes + self.arena_bytes)}"
                 f" of {g(self.host_budget_bytes)}",
@@ -2381,7 +2218,6 @@ def plan(cfg, machine: Machine, *, footprint: Footprint | None = None,
     store = fp.store_bytes(cells)
     if write_mode == "shadow" and 2.0 * store > host_budget:
         raise CannotPlan(
-            machine.host_refusal(2.0 * store) or
             f"shadow mode needs two full stores, {2 * store / GIB:.2f} GiB of "
             f"pinned host RAM, and only {host_budget / GIB:.2f} GiB may be "
             f"pinned ({machine.host_words})."
@@ -2395,7 +2231,6 @@ def plan(cfg, machine: Machine, *, footprint: Footprint | None = None,
     if store > host_budget:
         biggest = _largest_square_store(fp, host_budget, nz)
         raise CannotPlan(
-            machine.host_refusal(store) or
             f"the domain store alone is {store / GIB:.2f} GiB of pinned host "
             f"RAM and only {host_budget / GIB:.2f} GiB may be pinned "
             f"({machine.host_words}).  The largest square domain this "
@@ -2524,7 +2359,6 @@ def plan(cfg, machine: Machine, *, footprint: Footprint | None = None,
         arena = store
     if store + arena > host_budget:
         raise CannotPlan(
-            machine.host_refusal(store + arena) or
             f"store {store / GIB:.2f} GiB + {write_mode} arena "
             f"{arena / GIB:.2f} GiB = {(store + arena) / GIB:.2f} GiB of "
             f"pinned host RAM against a {host_budget / GIB:.2f} GiB budget "
@@ -2675,20 +2509,9 @@ def check_build_host(fp: Footprint, store: float, host_budget: int,
     if memory is None:
         return 0
     spilled = int(memory.build_host_bytes())
-    # Kernels dereference the mapped build directly. The transfer store
-    # can overflow to ordinary RAM, but every live build block must lock.
-    if spilled and machine.phase_room is not None and spilled > machine.pinned_budget_bytes:
-        raise CannotPlan(
-            f"Building this child needs {spilled / GIB:.2f} GiB of mapped "
-            f"host RAM, above the {machine.pinned_budget_bytes / GIB:.2f} "
-            "GiB page-locking budget.",
-            "host", dict(store_bytes=store, build_host_bytes=spilled,
-                         host_need_bytes=int(store + spilled), host_budget=host_budget,
-                         pinned_budget_bytes=machine.pinned_budget_bytes))
     if spilled and store + spilled > host_budget:
         need = store + spilled
         raise CannotPlan(
-            machine.host_refusal(need) or
             f"building this child needs {need / GIB:.2f} GiB of pinned host "
             f"RAM at once, {store / GIB:.2f} GiB for its store and "
             f"{spilled / GIB:.2f} GiB for the part of its "

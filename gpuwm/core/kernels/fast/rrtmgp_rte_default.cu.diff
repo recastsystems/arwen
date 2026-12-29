@@ -202,7 +202,7 @@
  
  // Fold one g-point tile into the running SW fluxes, ascending g-point order.
  extern "C" __global__ void rrtmgp_sw_flux_reduce(
-@@ -1033,3 +1174,1382 @@
+@@ -1033,3 +1174,1360 @@
    flux_dn[o] = sd;
    flux_dir[o] = sr;
  }
@@ -374,21 +374,10 @@
 +    const unsigned int* __restrict__ fz_mask_bits,
 +    float* __restrict__ flux_up, float* __restrict__ flux_dn,
 +    float* __restrict__ clr_up, float* __restrict__ clr_dn,
-+    int ncol, int nlay, int arg_ngas, int arg_nflav, int arg_ngpt,
-+    int arg_ntemp, int npres, int arg_neta, int arg_nband, int nplanck,
-+    int arg_nk_lower, int arg_nk_upper, int idx_h2o,
-+    int arg_nminor_lower, int arg_nminor_upper) {
-+#ifdef RRTMGP_REGULAR_LW
-+  constexpr int ngas = 19, nflav = 10, ngpt = 256;
-+  constexpr int ntemp = 14, neta = 9, nband = 16;
-+  constexpr int nk_lower = 960, nk_upper = 544;
-+  constexpr int nminor_lower = 60, nminor_upper = 34;
-+#else
-+  const int ngas = arg_ngas, nflav = arg_nflav, ngpt = arg_ngpt;
-+  const int ntemp = arg_ntemp, neta = arg_neta, nband = arg_nband;
-+  const int nk_lower = arg_nk_lower, nk_upper = arg_nk_upper;
-+  const int nminor_lower = arg_nminor_lower, nminor_upper = arg_nminor_upper;
-+#endif
++    int ncol, int nlay, int ngas, int nflav, int ngpt,
++    int ntemp, int npres, int neta, int nband, int nplanck,
++    int nk_lower, int nk_upper, int idx_h2o,
++    int nminor_lower, int nminor_upper) {
 +  const int col = blockIdx.x;
 +  const int gpt = threadIdx.x;
 +  if (col >= ncol || gpt >= ngpt || nlay > RRTMGP_MAX_LAYERS) return;
@@ -413,17 +402,12 @@
 +  // deriving any addresses. Irregular bands still use the full list.
 +  const unsigned lo = q0_lo < q1_lo ? __ldg(&minor_packed_lower[q0_lo]) : 0;
 +  const unsigned hi = q0_hi < q1_hi ? __ldg(&minor_packed_upper[q0_hi]) : 0;
-+#if defined(RRTMGP_REGULAR_LW)
-+  // The host checked the stride on every nonempty row at upload.
-+  constexpr bool contiguous = true;
-+#else
 +  bool contiguous = true;
 +  for (int q = q0_lo + 1; q < q1_lo; ++q)
 +    contiguous &= __ldg(&minor_packed_lower[q]) == lo + (q - q0_lo) * 0x10010u;
 +  for (int q = q0_hi + 1; q < q1_hi; ++q)
 +    contiguous &= __ldg(&minor_packed_upper[q]) == hi + (q - q0_hi) * 0x10010u;
 +
-+#endif
 +  __shared__ struct {
 +    float plk_lay[RRTMGP_MAX_LAYERS][16];
 +    float plk_lev[RRTMGP_MAX_LAYERS + 1][16];
@@ -673,13 +657,7 @@
 +      const int e0_off = w0.je * m_stride_e + jt * nk;
 +      const int e1_off = w1.je * m_stride_e + (jt + 1) * nk;
 +      const unsigned first = iatm == 0 ? lo : hi;
-+      // Issue independent minor coefficient loads ahead of the
-+      // ordered, single-accumulator FMA chain.
-+#if defined(RRTMGP_REGULAR_LW)
-+      #pragma unroll 4
-+#else
 +      #pragma unroll 2
-+#endif
 +      for (int j = 0; j < q1 - q0; ++j) {
 +        const unsigned pk = contiguous ? first + j * 0x10010u : __ldg(&mpack[q0 + j]);
 +        const int m = (int)(pk >> 16);

@@ -16,15 +16,15 @@ def _nssl_first_frame(state, cfg, mode, rho, t, refl, shapes):
     graupel masses and none of NSSL's numbers, and radardd02 draws no species without one. The NSSL member's first map
     was 0 dBZ everywhere where the member beside it, from the same start, had 6,224 cells over 20 dBZ, and the ensemble's
     chances and lowest value at the start hour were wrong with it. The scheme numbers these masses itself at its first
-    step (calcnfromq); here that same kernel does it for the frame alone, a few levels at a time. The scratch
-    copy also applies the scheme’s size limits to independently interpolated moments. The forecast is unchanged.
+    step (calcnfromq); here that same kernel does it for the frame alone, a few levels at a time. The state is not
+    written, so the forecast is what it was. A species that has its number keeps it.
     """
     import cupy as cp
     import numpy as np
 
     from gpuwm.core import nssl2_driver_support as driver
     from gpuwm.core.nssl2_contract import nssl2_background_ccn_per_kg, nssl2_cccn_concentration
-    from gpuwm.core.nssl2_diagnostics import launch_radardd02, size_initial_precipitation
+    from gpuwm.core.nssl2_diagnostics import launch_radardd02
     from gpuwm.core.nssl2_shape import shape_kernel
 
     nz, ny, nx = refl.shape
@@ -48,7 +48,6 @@ def _nssl_first_frame(state, cfg, mode, rho, t, refl, shapes):
         kernel(((size + driver._ELEMENT_TPB - 1) // driver._ELEMENT_TPB,), (driver._ELEMENT_TPB,),
                (rho[part], *(value[part] for value in fields), *(state.qv[part],) * 4, held, np.float32(1.0),
                 np.int32(1), np.int32(0), np.int32(size), np.int32(mode.predicted_ccn), *background))
-        size_initial_precipitation(rho[part], held, shapes)
         launch_radardd02(
             rho[part], t[part], *(held[at] for at in (
                 driver._QR, driver._QI, driver._QS, driver._QG, driver._QH, driver._NR, driver._NI, driver._NS,

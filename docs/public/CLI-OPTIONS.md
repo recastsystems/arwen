@@ -3216,7 +3216,6 @@ Takes no options of its own.
 | option | what it does |
 |---|---|
 | `--arwen-plus` | EXPERIMENTAL: ArWen+, the fused fast paths, on every domain whose configuration they hold; a run they hold no part of is refused by name before anything is fetched (docs/arwen-plus.md). The same as ARWEN_PLUS=1 |
-| `--child-strip I,J,NX,NY,RATIO[,WIDTH]` | save a perimeter strip for an offline child. --met-em writes for active direct nests by default. Use off to disable. Use one-based parent starts and child mass-cell counts, 'namelist' for direct children of d01, or a separate namelist.input path. Repeat for siblings. |
 | `--devices N` | resident slab count; replaces [devices] count (on a tree, for every grid [devices] domains names) |
 | `--devices-table JSON` | [devices] table as JSON (count, grid, ids, transport, and on a tree domains); validated by the runner, without modifying the prepared configuration or its digests |
 | `--edge-hold KM` | Override the prepared root's hydrometeor envelope in km. Zero preserves the linear boundary tables. |
@@ -3243,10 +3242,6 @@ Takes no options of its own.
 | `--sealed-forcing-extension` | use the existing prepared-tree append-only forcing prefix contract when writing or restoring checkpoints |
 | `--simulated-radar-table JSON` | [simulated_radar] options as JSON; overrides output options without editing a prepared configuration |
 | `--stream-init {auto,resident,store}` | single-domain streamed initialization: auto prices both roads; resident or store forces that road |
-| `--strip-child-dt SECONDS` | align the strip to an independent child step (decimal or fraction, e.g. 4/3) |
-| `--strip-point LAT,LON,NX,NY,RATIO` | save a strip centred like downscale --point with a fixed --child-size |
-| `--strip-start-seconds` | start strip output this many seconds after the parent starts |
-| `--strip-steps` | write every N parent steps (default fits the remaining forecast in intervals up to 60 s, minimum one step; on a variable clock N counts the configured step) |
 | `--tiles JSON` | single-domain streaming override as a JSON [tiles] mapping; validated by the runner, without modifying the prepared configuration or its digests |
 | `--waves {on,off}` | couple spectral ocean waves on the parent grid (default off) |
 | `--waves-options JSON` | wave source_pack, nf, nd, coarsening, interval_seconds, render_interval_seconds, roughness_feedback and stations |

@@ -1347,26 +1347,6 @@ def test_standalone_staging_refuses_an_unstaged_module_imported_from_its_package
     assert "'path': 'gpuwm/core/streaming.py'" in message
 
 
-def test_the_staging_refuses_a_reachable_import_of_the_streamed_forecast(tmp_path):
-    """A preparation asked for ``tilestream.hostroom`` on a card short of memory, and the package carries no tilestream."""
-    import tools.build_rw_wps_release as release
-
-    package = tmp_path / "gpuwm" / "ingest"
-    package.mkdir(parents=True)
-    admission = package / "preprocess_backend.py"
-    inside = "    from tilestream.hostroom import host_room\n"
-    admission.write_text("def admit(price):\n" + inside, encoding="utf-8")
-    assert release._tilestream_imports(tmp_path) == [
-        "gpuwm/ingest/preprocess_backend.py:2: admit does not ask forecast_installed first"]
-    admission.write_text("def admit(price):\n    if not forecast_installed():\n        return\n" + inside, encoding="utf-8")
-    assert release._tilestream_imports(tmp_path) == []
-    (package / "elsewhere.py").write_text("def ask():\n" + inside, encoding="utf-8")
-    (package / "prepared_store.py").write_text("import tilestream\n", encoding="utf-8")
-    assert release._tilestream_imports(tmp_path) == [
-        "gpuwm/ingest/elsewhere.py:2: this module is not known to import it",
-        "gpuwm/ingest/prepared_store.py:1: at module scope"]
-
-
 def test_standalone_scan_reads_from_gpuwm_import_verify(tmp_path):
     package = tmp_path / "staged" / "gpuwm"
     package.mkdir(parents=True)

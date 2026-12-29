@@ -93,7 +93,7 @@ def test_rust_statistics_paintball_and_postage_are_real_finished_pngs(tmp_path):
             picture.verify()
     stamps = [spool.root / path for path in row["maps"] if "postage" in path]
     with Image.open(stamps[0]) as picture:
-        assert picture.size == (1920, 410)         # a row of 360 and the line below it that says how the stamps are coloured
+        assert picture.size == (1920, 360)
 
 
 def test_ordinary_collector_uses_live_streamed_frame_and_exact_clock_windows(tmp_path):

@@ -107,7 +107,6 @@ MAX_WATER_TEMPERATURE_K = 400.0
 WATER_TEMPERATURE_POLICIES = (
     "era5_class_coherent",
     "wrf_compat",
-    "wps_water",
     "external_overlay",
 )
 DEFAULT_WATER_TEMPERATURE_POLICY = "era5_class_coherent"
@@ -439,173 +438,9 @@ def _water_temperature_refusal(*, bad, values, skin, mapped_sst, source,
     return ValueError("\n".join(lines))
 
 
-# Only the opt-in policy reports these extra providers. Existing receipt
-# dictionaries enumerate SOURCE_NAMES, so leave their inventory untouched.
-WPS_WATER = "wps_water"
-_WPS_SST, _LOCAL_SEA, _MIXED_LAYER, _LOWEST_AIR = 7, 8, 9, 10
-_WPS_PROVIDERS = {
-    _WPS_SST: "four_point_sst", _LOCAL_SEA: "local_sea",
-    _MIXED_LAYER: "lake_mixed_layer", SOURCE_NEAREST_WATER: "nearest_water",
-    SOURCE_SURROUNDING_SKIN: "nearest_skin", _LOWEST_AIR: "lowest_air",
-}
-
-
-def _water_nearby(sst, ice, y, x, latitude, longitude, wanted):
-    """Surface analysis within two source cells of each requested target.
-
-    Longitude distances shrink with latitude. Visit each source point at
-    most once, including at a periodic seam. Return the inverse-square SST
-    mean and the presence of either analysis, counting zero sea ice.
-    """
-    from gpuwm.ingest.horiz import global_longitude_period_columns
-
-    mean = np.full(wanted.shape, np.nan)
-    known = np.zeros(wanted.shape, dtype=bool)
-    if not wanted.any() or (sst is None and ice is None):
-        return mean, known
-    ys, xs = y[wanted], x[wanted]
-    scale = np.abs(np.cos(np.deg2rad(np.asarray(latitude)[wanted])))
-    ny, nx = (sst if sst is not None else ice).shape
-    period = global_longitude_period_columns(longitude)
-    width = min(nx, int(np.ceil(2. / max(float(scale.min()), 1.e-12))))
-    left, right = (width, width) if period is None else (
-        min(width, period // 2), min(width, (period - 1) // 2))
-    row, col = np.rint(ys).astype(np.intp), np.rint(xs).astype(np.intp)
-    weighted, weights = np.zeros_like(ys), np.zeros_like(ys)
-    present = np.zeros(ys.shape, dtype=bool)
-    for dj in range(-2, 3):
-        j = row + dj
-        in_rows = (j >= 0) & (j < ny)
-        dy2 = (ys - j) ** 2
-        for di in range(-left, right + 1):
-            i = col + di
-            d2 = dy2 + ((xs - i) * scale) ** 2
-            inside = in_rows & (d2 <= 4.)
-            if period is None:
-                inside &= (i >= 0) & (i < nx)
-            else:
-                i %= period
-            at = np.flatnonzero(inside)
-            if not at.size:
-                continue
-            points = j[at], i[at]
-            if ice is not None:
-                fraction = ice[points]
-                present[at] |= (fraction >= 0.) & (fraction <= 1.)
-            if sst is not None:
-                t = sst[points]
-                valid = (t >= MIN_WATER_TEMPERATURE_K) & (t <= MAX_WATER_TEMPERATURE_K)
-                donors = at[valid]
-                weight = 1. / np.maximum(d2[donors], .05 ** 2)
-                weighted[donors] += (t[valid] - 273.15) * weight
-                weights[donors] += weight
-    mean[wanted] = 273.15 + np.divide(weighted, weights, out=np.full_like(ys, np.nan), where=weights > 0.)
-    known[wanted] = present | (weights > 0.)
-    return mean, known
-
-
-def _wps_water(*, skin, water, lake, mapped_sst, mapped_lake_water,
-               source_sst, source_skin, source_landsea, source_lake_water,
-               source_lat, source_lon, target_lat, target_lon, lowest_air, workers):
-    """Keep WPS's complete SST stencil, repairing only missing water.
-
-    Work in fractional source indices so the nearest search uses the same
-    grid as the four-point interpolation. Keep ice skin separate from the
-    water below it. A pre-mapped input can only offer its mapped donors.
-    """
-    values = skin.copy()
-    provider = np.zeros(skin.shape, dtype=np.int8)
-    pending = water.copy()
-    lake = np.asarray(lake, dtype=bool) & water
-
-    def accept(field, code, where=True):
-        if field is None:
-            return
-        field = np.asarray(field, dtype=np.float64)
-        if field.shape != skin.shape:
-            raise ValueError(f"{_WPS_PROVIDERS[code]} does not match target grid")
-        take = pending & where & _admissible(field)
-        values[take] = field[take]
-        provider[take] = code
-        pending[take] = False
-
-    def nearest(field, code, y=None, x=None):
-        if field is None or not pending.any():
-            return
-        valid = _admissible(field)
-        if not valid.any():
-            return
-        donors = np.column_stack(np.nonzero(valid))
-        queries = (np.column_stack(np.nonzero(pending)) if y is None else
-                   np.column_stack((y[pending], x[pending])))
-        _, which = host_arrays.nearest_points(donors, queries, workers=workers)
-        values[pending] = field[valid][which[:, 0]]
-        provider[pending] = code
-        pending[:] = False
-
-    if any(v is not None for v in (source_sst, source_skin, source_lake_water)) and all(
-            v is not None for v in (source_lat, source_lon, target_lat, target_lon)):
-        from gpuwm.ingest.horiz import _regular_coordinates
-        from gpuwm.ingest.snow_placement import four_points
-
-        y, x = _regular_coordinates(source_lat, source_lon, target_lat, target_lon)
-        shape = (len(source_lat), len(source_lon))
-        index, weight = four_points(y, x, shape)
-
-        def plane(value):
-            if value is None:
-                return np.full(shape, np.nan)
-            field = np.asarray(value, dtype=np.float64)
-            if field.shape != shape:
-                raise ValueError("source water temperature grid differs from source axes")
-            return field
-
-        def local(field):
-            corners = field.ravel()[index]
-            valid = _admissible(corners)
-            total = np.sum(weight * valid, axis=0)
-            amount = np.sum(weight * np.where(valid, corners, 0.0), axis=0)
-            out = np.divide(amount, total, out=np.full_like(total, np.nan), where=total > 0)
-            return out.reshape(skin.shape), valid.all(axis=0).reshape(skin.shape)
-
-        sst, source_tsk = plane(source_sst), plane(source_skin)
-        four, complete = local(sst)
-        # A valid metgrid sixteen-point value is already authoritative
-        # when all four inner points are present.
-        accept(mapped_sst, _WPS_SST, complete)
-        accept(four, _WPS_SST, complete)
-        # A partly wet source cell can carry hot ground or the top of
-        # lake ice in SKINTEMP. Only SST is a sea donor, irrespective of
-        # the land fraction. Beyond complete stencils use all nearby SST.
-        if source_sst is not None:
-            near, _ = _water_nearby(sst, None, y, x, target_lat, source_lon, pending)
-            accept(near, _LOCAL_SEA)
-        accept(mapped_lake_water, _MIXED_LAYER, lake)
-        mixed = plane(source_lake_water)
-        accept(local(mixed)[0], _MIXED_LAYER)
-        nearest(np.where(_admissible(sst), sst, mixed), SOURCE_NEAREST_WATER, y, x)
-        nearest(source_tsk, SOURCE_SURROUNDING_SKIN, y, x)
-    else:
-        accept(mapped_sst, _WPS_SST)
-        accept(mapped_lake_water, _MIXED_LAYER, lake)
-        nearest(np.where(water & ~pending, values, np.nan), SOURCE_NEAREST_WATER)
-    nearest(skin, SOURCE_SURROUNDING_SKIN)
-    accept(lowest_air, _LOWEST_AIR)
-    if pending.any():
-        raise ValueError(f"wps_water has no water, skin or air temperature for {pending.sum()} cells")
-    raised = water & (values < 271.4)
-    values[raised] = 271.4
-    counts = {name: int(np.count_nonzero(provider == code)) for code, name in _WPS_PROVIDERS.items()}
-    return values, provider, {
-        "policy": WPS_WATER, "water_cells": int(water.sum()), "components": 0,
-        "per_provider": counts, "raised_to_271_4": int(raised.sum()),
-        "water_fill": {name: count for name, count in counts.items() if name != "four_point_sst"}}
-
-
 def assemble_water_temperature(
         *, mapped_sst, mapped_skin, target_land, target_lake,
         source_sst=None, source_lat=None, source_lon=None,
-        source_skin=None, source_landsea=None, source_lake_water=None, lowest_air=None,
         target_lat=None, target_lon=None,
         policy=DEFAULT_WATER_TEMPERATURE_POLICY,
         diagnostic_context=None, diagnostic_latlon=None,
@@ -648,14 +483,6 @@ def assemble_water_temperature(
     water = host_arrays.neither(land)
     values = host_arrays.owned(skin)
     source = np.full(shape, SOURCE_LAND, dtype=np.int8)
-
-    if policy == WPS_WATER:
-        return _wps_water(
-            skin=skin, water=water, lake=target_lake, mapped_sst=mapped_sst,
-            mapped_lake_water=mapped_lake_water, source_sst=source_sst,
-            source_skin=source_skin, source_landsea=source_landsea,
-            source_lake_water=source_lake_water, source_lat=source_lat, source_lon=source_lon,
-            target_lat=target_lat, target_lon=target_lon, lowest_air=lowest_air, workers=workers)
 
     if policy in ("wrf_compat", "external_overlay"):
         # Byte-for-byte the historical selector, kept reachable so a
@@ -946,21 +773,16 @@ def assemble_horizontal_water_temperature(horizontal, statics, *,
     assembly = assemble_for_route(
         statics, mapped_skin=host(fields["SKINTEMP"]),
         mapped_sst=(None if "SST" not in fields else host(fields["SST"])),
-        mapped_lake_water=host(fields.get("LAKE_WATER_TEMP")) if statics.policy == WPS_WATER else None,
-        lowest_air=host(fields.get("T2")) if statics.policy == WPS_WATER else None,
         diagnostic_context=(
             f"valid_time={horizontal.valid_time.isoformat()} UTC"),
         workers=workers)
-    if statics.policy == WPS_WATER:
-        fields = MappingProxyType({**fields, "SST": assembly.values.astype(np.float32)})
-    return replace(horizontal, fields=fields, water_temperature=assembly.values,
+    return replace(horizontal, water_temperature=assembly.values,
                    water_temperature_source=assembly.provider,
                    water_temperature_receipt=assembly.receipt)
 
 
 def assemble_for_route(statics, *, mapped_sst, mapped_skin, source_sst=None,
                        source_lat=None, source_lon=None,
-                       source_skin=None, source_landsea=None, source_lake_water=None, lowest_air=None,
                        target_lat=None, target_lon=None,
                        diagnostic_context=None, diagnostic_latlon=None,
                        mapped_lake_water=None, lake_ice=None,
@@ -978,8 +800,6 @@ def assemble_for_route(statics, *, mapped_sst, mapped_skin, source_sst=None,
         mapped_sst=mapped_sst, mapped_skin=mapped_skin,
         target_land=statics.land, target_lake=statics.lake,
         source_sst=source_sst, source_lat=source_lat, source_lon=source_lon,
-        source_skin=source_skin, source_landsea=source_landsea,
-        source_lake_water=source_lake_water, lowest_air=lowest_air,
         target_lat=target_lat, target_lon=target_lon,
         policy=statics.policy,
         diagnostic_context=(statics.route if diagnostic_context is None
@@ -1186,7 +1006,7 @@ def model_sst_with_skin_fill(raw_sst, *, skin, landmask):
 
 __all__ = [
     "MODIS_LAKE_CATEGORY",
-    "WATER_TEMPERATURE_POLICIES", "WPS_WATER",
+    "WATER_TEMPERATURE_POLICIES",
     "DEFAULT_WATER_TEMPERATURE_POLICY",
     "SOURCE_LAND", "SOURCE_ANALYSIS", "SOURCE_COMPONENT_SKIN",
     "SOURCE_PER_CELL", "SOURCE_LAKE_WATER", "SOURCE_NEAREST_WATER",

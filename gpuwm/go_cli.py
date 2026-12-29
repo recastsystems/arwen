@@ -5189,7 +5189,7 @@ def _prepare_only_needs_no_card(args) -> bool:
 
 def _require_forecast_device() -> None:
     """Prove the GPU can run kernels before a launch downloads its inputs."""
-    from gpuwm.doctor import COMPILE_TIMED_OUT, CUDA_PROBE_UNAVAILABLE, _cuda_headers_check
+    from gpuwm.doctor import _cuda_headers_check
     from gpuwm.explain import layered
     from gpuwm.local_gpu import NO_LOCAL_GPU_ENV, no_local_gpu
 
@@ -5207,7 +5207,7 @@ def _require_forecast_device() -> None:
             "process may not open the local card and no forecast can run. "
             f"Next: unset {NO_LOCAL_GPU_ENV} and launch again",
             checked.detail))
-    if checked.brief in (COMPILE_TIMED_OUT, CUDA_PROBE_UNAVAILABLE):
+    if checked.brief in ("compile timed out", "CUDA probe unavailable"):
         # Not a measured failure: the probe did not finish (a busy or
         # shared box compiles slowly the first time) or could not start.
         # The forecast compiles the same kernels and stops by name if a
@@ -8317,10 +8317,6 @@ def _archive_dry_line(document: dict) -> str:
         return f"the inputs of this forecast are posted ({named})"
     if document.get("refusal"):
         return f"this forecast cannot fetch its inputs ({named}): {document['refusal']}"
-    if _nobody_answered(document):
-        return (f"whether the inputs of this forecast are posted ({named}) is not "
-                "known: no host that carries them answered. Check the network; "
-                "the plan below needs none")
     if state == "waiting":
         absent = [f"f{int(row['lead']):03d}" for row in document.get("start_needs") or []
                   if row.get("lead") is not None and row.get("answer") != "posted"]
@@ -8333,19 +8329,8 @@ def _archive_dry_line(document: dict) -> str:
             "known before the download")
 
 
-def _nobody_answered(document: dict) -> bool:
-    """A wait that no host asked for: hours without an answer, and none a host said is absent."""
-    said = [row.get("answer") for row in document.get("start_needs") or []]
-    return document.get("state") == "waiting" and "not_heard" in said and "not_posted" not in said
-
-
 def _archive_dry_readiness(args, payload: dict, cycle) -> int | None:
-    """Dated archive dry-runs prove every requested boundary exists.
-
-    Without a network there is no answer to act on: the line says so and the plan is shown.
-    Breakage prevented: `gpuwm go --dry-run` off line named every hour of a months-old cycle
-    as not posted yet and ended with exit 75 before the plan.
-    """
+    """Dated archive dry-runs prove every requested boundary exists."""
     if not getattr(args, "dry_run", False):
         return None
     # These routes use their declared inputs, not the config's [fetch]
@@ -8378,7 +8363,7 @@ def _archive_dry_readiness(args, payload: dict, cycle) -> int | None:
     document, code = _readiness_answer(
         probe_payload, {"as_posted": False}, pinned, no_probe=False)
     print(f"go: {_archive_dry_line(document)}", file=sys.stderr)
-    return None if _nobody_answered(document) else code or None
+    return code or None
 
 
 #: A configuration that names no source, as gpuwm import-namelist writes one.
@@ -9780,7 +9765,7 @@ def _add_go_arguments(parser) -> None:
     """Every argument of ``gpuwm go``, spelled once for ``go`` and ``ensemble``."""
     from gpuwm.output_formats import add_arguments
     add_arguments(parser)
-    from gpuwm.stage_cli import add_strip_arguments
+    from gpuwm.parent_strip import add_strip_arguments
     add_strip_arguments(parser)
     from gpuwm.ocean.settings import add_arguments as add_wave_arguments
     add_wave_arguments(parser)

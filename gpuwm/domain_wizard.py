@@ -7182,11 +7182,6 @@ def _print_sizing_table(exp: ExperimentConfig, estimate,
         host = getattr(phases.ingest, "host_preprocess_bytes", None)
         if host is not None:
             print(f"    CPU preprocessing working-set estimate: {host / GIB:.2f} GiB of system RAM")
-    elif phases is not None and getattr(phases.ingest, "door_host_bytes", 0):
-        ingest = phases.ingest
-        print(f"  ingest (preprocessing): {ingest.n_forcing_times} forcing times "
-              f"in CUDA batches, peak envelope {ingest.peak_envelope_bytes / GIB:.2f} GiB "
-              f"on the card and {ingest.door_host_bytes / GIB:.2f} GiB of system RAM")
     elif phases is not None:
         ingest = phases.ingest
         nest_ingest = (

@@ -48,25 +48,8 @@ def test_moist_entry_respects_shared_terrain(monkeypatch, members, terrain):
         raise Entry("packed")
 
     def fused(kernel, *args):
-        # Check the exact selected entry before any downstream kernel runs.
-        assert members == 1
-        if use_list:
-            assert kernel == "thompson_start_list"
-        else:
-            assert kernel == "thompson_start_moist"
-
-        def launch(grid, block, inputs):
-            assert inputs[0] is state.thb and inputs[2] is state.phb
-            assert tuple(inputs[23:25]) == (state.thb.ndim == 3, state.phb.ndim == 3)
-            assert inputs[25] is state.qv
-            if use_list:
-                assert len(inputs) == 31
-                assert inputs[-1] is state.existing_scratch("mp_thompson_snow_melt_marker")
-                assert state.existing_scratch("mp_z8w")[-1, 0, 0].view(np.uint32) == 0
-            else:
-                assert len(inputs) == 30
-            raise Entry("fused")
-        return launch
+        assert kernel == "thompson_start_moist"
+        raise Entry("fused")
 
     monkeypatch.setattr(thompson_fast_pow, "get_kernel", fused)
     if members == 1:
@@ -76,6 +59,5 @@ def test_moist_entry_respects_shared_terrain(monkeypatch, members, terrain):
             m.setitem(sys.modules, "cupy", np)
             adapter, _ = batch._clone_thompson_column_adapter(packed)
     expected = "fused" if members == 1 else "packed"
-    for dt, use_list in ((12.0, True), (0.0, False), (np.nan, False)):
-        with pytest.raises(Entry, match=expected):
-            adapter(state, SimpleNamespace(thompson_version="wrf_461"), dt)
+    with pytest.raises(Entry, match=expected):
+        adapter(state, SimpleNamespace(thompson_version="wrf_461"), 12.0)

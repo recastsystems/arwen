@@ -135,7 +135,6 @@ _COMMON_IMPLEMENTATION_SOURCES = (
     "gpuwm/ingest/soil_points.py",
     "gpuwm/core/kernels/soil_points.cu",
     "gpuwm/ingest/horiz.py",
-    "gpuwm/ingest/boundary_real.py",
     "gpuwm/ingest/preprocess_backend.py",
     "gpuwm/ingest/interpolation_support.py",
     "gpuwm/ingest/atmospheric_window.py",
@@ -171,7 +170,6 @@ def _implementation_tree(backend: str) -> dict[str, object]:
                       "gpuwm/core/kernels/real_init.cu",
                       "gpuwm/core/kernels/real_init_common.cuh",
                       "gpuwm/core/kernels/real_init_math.cu",
-                      "gpuwm/core/kernels/real_rh_balance.cuh",
                       "gpuwm/ingest/closure_device.py",
                       "gpuwm/core/kernels/thompson_cold_start.cu",
                       "gpuwm/core/kernels/portable_libm64.cuh"))
@@ -537,14 +535,6 @@ class _CpuVerticalPlan:
         with self._geometry_lock:
             return self._apply(field, surface_value, **options)
 
-    def apply_once(self, field, surface_value, **options):
-        """Assemble and interpolate a single field in one native column pass."""
-        options.pop("values_are_finite", None)
-        return self.backend._native.wrf_vertical_interpolate(
-            field, surface_value, self.source_pressure,
-            self.surface_pressure, self.target_pressure,
-            workers=self.backend.workers, **options)
-
     def _apply(self, field, surface_value, **options):
         # CUDA can skip a redundant finite-value scan after a caller-side
         # validation.  The native CPU ABI always validates at its boundary.
@@ -583,7 +573,10 @@ class _CpuVerticalPlan:
                     return result
                 native.close()
                 self._geometry[key] = None
-        return self.apply_once(field, surface_value, **options)
+        return self.backend._native.wrf_vertical_interpolate(
+            field, surface_value, self.source_pressure,
+            self.surface_pressure, self.target_pressure,
+            workers=self.backend.workers, **options)
 
 
 @dataclass(frozen=True)
@@ -1577,23 +1570,6 @@ def _keep_route_record(previous, replacement):
     return replacement
 
 
-def device_rh_enabled():
-    """Allow the optional pressure-level CUDA setup. Zero retains the host split."""
-    from gpuwm import numerics
-    from gpuwm.core import regional_speed
-
-    setting = os.environ.get("GPUWM_PREP_DEVICE_RH", "").strip().lower()
-    if setting in ("0", "off", "false", "no"):
-        return False
-    # Admission can precede the choice of arithmetic. Read it without
-    # freezing the global mode. Protected runs keep the original price
-    # and split unless the caller explicitly requests the device path.
-    if (numerics.strict_promised() or regional_speed.wrf_exact_requested()
-            or os.environ.get("GPUWM_FAST_DEFAULTS", "").strip() == "0"):
-        return setting == "1"
-    return True
-
-
 def admit_preparation(backend, price, *, workers=None, probe=None):
     """Weigh a resolved backend against its preparation's device price.
 
@@ -1639,63 +1615,8 @@ def admit_preparation(backend, price, *, workers=None, probe=None):
         price = price()
     selection = dict(getattr(backend, "selection", None) or {})
     free, total, _reading = _device_reading(backend, probe)
-    # Only upgrade the host FP64 setup when the complete device workspace
-    # fits now. A tight card keeps the admitted host/device split.
-    device_price = getattr(price, "device_columns_price", None)
-    if (device_price is not None and device_rh_enabled()
-            and free is not None and device_price.need_bytes <= free):
-        price = device_price
     fit = preparation_device_fit(price, free, total)
-    if price is device_price:
-        fit["pressure_level_real"] = True
     context = int(price.terms.get("cuda_context", 0))
-    native = getattr(price, "native_batches", None)
-    from gpuwm.ingest.boundary_stream import forecast_installed
-    # The batches are weighed with the forecast's reader of the host's
-    # memory; an installation that only prepares keeps the whole-card price.
-    if (native is not None and native.needed(price, free)
-            and forecast_installed()):
-        import sys
-        from gpuwm.ingest.bounded_cuda import BoundedCudaPreprocessBackend
-        from gpuwm.ingest.memory_refusal import InitializationMemoryRefused
-        from tilestream.hostroom import host_room
-
-        from gpuwm.ingest.boundary_stream import process_memory_bytes
-        room = host_room()
-        reason = room.refusal(preparation_bytes=native.host_bytes)
-        if reason:
-            raise InitializationMemoryRefused(reason)
-        if native.device_bytes > free:
-            raise PreparationDeviceRefused(
-                f"Native HRRR column batches need {_gib(native.device_bytes)} "
-                f"on the card and {_gib(free)} is free.")
-        backend = _keep_route_record(backend, BoundedCudaPreprocessBackend(
-            device_budget_bytes=native.pool_bytes,
-            host_workers=getattr(backend, "host_workers", workers)))
-        fit = dict(fit, unchunked_need_bytes=int(price.need_bytes),
-                   unchunked=price.record(), need_bytes=native.device_bytes,
-                   terms={"staging_and_workers": native.device_bytes - context,
-                          "cuda_context": context},
-                   phase="native HRRR batches",
-                   phases={"native HRRR batches": native.device_bytes},
-                   basis="native planes and complete column batches", fits=True)
-        rss = process_memory_bytes()
-        baseline = None if rss is None else int(rss[0])
-        backend.selection = dict(selection, device_fit=fit, host_fit={
-            "need_bytes": native.host_bytes, "terms": dict(native.host_terms),
-            "producer_rss_bytes": baseline,
-            "producer_peak_bytes": None if baseline is None else baseline + native.host_bytes,
-            "available_bytes": room.available_bytes, "reserve_bytes": room.reserve_bytes,
-            "fits": True}, chunking={
-                "schema": "gpuwm-cuda-preparation-chunks-v1",
-                "device_pool_budget_bytes": native.pool_bytes,
-                "chunk_cells": backend.chunk_cells,
-                "retained_arrays": "host",
-                "operators": "native HRRR levels and complete CUDA columns"})
-        print(f"CUDA preparation in batches needs {_gib(native.device_bytes)} "
-              f"on the card and {_gib(native.host_bytes)} in host RAM.",
-              file=sys.stderr)
-        return backend
     if (price.route == "mapped" and free is not None
             and (int(price.need_bytes) > min(int(free), 1024**3 + context)
                  or getattr(backend, "bounded_cuda", False))):

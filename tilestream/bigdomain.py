@@ -638,26 +638,17 @@ def build_store_by_slabs(cfg, geo, *, slab_rows: int, noise: SeededNoise,
             planned += sum(int(np.prod(shape))
                            * np.dtype(ginv[name].dtype).itemsize
                            for name, shape in geo_shapes.items())
-            mixed = hoststore.check_allocatable(
-                planned, budget_bytes=budget_bytes, allow_pageable=True)
-
-            def allocate(shape, dtype):
-                if mixed:
-                    from tilestream.gather import transfer_empty
-                    return transfer_empty(shape, dtype)
-                return hoststore.alloc_pinned_array(shape, dtype)
-
-            log(f"store: {planned / hoststore.GIB:.2f} GiB "
-                f"{'mixed' if mixed else 'pinned'} "
+            hoststore.check_allocatable(planned, budget_bytes=budget_bytes)
+            log(f"store: {planned / hoststore.GIB:.2f} GiB pinned "
                 f"({len(manifest)} carriers + {len(geo_shapes)} geography), "
                 "budget checked")
             for spec in manifest:
-                store[spec.name] = allocate(
+                store[spec.name] = hoststore.alloc_pinned_array(
                     spec.shape(nz, ny, nx), spec.dtype)
             domain_carriers = {spec.name for spec in manifest
                                if spec.fixed_shape is not None}
             for name, shape in geo_shapes.items():
-                geo_store[name] = allocate(
+                geo_store[name] = hoststore.alloc_pinned_array(
                     shape, np.dtype(ginv[name].dtype))
             scalars = physinv.carrier_scalars(state)
         for name, arr in inv.items():

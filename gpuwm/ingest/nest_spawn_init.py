@@ -621,11 +621,6 @@ def spawn_child_from_parent(child_dc, parent_node, *,
             dycore_state_workspace=dycore_state_workspace,
             urban_columns=spawn_urban_columns(child_dc, static_fields))
 
-    # A streamed parent's attachment still holds the fields from startup.
-    # Read the owner's drained store once for the atmospheric interpolation,
-    # the land callback and both hashes. A resident parent passes through.
-    from gpuwm.core.streamed_relocation import canonical_parent_node
-    parent_node = canonical_parent_node(parent_node)
     parent_sha_before = state_digest(parent_node.state)
 
     extra = {}

@@ -451,15 +451,13 @@ def test_every_prepare_adapter_holds_one_forcing_time_in_either_order():
             gfs_direct: "def _prepare_chained_gfs_tree(",
         }
         heads = 2 if module in chained_trees else 1
-        # The GFS and ERA5 doors write the head through the shared step, which may read the next time beside it.
-        head = "writer.write_head(" if module is mapped_direct else "write_direct_head("
-        assert source.count(head) == heads
+        assert source.count("writer.write_head(") == heads
         assert source.count("writer.stream_forcing_times(") == heads, (
             f"{module.__name__} streams its forcing times from more places "
             "than this gate reads")
         if heads == 2:
             tree = source[source.index(chained_trees[module]):]
-            at = tree.index(head)
+            at = tree.index("writer.write_head(")
             for step in ("TreeStartStates.release(",
                          "c.initial_result = c.initial_met = None",
                          "tree_head.child_results = ()",
@@ -474,7 +472,7 @@ def test_every_prepare_adapter_holds_one_forcing_time_in_either_order():
                     "be resident when the later forcing times are built")
                 at = found
             assert "keep=" not in tree.split("\ndef ", 1)[0]
-        at = source.index(head)
+        at = source.index("writer.write_head(")
         for step in ("del initial_result, initial_met",
                      "release_backend_memory(preprocess)",
                      "writer.stream_forcing_times("):

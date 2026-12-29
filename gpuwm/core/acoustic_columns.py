@@ -1,8 +1,6 @@
 """Mapped regional substeps with the time-centered thermal ratio formed in the mass sweep."""
 from __future__ import annotations
 
-from functools import lru_cache
-
 import numpy as np
 
 from gpuwm.core import acoustic as ac
@@ -150,83 +148,6 @@ def _retained_columns():
         c2a_dn = c2a_up;""")
 
 
-def _step_signature(text, name):
-    """Declarations in kernel argument order and the unmodified body."""
-    header, tail = text.split("void " + name + "(", 1)
-    args, body = tail.split(")\n{\n", 1)
-    return header, [arg.strip() for arg in args.split(",")], body[:body.index("\n}")]
-
-
-@lru_cache(maxsize=2)
-def _streamed_step(retain):
-    """Keep the next two mass levels in front of W's forward solve.
-
-    The W right-hand side at k needs ww[k+2]. Seed two layers first,
-    then carry one centered ratio and one vertical flux. Each column
-    still writes the raw flux used for the stage mean. The reverse solve
-    replaces alpha'' at every level as before. Only rotated stages use
-    this entry, so pressure is an output of W and no input to mass.
-    """
-    text = _retained_columns() if retain else _stage_source()
-    header, mass, mu = _step_signature(text, "advance_mu_th_msf_fast")
-    _, vertical, w = _step_signature(text, "advance_w_phi_msf_fast")
-    # The identical names are the shared arguments of the separate
-    # launches. Retain the W pressure destination, including its parity.
-    drop = {"p_pp", "p_pp_old", "theta_ave"}
-    mi = tuple(i for i, arg in enumerate(mass) if arg.split()[-1] not in drop)
-    keys = {mass[i].split()[-1] for i in mi}
-    wi = tuple(i for i, arg in enumerate(vertical) if arg.split()[-1] not in keys)
-    declarations = [mass[i] for i in mi] + [vertical[i] for i in wi]
-
-    start = mu.index("    for (int k = 0; k < nz; ++k) {", mu.index("real dtau_msf"))
-    end = mu.index("\n    }", start)
-    layer = mu[start:end].split("{", 1)[1]
-    layer = _replace(layer, "theta_ave[ci] =", "real ratio =")
-    layer = _replace(layer, "ww_pp[ci + st] = wwk;", "ww_pp[ci + st] = wwk; raw = wwk;")
-    mu = mu[:start] + """    ww_pp[nz * st + c] = 0.0f;
-    auto layer = [&](int k, real& raw) {
-        raw = 0.0f;
-""" + layer + """
-        return ratio;
-    };
-    real ww_cur, ww1;
-    real theta_dn = layer(0,ww_cur);
-    real theta_next = layer(1,ww1);
-"""
-    # The mass boundary path updates only the frame and returns, so
-    # these are precisely the interior columns the W pass used to see.
-    w = w[:w.index("    int c = blockIdx.x")] + w[w.index("    int boff = "):]
-    for line in ("real muts = mut + mupp;", "real ep1 = 1.0f + epssm;",
-                 "real em1 = 1.0f - epssm;", "real ww_cur = ww_pp[st + c];",
-                 "real theta_dn = al_pp[c];"):
-        w = _replace(w, "    " + line, "")
-    w = _replace(w, "real mupp = mu_pp[c];", "real mupp = mu_new;")
-    # Read the same bottom flux the mass update just stored.
-    if mu.count("ww_pp[c] = 0.0f;") != 1:
-        raise RuntimeError("acoustic bottom flux seed moved")
-    w = _replace(w, "(ww_cur + ww_pp[c])", "(ww_cur + 0.0f)")
-    w = _replace(w, "real ww_nxt = ww_pp[(int)2 * st + c];", "real ww_nxt = ww1;")
-    w = _replace(w, "        int kr = k + 1;", "        int kr = k + 1;\n        real theta_up = theta_next;")
-    w = _replace(w, "            real ww_nxt = ww_pp[fr + st];",
-                 "            real ww_nxt;\n            theta_next = layer(kr,ww_nxt);")
-    w = _replace(w, "        real theta_up = al_pp[h];", "")
-    # The split solve contracts different products in the two gradients.
-    # Pin the same choices when mass and W share a compilation unit.
-    w = _replace(w, "(ep1 * mupp + em1 * mu_pp_old[c])",
-                 "__fmaf_rn(ep1, mupp, __fmul_rn(em1, mupp_cur))")
-    for level in ("1", "kr"):
-        w = _replace(w, f"(fnm[{level}] * wd_hi + fnp[{level}] * wd_lo)",
-                     f"__fmaf_rn(fnp[{level}], wd_lo, __fmul_rn(fnm[{level}], wd_hi))")
-    w = _replace(w, "ep1 * (rhs_hi - rhs_mid) + em1 * (phpp_up - phpp_cur)",
-                 "__fmaf_rn(em1, phpp_up - phpp_cur, __fmul_rn(ep1, rhs_hi - rhs_mid))")
-    w = _replace(w, "ep1 * (rhs_mid - rhs_lo) + em1 * (phpp_cur - phpp_dn)",
-                 "__fmaf_rn(ep1, rhs_mid - rhs_lo, __fmul_rn(em1, phpp_cur - phpp_dn))", 2)
-    w = _replace(w, "constexpr int kept = 18;", "constexpr int kept = 18;")
-    prefix = header[:header.rindex('extern "C" __global__')]
-    signature = 'extern "C" __global__ void __launch_bounds__(128,5) column_step(\n    '
-    return prefix + signature + ",\n    ".join(declarations) + ")\n{\n" + mu + "\n" + w + "\n}\n", mi, wi
-
-
 def prepare_acoustic_substep_launch(state, cfg, dtau, coefficients, *, mudf=None, emdiv_args=None,
                                     sumflux=None, stage_substeps=None, stage_fields=None):
     """Reuse alpha'' for the inter-kernel ratio only between the UV read and W write.
@@ -307,18 +228,7 @@ def _mapped(s, cfg, dtau, coefficients, mudf, emdiv_args, stage_substeps, sumflu
     uv_grid, uv_block = ((nz * (ny + 1) * (nx + 1) + 255) // 256,), (256,)
     grid, block = ((ny * nx + 127) // 128,), (128,)
     rotate = stage_substeps is not None
-    from gpuwm.core import regional_speed
-    pipeline = (whole and nz == 49 and nx * ny >= 128 * 1024
-                and regional_speed.fast_defaults_active())
-    if pipeline:
-        import cupy as cp
-        pipeline = cp.cuda.Device().compute_capability == "120"
-    if pipeline:
-        source, mi, wi = _streamed_step(total is not None)
-        label = "streamed_retained" if total is not None else "streamed_stage"
-        mu_kernel = _kernel(label, lambda: source, "column_step")
-        w_kernel = None
-    elif total is not None:
+    if total is not None:
         mu_kernel = _kernel("retained_stage", _retained_columns, "advance_mu_th_msf_fast")
         w_kernel = _kernel("retained_stage", _retained_columns, "advance_w_phi_msf_fast")
     else:
@@ -338,14 +248,6 @@ def _mapped(s, cfg, dtau, coefficients, mudf, emdiv_args, stage_substeps, sumflu
                             for x in uv_later)
         w_reversed = tuple(s.p_pp_old if x is s.p_pp else x for x in w_args)
         frame_reversed = ac._frame_ring_launch(s, cfg, dt, c2a, nz, ny, nx, pressure=s.p_pp_old)
-    if pipeline:
-        def column_args(mass, vertical):
-            return tuple(mass[i] for i in mi) + tuple(vertical[i] for i in wi)
-        # The one-step stage finishes in p_pp. Even-length stages
-        # start in p_pp_old and alternate destinations at each call.
-        seed = column_args(first_args, w_reversed if stage_substeps % 2 == 0 else w_args)
-        forward = column_args(later_args, w_args)
-        backward = column_args(later_args, w_reversed)
     # Each even-numbered step reads the previous undamped wind and
     # the new wind together. The stage with one step has a zero seed.
     # Bind before capture so a replay only sees stable kernel arguments.
@@ -383,11 +285,8 @@ def _mapped(s, cfg, dtau, coefficients, mudf, emdiv_args, stage_substeps, sumflu
             wind_flux(face_grid, face_block, face_args)
         else:
             uv_kernel(uv_grid, uv_block, uv_args)
-        if pipeline:
-            mu_kernel(grid, block, seed if first else (backward if write_old else forward))
-        else:
-            mu_kernel(grid, block, first_args if first else later_args)
-            w_kernel(grid, block, w_reversed if write_old else w_args)
+        mu_kernel(grid, block, first_args if first else later_args)
+        w_kernel(grid, block, w_reversed if write_old else w_args)
         if wind is not None:
             wind()
         (frame_reversed if write_old else frame)()

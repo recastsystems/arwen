@@ -629,7 +629,7 @@
   "sides": 0
  },
  "core/scalar_pack.py": {
-  "conditions": "add11c7ce28182bc",
+  "conditions": "04d27f427131d5f8",
   "open": {
    "scalar_pack_banded: never called": "launched only from the occupancy record coordinate_filter makes under _USE_STAGE_OCCUPANCY, which is False",
    "scalar_pack_copy_span: never called": "launched only from the occupancy record coordinate_filter makes under _USE_STAGE_OCCUPANCY, which is False",
@@ -678,9 +678,11 @@
   "sides": 72
  },
  "core/thompson_f32.py": {
-  "conditions": "abd637820c6a1893",
-  "open": {},
-  "sides": 22
+  "conditions": "61c12041a4fe2055",
+  "open": {
+   "thompson_set_graph_dt_active: never called": ""
+  },
+  "sides": 0
  },
  "core/thompson_fast_pow.py": {
   "conditions": "15743bdbb1e84f9a",

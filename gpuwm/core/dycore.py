@@ -1860,7 +1860,7 @@ def _tke_seed(cfg: RunConfig) -> float:
 
 
 def launch_wrf_tke_km(state: DomainState, cfg: RunConfig,
-                      xkmh, xkhh, *, time_t: bool, deformation=None):
+                      xkmh, xkhh, *, time_t: bool):
     """WRF v4.6.1 km_opt=2: ``cal_deform_and_div`` + ``calculate_N2`` +
     ``tke_km`` (module_diffusion_em.F:2049-2260) on device, then the
     ``tke_rhs`` forward source (shear + buoyancy + dissipation + the
@@ -1875,15 +1875,12 @@ def launch_wrf_tke_km(state: DomainState, cfg: RunConfig,
     """
     nz, ny, nx = xkmh.shape
     n_mass = nz * ny * nx
-    if deformation is None:
-        d11 = state.scratch((nz + 1, ny, nx), "smag_rw").reshape(-1)[:n_mass]
-        d22 = state.scratch((nz, ny, nx + 1), "smag_ru").reshape(-1)[:n_mass]
-        d12 = state.scratch((nz, ny + 1, nx), "smag_rv").reshape(-1)[:n_mass]
-        d11 = d11.reshape((nz, ny, nx))
-        d22 = d22.reshape((nz, ny, nx))
-        d12 = d12.reshape((nz, ny, nx))
-    else:
-        d11, d22, d12 = deformation
+    d11 = state.scratch((nz + 1, ny, nx), "smag_rw").reshape(-1)[:n_mass]
+    d22 = state.scratch((nz, ny, nx + 1), "smag_ru").reshape(-1)[:n_mass]
+    d12 = state.scratch((nz, ny + 1, nx), "smag_rv").reshape(-1)[:n_mass]
+    d11 = d11.reshape((nz, ny, nx))
+    d22 = d22.reshape((nz, ny, nx))
+    d12 = d12.reshape((nz, ny, nx))
     xkmv = state.scratch((nz, ny, nx), "smag_kmv")
     xkhv = state.scratch((nz, ny, nx), "smag_khv")
     common = _wrf_smag_grid_args(state, cfg, time_t=time_t)
@@ -1965,7 +1962,7 @@ def launch_wrf_tke_km(state: DomainState, cfg: RunConfig,
 
 
 def launch_wrf_smag3d_km(state: DomainState, cfg: RunConfig,
-                         xkmh, xkhh, *, time_t: bool, deformation=None):
+                         xkmh, xkhh, *, time_t: bool):
     """WRF v4.6.1 km_opt=3: ``cal_deform_and_div`` + ``calculate_N2`` +
     ``smag_km`` on device (module_diffusion_em.F:1485-1713, :1777-1929).
 
@@ -1986,15 +1983,12 @@ def launch_wrf_smag3d_km(state: DomainState, cfg: RunConfig,
     """
     nz, ny, nx = xkmh.shape
     n_mass = nz * ny * nx
-    if deformation is None:
-        d11 = state.scratch((nz + 1, ny, nx), "smag_rw").reshape(-1)[:n_mass]
-        d22 = state.scratch((nz, ny, nx + 1), "smag_ru").reshape(-1)[:n_mass]
-        d12 = state.scratch((nz, ny + 1, nx), "smag_rv").reshape(-1)[:n_mass]
-        d11 = d11.reshape((nz, ny, nx))
-        d22 = d22.reshape((nz, ny, nx))
-        d12 = d12.reshape((nz, ny, nx))
-    else:
-        d11, d22, d12 = deformation
+    d11 = state.scratch((nz + 1, ny, nx), "smag_rw").reshape(-1)[:n_mass]
+    d22 = state.scratch((nz, ny, nx + 1), "smag_ru").reshape(-1)[:n_mass]
+    d12 = state.scratch((nz, ny + 1, nx), "smag_rv").reshape(-1)[:n_mass]
+    d11 = d11.reshape((nz, ny, nx))
+    d22 = d22.reshape((nz, ny, nx))
+    d12 = d12.reshape((nz, ny, nx))
     xkmv = state.scratch((nz, ny, nx), "smag_kmv")
     xkhv = state.scratch((nz, ny, nx), "smag_khv")
     common = _wrf_smag_grid_args(state, cfg, time_t=time_t)
@@ -2161,8 +2155,7 @@ def launch_wrf_smag2d_vertical(
         state: DomainState, cfg: RunConfig, km, *,
         ru, rv, rw, rth, rqv, time_t: bool,
         kmv=None, khv=None, scalar_rows=None, w_km=None,
-        surface: bool = True, interior: bool = True,
-        shear_done: bool = False) -> None:
+        surface: bool = True, interior: bool = True) -> None:
     """Add WRF v4.6.1 ``vertical_diffusion_2`` for the PBL-off diff_opt=2
     path (module_first_rk_step_part2.F:1011-1074).
 
@@ -2219,9 +2212,6 @@ def launch_wrf_smag2d_vertical(
         # Strict numerics and km_opt=1 pass w_km = xkmh.
         ("wrf_smag_vd_w", w_km, rw, (nx, ny, nz + 1)),
     )
-    if shear_done:
-        # Only tau13/23 are complete. Keep tau33 and all surface terms.
-        launches = launches[2:]
     for name, xk, tendency, (nxs, nys, nlev) in launches:
         if tendency is None or not interior:
             continue
@@ -2928,18 +2918,12 @@ def _compute_wrf_smag_tendencies(state: DomainState, cfg: RunConfig,
         _compute_wrf_constant_k_tendencies(state, cfg, km, kh, specs,
                                            time_t=time_t)
         return
-    wind = None
-    if (cfg.km_opt in (2, 3) and not cfg.bl_pbl_physics and time_t
-            and not WRF_EXACT and not is_strict() and not _smag_w_stress_cache_selected()
-            and _ad_seams.HANDLER is None and _launch_observer.OBSERVER is None):
-        from gpuwm.core import les_momentum
-        wind = les_momentum.borrow_deformation(state, cfg, specs, km)
     if cfg.km_opt == 2:
         deformation = launch_wrf_tke_km(
-            state, cfg, km, kh, time_t=time_t, deformation=wind)
+            state, cfg, km, kh, time_t=time_t)
     elif cfg.km_opt == 3:
         deformation = launch_wrf_smag3d_km(
-            state, cfg, km, kh, time_t=time_t, deformation=wind)
+            state, cfg, km, kh, time_t=time_t)
     elif arwen_plus.on("ARWEN_PLUS_MIXING", cfg) and cfg.bl_pbl_physics != 0:
         # ARWEN_PLUS (experimental, opt-in): the same operators in fewer launches, with the
         # sixth-order filter of the mass-point scalars in theirs; returns the slots that took it.
@@ -2956,42 +2940,26 @@ def _compute_wrf_smag_tendencies(state: DomainState, cfg: RunConfig,
         deformation = launch_wrf_smag2d_km(
             state, cfg, km, kh, time_t=time_t)
 
-    if wind is not None:
-        les_momentum.mix_wind(state, cfg, specs, deformation)
-    else:
-        # u/v must both see the complete deformation set before either borrowed
-        # carrying buffer is replaced by its final stress divergence.
-        for row, tmp_slot in zip(specs[:2], ("diff6_x", "diff6_y")):
-            f, _tend, xk, _c1, _c2, _slot, stag = row
-            tmp = state.scratch(f.shape, tmp_slot)
-            tmp[...] = 0
-            launch_wrf_smag2d_hd(state, cfg, f, xk, tmp, stagger=stag,
-                                 time_t=time_t, deformation=deformation)
-            _zero_open_strips(tmp, cfg, 1)
-        for row, tmp_slot in zip(specs[:2], ("diff6_x", "diff6_y")):
-            f, _tend, _xk, _c1, _c2, slot, _stag = row
-            state.scratch(f.shape, slot)[...] = state.scratch(f.shape, tmp_slot)
+    # u/v must both see the complete deformation set before either borrowed
+    # carrying buffer is replaced by its final stress divergence.
+    for row, tmp_slot in zip(specs[:2], ("diff6_x", "diff6_y")):
+        f, _tend, xk, _c1, _c2, _slot, stag = row
+        tmp = state.scratch(f.shape, tmp_slot)
+        tmp[...] = 0
+        launch_wrf_smag2d_hd(state, cfg, f, xk, tmp, stagger=stag,
+                             time_t=time_t, deformation=deformation)
+        _zero_open_strips(tmp, cfg, 1)
+    for row, tmp_slot in zip(specs[:2], ("diff6_x", "diff6_y")):
+        f, _tend, _xk, _c1, _c2, slot, _stag = row
+        state.scratch(f.shape, slot)[...] = state.scratch(f.shape, tmp_slot)
 
-    # All three deformation tensors are dead here.
+    # D11 occupied smag_rw; it is dead after both horizontal-momentum calls.
     # Scalars use fresh H1/H2 fluxes in diff6_x/y for each field.
     # chem_mix2_off drops the chem array's HORIZONTAL mixing only
     # (module_diffusion_em.F:3054); vertical_diffusion_2's chem loop
     # (:4409-4421) has no such gate, so the rows stay in the vertical pass.
     mix2_exempt = chem_mix2_exempt_slots(state, cfg)
-    combined = ()
-    thermal = False
-    if (cfg.km_opt in (2, 3) and not cfg.bl_pbl_physics and time_t and not mix2_exempt
-            and not WRF_EXACT and not is_strict()
-            and _ad_seams.HANDLER is None and _launch_observer.OBSERVER is None):
-        from gpuwm.core import les_mixing
-        thermal = les_mixing.mix_thermal(state, cfg, km, kh, specs[3][0])
-        if les_mixing.supported(cfg):
-            combined = les_mixing.mix_moisture(state, cfg, kh, specs[4:])
-    if thermal:
-        combined = (*combined, "smag_rth")
     for f, _tend, xk, _c1, _c2, slot, stag in specs[2:]:
-        if slot in combined or (wind is not None and stag == "z"):
-            continue
         buf = state.scratch(f.shape, slot)
         buf[...] = 0
         if slot in mix2_exempt:
@@ -3001,7 +2969,7 @@ def _compute_wrf_smag_tendencies(state: DomainState, cfg: RunConfig,
                              full_theta=(slot == "smag_rth"))
         _zero_open_strips(buf, cfg, 1)
 
-    if cfg.km_opt == 2 and not thermal:
+    if cfg.km_opt == 2:
         # TKE self-diffusion: horizontal with 2*Km_h regardless of the PBL
         # (module_diffusion_em.F:3020-3032, doubling :3988-3996 -- WRF's
         # doing_tke tendency = tmptendf + 2*(tendency - tmptendf)).
@@ -3038,7 +3006,7 @@ def _compute_wrf_smag_tendencies(state: DomainState, cfg: RunConfig,
             scalar_rows = [
                 (f, buffers[slot], slot == "smag_rth")
                 for f, _tend, _xk, _c1, _c2, slot, stag in specs
-                if stag == "" and slot not in combined
+                if stag == ""
             ]
             if smag2d_vertical_pair(cfg) and not _keeps_wrf_defects(cfg):
                 # The momentum half of the pair starts from xkmh, which
@@ -3054,7 +3022,7 @@ def _compute_wrf_smag_tendencies(state: DomainState, cfg: RunConfig,
             rth=buffers["smag_rth"],
             rqv=buffers.get("smag_rqv"),
             time_t=time_t,
-            kmv=kmv, khv=khv, scalar_rows=scalar_rows, shear_done=wind is not None,
+            kmv=kmv, khv=khv, scalar_rows=scalar_rows,
             # Under the damping layer km_opt=4 mixes up the column where the
             # layer raises its pair, and nowhere else.
             interior=(_horizontal_closure_mixes_vertically(cfg)
@@ -3065,7 +3033,7 @@ def _compute_wrf_smag_tendencies(state: DomainState, cfg: RunConfig,
             w_km=(km if is_strict() or (cfg.km_opt == 4 and _keeps_wrf_defects(cfg))
                   else None),
         )
-        if cfg.km_opt == 2 and (not thermal or getattr(cfg, "tke_mix2_off", False)):
+        if cfg.km_opt == 2:
             # Vertical TKE self-diffusion with 2*Km_v (vertical_diffusion_2
             # :4332-4341, doubling :4896-4904), PBL-off only like the rest
             # of vertical_diffusion_2.  Same vertical_diffusion_s operator
@@ -3092,9 +3060,8 @@ def _compute_wrf_smag_tendencies(state: DomainState, cfg: RunConfig,
             if budget_v is not None:
                 budget_v[...] = 2.0 * tmp
         for f, _tend, _xk, _c1, _c2, slot, _stag in specs:
-            # Only vapor could receive a surface contribution on this ring.
-            if slot not in combined or slot in ("smag_rqv", "smag_rth"):
-                _zero_open_strips(buffers[slot], cfg, 1)
+            _zero_open_strips(
+                buffers[slot], cfg, 1)
         _restore_open_ring_surface_fluxes(
             state, cfg, km, ru=buffers["smag_ru"], rv=buffers["smag_rv"],
             rth=buffers["smag_rth"], rqv=buffers.get("smag_rqv"),
@@ -6114,7 +6081,7 @@ def step(state: DomainState, cfg: RunConfig, *, acoustic: bool = True,
         # and complete RK graph capture. Acoustic graphs only use the
         # prepared dry and CQ arrays and key each set of launch operands.
         if (ordered and type(state) is DomainState and len(stages) == 3
-                and cfg.mp_physics in (8, 18) and not WRF_EXACT
+                and cfg.mp_physics == 18 and not WRF_EXACT
                 and mass_flux_observer is None and mass_flux_accumulator is None
                 and not _rk3_graph.enabled() and not _rk3_graph.is_capturing()
                 and not _stream_capturing() and getattr(_STAGE_BOUNDARY, "hook", None) is None):
@@ -6402,8 +6369,7 @@ def step(state: DomainState, cfg: RunConfig, *, acoustic: bool = True,
                         final=(istage == len(stages) - 1),
                         fixed_tendency=state.scratch(
                             state.p.shape, "smag_rtke"),
-                        **({"packed": True} if rolling is not None and rolling.tke is not None
-                           else scalar_implicit))
+                        **scalar_implicit)
                 if chem is not None:
                     # WRF chem_scalar_advance (solve_em.F:2466-2616), after the
                     # moist and TKE scalars exactly as WRF orders them.

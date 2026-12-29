@@ -246,10 +246,7 @@ _AUTOMATIC_WORKERS: dict[str, tuple[float, int]] = {}
 
 def automatic_workers() -> int:
     """Threads a CPU preparation uses when no count was given."""
-    from gpuwm.ingest.preparation_workers import _HEAD_JOB, PREPARATION_THREADS_ENV, effective_workers
-    reserved = _HEAD_JOB.get()
-    if reserved is not None:
-        return reserved
+    from gpuwm.ingest.preparation_workers import PREPARATION_THREADS_ENV, effective_workers
     configured = os.environ.get(PREPARATION_THREADS_ENV, "")
     now = time.monotonic()
     cached = _AUTOMATIC_WORKERS.get(configured)

@@ -2547,20 +2547,6 @@ tests/test_acoustic_stage_means.py
 tests/test_child_buffer_gpu.py
 tests/test_rrtmgp_preflight_gpu.py
 tilestream/test_deferred_flags_join4.py
-# Faster children, tiles and starts (3.1.3).
-tests/test_boundary_real.py
-tests/test_bounded_receipt_batches.py
-tests/test_host_transfer_budget_gpu.py
-tests/test_hrrr_bounded.py
-tests/test_les_momentum_gpu.py
-tests/test_les_scalar_stress_gpu.py
-tests/test_les_thermal_gpu.py
-tests/test_les_transport_gpu.py
-tests/test_mixing_ordered_gpu.py
-tests/test_nest_spawn_store.py
-tests/test_nssl_initial_sizes.py
-tests/test_offline_child_batches.py
-tests/test_vertical_preparation_exact.py
 
 # SHARD-2-BEGIN
 tests/test_gf_deep_cuda.py

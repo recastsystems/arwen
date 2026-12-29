@@ -6,7 +6,6 @@ from dataclasses import dataclass
 import errno
 import os
 from pathlib import Path
-from typing import Callable
 import sys
 
 import numpy as np
@@ -19,15 +18,9 @@ class HistoryFile:
     path: Path
     stamp: str
     options: dict
-    published: Callable[[], None] | None = None
 
     def __call__(self, fields, *, consumed=None):
         write_file(self.path, self.stamp, self.options, fields, consumed=consumed)
-        # The consumer fence only releases the borrowed arrays. Publication
-        # follows validation and close, outside the NetCDF session. An
-        # exception from either operation must suppress the ready notice.
-        if self.published is not None:
-            self.published()
 
 
 def write_file(path, stamp, options, fields, *, consumed=None):

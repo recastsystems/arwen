@@ -3299,13 +3299,8 @@ def _initialize_boundary_sides(
         cpu_bridge=cpu_preprocess_bridge)
     if preprocess_selection is not None:
         preprocess.selection = dict(preprocess_selection)
+    xp = preprocess.array_module
     is_cuda = getattr(preprocess, "name", None) == "cuda"
-    # A host-returning CUDA backend deliberately exposes numpy as its
-    # array module. Streams and allocator counters belong to the runtime.
-    if getattr(preprocess, "bounded_cuda", False):
-        import cupy as xp
-    else:
-        xp = preprocess.array_module
 
     ny, nx = run_cfg.ny, run_cfg.nx
     rectangles = {
@@ -3501,29 +3496,6 @@ def _prep_step(args, stage: str, *, label: str):
             else nullcontext())
 
 
-def _initial_perimeter(state, width, *, band_columns=None, run_cfg=None):
-    """Retain the same strips, hydrometeor bands and wind rates one field at a time."""
-    from gpuwm.ingest.lateral_bc import (
-        _HYDROMETEOR_RING_FIELDS, _coupled_device_field_items, _frame_winds,
-        _hydrometeor_bands, extract_lateral_side)
-
-    frames = {side: {} for side in ("west", "east", "south", "north")}
-    bands = {side: {} for side in frames}
-    for name, value in _coupled_device_field_items(state):
-        for side, fields in frames.items():
-            fields.update(extract_lateral_side({name: value}, side, width))
-        if band_columns is not None and name in _HYDROMETEOR_RING_FIELDS:
-            _hydrometeor_bands(name, value, band_columns, bands)
-        del value
-    result = {side: dict(sorted(fields.items())) for side, fields in frames.items()}
-    if band_columns is not None and any(bands.values()):
-        # Same real winds and moving-frame correction as StateBoundaryFrames.
-        rates = _frame_winds(state, run_cfg, band_columns)
-        result["ring_bands"] = {
-            side: (dict(sorted(bands[side].items())), rates[side]) for side in frames}
-    return result
-
-
 def _native_boundary_species():
     """The hydrometeor masses the native HRRR decoder publishes per frame.
 
@@ -3587,9 +3559,6 @@ def _initialize_state(
         preprocess_backend=preprocess_backend,
         state_backend=state_backend,
         timing_report=state_timing,
-        **({"column_block_rows": preprocess_backend.column_rows(
-            (max(dc.run.nz + 1, met.levels_hpa.size), dc.run.ny, dc.run.nx + 1))}
-           if getattr(preprocess_backend, "bounded_cuda", False) else {}),
         boundary_species=_native_boundary_species())
     result.state.set_map_coriolis(
         static["MAPFAC_M"], static["MAPFAC_U"], static["MAPFAC_V"],
@@ -3909,12 +3878,12 @@ def _write_chained_head(
     # A card producer is priced at the preparation's whole device price
     # (the start-state build and every spawned boundary worker), which
     # covers what it still holds while the forecast runs beside it.
-    device_bytes = _native_producer_bytes(
-        preprocess_receipt, dc.run, len(requested_hours), args.prepare_workers)
-    selection = preprocess_receipt.get("selection") or {}
+    device_bytes = (int(native_preparation_price(
+        dc.run, forcing_times=len(requested_hours),
+        prepare_workers=args.prepare_workers).need_bytes)
+        if backend == "cuda" else None)
     writer.admit(experiment=exp, backend=backend, device_bytes=device_bytes,
-                 source="hrrr", **({"preprocess_selection": selection}
-                                   if selection.get("chunking") else {}))
+                 source="hrrr")
     writer.write_head(
         initial_result=root_result, met=root_met,
         surface=root_surface.fields, metadata=metadata,
@@ -4243,12 +4212,12 @@ def _write_posted_head(
         staging=root, output_root=root, identity=identity,
         cache_name=CHAINED_CACHE_NAME, publish=_bundle_root_in_place)
     backend = str(preprocess_receipt["backend"])
-    device_bytes = _native_producer_bytes(
-        preprocess_receipt, dc.run, len(requested_hours), args.prepare_workers)
-    selection = preprocess_receipt.get("selection") or {}
+    device_bytes = (int(native_preparation_price(
+        dc.run, forcing_times=len(requested_hours),
+        prepare_workers=args.prepare_workers).need_bytes)
+        if backend == "cuda" else None)
     writer.admit(experiment=exp, backend=backend, device_bytes=device_bytes,
-                 source="hrrr", **({"preprocess_selection": selection}
-                                   if selection.get("chunking") else {}))
+                 source="hrrr")
     if shared_source is None:
         writer.bind_posted_leads(admitter.markers)
         writer.bind_decoded_leads(decoded_records)
@@ -4613,18 +4582,7 @@ def _budgeted_preprocess_backend(args, price=None):
     return preprocess, effective_preprocess_workers
 
 
-def _native_producer_bytes(receipt, run_cfg, times, workers):
-    if receipt["backend"] != "cuda":
-        return None
-    selection = receipt.get("selection") or {}
-    if selection.get("chunking"):
-        return int(selection["device_fit"]["need_bytes"])
-    return int(native_preparation_price(
-        run_cfg, forcing_times=times, prepare_workers=workers).need_bytes)
-
-
-def native_preparation_price(run_cfg, *, forcing_times, prepare_workers,
-                             host_return=False, chained=True):
+def native_preparation_price(run_cfg, *, forcing_times, prepare_workers):
     """The device price of this preparation: the f00 build, then the kept
     f00 state beside ``min(prepare_workers, forcing_times - 1)`` spawned
     boundary workers, each with its own CUDA context and one side strip.
@@ -4633,14 +4591,9 @@ def native_preparation_price(run_cfg, *, forcing_times, prepare_workers,
         NOMINAL_SOURCE_INVENTORIES, price_preparation)
 
     workers = max(0, min(int(prepare_workers), int(forcing_times) - 1))
-    price = price_preparation(
+    return price_preparation(
         "hrrr-native", [run_cfg], NOMINAL_SOURCE_INVENTORIES["hrrr-native"],
         boundary_workers=workers)
-    if host_return:
-        from gpuwm.ingest.preparation_price import native_batch_price
-        return native_batch_price(run_cfg, price, workers=workers,
-                                  forcing_times=forcing_times, chained=chained)
-    return price
 
 
 @preprocess_math_call(options_parameter="args")
@@ -4767,17 +4720,14 @@ def run(args):
     preprocess, effective_preprocess_workers = _budgeted_preprocess_backend(
         args, price=(native_preparation_price(
             dc.run, forcing_times=len(model_forcing_hours),
-            prepare_workers=args.prepare_workers,
-            host_return=args.prepare_only,
-            chained=getattr(args, "chained_bundle", None) is not None)
-            if preparing else None))
+            prepare_workers=args.prepare_workers) if preparing else None))
     preprocess_is_cuda = getattr(preprocess, "name", None) == "cuda"
     preprocess_receipt = preprocess.receipt()
     # CPU-only preparation/export must not import CuPy.  A benchmark that
     # continues into the GPU forecast still needs CuPy even when its mapping
     # and vertical transforms use the native CPU backend.
     cp = preprocess.array_module if preprocess_is_cuda else None
-    if getattr(preprocess, "bounded_cuda", False) or (not args.prepare_only and cp is None):
+    if not args.prepare_only and cp is None:
         import cupy as cp
 
     static, attrs, static_load = _load_static(
@@ -5378,24 +5328,15 @@ def run(args):
             root_met = select_prepared_met_fields(met)
             initial_snapshot = SimpleNamespace(valid_time=snapshot.valid_time)
             valid_time_by_hour[0] = snapshot.valid_time
-            if getattr(f00_preprocess, "bounded_cuda", False):
-                del met, snapshot
-                sides = _initial_perimeter(root_result.state, width,
-                                           band_columns=band_columns, run_cfg=dc.run)
-                if band_columns is not None:
-                    ring_bands_by_hour[0] = sides.pop("ring_bands", None)
-                boundary_sides_by_hour[0] = sides
-                del sides
-            else:
-                coupled = domain_boundary_snapshot(root_result.state)
-                boundary_sides_by_hour[0] = {
-                    side: dict(extract_lateral_side(coupled, side, width))
-                    for side in ("west", "east", "south", "north")
-                }
-                if band_columns is not None:
-                    ring_bands_by_hour[0] = ring_bands(
-                        coupled, root_result.state, band_columns, float(dc.run.dx))
-                del coupled, met, snapshot
+            coupled = domain_boundary_snapshot(root_result.state)
+            boundary_sides_by_hour[0] = {
+                side: dict(extract_lateral_side(coupled, side, width))
+                for side in ("west", "east", "south", "north")
+            }
+            if band_columns is not None:
+                ring_bands_by_hour[0] = ring_bands(
+                    coupled, root_result.state, band_columns, float(dc.run.dx))
+            del coupled, met, snapshot
             free_setup_pool()
             setup_record_by_hour[0] = {
                 "forecast_hour": 0,

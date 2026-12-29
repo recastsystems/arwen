@@ -1833,7 +1833,7 @@ def init_moist_balanced(cfg: RunConfig, coord: VerticalCoord,
 @_ad_seam('moist.advance_tke_stage')
 def advance_tke_stage(state: DomainState, cfg: RunConfig,
                       ru, rv, ww, dt_eff: float, final: bool,
-                      fixed_tendency=None, implicit=None, *, packed=False) -> None:
+                      fixed_tendency=None, implicit=None) -> None:
     """Advance km_opt=2/5 prognostic TKE one RK stage from ``tke0``.
 
     WRF advects tke through ``rk_scalar_tend``/``rk_update_scalar[_pd]``
@@ -1870,12 +1870,6 @@ def advance_tke_stage(state: DomainState, cfg: RunConfig,
     ``implicit`` is the substep's IEVA split, as in
     :func:`advance_scalars_stage` (WRF's tke call of ``rk_scalar_tend``).
     """
-    # The rolling H5/V3 child packs the first two updates. As with
-    # moisture, the time-t copy then holds the RK2 estimate and the held
-    # rate contains the already folded RK3 donor. A budget or observer
-    # excludes this route before either slot can be recycled.
-    if packed and not final:
-        return _finish_tke_stage(state, cfg, ru, rv, final)
     if implicit is not None:
         ww = implicit[0]
     nz, ny, nx = state.p.shape
@@ -1883,9 +1877,8 @@ def advance_tke_stage(state: DomainState, cfg: RunConfig,
     c2h = state.c2h[:, None, None]
     mu0 = state.mub2d + state.mup0
     mu = state.mub2d + state.mup
-    if not packed:
-        chm0 = c1h * mu0[None] + c2h
-        chm = c1h * mu[None] + c2h
+    chm0 = c1h * mu0[None] + c2h
+    chm = c1h * mu[None] + c2h
     tend = state.scratch((nz, ny, nx), "moist_rq_t")
     boundary_x = cfg.open_x or cfg.specified or cfg.nested
     boundary_y = cfg.open_y or cfg.specified or cfg.nested
@@ -1907,9 +1900,7 @@ def advance_tke_stage(state: DomainState, cfg: RunConfig,
                 state.scratch((nz + 1, ny, nx), "pd_fzc"))
         # solve_em.F:2100 folds TKE sources before PD transport only for
         # km_opt=2. SMS-3DTKE keeps its source in rk_update_scalar instead.
-        if packed:
-            q0_eff = fixed_tendency
-        elif cfg.km_opt == 5:
+        if cfg.km_opt == 5:
             q0_eff = q0
         elif WRF_EXACT:
             # rk_update_scalar_pd retains the coupled multiply and divide.
@@ -1929,7 +1920,7 @@ def advance_tke_stage(state: DomainState, cfg: RunConfig,
             muts = state.existing_scratch(WRF_MUTS_SLOT)
             if muts is not None:
                 pd_mu = muts
-        launch_pd_fluxes(q0 if packed else q, q0_eff, ru, rv, ww, pd_mu, state,
+        launch_pd_fluxes(q, q0_eff, ru, rv, ww, pd_mu, state,
                          cfg.dx, cfg.dy, dt_eff, *bufs,
                          msft=state.msft, has_msf=state.has_msf,
                          open_x=boundary_x, open_y=boundary_y,
@@ -1940,10 +1931,6 @@ def advance_tke_stage(state: DomainState, cfg: RunConfig,
                                dx=cfg.dx, dy=cfg.dy, dt=dt_eff,
                                msft=state.msft, has_msf=state.has_msf,
                                open_x=boundary_x, open_y=boundary_y)
-        if packed:
-            _update_scalar_in_place(q, q0_eff, tend, state.c1h, state.c2h, mu0, mu,
-                                    dt_eff, msft=state.msft, clamp=False)
-            return _finish_tke_stage(state, cfg, ru, rv, final)
         if _open_pd_edges(cfg):
             add_open_pd_boundary_terms(q, q0_eff, ru, rv, tend, cfg.dx, cfg.dy,
                                        open_x=cfg.open_x, open_y=cfg.open_y)
@@ -1974,11 +1961,6 @@ def advance_tke_stage(state: DomainState, cfg: RunConfig,
             tend += fixed_tendency
         q[...] = (chm0 * q0 + dt_eff * tend) / chm
 
-    _finish_tke_stage(state, cfg, ru, rv, final)
-
-
-def _finish_tke_stage(state, cfg, ru, rv, final):
-    q = state.tke
     # WRF bound_tke (module_em.F:2490-2520), called after EVERY
     # rk_update_scalar pass on EVERY domain (solve_em.F:2434-2440) over the
     # whole mass grid -- kts..kte-1 with kte = kpe = kde, i.e. every mass

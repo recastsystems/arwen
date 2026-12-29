@@ -50,8 +50,8 @@ wheels, and an upgrade removes those files. For a machine without network access
 collect the wheels on a machine with the same system and Python version, then install from the folder:
 
 ```bash
-python -m pip download --only-binary :all: -d wheels 'gpuwm[gpu-cu13]==3.1.3'
-python -m pip install --no-index --find-links wheels 'gpuwm[gpu-cu13]==3.1.3'
+python -m pip download --only-binary :all: -d wheels 'gpuwm[gpu-cu13]==3.1.2'
+python -m pip install --no-index --find-links wheels 'gpuwm[gpu-cu13]==3.1.2'
 ```
 
 The version belongs in both commands. Without it pip answers a requirement it
@@ -102,7 +102,7 @@ terminal, native weather processing, and remote-control workflows can run on a
 computer without a local CUDA installation.
 
 Only an intentionally viewer-only or remote-control installation should use
-`gpuwm[render]==3.1.3` without a GPU extra. It cannot execute local forecasts.
+`gpuwm[render]==3.1.2` without a GPU extra. It cannot execute local forecasts.
 
 ## Geography and offline setup
 
@@ -134,7 +134,7 @@ For a manual free-threaded environment:
 
 ```bash
 uv venv --seed --python 3.14t .venv
-.venv/bin/python -m pip install --prefer-binary 'gpuwm[all-cu12]==3.1.3'
+.venv/bin/python -m pip install --prefer-binary 'gpuwm[all-cu12]==3.1.2'
 ```
 
 On Windows, use `.venv\Scripts\python.exe` for the second line.

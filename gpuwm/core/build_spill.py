@@ -161,8 +161,7 @@ class BuildSpill:
 
     def _pin(self, size):
         """One page-locked block, as the memory the private pool splits."""
-        from tilestream.hoststore import (HostMemoryExhausted, PinnedBlock,
-                                          transfer_lock, transfer_pin_room)
+        from tilestream.hoststore import HostMemoryExhausted, PinnedBlock
 
         runtime, memory = self.cp.cuda.runtime, self.cp.cuda.memory
 
@@ -174,14 +173,11 @@ class BuildSpill:
                     runtime.deviceSynchronize()
                 super().free()
 
-        # The device dereferences these blocks, unlike a transfer store.
-        # A pageable substitute would give a kernel an invalid pointer.
-        with transfer_lock:
-            room = transfer_pin_room(size)
-            if size > room:
-                raise HostMemoryExhausted(
-                    f"{size / GIB:.2f} GiB asked, {room / GIB:.2f} GiB may be pinned now")
-            block = Block(size)
+        room = available_host_bytes()
+        if size > room:
+            raise HostMemoryExhausted(
+                f"{size / GIB:.2f} GiB asked, {room / GIB:.2f} GiB may be taken now")
+        block = Block(size)
         self.blocks.add(block)
         return memory.MemoryPointer(memory.UnownedMemory(
             block.ptr, size, block, self.cp.cuda.device.get_device_id()), 0)

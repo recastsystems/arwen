@@ -108,18 +108,10 @@ def store_from_reconstruction(initializer, domain, parent, *, rows_per_slab,
                         entries = hoststore.manifest_from_arrays(inv, cfg.nz, rows, cfg.nx, square_slab=True)
                         manifest.append(entries)
                         planned += sum(spec.nbytes(cfg.nz, cfg.ny, cfg.nx) for spec in entries)
-                    mixed = hoststore.check_allocatable(
-                        planned, budget_bytes=host_budget_bytes, allow_pageable=True)
-
-                    def allocate(shape, dtype):
-                        if mixed:
-                            from tilestream.gather import transfer_empty
-                            return transfer_empty(shape, dtype)
-                        return hoststore.alloc_pinned_array(shape, dtype)
-
+                    hoststore.check_allocatable(planned, budget_bytes=host_budget_bytes)
                     for store, entries in zip(stores, manifest):
                         for spec in entries:
-                            store[spec.name] = allocate(
+                            store[spec.name] = hoststore.alloc_pinned_array(
                                 spec.shape(cfg.nz, cfg.ny, cfg.nx), spec.dtype)
                 for store, inv, entries in zip(stores, inventories, manifest):
                     if set(store) != set(inv):

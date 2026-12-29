@@ -830,17 +830,11 @@ def _apply_thompson_default(
     # as WRF writes.
     micro_columns = state.scratch(surface_shape, "mp_thompson_micro_columns")
     moist_theta = bool(getattr(state, "use_theta_m", 0))
-    # The warm list borrows th before its next write and one word
-    # beyond the last layer of the interface slab. Keep the original
-    # warm kernel for tiny domains and invalid time steps.
-    warm_list = (fused_entry and ny * nx >= 1 and nz * ny * nx <= 2**31 - 256
-                 and np.isfinite(dt) and dt > 0)
     if fused_entry:
         thompson_f32.launch_moist_entry(
             state, th, pii, temperature, dz, frozen_reference_temperature,
             graupel_melt_marker, graupelncv, micro_columns,
-            graupel_number_shadow, interface_scratch,
-            snow_marker=snow_melt_marker if warm_list else None)
+            graupel_number_shadow, interface_scratch)
     else:
         if moist_theta:
             from gpuwm.core.theta_m_physics import save_vapour
@@ -870,70 +864,59 @@ def _apply_thompson_default(
         temperature, state.p, state.qv, table_owner, dt, qc=state.qc,
         graupel_number_shadow=graupel_number_shadow,
         snow_velocity_boost=snow_velocity_boost)
-    if warm_list:
-        thompson_f32.launch_warm_list(
-            state, graupel_number_shadow, graupel_melt_marker, snow_melt_marker,
-            temperature, table_owner, dt, th, interface_scratch)
-    else:
-        launch_warm_frozen_source_network_from_owner(
-            state.qc, state.qr, state.nr, state.qs, state.qg,
-            graupel_number_shadow, graupel_melt_marker, snow_melt_marker,
-            temperature, state.p, state.qv,
-            table_owner, dt)
-    if warm_list:
-        fall_pressure = thompson_f32.launch_adjust_and_fall(
-            state, temperature, frozen_reference_temperature, frozen_reference_density,
-            rain_reference_density, interface_scratch, graupel_melt_marker,
-            rainncv, sr, snowncv, dt)
-    else:
-        # WRF's rain velocity pass refreshes RHOF for every level only when the
-        # post-source column contains rain.  RAINNCV is not populated until the
-        # later ice fallout launch, so it safely carries this held column mask.
-        # SR is refreshed only after all fallout, so its 2-D buffer safely carries
-        # the graupel fallout's zero/one column guard until the graupel launch
-        # consumes it.  Both masks come from one launch.
-        launch_adapter_masks(
-            state.qr, state.qg, frozen_reference_temperature, rainncv, sr)
-        # The adjustment writes WRF's L_qc(k) into ``cloud_presence``: set from
-        # the post-source cloud (:3215-3223) and cleared where the adjustment
-        # leaves rc(k) at R1 (:3485), never set by it.  The buffer is the rain
-        # evaporation's density output, which that kernel writes at every
-        # element before anything reads it; the column mask below is the
-        # presence's only reader.
-        cloud_presence = rain_reference_density
-        launch_cloud_saturation_adjust(
-            temperature, state.p, state.qv, state.qc,
-            reference_density=frozen_reference_density,
-            reference_temperature=frozen_reference_temperature,
-            # Full theta was saved before the source call. This scratch is not
-            # read again until the final temperature-to-theta conversion.
-            condensation_marker=th,
-            cloud_presence=cloud_presence)
-        # :3645 ``if (ANY(L_qc .eqv. .true.))`` reads L_qc as the sources set it
-        # and the adjustment cleared it.  A column whose only cloud condensed
-        # this step keeps that cloud where it formed, and a column whose cloud
-        # the adjustment emptied does not sediment; the post-source mask the
-        # adapter took before did both, which moved cloud water that WRF v4.6.1
-        # leaves in place on saved real-data columns
-        # (tools/thompson_real_column_parity --mp 8).  SNOWNCV is overwritten by
-        # ice fallout before it becomes a public current-call diagnostic.
-        launch_hydrometeor_column_mask(cloud_presence, snowncv)
-        # The rain evaporation writes WRF's L_qr (:3236, zero where it failed)
-        # and the :3568 rewrite (negative) into the rain fallout's density, which
-        # the rain and snow fallout read below as mp=28's do: the mixing-ratio
-        # stand-in for L_qr they read before fired where WRF's rr(k) sits at or
-        # below R1 and missed levels whose rain the evaporation had just taken.
-        launch_rain_evaporation(
-            state.qr, state.nr, temperature, state.p, state.qv, dt,
-            reference_density=rain_reference_density,
-            graupel_melt_marker=graupel_melt_marker,
-            source_density=frozen_reference_density, condensation_marker=th,
-            density_carries_rain_presence=True)
-        # Closed: what falls works on the layers' own mass, so the ground gets
-        # exactly what they lose; WRF's form keeps the newest density.
-        fall_pressure = state.p if not closed_fall else launch_fall_air(
-            temperature, state.qv, interface_scratch, frozen_reference_density,
-            rain_reference_density)
+    launch_warm_frozen_source_network_from_owner(
+        state.qc, state.qr, state.nr, state.qs, state.qg,
+        graupel_number_shadow, graupel_melt_marker, snow_melt_marker,
+        temperature, state.p, state.qv,
+        table_owner, dt)
+    # WRF's rain velocity pass refreshes RHOF for every level only when the
+    # post-source column contains rain.  RAINNCV is not populated until the
+    # later ice fallout launch, so it safely carries this held column mask.
+    # SR is refreshed only after all fallout, so its 2-D buffer safely carries
+    # the graupel fallout's zero/one column guard until the graupel launch
+    # consumes it.  Both masks come from one launch.
+    launch_adapter_masks(
+        state.qr, state.qg, frozen_reference_temperature, rainncv, sr)
+    # The adjustment writes WRF's L_qc(k) into ``cloud_presence``: set from
+    # the post-source cloud (:3215-3223) and cleared where the adjustment
+    # leaves rc(k) at R1 (:3485), never set by it.  The buffer is the rain
+    # evaporation's density output, which that kernel writes at every
+    # element before anything reads it; the column mask below is the
+    # presence's only reader.
+    cloud_presence = rain_reference_density
+    launch_cloud_saturation_adjust(
+        temperature, state.p, state.qv, state.qc,
+        reference_density=frozen_reference_density,
+        reference_temperature=frozen_reference_temperature,
+        # Full theta was saved before the source call. This scratch is not
+        # read again until the final temperature-to-theta conversion.
+        condensation_marker=th,
+        cloud_presence=cloud_presence)
+    # :3645 ``if (ANY(L_qc .eqv. .true.))`` reads L_qc as the sources set it
+    # and the adjustment cleared it.  A column whose only cloud condensed
+    # this step keeps that cloud where it formed, and a column whose cloud
+    # the adjustment emptied does not sediment; the post-source mask the
+    # adapter took before did both, which moved cloud water that WRF v4.6.1
+    # leaves in place on saved real-data columns
+    # (tools/thompson_real_column_parity --mp 8).  SNOWNCV is overwritten by
+    # ice fallout before it becomes a public current-call diagnostic.
+    launch_hydrometeor_column_mask(cloud_presence, snowncv)
+    # The rain evaporation writes WRF's L_qr (:3236, zero where it failed)
+    # and the :3568 rewrite (negative) into the rain fallout's density, which
+    # the rain and snow fallout read below as mp=28's do: the mixing-ratio
+    # stand-in for L_qr they read before fired where WRF's rr(k) sits at or
+    # below R1 and missed levels whose rain the evaporation had just taken.
+    launch_rain_evaporation(
+        state.qr, state.nr, temperature, state.p, state.qv, dt,
+        reference_density=rain_reference_density,
+        graupel_melt_marker=graupel_melt_marker,
+        source_density=frozen_reference_density, condensation_marker=th,
+        density_carries_rain_presence=True)
+    # Closed: what falls works on the layers' own mass, so the ground gets
+    # exactly what they lose; WRF's form keeps the newest density.
+    fall_pressure = state.p if not closed_fall else launch_fall_air(
+        temperature, state.qv, interface_scratch, frozen_reference_density,
+        rain_reference_density)
     # WRF solve_em passes the physical, full-level grid%w_2 field unchanged
     # through microphysics_driver; Thompson copies w(i,k,j) directly into
     # w1d(k).  gpuwm's matching kts:kte view is the lower full-level slice,

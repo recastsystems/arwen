@@ -77,9 +77,6 @@ def test_go_dry_run_refuses_missing_archive_boundary_before_planning(tmp_path, m
       "start_needs": [{"lead": 0, "answer": "posted"}, {"lead": 3, "answer": "not_posted"}]},
      "not every input of this forecast is posted yet (gfs 2024-05-21T00, f000 to f003; missing f003); "
      "expected by 2024-05-21T03:31:22Z"),
-    ({"state": "waiting", "start_needs": [{"lead": 0, "answer": "posted"}, {"lead": 3, "answer": "not_heard"}]},
-     "whether the inputs of this forecast are posted (gfs 2024-05-21T00, f000 to f003) is not known: no host that "
-     "carries them answered. Check the network; the plan below needs none"),
     ({"state": "unprobeable"}, "whether the inputs of this forecast are posted (gfs 2024-05-21T00, f000 to f003) "
                                "is not known before the download"),
 ])
@@ -89,20 +86,6 @@ def test_a_dry_run_says_the_answer_in_one_line(document, words):
 
     assert go_cli._archive_dry_line({"source": "gfs", "cycle": "2024-05-21T00",
                                      "window": {"start_lead": 0, "final_lead": 3}, **document}) == words
-
-
-@pytest.mark.parametrize("answers, code", [
-    (("not_heard", "not_heard"), None), (("posted", "not_heard"), None), (("not_heard", "not_posted"), 75)])
-def test_a_dry_run_without_a_network_goes_on_to_its_plan(monkeypatch, capsys, answers, code):
-    from types import SimpleNamespace
-    from gpuwm import go_cli
-
-    document = {"source": "gfs", "cycle": "2024-05-21T00", "window": {"start_lead": 0, "final_lead": 3},
-                "state": "waiting", "start_needs": [{"lead": 3 * n, "answer": a} for n, a in enumerate(answers)]}
-    monkeypatch.setattr(go_cli, "_readiness_answer", lambda *a, **k: (document, readiness.NOT_YET_EXIT))
-    payload = {"fetch": {"source": "gfs", "cycle": "2024-05-21T00", "hours": 3}}
-    assert go_cli._archive_dry_readiness(SimpleNamespace(dry_run=True), payload, None) == code
-    assert ("is not known" in capsys.readouterr().err) == (code is None)
 
 
 @pytest.mark.parametrize("route", ["case_data", "prepared_root", "restart", "wps_namelist"])

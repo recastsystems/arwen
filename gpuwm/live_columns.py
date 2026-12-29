@@ -31,8 +31,7 @@ three small reads. A series that cannot be written is said, never a failed run.
 Settings: ``gpuwm go --no-soundings``, ``GPUWM_COLUMNS=off`` or a run plan's ``run_options.columns = false`` writes no
 store; ``GPUWM_COLUMNS_EVERY_MINUTES``
 is the cadence (default 60, 0 writes every frame); ``GPUWM_COLUMNS_THREADS`` the tile workers per frame (default a
-quarter of the cores, at least 2. The last child output can use up to eight available cores
-when it no longer competes with a forecast step); ``GPUWM_COLUMNS_TIMEOUT_SECONDS`` the longest one
+quarter of the cores, at least 2: the forecast keeps the rest); ``GPUWM_COLUMNS_TIMEOUT_SECONDS`` the longest one
 frame's ``rw_soundings --columns`` may take before it is killed and said (default 600).
 """
 from __future__ import annotations
@@ -85,15 +84,6 @@ def tile_threads(environ=None) -> int:
         except ValueError:
             pass
     return max(2, (os.cpu_count() or 8) // 4)
-
-
-def _last_threads() -> int:
-    """The last snapshot no longer competes with solver and staging work for the next step."""
-    try:
-        available = len(os.sched_getaffinity(0))
-    except (AttributeError, OSError):
-        available = os.cpu_count() or 1
-    return max(1, min(8, available))
 
 
 def frame_timeout_seconds(environ=None) -> float:
@@ -252,9 +242,6 @@ class LiveColumns:
         self._abandoned = False
         self._minutes = every_minutes() if minutes is None else int(minutes)
         self._threads = tile_threads() if threads is None else int(threads)
-        self._last_threads = (self._threads if threads is not None
-                              or os.environ.get("GPUWM_COLUMNS_THREADS", "").strip()
-                              else _last_threads())
         self._queue: queue.Queue = queue.Queue()
         self._last: dict[str, Path] = {}       # each grid's latest committed frame
         self._done: set[str] = set()           # frames written
@@ -269,12 +256,8 @@ class LiveColumns:
         self._thread = threading.Thread(target=self._work, name="gpuwm-live-columns", daemon=True)
         self._thread.start()
 
-    def frame_committed(self, *, domain: int, valid_time, path, final: bool = False) -> bool:
+    def frame_committed(self, *, domain: int, valid_time, path) -> bool:
         """Queue one durable frame when it is on the cadence; remember it as its grid's latest either way.
-
-        A solver that knows this is its final output can enqueue it now,
-        including off-hour output. stop() still covers an unannounced end,
-        including an earlier full frame followed by a surface-only frame.
 
         A frame written without the 3-D state (:attr:`frames` says so) is neither queued nor remembered: a frame
         between full-history leads, a quick-look frame, a selection that sheds ``P``. THE BREAKAGE: each such frame
@@ -298,8 +281,8 @@ class LiveColumns:
             return False
         with self._lock:
             self._last[grid] = frame
-        if final or on_cadence(frame, self._minutes):
-            self._queue.put((frame, final))
+        if on_cadence(frame, self._minutes):
+            self._queue.put(frame)
             return True
         return False
 
@@ -311,12 +294,11 @@ class LiveColumns:
         except Exception:  # noqa: BLE001 - an undecidable frame is attempted, as every frame was before
             return True
 
-    def _render(self, frame, threads):
+    def _render(self, frame):
         with _column_history(frame, self.restart) as source:
-            return self._writer(source, self.out, threads=threads)
+            return self._writer(source, self.out, threads=self._threads)
 
-    def _write(self, frame: Path, final: bool) -> None:
-        threads = self._last_threads if final else self._threads
+    def _write(self, frame: Path) -> None:
         key = str(frame)
         with self._lock:
             if key in self._done or self._unavailable is not None:
@@ -325,10 +307,8 @@ class LiveColumns:
             self._in_hand = key
         started = time.perf_counter()
         try:
-            rows = self._render(frame, threads)
+            rows = self._render(frame)
         except Exception as first:  # written once more: a store hour is not given up on one failure
-            if self._abandoned:
-                return
             if renderer_unavailable(first):
                 self._no_renderer(first)
                 return
@@ -336,10 +316,8 @@ class LiveColumns:
             self._warn("columns_retry", f"column store for {frame.name} failed, writing it again: {first_error}",
                        frame=key)
             try:
-                rows = self._render(frame, threads)
+                rows = self._render(frame)
             except Exception as error:  # the model loop goes on; the summary names the hour
-                if self._abandoned:
-                    return
                 row = {"frame": key, "hour": frame_hour(frame), "error": f"{type(error).__name__}: {error}"[:400],
                        "first_error": first_error}
                 with self._lock:
@@ -370,12 +348,12 @@ class LiveColumns:
             except Exception:  # noqa: BLE001 - the first frame's write says it
                 pass
         while True:
-            job = self._queue.get()
-            if job is None:
+            frame = self._queue.get()
+            if frame is None:
                 return
             if not self._abandoned:
                 try:
-                    self._write(*job)
+                    self._write(frame)
                 finally:
                     with self._lock:
                         self._in_hand = None
@@ -386,7 +364,7 @@ class LiveColumns:
         THE BREAKAGE (28 Dec 2026, a 750 x 660 x 49 child): the run wrote its last checkpoint and then nothing for
         35 s while the last hour's soundings were written, so it looked hung."""
         with self._queue.mutex:
-            waiting = {str(job[0]) for job in self._queue.queue if job is not None}
+            waiting = {str(frame) for frame in self._queue.queue if frame is not None}
         with self._lock:
             if self._unavailable is not None:
                 return None
@@ -407,7 +385,7 @@ class LiveColumns:
         line = str(error) if renderer_unavailable(error) else f"{type(error).__name__}: {error}"
         with self._lock:
             first, self._unavailable = self._unavailable is None, self._unavailable or line
-        if first and not self._abandoned:
+        if first:
             self._warn("columns_unavailable", f"no column store for this run: {line}", out=str(self.out))
 
     @property
@@ -429,7 +407,7 @@ class LiveColumns:
             last = list(self._last.values())
         for frame in last:
             if str(frame) not in self._done:
-                self._queue.put((frame, False))
+                self._queue.put(frame)
         if timeout is None:
             timeout = 2 * self._timeout * (self._queue.qsize() + 1) + 30.0
         self._queue.put(None)

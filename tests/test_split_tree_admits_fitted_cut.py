@@ -539,14 +539,12 @@ def test_the_box_receipts_are_reproduced_to_the_byte(tree, tmp_path):
     # The other two ran fast numerics as it was before 3.0.20: no ArWen+, and none of the fast acoustic step's arrays
     # (3,474,580 bytes on each card), both on by default since.  The tables of the edge the wind leaves by (3.0.20's
     # default) are priced with them, 95 MB on each of d04's cards, and move the fitted cut from 43/57 to 44/56.
-    # Since 3.1.2 MYNN and RUC share their column work, and the held lateral relaxation slots exist only where the
-    # held form runs (tests/test_lbc_relax_held_slots.py).
     path = tmp_path / "les200.toml"
     path.write_text(_TREE)
     priced = _in_a_fast_process("price_the_box_runs", path, GPUWM_FWD_SPEED="1", ARWEN_PLUS="0", GPUWM_DYCORE_FAST_ACOUSTIC="0")
-    assert priced == {"even": [84609606364, 84580569684], "resident": [10964843237, 14765388095, 20100010099],
-                      "shares": [44.0, 56.0], "fitted": [75550220044, 93639956004],
-                      "cards": [98474876596, 93639956004]}
+    assert priced == {"even": [86251131572, 86224242784], "resident": [11042828103, 14942545224, 20388739694],
+                      "shares": [44.0, 56.0], "fitted": [76998434972, 95476939384],
+                      "cards": [100012893384, 95476939384]}
     need = dict(enumerate(priced["even"]))
     assert fit_split_cut(tree.devices, need_bytes=need, free_bytes=AT_BIRTH, grid=(1, 2)).shares == (45.0, 55.0)
     # A price is an upper bound: the three parents held 17.93 GiB live at the birth.
@@ -571,14 +569,12 @@ def test_a_split_nest_is_priced_as_its_plain_run_was(tmp_path):
     """The 3.0.20 default, ArWen+ included: a 3 km and 1 km nest run on two 96 GB cards on 21 Dec 2026.
 
     Its run printed 25.91 and 25.45 GiB, and `gpuwm check` the same; ArWen+'s work arrays are in both.  Since then the
-    domains without convection hold one zero array for the cumulus tendencies: 25.69 and 25.21 GiB.  Since 3.1.2 MYNN
-    and RUC share their column work and the held lateral relaxation slots exist only where the held form runs: 24.88
-    and 24.41 GiB."""
+    domains without convection hold one zero array for the cumulus tendencies: 25.69 and 25.21 GiB."""
     pytest.importorskip("cupy", reason="a part's work planes are priced from its own module")
     path = tmp_path / "nest.toml"
     path.write_text(_NEST)
     plain = _in_a_fast_process("price_the_plain_nest", path)
-    assert plain == [26718282464, 26207317268]
+    assert plain == [27580670081, 27069705397]
     assert all(a > b for a, b in zip(plain, _in_a_fast_process("price_the_plain_nest", path, ARWEN_PLUS="0")))
 
 

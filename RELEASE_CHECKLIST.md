@@ -351,17 +351,6 @@ reproduce them, not because their proofs are optional:
       digest in `tests/test_companion_distribution.py`.  A wheel whose
       file list is right and whose resolver points at the checkout is a
       release that only works on the machine that built it.
-- [ ] **All card tests ran on the release commit, before anything is
-      uploaded.** The parts come from `tools/battery/gpu_shard_files.txt`
-      itself, so a file on that list cannot be left out:
-
-          python -m tools.battery.card_parts list
-          python -m tools.battery.card_parts run --part part01 --out DIR
-          python -m tools.battery.card_parts judge --out DIR
-
-      `judge` exits 1 and names every file that did not run at this commit,
-      failed, or ran no test. A file of `whole_card_files.txt` runs with
-      nothing else on the card.
 - [ ] Reconcile the target PyPI version before upload. Exact existing files
       are retained, only missing wheel/sdist files are staged for Trusted
       Publishing, and any filename/size/SHA-256 mismatch refuses. Prove the
